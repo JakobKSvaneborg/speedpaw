@@ -263,7 +263,9 @@ def distribute_projections(P_ksani: dict[tuple[int, int], AtomArrays],
                     P2_ksani[(k, spin)],
                     symnum=ibz.s_K[K],
                     time_reversal=ibz.time_reversal_K[K],
-                    ignore_phase=True)
+                    relpos_ac=relpos_ac,
+                    kpt_c=ibz.kpt_kc[k],
+                    ignore_phase=not True)
             else:
                 P0_ani = None
             P_ani = P_layout.new(atomdist=atomdist).empty(dims)
@@ -575,7 +577,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
         occ_calc_params=(occcalc.todict()
                          if occcalc is not None else None),
         ignore_xc_potential=ignore_xc_potential,
-        projected=projected)
+        projected=projected,
+        log=None)
     return SOCResult(ibzwfs, e_band, v_Kmn, spin_projections_Kmv)
 
 

@@ -67,7 +67,26 @@ def test_ibz2bz(in_tmp_dir, gpw_files, gs):
             break
 
 
+def main():
+    D = {}
+    for x in ['bi2i6_pw',
+              'fancy_si_pw',
+              'al_pw',
+              'fe_pw',
+              'co_pw',
+              'gaas_pw',
+              # 'v2br4_pw',
+              'srvo3_pw']:
+        from gpaw.spinorbit import soc_eigenstates
+        from pathlib import Path
+        root = Path('/home/jensj/gpaw/.pytest_cache/d/gpaw_test_gpwfiles/')
+        s = soc_eigenstates(root / f'{x}.gpw')
+        d = [[w.projections[a] for a in range(len(w.projections))]
+             for w in s]
+        D[x] = d
+    import pickle
+    Path('P.pckl').write_bytes(pickle.dumps(D))
+
+
 if __name__ == '__main__':
-    import sys
-    name = sys.argv[1]
-    test_ibz2bz(42, {name: name}, name)
+    main()
