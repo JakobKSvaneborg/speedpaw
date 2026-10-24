@@ -42,15 +42,15 @@ After every SCF pass, the attempt is reported with its number of excess electron
 From the second attempt on, the slope is regressed over the last ``slope_regression_depth`` attempts (four by default, or as many as the equilibration has taken so far); on the first, the log states where the slope comes from: the ``slope`` keyword, the estimate of the previous equilibration, or the guess for 10 muF/cm^2.
 The report of the last attempt is followed by the Legendre-transformed energies::
 
-    Attempt 4/10: excess_electrons = 0.00645, potential = 4.19521 V, Grand potential energy: -21.26723 eV
-    Slope estimated from the last 4 attempts is -67.9098 V/electron (3.2731 muF/cm^2).
+    Attempt 4/10: excess_electrons = 0.00652, potential = 4.19515 V, Grand potential energy: -21.26727 eV
+    Slope estimated from the last 4 attempts is -67.8947 V/electron (3.2738 muF/cm^2).
     Potential is within tolerance. Equilibrated.
 
     Legendre-transformed energies (grand potential, Omega = E - N mu):
-      N (excess electrons):      +0.006453
-      mu (-potential):           -4.195210  # eV
-      (Grand) free energy:      -21.289829
-      (Grand) extrapolated:     -21.267235
+      N (excess electrons):      +0.006522
+      mu (-potential):           -4.195149  # eV
+      (Grand) free energy:      -21.289865
+      (Grand) extrapolated:     -21.267271
 
 These Legendre-transformed energies, `\Omega = E - N \mu`, are written into any ASE trajectories created, and are the quantity returned by ``atoms.get_potential_energy()``.
 As discussed in :ref:`grand-potential-energy`, these grand-potential energies are consistent with the forces in the grand-canonical scheme, and are thus compatible with methods such as saddle-point searches (*e.g.*, NEB) and energy optimizations (*e.g.*, BFGSLineSearch).
