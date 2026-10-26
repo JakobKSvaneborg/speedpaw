@@ -43,10 +43,90 @@ cutoff ``ecut``, the numbers of bands used to calculate the screened
 interaction ``nbands``, the list of valence bands ``valence_bands`` and the
 list of conduction bands ``conduction_bands`` included in the Hamiltonian.
 It is also possible to provide an array ``gw_skn``, with GW eigenvalues to
-be used in the non-interacting part of th Hamiltonian.  Here, the indices
+be used in the non-interacting part of the Hamiltonian.  Here, the indices
 denote spin, k-points and bands, which has to match the spin, k-point
 sampling and the number of specified valence and conduction bands in the
 ground state calculation.
+
+
+Saving and reloading excitons
+----------------------------
+
+To save the excitation energies, spectral weights, and the ten lowest
+eigenvectors, add this line after the dielectric function calculation in
+:download:`eps_Si.py`:
+
+.. code-block:: python
+
+    bse.write_excitons('excitons_Si.npz', neigenvectors=10)
+
+Calling ``write_excitons`` before calculating a spectrum also works. The BSE Hamiltonian is then calculated and diagonalized automatically.
+Note that all ranks must call this method, but only rank zero writes the file.
+
+The parameter ``neigenvectors`` sets how many eigenvectors to save.
+With ``neigenvectors=0`` (the default), no eigenvectors are saved.
+With ``neigenvectors='all'``, all of them are saved.
+A nonnegative integer saves up to that many eigenvectors, ordered by
+increasing energy. Saving all eigenvectors can require a large amount of
+memory and disk space. Without the Tamm-Dancoff approximation, only
+``neigenvectors='all'`` is supported.
+All eigenvalues and spectral weights are saved regardless of ``neigenvectors``.
+
+To load the data file:
+
+.. code-block:: python
+
+    import numpy as np
+
+    with np.load('excitons_Si.npz') as data:
+        omega_T = data['omega_T']       # Excitation energies in eV
+        weight_T = data['weight_T']     # Spectral weights in eV
+        A_TKvc = data['A_TKvc']         # Saved eigenvectors
+        k_Kc = data['k_Kc']             # Full Brillouin-zone k-points
+        q_c = data['q_c']               # Excitation wavevector
+        val_v = data['val_v']           # Valence-band indices
+        con_c = data['con_c']           # Conduction-band indices
+        mode = data['mode'].item()      # 'BSE' or 'RPA'
+        spinors = data['spinors'].item()
+        use_tammdancoff = data['use_tammdancoff'].item()
+
+    print('Lowest excitation energy:', omega_T[0], 'eV')
+    print('Saved eigenvector shape:', A_TKvc.shape)
+
+``A_TKvc[T, K, v, c]`` is the amplitude of the transition from band
+``val_v[v]`` at ``k_Kc[K]`` to band ``con_c[c]`` at ``k_Kc[K] + q_c``.
+Both wavevectors are in fractional reciprocal coordinates. The first
+axis contains only the requested eigenvectors: ``A_TKvc[T]`` corresponds to
+``omega_T[T]`` and ``weight_T[T]``. Transitions excluded by ``deps_max`` have zero amplitude. 
+
+If ``spinors`` is true, the band indices refer to spinor states.
+The file also contains ``direction`` (0, 1, or 2 for the Cartesian optical direction), ``optical``,
+``cell_cv`` (cell vectors in Å), and ``pbc_c`` (periodic directions).
+
+The weights `W_T` (``weight_T``) and energies `\omega_T` (``omega_T``)
+are defined such that
+
+.. math:: v\chi(\omega) = \sum_T \frac{W_T}{\omega - \omega_T + i\eta},
+
+where `v = 4\pi/|\mathbf{q}|^2` is the Coulomb interaction and `\chi` is
+the head, i.e. the `\mathbf{G}=\mathbf{G}'=0` component, of the density
+response function. With ``optical=True`` the long-range `\mathbf{G}=0` part of the
+exchange kernel is left out of the BSE Hamiltonian, so that
+`\epsilon_M(\omega) = 1 - v\chi(\omega)` directly, including local-field
+effects. Here `\omega`, `\omega_T`, `W_T`, and `\eta` are all in eV.
+This makes it easy to re-calculate the spectrum with a different frequency
+grid or broadening, without the ground-state file, e.g.:
+
+.. code-block:: python
+
+    from gpaw.response.bse import VChi
+
+    w_w = np.linspace(0.0, 10.0, 2001)
+    vchi = VChi.from_excitons_file('excitons_Si.npz', w_w, eta=0.1)
+    w_w, epsilon_w = vchi.dielectric_function(filename='eps_reloaded.csv')
+
+For polarizability, use ``vchi.polarizability()`` instead.
+For EELS, save with ``optical=False`` and use ``vchi.eels_spectrum()`` after reloading.
 
 
 Excitons in monolayer MoS2 with Spin-orbit Coupling
