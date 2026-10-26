@@ -62,22 +62,23 @@ def score(data: dict[str, float]) -> tuple[float, int]:
 
 
                 N
-               ---   0      N  1/N
-       100 α ( | | (t  / t )  )    N / N_tot.
-               i=1   i    i
+               ---  0       1/N
+       100 α ( | | t  / t  )    N / N_tot.
+               i=1  i    i
 
 
     The rescaling factor α (RESCALE_FACTOR) is used for rescaling the
     index when new materials are added or hardware is updated.
     """
     s = 1.0
-    N = len(data)
+    N = 0
     Ntot = len(REFERENCES)
     for name, (_, _, tref1, tref2, _) in REFERENCES.items():
         t = data[name]
         if np.isinf(t):
             continue
         s *= (tref1 + tref2) / t
+        N += 1
     return 100 * RESCALE_FACTOR * s**(1 / N) * N / Ntot, N
 
 
