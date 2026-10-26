@@ -169,7 +169,7 @@ def test_chiks(in_tmp_dir, gpw_files, mpi, system, qrel, gammacentered):
     atol, rtol = get_tolerances(system, qrel)
     q_c = get_q_c(wfs, qrel)
 
-    ecut = 30
+    ecut = 50
     # Test vanishing and finite real and imaginary frequencies
     frequencies = np.array([0., 0.2])
 
