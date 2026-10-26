@@ -535,12 +535,12 @@ XC(mgga_c_tpss)(void* p, const double *rho, const double *sigma, const double *t
 static void tpss_init(void *p) {
   tpss_params *par = (tpss_params*)p;
   par->x_aux = (XC(func_type) *) malloc(sizeof(XC(func_type)));
-  XC(func_init)(par->x_aux, XC_LDA_X, XC_UNPOLARIZED);
+  init_mgga_aux_functional(par->x_aux, XC_LDA_X, XC_UNPOLARIZED);
 
   par->c_aux1 = (XC(func_type) *) malloc(sizeof(XC(func_type)));
   par->c_aux2 = (XC(func_type) *) malloc(sizeof(XC(func_type)));
-  XC(func_init)(par->c_aux1, XC_GGA_C_PBE, par->common.nspin);
-  XC(func_init)(par->c_aux2, XC_GGA_C_PBE, XC_POLARIZED);
+  init_mgga_aux_functional(par->c_aux1, XC_GGA_C_PBE, par->common.nspin);
+  init_mgga_aux_functional(par->c_aux2, XC_GGA_C_PBE, XC_POLARIZED);
 }
 
 static void tpss_end(void *p) {

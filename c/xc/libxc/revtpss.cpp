@@ -550,10 +550,10 @@ XC(mgga_x_revtpss)(void *par, const double *rho, const double *sigma, const doub
 static void revtpss_init(void *p) {
   revtpss_params *par = (revtpss_params*)p;
   par->x_aux = (XC(func_type) *) malloc(sizeof(XC(func_type)));
-  XC(func_init)(par->x_aux, XC_LDA_X, XC_UNPOLARIZED);
+  init_mgga_aux_functional(par->x_aux, XC_LDA_X, XC_UNPOLARIZED);
 
-  XC(func_init)(&par->c_aux1, XC_LDA_C_PW_MOD, par->common.nspin);
-  XC(func_init)(&par->c_aux2, XC_LDA_C_PW_MOD, XC_POLARIZED);
+  init_mgga_aux_functional(&par->c_aux1, XC_LDA_C_PW_MOD, par->common.nspin);
+  init_mgga_aux_functional(&par->c_aux2, XC_LDA_C_PW_MOD, XC_POLARIZED);
 }
 
 static void revtpss_end(void *p) {
