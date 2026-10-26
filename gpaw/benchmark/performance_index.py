@@ -83,11 +83,12 @@ def workflow(skip: list[str] | None = None) -> list:
     """MyQueue workflow."""
     from myqueue.workflow import run
     handles = []
-    for name, (_, _, cores, est_time) in REFERENCES.items():
+    for name, (_, _, t1, t2, cores) in REFERENCES.items():
         if skip and name in skip:
             continue
         tmax = '2h'
         if cores == 24:
+            est_time = t1 + t2
             if est_time > 180:
                 nodename = 'xeon24el9'
             else:
