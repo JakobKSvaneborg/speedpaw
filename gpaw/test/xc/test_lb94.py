@@ -1,7 +1,7 @@
 import pytest
 from ase import Atoms
 
-from gpaw import GPAW, Davidson, FermiDirac, Mixer, MixerSum
+from gpaw import GPAW, FermiDirac
 from gpaw.atom.all_electron import AllElectron
 from gpaw.atom.configurations import parameters
 from gpaw.atom.generator import Generator
@@ -29,6 +29,7 @@ else:
     e_HOMO_cs = {'Be': 321, 'Mg': 281 + 8}
     e_HOMO_os = {'Na': [189 + 17, 1], 'P': [385 - 16, 3]}
 
+
 @pytest.mark.slow
 @pytest.mark.parametrize('atom', e_HOMO_cs.keys())
 def test_xc_lb94(in_tmp_dir, add_cwd_to_setup_paths, atom):
@@ -44,7 +45,7 @@ def test_xc_lb94(in_tmp_dir, add_cwd_to_setup_paths, atom):
         e_homo = int(ae.e_j[-1] * 10000 + .5) / 10.
         diff = e_HOMO_cs[atom] + e_homo
         print('%2s %8g %6.1f %4.1g' %
-                (atom, e_HOMO_cs[atom], -e_homo, diff))
+              (atom, e_HOMO_cs[atom], -e_homo, diff))
         assert abs(diff) < 6
     world.barrier()
 
@@ -60,8 +61,8 @@ def test_xc_lb94(in_tmp_dir, add_cwd_to_setup_paths, atom):
     SS = Atoms(atom, cell=(7, 7, 7), pbc=False)
     SS.center()
     c = GPAW(mode='fd', h=.3, xc='LB94',
-                eigensolver={'niter': 3}, nbands=-2,
-                txt=txt)
+             eigensolver={'niter': 3}, nbands=-2,
+             txt=txt)
     c.calculate(SS)
     # find HOMO energy
     eps_n = c.get_eigenvalues(kpt=0, spin=0) / 27.211
