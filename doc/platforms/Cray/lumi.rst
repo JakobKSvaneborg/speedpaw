@@ -113,12 +113,12 @@ Do the following in a clean terminal session and exit afterwards!
   module load EasyBuild-user
 
   # Get updated build recipes
-  git clone -b update-gpaw-deps https://github.com/cschpc/LUMI-EasyBuild-contrib.git cschpc-LUMI-recipes
+  git clone -b cschpc-gpaw-deps https://github.com/cschpc/LUMI-EasyBuild-contrib.git cschpc-LUMI-recipes
 
   # Install
-  eb CuPy-13.6.0-cpeGNU-25.03-rocm.eb -r cschpc-LUMI-recipes/easybuild/easyconfigs/
-  eb magma-2.8.0-cpeGNU-25.03-rocm.eb -r cschpc-LUMI-recipes/easybuild/easyconfigs/
-  eb libxc-7.0.0-cpeGNU-25.03-FHC.eb -r
+  eb CuPy-13.6.0-cpeGNU-25.03-rocm.eb
+  eb magma-2.8.0-cpeGNU-25.03-rocm.eb
+  eb libxc-7.1.2-cpeGNU-25.03-FHC-rocm.eb -r cschpc-LUMI-recipes/easybuild/easyconfigs/
 
   # Exit the terminal after easybuild installations!
   exit
@@ -151,7 +151,7 @@ Then, the following steps build GPAW in a Python virtual environment:
   module load buildtools-python/25.03-cray-python3.11
   module load CuPy/13.6.0-cpeGNU-25.03-rocm             # from EBU_USER_PREFIX
   module load magma/2.8.0-cpeGNU-25.03-rocm             # from EBU_USER_PREFIX
-  module load libxc/7.0.0-cpeGNU-25.03-FHC              # from EBU_USER_PREFIX
+  module load libxc/7.1.2-cpeGNU-25.03-FHC-rocm         # from EBU_USER_PREFIX
   export MPICH_GPU_SUPPORT_ENABLED=1
   export HIPCC_COMPILE_FLAGS_APPEND="--offload-arch=gfx90a \$(CC --cray-print-opts=cflags)"
   export HIPCC_LINK_FLAGS_APPEND="\$(CC --cray-print-opts=libs)"
