@@ -96,6 +96,8 @@ class LibXC(XCKernel):
         """Holds creation arguments for the C++ side object"""
         self.xc = cgpaw.lxcXCFunctional(*self._creation_args, False)
         """XC functional allocated in CPU memory"""
+        # Invalidate GPU functional. It will be recreated on the next use
+        self._device_xc = None
 
         self.set_omega()
 
@@ -127,6 +129,8 @@ class LibXC(XCKernel):
                                  tau_sg, dedtau_sg)
         nspins = len(n_sg)
         if self.nspins != nspins:
+            # Reinit for the new number of spins. This also invalidates any
+            # existing GPU functionals
             self.initialize(nspins)
         self.xc.calculate(e_g.ravel(), n_sg, dedn_sg,
                           sigma_xg, dedsigma_xg,
