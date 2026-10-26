@@ -10,6 +10,7 @@ from gpaw.gpu import as_np, as_numpy, as_xp, cupy_is_fake
 from gpaw.new import trace
 from gpaw.old.grid_descriptor import GridBoundsError, GridDescriptor
 from gpaw.utilities import smallest_safe_grid_spacing
+from gpaw.mpi import MPIComm
 
 if TYPE_CHECKING:
     from gpaw.core import UGDesc
@@ -983,6 +984,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self.Mstart = None
         self.Mstop = None
         self.grid: UGDesc
+        self.kpt_band_comm: MPIComm
 
     @trace
     def set_positions(self, spos_ac):
@@ -1129,9 +1131,11 @@ class BasisFunctions(LocalizedFunctionsCollection):
                       /
 
         Overwrites the elements of the target matrix Vt_MM. """
-        Vt_MM[:] = 0.0
-        self.lfc.calculate_potential_matrix(vt_G, Vt_MM, q,
-                                            self.Mstart, self.Mstop)
+        vt_G = as_np(vt_G)
+        with as_numpy(Vt_MM) as Vt_MM:
+            Vt_MM[:] = 0.0
+            self.lfc.calculate_potential_matrix(vt_G, Vt_MM, q,
+                                                self.Mstart, self.Mstop)
 
     def lcao_to_grid(self,
                      C_xM: np.ndarray,

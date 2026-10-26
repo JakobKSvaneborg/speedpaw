@@ -2,8 +2,8 @@
 #include "magma_python.h"
 #include "magma_gpaw.hpp"
 #include "magma_solvers.hpp"
-#include "gpu/cpp/pyarray_utils.hpp"
-#include "gpu/cpp/pybind_cupy_type_caster.hpp"
+#include "pyarray_utils.hpp"
+#include "gpu/cupy_interface/pybind_cupy_type_caster.hpp"
 #include "gpaw_utils.h"
 
 #include <cassert>
@@ -280,7 +280,7 @@ static void finalize_magma_internals()
 
 bool bind_magma_submodule(pybind11::module_ gpu_module)
 {
-    if (!gpu_module || gpu_module == Py_None)
+    if (!gpu_module || gpu_module.is_none())
     {
         return false;
     }

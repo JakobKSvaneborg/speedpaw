@@ -76,11 +76,6 @@ def hook(parser, args):
             return args
 
         # Start again in parallel:
-        pyargs = []
-        if sys.version_info >= (3, 11):
-            # Don't prepend a potentially unsafe path to sys.path
-            pyargs.append('-P')
-
         mpiargs = []
         if GPAW_MPI_OPTIONS is not None:
             mpiargs += GPAW_MPI_OPTIONS.split()
@@ -90,13 +85,18 @@ def hook(parser, args):
         arguments = ['mpiexec',
                      *mpiargs,
                      sys.executable,
-                     *pyargs,
+                     '-P',
                      '-m',
                      'gpaw',
                      *sys.argv[1:]]
 
         # Use a clean set of environment variables without any MPI stuff:
         env = dict(os.environ)
+
+        # We initialized our ASE world hook even though we use serial,
+        # pop it and let the subprocess set it instead:
+        env.pop('ASE_PARALLEL_WORLD_HOOK', None)
+
         if 'GPAW_MPI_BACKEND' not in env:
             env['GPAW_MPI_BACKEND'] = 'cgpaw'
         if 'OMP_NUM_THREADS' not in env:
@@ -111,6 +111,21 @@ def hook(parser, args):
 def gpaw_python_init_magic():
     # We run this very early so as to set required environment variables
     # before anybody else gets to see them.
+
+    if 'ase' in sys.modules:
+        raise RuntimeError(
+            'Someone imported ASE before we could initialize the '
+            'ASE MPI world communicator')
+
+    envvar = 'ASE_PARALLEL_WORLD_HOOK'
+    if envvar in os.environ:
+        raise RuntimeError(
+            'Someone already set the ASE parallel world hook '
+            f'${envvar}={os.environ[envvar]}.  '
+            'Please make sure it is unset so we do not initialize MPI twice.')
+
+    os.environ[envvar] = 'gpaw.mpi'
+
     pre_exec = os.environ.get('GPAW_PREEXEC_SCRIPT')
     if pre_exec is not None:
         import runpy
@@ -130,8 +145,8 @@ def gpaw_python_init_magic():
     assert ase_world.size == world.size
 
 
-def main(args=None):
-    if os.environ.get('GPAW_MPI_BACKEND') != 'serial':
+def main(args=None, *, initialize_globals: bool = True):
+    if initialize_globals and os.environ.get('GPAW_MPI_BACKEND') != 'serial':
         gpaw_python_init_magic()
 
     from ase.cli.main import main as ase_main

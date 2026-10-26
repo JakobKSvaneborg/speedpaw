@@ -30,7 +30,7 @@ def eos(atoms: Atoms,
     strains = np.linspace(-maxstrain, maxstrain, npoints)
     for i, strain in enumerate(strains):
         atoms.set_cell((1.0 + strain) * cell_cv, scale_atoms=True)
-        e = atoms.get_potential_energy()
+        e = atoms.get_potential_energy(force_consistent=True)  # free energy
         energies.append(e)
 
     strain0, e0, d2eds2 = fit(strains, energies)
@@ -128,6 +128,7 @@ def work(structure: str,
         convergence=dict(density=1e-6))
     if mode == 'pw':
         params['mode'] = dict(name='pw', ecut=1000)
+        params['nbands'] = -20
     else:
         params['mode'] = 'lcao'
         params['basis'] = 'dzp'
@@ -211,7 +212,7 @@ def _energies(p: Path) -> dict[str, list[float]]:
     return d
 
 
-def check(dir: Path) -> float:
+def check(dir: Path, silent=True) -> tuple[float, float, list[float]]:
     d = []
     v = {}
     for p in dir.glob('*.json'):
@@ -225,11 +226,14 @@ def check(dir: Path) -> float:
         v[name] = e
 
     n = len(d)
+    if n == 0:
+        return np.nan, np.nan, []
     mean = sum(d) / n
     meanabs = sum([abs(s) for s in d]) / n
     rms = (sum([s**2 for s in d]) / n)**0.5
     maxabs = max([abs(s) for s in d])
 
+    ee = np.nan
     if n == 10:
         ex = v['FCC']
         eo = v['XO'] - ex
@@ -244,14 +248,23 @@ def check(dir: Path) -> float:
         symbol = dir.stem.split('.')[0]
         dE = np.array(E) - ENERGIES[symbol]
         ee = abs(dE).max()
-    else:
-        ee = np.nan
 
-    print(f'{dir.name:25} {n:2}',
-          f'{mean:+7.2f} % {meanabs:7.2f} % {rms:7.2f} % {maxabs:7.2f} %',
-          f'{ee:8.3f} eV')
+    if not silent:
+        print(f'{dir.name:25} {n:2}',
+              f'{mean:+7.2f} % {meanabs:7.2f} % {rms:7.2f} % {maxabs:7.2f} %',
+              f'{ee:8.3f} eV')
 
-    return maxabs
+    return maxabs, ee, d
+
+
+def main():
+    import sys
+    results = []
+    for x in sys.argv[1:]:
+        e, _, _ = check(Path(x), silent=False)
+        results.append((e, x))
+    for e, x in sorted(results):
+        print(f'{e:7.2f} {x}')
 
 
 def reference_structure(symbol: str,
@@ -1593,10 +1606,4 @@ ENERGIES = {
     'Zr': [2.359, 0.838, 0.043, 1.610, -0.231, -0.325, 1.593, 0.732]}
 
 if __name__ == '__main__':
-    import sys
-    results = []
-    for x in sys.argv[1:]:
-        e = check(Path(x))
-        results.append((e, x))
-    for e, x in sorted(results):
-        print(f'{e:7.2f} {x}')
+    main()

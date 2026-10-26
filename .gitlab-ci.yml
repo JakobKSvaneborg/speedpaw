@@ -5,6 +5,7 @@ variables:
   IMAGE_MAIN_OLDEST: "$IMAGE_PATH/main:oldest${DOCKERSUFFIX}"
   IMAGE_MAIN_LATEST: "$IMAGE_PATH/main:latest${DOCKERSUFFIX}"
   IMAGE_CUDA: "$IMAGE_PATH/cuda:11"
+  IMAGE_ROCM: "$IMAGE_PATH/rocm:7.2-staging"
   OMP_NUM_THREADS: "1"
   # CI for branches inside the GPAW namespace will run on lyn/torden
   # because the GPAW project settings define the CI variable
@@ -13,6 +14,7 @@ variables:
   # pipelines on shared runners.
   DEFAULT_RUNNER_TAG: "saas-linux-small-amd64"
   PIP_CACHE_DIR: "$CI_PROJECT_DIR/pip-cache"
+  MPIEXEC: "mpiexec --bind-to=none"
   # We override the Dockers PIP_NO_CACHE_DIR="1" here so that we
   # actually use the cache:
   PIP_NO_CACHE_DIR: ""
@@ -43,6 +45,7 @@ stages:
     - !reference [default, before_script]
     - pip install pytest
     - pip install --user --no-deps git+https://gitlab.com/ase/ase.git
+    - pip install coverage
     - |
       cat << EOF > siteconfig.py
       mpi = True
@@ -150,14 +153,9 @@ build-latest:
       include_dirs += [libvdwxc_dir / 'include']
 
       elpa = True
-      elpa_dir = Path('/install/elpa')
-      elpa_libdir = elpa_dir / 'lib'
       # Maybe we should do a glob to avoid version dependence:
-      elpa_includedir = elpa_dir / 'include/elpa-2022.11.001'
       libraries += ['elpa']
-      library_dirs += [f'{elpa_libdir}']
-      extra_link_args += [f'-Wl,-rpath={elpa_libdir}']
-      include_dirs += [f'{elpa_includedir}']
+      include_dirs += ['/usr/include/elpa']
 
       EOF
     - cat siteconfig.py
@@ -197,43 +195,6 @@ build-cuda:
      - $PIP_CACHE_DIR
 
 
-build-hip-cuda:
-  image: $IMAGE_CUDA
-  when: manual
-  extends:
-    - .build
-  script:
-    - |
-      cat << EOF >> siteconfig.py
-      gpu = True
-      gpu_target = 'hip-cuda'
-      gpu_compiler = 'hipcc'
-      gpu_compile_args = ['-O3',
-                          '-g',
-                          '-v']
-      libraries += ['cudart', 'hipblas']
-
-      # Suppress warnings from hip-cuda headers
-      extra_compile_args += ['-Wno-deprecated-declarations',
-                             '-Wno-implicit-int',
-                             ]
-      undef_macros += ['GPAW_GPU_AWARE_MPI']
-
-      # MAGMA
-      magma = True
-      libraries += ['magma']
-      EOF
-    - cat siteconfig.py
-     # Set env variable for HIPCC because otherwise it fails to pass the -std
-    # flag to underlying nvcc/cicc... and may default to c++14.
-    - export HIPCC_COMPILE_FLAGS_APPEND="-std=c++17"
-    - pip install -v --user --log build.log --editable .
-  cache:
-    key: cache-build-cuda
-    paths:
-     - $PIP_CACHE_DIR
-
-
 # Like build-cuda but uses the makefile compilation path.
 build-cuda-makefile:
   image: $IMAGE_CUDA
@@ -263,6 +224,39 @@ build-cuda-makefile:
     - pip install -v --user --log build.log --editable . --no-build-isolation
   cache:
     key: cache-build-cuda
+    paths:
+     - $PIP_CACHE_DIR
+
+
+build-rocm:
+  image: $IMAGE_ROCM
+  extends:
+    - .build
+  # Run the build on mi210 runner to avoid pulling the image to other runners
+  tags:
+    - mi210
+  script:
+    - |
+      cat << EOF >> siteconfig.py
+      gpu = True
+      gpu_target = 'hip-amd'
+      gpu_compiler = 'hipcc'
+      gpu_include_dirs = []
+      gpu_compile_args = [
+          '-g',
+          '-O3',
+          '--offload-arch=gfx90a',
+          ]
+      libraries += ['amdhip64', 'hipblas']
+
+      # MAGMA
+      magma = True
+      libraries += ['magma']
+      EOF
+    - cat siteconfig.py
+    - pip install -v --user --log build.log --no-build-isolation --editable .
+  cache:
+    key: cache-build-rocm
     paths:
      - $PIP_CACHE_DIR
 
@@ -335,7 +329,7 @@ build-lumi-g:
           '-fPIC',
           '-Wall',
           '-Wno-stringop-overflow',  # suppress warnings from MPI_STATUSES_IGNORE
-          #'-Werror',
+          # '-Werror',
           ]
       extra_link_args = ['-fopenmp']
 
@@ -373,16 +367,18 @@ prepare-libxc:
   before_script:
     - export PREFIX=`realpath $PREFIX`
   script:
-    - git clone -b 7.0.0 https://gitlab.com/libxc/libxc.git
+    - git clone -b 7.1.2 https://gitlab.com/libxc/libxc.git
     - cd libxc
-    - autoreconf -i
     - >
-      ./configure --enable-shared --disable-static --disable-fortran --prefix=$PREFIX
-      --disable-kxc
-      --disable-lxc
-      # Enable kxc, lxc, ... derivatives only if needed (affects compilation time)
-    - make | tee ../libxc-build.log
-    - make install
+      cmake -B build -S .
+      -DCMAKE_INSTALL_PREFIX=$PREFIX
+      -DCMAKE_INSTALL_LIBDIR=lib
+      -DBUILD_SHARED_LIBS=ON
+      -DENABLE_FORTRAN=OFF
+      -DMAXORDER=2
+      -DBUILD_TESTING=OFF
+    - cmake --build build | tee ../libxc-build.log
+    - cmake --install build
   when: manual
   artifacts:
     paths:
@@ -530,8 +526,8 @@ test-cuda-mpi:
   script:
     - nvidia-smi
     - gpaw info
-    - GPAW_DEBUG=1 mpiexec -n 2 gpaw python -m pytest -v -x -m gpu
-    - mpiexec -n 4 gpaw python -m pytest -v -x -m gpu
+    - GPAW_DEBUG=1 $MPIEXEC -n 2 gpaw python -m pytest -v -x -m gpu
+    - $MPIEXEC -n 4 gpaw python -m pytest -v -x -m gpu
 
 
 test-cuda-mpi-makefile-build:
@@ -546,21 +542,39 @@ test-cuda-mpi-makefile-build:
     - nvidia-smi
     # just a very lightweight test as we mainly want to ensure that
     # runtime linking is OK
-    - GPAW_USE_GPUS=1 mpiexec -n 2 gpaw test
+    - GPAW_USE_GPUS=1 $MPIEXEC -n 2 gpaw test
 
 
-test-hip-cuda:
-  image: $IMAGE_CUDA
+test-rocm:
+  image: $IMAGE_ROCM
   extends:
     - .test
   needs:
-    - job: build-hip-cuda
+    - job: build-rocm
   tags:
-    - cuda
+    - mi210
   script:
-    - nvidia-smi
+    - rocm-smi
+    - rocm-smi --showbus
     - gpaw info
+    - python -c 'import cupy; import cupyx; from cupy.cuda import runtime'
     - pytest -v -m gpu
+
+
+test-rocm-mpi:
+  image: $IMAGE_ROCM
+  extends:
+    - .test
+  needs:
+    - job: build-rocm
+  tags:
+    - mi210
+  script:
+    - rocm-smi
+    - rocm-smi --showbus
+    - gpaw info
+    - GPAW_DEBUG=1 mpiexec -n 2 gpaw python -m pytest -v -x -m gpu
+    - mpiexec -n 4 gpaw python -m pytest -v -x -m gpu
 
 
 test-lumi-g:
@@ -645,11 +659,13 @@ lint:
 typecheck:
   image: $IMAGE_MAIN_LATEST
   stage: build
-  script:
-    - pip install mypy
+  before_script:
+    - pip freeze
+    - python -m pip install mypy
     - python --version
-    - mypy --version
-    - mypy --pretty
+    - python -m mypy --version
+  script:
+    - python -m mypy --pretty
   cache:
     key: cache-typecheck
     paths:
@@ -739,7 +755,7 @@ nightly-all:
     - export GPAW_PREEXEC_SCRIPT=$(realpath preexec.py)
   script:
     - >
-      mpiexec -n $RUNNER_MPI_NPROCS gpaw python -m pytest
+      $MPIEXEC -n $RUNNER_MPI_NPROCS gpaw python -m pytest
       --test-group-count $GPAW_TESTGROUPS --test-group=$GPAW_MYTESTGROUP
       --test-group-random-seed=42
       $COV --instafail -r s --durations 30
@@ -759,6 +775,8 @@ nightly-all:
 
 
 nightly-mpi-1-group-1-1:
+  variables:
+    GPAW_TEST_MPIEXEC_COMMAND: "mpiexec"
   extends:
     - .nightly
   script:
@@ -837,6 +855,9 @@ coverage-combine:
     - nightly-gpawmpi-4-group-2-2
   tags:
     - xeon40
+  before_script:
+    - pip install coverage
+    - pip freeze
   script:
     - coverage combine coverage-gpwfiles coverage-nightly-*
     - coverage report
