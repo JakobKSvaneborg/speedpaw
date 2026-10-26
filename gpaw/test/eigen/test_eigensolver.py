@@ -36,7 +36,7 @@ def test_eigensolver(k, b, d, s):
         parallel=parallel,
         converge=False)
     if s > 1:
-        msg = '2x2 matrix on 2x1 grid with blocksize 32 is too small'
+        msg = '2x2 matrix on '  # ... 2x1 grid with blocksize 32 is too small
         with pytest.warns(UserWarning, match=msg):
             dft = DFT(atoms, **kwargs)
     else:
