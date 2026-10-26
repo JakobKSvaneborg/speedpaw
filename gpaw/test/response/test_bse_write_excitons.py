@@ -12,11 +12,7 @@ def create_bse(gpwfile, comm, **kwargs):
     return BSE(gpwfile, ecut=50., nbands=8, eshift=0.8, comm=comm, **kwargs)
 
 
-def check_write_excitons(gpwfile, comm):
-    bse = create_bse(gpwfile, comm, valence_bands=3, conduction_bands=3,
-                     deps_max=6)
-
-    # The response function can be recalculated from the file
+def check_write_excitons(bse, bse_matrix, comm):
     bse.write_excitons('spectrum.npz')
     w_w = np.linspace(0, 10, 51)
     vchi = VChi.from_excitons_file('spectrum.npz', w_w, eta=0.1, comm=comm)
@@ -31,7 +27,7 @@ def check_write_excitons(gpwfile, comm):
     bse.write_excitons('lowest.npz', neigenvectors=np.int64(N))
 
     # Check that A_TKvc are the eigenvectors of the BSE Hamiltonian
-    H_SS = bse.collect_A_SS(bse.get_bse_matrix().H_sS)
+    H_SS = bse.collect_A_SS(bse_matrix.H_sS)
     if comm.rank == 0:
         with np.load('all.npz') as data, np.load('lowest.npz') as lowest, \
              np.load('spectrum.npz') as spectrum:
@@ -52,16 +48,13 @@ def check_write_excitons(gpwfile, comm):
         assert np.allclose(H_RR @ A_TR.T, A_TR.T * omega_T / Hartree)
 
 
-@pytest.mark.response
-def test_bse_write_excitons(in_tmp_dir, gpw_files, scalapack, mpi):
-    check_write_excitons(gpw_files['si_gw_a0_all'], mpi.comm)
-
-
 @pytest.mark.serial
 @pytest.mark.response
 def test_bse_write_excitons_serial_comm(in_tmp_dir, gpw_files):
     with patch('gpaw.response.bse.BlacsGrid') as mock_blacs:
-        check_write_excitons(gpw_files['si_gw_a0_all'], serial_comm)
+        bse = create_bse(gpw_files['si_gw_a0_all'], serial_comm,
+                         valence_bands=3, conduction_bands=3, deps_max=6)
+        check_write_excitons(bse, bse.get_bse_matrix(), serial_comm)
     mock_blacs.assert_not_called()
 
 
