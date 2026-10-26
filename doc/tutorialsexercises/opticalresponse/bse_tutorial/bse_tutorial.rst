@@ -50,7 +50,7 @@ ground state calculation.
 
 
 Saving and reloading excitons
-----------------------------
+-----------------------------
 
 To save the excitation energies, spectral weights, and the ten lowest
 eigenvectors, add this line after the dielectric function calculation in
