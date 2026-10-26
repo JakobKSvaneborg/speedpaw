@@ -27,8 +27,7 @@ cavity = EffectivePotentialCavity(
     effective_potential=SJMPower12Potential(
         H2O_layer={'style': 'ghost_atoms'}),
     temperature=298.15,  # K
-    surface_calculator=GradientSurface(),
-    top_ramp=(1.2, 0.25))  # Å: depth, width
+    surface_calculator=GradientSurface())
 dielectric = LinearDielectric(epsinf=epsinf)
 interactions = [SurfaceInteraction(surface_tension=gamma)]
 

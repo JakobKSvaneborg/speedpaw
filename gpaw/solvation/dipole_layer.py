@@ -593,5 +593,5 @@ def _layer_region_problem(charge, charge_where, eps_min, eps_max,
                 'Keep the solvent cavity away from the bottom of the '
                 'cell and, in plane-wave mode, also from the top, which '
                 'meets the bottom across the periodic boundary (for '
-                'example with EffectivePotentialCavity(top_ramp=...)).')
+                'example with SJMPower12Potential(unsolv_backside=True)).')
     return None

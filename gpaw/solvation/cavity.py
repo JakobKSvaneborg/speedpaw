@@ -1,7 +1,6 @@
 import numpy as np
 from ase.data.vdw import vdw_radii
 from ase.units import Bohr, Hartree, kB
-from scipy.special import erfc, erfcx
 
 from gpaw.fd_operators import Gradient
 from gpaw.old.logger import indent
@@ -227,28 +226,18 @@ class EffectivePotentialCavity(Cavity):
                  effective_potential,
                  temperature,
                  surface_calculator=None,
-                 volume_calculator=None,
-                 top_ramp=None):
+                 volume_calculator=None):
         """Constructor for the EffectivePotentialCavity class.
 
         Additional arguments not present in base Cavity class:
         effective_potential -- A Potential instance.
         temperature         -- Temperature for the Boltzmann distribution
                                in Kelvin.
-        top_ramp            -- (depth, width) in Angstrom, or None.
-                               Multiplies the cavity by
-                               0.5 * erfc((z - (L - depth)) / width), so
-                               the solvent does not jump to vacuum at the
-                               periodic boundary. Only if z is periodic, and
-                               not counted towards the surface area.
         """
         super().__init__(surface_calculator, volume_calculator)
         self.effective_potential = Potential.from_dict(effective_potential)
         self.temperature = float(temperature)
         self.minus_beta = -1. / (kB * temperature / Hartree)
-        self.top_ramp = top_ramp
-        self.ramp = False
-        self.grad_u_ramped_vg = None
 
     def todict(self):
         return {
@@ -256,8 +245,6 @@ class EffectivePotentialCavity(Cavity):
                 'name': self.effective_potential.__class__.__name__,
                 **self.effective_potential.todict()},
             'temperature': self.temperature,
-            **({} if self.top_ramp is None else
-               {'top_ramp': list(self.top_ramp)}),
             **super().todict()}
 
     def write(self, writer):
@@ -287,26 +274,21 @@ class EffectivePotentialCavity(Cavity):
     def allocate(self):
         Cavity.allocate(self)
         self.effective_potential.allocate()
-        self.ramp = bool(self.top_ramp is not None and self.gd.pbc_c[2])
-        if self.ramp:
-            self.grad_u_ramped_vg = self.gd.empty(3)
 
     def update(self, atoms, density):
         if not self.effective_potential.update(atoms, density):
             return False
         u_g = self.effective_potential.u_g
         np.exp(u_g * self.minus_beta, out=self.g_g)
-        if self.ramp:
-            self.apply_top_ramp()
+        if self.effective_potential.g_factor_g is not None:
+            self.g_g *= self.effective_potential.g_factor_g
         if self.depends_on_el_density:
             self.del_g_del_n_g.fill(self.minus_beta)
             self.del_g_del_n_g *= self.g_g
             self.del_g_del_n_g *= self.effective_potential.del_u_del_n_g
-        # This class supports the GradientSurface API, so we can use it
-        # for the gradient also -- plus the ramp's part, which the
-        # surface leaves out
-        grad_inner_vg = (self.grad_u_ramped_vg if self.ramp else
-                         self.get_grad_inner())
+        # This class supports the GradientSurface API,
+        # so we can use it for the gradient also
+        grad_inner_vg = self.get_grad_inner()
         del_outer_del_inner = self.get_del_outer_del_inner()
         for i in (0, 1, 2):
             np.multiply(
@@ -315,17 +297,6 @@ class EffectivePotentialCavity(Cavity):
                 self.grad_g_vg[i]
             )
         return True
-
-    def apply_top_ramp(self):
-        """Multiply the cavity by m(z) and add -kT ln m to grad u."""
-        depth, width = (value / Bohr for value in self.top_ramp)
-        z_g = self.gd.get_grid_point_coordinates()[2]
-        x_g = (z_g - (self.gd.cell_cv[2, 2] - depth)) / width
-        self.g_g *= 0.5 * erfc(x_g)
-        # d(ln m)/dz, written with erfcx so that it is finite everywhere:
-        dlnm_g = -2 / (np.sqrt(np.pi) * width * erfcx(x_g))
-        self.grad_u_ramped_vg[:] = self.effective_potential.grad_u_vg
-        self.grad_u_ramped_vg[2] += dlnm_g / self.minus_beta
 
     def get_del_r_vg(self, atom_index, density):
         u = self.effective_potential
@@ -371,6 +342,10 @@ class Potential(NeedsGD):
     u_g           -- The potential on the fine grid in Hartree.
     grad_u_vg     -- The gradient of the potential of the fine grid.
     del_u_del_n_g -- Partial derivative with respect to the electron density.
+    g_factor_g    -- None, or a fixed factor on the fine grid that
+                     EffectivePotentialCavity multiplies the cavity by.
+                     The cavity's gradient leaves it out, which only the
+                     FD Poisson solver would read.
     """
 
     def __init__(self):
@@ -378,6 +353,7 @@ class Potential(NeedsGD):
         self.u_g = None
         self.del_u_del_n_g = None
         self.grad_u_vg = None
+        self.g_factor_g = None
 
     @classmethod
     def from_dict(self, dct):
