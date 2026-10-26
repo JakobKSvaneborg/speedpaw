@@ -17,16 +17,18 @@ def test_incomplete_point_group1():
     kwargs = {'cell': cell_cv,
               'pbc': (1, 1, 1),
               'tolerance': 1e-1,
-              'relative_positions': [[0.5, 0.75, 0.25],
-                                     [0.5, 0.25, 0.75],
-                                     [0., 0., 0.]],
-              'ids': [0, 0, 1],
-              'symmorphic': True,
               '_backwards_compatible': False}
 
     with pytest.raises(SymmetryAnalysisBug):
-        sym = Symmetries.from_cell_and_atoms(**kwargs, guarantee_group=False)
-    sym = Symmetries.from_cell_and_atoms(**kwargs, guarantee_group=True)
+        Symmetries.from_cell(**kwargs, guarantee_group=False)
+    sym = Symmetries.from_cell(**kwargs, guarantee_group=True)
+    assert len(sym) == 16
+
+    relative_positions = [[0.5, 0.75, 0.25],
+                          [0.5, 0.25, 0.75],
+                          [0., 0., 0.]]
+    ids = [0, 0, 1]
+    sym = sym.analyze_positions(relative_positions, ids, symmorphic=True)
     assert len(sym) == 16
 
 
