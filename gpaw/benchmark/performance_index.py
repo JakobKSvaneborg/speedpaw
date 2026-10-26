@@ -73,8 +73,10 @@ def score(data: dict[str, float]) -> tuple[float, int]:
     s = 1.0
     N = len(data)
     Ntot = len(REFERENCES)
-    for name, (_, _, _, tref1, tref2) in REFERENCES.items():
+    for name, (_, _, tref1, tref2, _) in REFERENCES.items():
         t = data[name]
+        if np.isinf(t):
+            continue
         s *= (tref1 + tref2) / t
     return 100 * RESCALE_FACTOR * s**(1 / N) * N / Ntot, N
 
