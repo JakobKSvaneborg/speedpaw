@@ -146,10 +146,6 @@ def workflow(skip: list[str] | None = None) -> list:
             else:
                 nodename = 'xeon24el9_test'
                 tmax = '10m'
-        elif cores == 40:
-            1 / 0
-            nodename = 'xeon40el9'
-            tmax = '3h'
         elif cores == 56:
             nodename = 'xeon56el9'
             tmax = '7h'
