@@ -1,4 +1,4 @@
-# creates: benchmark.csv, benchmark.png, systems.csv, score.png
+# creates: benchmark.csv, systems.csv, score.png
 # creates: H2-0.xyz
 # creates: pw-perf-index.svg, lcao-perf-index.svg, fd-perf-index.svg
 import json
@@ -65,50 +65,6 @@ def plot_score(data) -> None:
     plt.savefig('score.png')
 
 
-def plot(data) -> None:
-    import matplotlib.pyplot as plt
-    fig, axs = plt.subplots(3, 1, figsize=(9, 12), sharex=True)
-    titles = [
-        '$t_i^0/t_i$',
-        'Second step [%]',
-        'max_rss [Gbytes]']
-
-    for n, (title, ax) in enumerate(zip(titles, axs)):
-        for tag, (day, score, results) in data.items():
-            Y = []
-            for name in NAMES:
-                if name in results:
-                    r = results[name]
-                    if n == 0:
-                        t0 = REFERENCES[name][3]
-                        if t0 < 9999999:
-                            y = t0 / (r[1] + r[5])
-                        else:
-                            y = None
-                    elif n == 1:
-                        y = 100 * r[5] / (r[1] + r[5])
-                    else:
-                        y = r[7] * 1e-9
-                else:
-                    y = None
-                Y.append(y)
-            if n == 2:
-                ax.semilogy(Y, 'x-', label=f'{tag} ({day}): {score:.1f}')
-            else:
-                ax.plot(Y, 'x-', label=f'{tag} ({day}): {score:.1f}')
-        ax.set_ylabel(title)
-        if n == 0:
-            ax.axhline(1.0, ls=':', color='black')
-        if n == 2:
-            ax.set_xticks(range(len(NAMES)), NAMES, rotation=70, ha='center')
-            ax.legend()
-        else:
-            ax.set_xticklabels([])
-
-    plt.tight_layout()
-    plt.savefig('benchmark.png')
-
-
 def badges(data):
     for mode, scores in data.items():
         s1, s2 = (score for day, score in scores[-2:])
@@ -123,7 +79,6 @@ def badges(data):
 
 
 def main(data):
-    plot(data['latest'])
     plot_score(data['scores'])
     tables(data['latest']['PW'])
     badges(data['scores'])

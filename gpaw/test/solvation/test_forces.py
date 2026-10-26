@@ -28,7 +28,6 @@ def test_solvation_forces(comm):
 
     atoms.calc = SolvationGPAW(
         mode='fd',
-        mixer=Mixer(0.5, 7, 50.0),
         communicator=comm,
         xc='oldPBE', h=h, setups={'Na': '1'},
         cavity=EffectivePotentialCavity(
