@@ -6,7 +6,7 @@ from ase.build import bulk
 from ase.dft.bee import BEEFEnsemble, readbee
 
 import gpaw.cgpaw as cgpaw
-from gpaw import GPAW, PW, Mixer
+from gpaw import GPAW, PW
 from gpaw.mpi import world
 from gpaw.test import gen
 
