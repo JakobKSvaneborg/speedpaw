@@ -18,8 +18,7 @@ PARAMS = dict(
     kpts={'density': 5.0},
     setups={'Cr': '14'})
 
-
-# Reference numbers:
+# Reference numbers for 93a9f38a (2026-08-23) where the score was 135.37
 #
 # 1) energy
 # 2) change in energy after first step
@@ -48,7 +47,7 @@ REFERENCES = {
     'Fe8O8-3M': (-126.756356, -0.000000, 274.414, 65.307, 56),
     'Mn2O2-3M': (-19.122740, -0.006832, 40.559, 23.674, 24)}
 
-RESCALE_FACTOR = 1.357
+RESCALE_FACTOR = 1.3537
 
 NAMES = sorted(REFERENCES, key=lambda name: name.split('-')[::-1])
 
