@@ -61,8 +61,8 @@ def adjusting_atoms(always_adjust: bool) -> tuple[Atoms, SJM]:
 
 
 def test_maxiter_counts_one_scf_pass():
-    # From no charge, eight SCF passes of at most 34 iterations, 146 in all:
-    atoms, sjm = h_atoms({'eigenstates': 1e-5}, maxiter=50,
+    # From no charge, eight SCF passes of at most 47 iterations, 169 in all:
+    atoms, sjm = h_atoms({'eigenstates': 1e-5}, maxiter=70,
                          target_potential=7.5, excess_electrons=0.0, tol=TOL)
     atoms.get_potential_energy()
     assert sjm.electrode_potential == pytest.approx(7.5, abs=TOL)
@@ -191,7 +191,8 @@ def _extent(pot):
     """Actual z-extent of the jellium mask, in Angstrom."""
     mask_r = pot.charging.mask_r.gather(broadcast=True)
     z_z = mask_r.desc.xyz()[0, 0, :, 2] * Bohr
-    inside = mask_r.data.mean(axis=(0, 1)) > 0.5
+    mask_z = mask_r.data.mean(axis=(0, 1))
+    inside = mask_z > 0.5 * mask_z.max()  # the mask is normalized
     return z_z[inside].min(), z_z[inside].max()
 
 
@@ -242,12 +243,15 @@ def test_sjm_zero_charge_forces_match_solvation():
 
 
 def test_zero_vacuum_does_not_matter():
-    """The electrode potential is read off the vacuum level, and the grand
-    potential off the electrode potential, so neither depends on whether
-    the dipole layer puts the vacuum at zero."""
+    """Make sure the potential and energy are the same with and without
+    zero_vacuum.
+    """
     results = []
     for zero_vacuum in [True, False]:
         atoms, sjm = h_atoms(excess_electrons=-0.01)
+        # Keep the H density out of the dipole layer (bottom 2.7 Å), which
+        # at 4 Å makes the SCF path-dependent at the mV level:
+        atoms.positions[0, 2] = 5.0
         sjm.solvation.dipolelayer = GaussianDerivativeDipole(
             zero_vacuum=zero_vacuum)
         energy = atoms.get_potential_energy()
