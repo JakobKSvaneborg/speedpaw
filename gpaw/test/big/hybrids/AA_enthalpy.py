@@ -3,7 +3,7 @@ from ase import Atom, Atoms
 from ase.build import molecule
 from ase.units import Hartree, kcal, mol
 
-from gpaw import GPAW
+from gpaw import GPAW, setup_paths
 from gpaw.mpi import world
 from gpaw.occupations import FermiDirac
 from gpaw.test import gen
@@ -179,6 +179,8 @@ E_ref = {'H': {'B3LYP': -0.11369634560501423,
 
 
 def exx_AA_enthalpy(xc, comm):
+    setup_paths[:0] = ['.']
+
     element = 'H'
     vacuum = 4.5
 
@@ -186,6 +188,8 @@ def exx_AA_enthalpy(xc, comm):
     enable_exx = data[element][xc][3] == 'hyb_gga'  # only for hybrids
     gen(element, exx=enable_exx, xcname=setup, write_xml=True, world=comm)
     calculate(element, vacuum, xc, data[element]['magmom'], comm=comm)
+
+    del setup_paths[:1]
 
 def main():
     for xc in ['B3LYP', 'PBE0']:
