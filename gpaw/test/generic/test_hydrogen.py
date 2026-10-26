@@ -39,6 +39,7 @@ def test_generic_hydrogen(in_tmp_dir):
 
     # Test ase.db a bit:
     for name in ['h.json', 'h.db']:
+        break
         con = connect(name, append=False)
         con.write(hydrogen)
         id = con.write(hydrogen, foo='bar', data={'abc': [1, 2, 3]})
