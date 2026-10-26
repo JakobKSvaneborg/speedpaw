@@ -75,7 +75,7 @@ def score(data: dict[str, float]) -> tuple[float, int]:
     Ntot = len(REFERENCES)
     for name, (_, _, _, tref1, tref2) in REFERENCES.items():
         t = data[name]
-        s *= ((tref1 + tref2) / t)**N
+        s *= (tref1 + tref2) / t
     return 100 * RESCALE_FACTOR * s**(1 / N) * N / Ntot, N
 
 
