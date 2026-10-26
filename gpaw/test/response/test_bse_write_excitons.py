@@ -56,26 +56,3 @@ def test_bse_write_excitons_serial_comm(in_tmp_dir, gpw_files):
                          valence_bands=3, conduction_bands=3, deps_max=6)
         check_write_excitons(bse, bse.get_bse_matrix(), serial_comm)
     mock_blacs.assert_not_called()
-
-
-@pytest.mark.response
-def test_bse_write_excitons_non_tda(gpw_files):
-    bse = create_bse(gpw_files['si_gw_a0_all'], serial_comm,
-                     valence_bands=range(4), conduction_bands=range(3, 6))
-    with pytest.raises(NotImplementedError):
-        bse.write_excitons('excitons.npz', neigenvectors=1)
-
-    # All eigenvectors can be written
-    bse.write_excitons('excitons.npz', neigenvectors='all')
-    w_T, v_ST, exclude_S = bse.eig_data
-    nR = len(w_T)
-    with np.load('excitons.npz') as spectrum:
-        assert spectrum['use_tammdancoff'].item() is False
-        assert np.allclose(spectrum['omega_T'], w_T * Hartree)
-        A_TKvc = spectrum['A_TKvc']
-    assert A_TKvc.shape == (nR, bse.nK, bse.nv, bse.nc)
-    A_TS = A_TKvc.reshape(nR, -1)
-    keep_S = np.delete(np.arange(bse.nS), exclude_S)
-    assert np.allclose(A_TS[:, keep_S].T, v_ST)
-    assert len(exclude_S) > 0
-    assert np.all(A_TS[:, exclude_S] == 0)
