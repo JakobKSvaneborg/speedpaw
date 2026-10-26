@@ -8,6 +8,7 @@ from gpaw.mpi import world
 from gpaw.occupations import FermiDirac
 from gpaw.test import gen
 
+
 def _xc(name):
     return {'name': name, 'stencil': 1}
 
@@ -191,8 +192,10 @@ def exx_AA_enthalpy(xc, comm):
 
     del setup_paths[:1]
 
+
 def main():
     for xc in ['B3LYP', 'PBE0']:
         exx_AA_enthalpy(xc, world)
+
 
 main()
