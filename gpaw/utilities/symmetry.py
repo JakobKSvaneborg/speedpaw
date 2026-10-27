@@ -93,7 +93,7 @@ def guarantee_fixed_point_syms_form_a_point_group(
     Associativity is guaranteed since our operation is matrix multiplication,
     and the identity is always included. We thus only need to remove the
     elements which lack an inverse in the set and the elements which multiply
-    utside of the set. This is done by analyzing the set's Cayley table.
+    outside of the set. This is done by analyzing the set's Cayley table.
 
     Parameters
     ----------
