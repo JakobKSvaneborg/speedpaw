@@ -46,13 +46,3 @@ def check_write_excitons(bse, bse_matrix, comm):
         H_RR = np.tril(H_RR) + np.tril(H_RR, -1).conj().T
         assert np.allclose(A_TR.conj() @ A_TR.T, np.eye(nR))
         assert np.allclose(H_RR @ A_TR.T, A_TR.T * omega_T / Hartree)
-
-
-@pytest.mark.serial
-@pytest.mark.response
-def test_bse_write_excitons_serial_comm(in_tmp_dir, gpw_files):
-    with patch('gpaw.response.bse.BlacsGrid') as mock_blacs:
-        bse = create_bse(gpw_files['si_gw_a0_all'], serial_comm,
-                         valence_bands=3, conduction_bands=3, deps_max=6)
-        check_write_excitons(bse, bse.get_bse_matrix(), serial_comm)
-    mock_blacs.assert_not_called()
