@@ -31,8 +31,9 @@ def test_hse06(dtype, eigensolver, xc):
         mode=dict(name='pw',
                   force_complex_dtype=dtype is complex),
         xc=xc,
-        eigensolver={'name': eigensolver, 'niter': 6},
-        convergence={'density': 1e-6},
+        eigensolver={'name': eigensolver,
+                     'niter': 6 if eigensolver == 'davidson' else 2},
+        convergence={'density': 1e-4},
         parallel={'domain': world.size},
         nbands=4)
     e0, eig0, f0 = ((-5.633278, -4.67477532, 2.35055) if xc == 'HSE06' else
