@@ -1,10 +1,6 @@
-from unittest.mock import patch
-
 import numpy as np
-import pytest
 from ase.units import Hartree
 
-from gpaw.mpi import serial_comm
 from gpaw.response.bse import BSE, VChi
 
 
