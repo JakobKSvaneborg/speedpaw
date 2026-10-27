@@ -124,15 +124,12 @@ def guarantee_fixed_point_syms_form_a_point_group(
         indices = indices[mask_s]
         return U_scc, M_sscc, indices
 
-    I3 = np.identity(3, dtype=bool)
+    I3_cc = np.identity(3, dtype=np.bool_)
 
     while not_a_group:
         ns = len(U_scc)
 
-        has_inverse_operation = np.zeros(ns, dtype=bool)
-        for s, M_scc in enumerate(M_sscc):
-            has_inverse_operation[s] = any(
-                [(M_cc == I3).all() for M_cc in M_scc])
+        has_inverse_operation = (M_sscc == I3_cc).all(axis=(2, 3)).any(axis=1)
 
         if (~has_inverse_operation).any():
             # We can unambigously remove the elements
@@ -141,19 +138,14 @@ def guarantee_fixed_point_syms_form_a_point_group(
                 U_scc, M_sscc, indices, mask_s=has_inverse_operation)
             continue
 
-        closure_violation = np.zeros((ns, ns), dtype=bool)
-        for s1, M_scc in enumerate(M_sscc):
-            for s2, M_cc in enumerate(M_scc):
-                contained_operation = any([(M_cc == U_cc).all()
-                                           for U_cc in U_scc])
-                if not contained_operation:
-                    closure_violation[s1, s2] = True
+        closure_violation_ss = ~(M_sscc[:, :, None]
+                                 == U_scc).all(axis=(3, 4)).any(axis=2)
 
-        if closure_violation.sum() == 0:
+        if closure_violation_ss.sum() == 0:
             not_a_group = False
             continue
 
-        easy_closure_violators = np.diag(closure_violation)
+        easy_closure_violators = np.diag(closure_violation_ss)
         if easy_closure_violators.any():
             # We can unambigously remove the elements that
             # multiply themselves outside of the set.
@@ -161,9 +153,8 @@ def guarantee_fixed_point_syms_form_a_point_group(
                 U_scc, M_sscc, indices, mask_s=~easy_closure_violators)
             continue
 
-        badness_measure = (closure_violation.sum(axis=0)
-                           + closure_violation.sum(axis=1))
-
+        badness_measure = (closure_violation_ss.sum(axis=0)
+                           + closure_violation_ss.sum(axis=1))
         worst_elements = np.argwhere(
             badness_measure == np.max(badness_measure))[:, 0]
 
@@ -180,7 +171,7 @@ def guarantee_fixed_point_syms_form_a_point_group(
         for s1, s2 in product(worst_elements, worst_elements):
             if s1 == s2:
                 continue
-            if closure_violation[s1, s2]:
+            if closure_violation_ss[s1, s2]:
                 found_two_elements = True
                 two_bad_operations = s1, s2
                 break
