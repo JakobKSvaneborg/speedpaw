@@ -31,7 +31,7 @@ def tables(data) -> None:
         'a [Å], b [Å], c [Å], '
         'A [°], B [°], C [°]']
     for name in NAMES:
-        e, de, cores, t = REFERENCES[name]
+        e, de, t1, t2, cores = REFERENCES[name]
         atoms = systems[name]()
         atoms.info.clear()  # remove adsorbate-info (which xyz does not like)
         atoms.write(f'{name}.xyz')
