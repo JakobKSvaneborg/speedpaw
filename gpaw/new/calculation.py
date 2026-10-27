@@ -677,6 +677,9 @@ class DFT:
         builder = params.dft_component_builder(atoms, log=log,
                                                comm=self.comm)
 
+        if builder.distributed_density != self.pot_calc.distributed_density:
+            raise ReuseWaveFunctionsError
+
         kpt_kc = builder.ibz.kpt_kc
         old_kpt_kc = ibzwfs.ibz.kpt_kc
         if len(kpt_kc) != len(old_kpt_kc):
