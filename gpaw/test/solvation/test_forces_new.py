@@ -4,11 +4,10 @@ from ase import Atoms
 from ase.calculators.fd import calculate_numerical_forces
 from ase.units import Pascal, m
 
-from gpaw import PW, FermiDirac
-from gpaw.new.ase_interface import GPAW
-from gpaw.solvation import Solvation
+from gpaw import GPAW, PW, FermiDirac
 from gpaw.solvation import (EffectivePotentialCavity, GradientSurface,
-                            KB51Volume, LinearDielectric, Power12Potential)
+                            KB51Volume, LinearDielectric, Power12Potential,
+                            Solvation)
 from gpaw.solvation.interactions import SurfaceInteraction, VolumeInteraction
 
 
