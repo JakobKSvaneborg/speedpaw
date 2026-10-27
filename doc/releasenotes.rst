@@ -18,6 +18,10 @@ Git master branch
   or a similar command to run
   parallel computations, as documented :ref:`in GPAW 26.7.0 <mpichanges>`.
 
+* **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
+  :mr:`3552`/:issue:`1652`.  Hybrid functionals like HSE06 and PBE0
+  were fine!
+
 * GPAW compiled extension now requires a C++17 compliant compiler. Support for
   C99 compilation was dropped in the previous release.
 

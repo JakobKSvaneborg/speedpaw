@@ -97,7 +97,11 @@ def test_gpaw_plot_dataset(
     if use_cli:
         # We do not actually call it through cli anymore.
         gpaw_plot_cmd = ['-T', 'plot-dataset']
-        main(gpaw_plot_cmd + args, initialize_globals=False)
+        if setup == 'old_setup':
+            with pytest.warns(UserWarning, match='cannot reconstruct*'):
+                main(gpaw_plot_cmd + args, initialize_globals=False)
+        else:
+            main(gpaw_plot_cmd + args, initialize_globals=False)
     else:
         parser = argparse.ArgumentParser()
         CLICommand.add_arguments(parser)
