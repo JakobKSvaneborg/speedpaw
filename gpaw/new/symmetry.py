@@ -135,7 +135,7 @@ class Symmetries:
                  translations: ArrayLike2D | None = None,
                  atommaps: ArrayLike2D | None = None,
                  tolerance: float | None = None,
-                 _backwards_compatible=False):
+                 _backwards_compatible: bool = False):
         """Symmetries object.
 
         "Rotations" here means rotations, mirror and inversion operations.
