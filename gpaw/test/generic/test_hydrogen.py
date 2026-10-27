@@ -39,17 +39,16 @@ def test_generic_hydrogen(in_tmp_dir):
 
     # Test ase.db a bit:
     for name in ['h.json', 'h.db']:
-        break
-        con = connect(name, append=False)
-        con.write(hydrogen)
-        id = con.write(hydrogen, foo='bar', data={'abc': [1, 2, 3]})
-        assert id == 2
-        assert con.reserve(foo='bar') is None
-        row = con.get(foo='bar')
-        assert row.energy == e2
-        assert sum(row.data.abc) == 6
-        del con[1]
-        assert con.reserve(x=42) == 3
+        with connect(name, append=False) as con:
+            con.write(hydrogen)
+            id = con.write(hydrogen, foo='bar', data={'abc': [1, 2, 3]})
+            assert id == 2
+            assert con.reserve(foo='bar') is None
+            row = con.get(foo='bar')
+            assert row.energy == e2
+            assert sum(row.data.abc) == 6
+            del con[1]
+            assert con.reserve(x=42) == 3
 
         write('x' + name, hydrogen)
         write('xx' + name, [hydrogen, hydrogen])
