@@ -2,8 +2,9 @@ def workflow():
     from myqueue.workflow import run
 
     from gpaw.test.big.solvation.sjm import extension as ext
-    from gpaw.test.big.solvation.sjm import modes
+    from gpaw.test.big.solvation.sjm import cip, modes
     run(script='run_test_sjm.py', cores=4, tmax='15h')
+    run(function=cip.test_cip, cores=4)
     for test in [ext.test_change_target_potential,
                  ext.test_switch_to_constant_charge,
                  ext.test_change_before_first_calculation,
