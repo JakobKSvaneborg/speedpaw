@@ -54,24 +54,22 @@ def test_incomplete_point_group2():
 
 def test_incomplete_point_group_after_analyze_positions():
 
-    cell_cv = [[5.398741468147337, 0.0, 0.0],
-               [2.699370734073669, 4.675447259880091, 0.0],
-               [2.699370734073669, 1.5584824199600305, 4.408053950055032]]
-    relpos_ac = [[0., 0., 0.],
-                 [0.27930594, 0.7206932, 0.7206932],
-                 [0.7206932, 0.7206932, 0.27930594],
-                 [0.27930594, 0.7206932, 0.27930594],
-                 [0.7206932, 0.27930594, 0.7206932],
-                 [0.27930594, 0.27930594, 0.7206932],
-                 [0.7206932, 0.27930594, 0.27930594],
-                 [0.49999957, 0.49999957, 0.49999957]]
-    id_a = [0, 1, 1, 1, 1, 1, 1, 2]
+    cell_cv = [[3.71699239, 0., 0.],
+               [0., 3.71699239, 0.],
+               [0., 0., 5.25820428]]
+    relpos_ac = [[0.50000102, 0.50000102, 0.],
+                 [0.50000102, 0., 0.74578203],
+                 [0., 0.50000102, 0.74578203],
+                 [0.50000102, 0., 0.25421797],
+                 [0., 0.50000102, 0.25421797],
+                 [0., 0., 0.5]]
+    id_a = [0, 1, 1, 1, 1, 2]
 
     sym = Symmetries.from_cell(cell_cv,
                                pbc=(True, True, True),
                                tolerance=1e-5,
                                guarantee_group=True)
-    assert len(sym) == 48
+    assert len(sym) == 16
 
     kwargs = {'relative_positions': relpos_ac,
               'ids': id_a,
@@ -80,4 +78,4 @@ def test_incomplete_point_group_after_analyze_positions():
     with pytest.raises(SymmetryAnalysisBug):
         sym.analyze_positions(**kwargs, guarantee_group=False)
     sym = sym.analyze_positions(**kwargs, guarantee_group=True)
-    assert len(sym) == 24
+    assert len(sym) == 4
