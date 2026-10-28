@@ -34,7 +34,7 @@ def make_calc(mode, label):
     return GPAW(**kwargs)
 
 
-def test_cavity_follows_atoms(in_tmp_dir):
+def test_cavity_follows_atoms():
     for mode in ['pw', 'fd']:
         check_cavity_follows_atoms(mode)
 
