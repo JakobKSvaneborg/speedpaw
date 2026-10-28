@@ -28,14 +28,19 @@ def test_eigensolver(k, b, d, s):
     if s:
         parallel['sl_diagonalize'] = suggest_blocking(100, s)
     atoms = Atoms('H2', [[0, 0, 0], [0, 0, 0.75]], cell=[2, 2, 3], pbc=True)
-    dft = DFT(
-        atoms,
+    kwargs = dict(
         mode='pw',
         eigensolver='davidson',
         kpts=(4, 1, 1),
         mixer={'backend': 'no-mixing'},
         parallel=parallel,
         converge=False)
+    if s > 1:
+        msg = '2x2 matrix on '  # ... 2x1 grid with blocksize 32 is too small
+        with pytest.warns(UserWarning, match=msg):
+            dft = DFT(atoms, **kwargs)
+    else:
+        dft = DFT(atoms, **kwargs)
     dft.converge(steps=3)
     e = dft.calculate_energy()
     assert e == pytest.approx(-11.30653, rel=1e-6)

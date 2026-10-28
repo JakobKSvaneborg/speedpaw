@@ -280,6 +280,8 @@ class EffectivePotentialCavity(Cavity):
             return False
         u_g = self.effective_potential.u_g
         np.exp(u_g * self.minus_beta, out=self.g_g)
+        if self.effective_potential.g_factor_g is not None:
+            self.g_g *= self.effective_potential.g_factor_g
         if self.depends_on_el_density:
             self.del_g_del_n_g.fill(self.minus_beta)
             self.del_g_del_n_g *= self.g_g
@@ -340,6 +342,10 @@ class Potential(NeedsGD):
     u_g           -- The potential on the fine grid in Hartree.
     grad_u_vg     -- The gradient of the potential of the fine grid.
     del_u_del_n_g -- Partial derivative with respect to the electron density.
+    g_factor_g    -- None, or a fixed factor on the fine grid that
+                     EffectivePotentialCavity multiplies the cavity by.
+                     The cavity's gradient leaves it out, which only the
+                     FD Poisson solver would read.
     """
 
     def __init__(self):
@@ -347,6 +353,7 @@ class Potential(NeedsGD):
         self.u_g = None
         self.del_u_del_n_g = None
         self.grad_u_vg = None
+        self.g_factor_g = None
 
     @classmethod
     def from_dict(self, dct):
