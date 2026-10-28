@@ -675,7 +675,6 @@ class ASECalculator:
         kbcomm2 = builder.communicators['D']
         potential = dft.potential.redist(
             builder.wf_grid,
-            None,  # builder.electrostatic_potential_desc,
             builder.wf_atomdist,
             kbcomm1, kbcomm2)
         density = dft.density.redist(builder.grid,

@@ -73,7 +73,6 @@ class PotentialCalculator:
             return potential
         return potential.redist(
             self.wf_grid,
-            None,
             self.wf_atomdist,
             serial_comm,
             self.kpt_band_comm)

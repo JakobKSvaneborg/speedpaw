@@ -40,7 +40,6 @@ def band_structure(dft: DFT,
     kbcomm2 = builder.communicators['D']
     potential = dft.potential.redist(
         builder.wf_grid,
-        None,  # builder.electrostatic_potential_desc,
         builder.wf_atomdist,
         kbcomm1, kbcomm2)
     kbcomm1 = dft.pot_calc.domain_complementary_comm
