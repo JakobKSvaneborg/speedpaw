@@ -960,7 +960,7 @@ Oct 19, 2020: :git:`20.10.0 <../20.10.0>`
 
 * The ``gpaw.spinorbit.get_anisotropy()`` method has been removed.  Use the
   :func:`~gpaw.spinorbit.soc_eigenstates` function combined with the
-  :meth:`~gpaw.spinorbit.BZWaveFunctions.calculate_band_energy` method.
+  :meth:`~gpaw.spinorbit.SOCResult.calculate_band_energy` method.
   See this tutorial: :ref:`magnetic anisotropy`.
 
 * Improvements on GLLBSC and other GLLB-type exchange-correlation potentials:

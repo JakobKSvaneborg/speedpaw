@@ -287,6 +287,7 @@ class SJM(ExtensionInput):
                                                       dft.relpos_ac)
                 charging.set_region(mask_r)
                 opt.forget_attempts()  # they belong to the old region
+                pot.region_checked = False
                 log(f'Jellium region changed to {z1:.3f} to {z2:.3f} Å')
                 rerun = True
 

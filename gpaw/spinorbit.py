@@ -563,7 +563,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
             Ignore XC-contribution to dU/dr for the effective potential
             (dU/dr is dominated by the Hartree part).
 
-    Returns a BZWaveFunctions object covering the whole BZ.
+    Returns a SOCResult object covering the whole BZ.
     """
     from gpaw import GPAW
 
