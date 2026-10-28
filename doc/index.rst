@@ -47,6 +47,9 @@ Force: -0.64 eV/Å
 News
 ====
 
+* `Guinea Pig Awareness Week <https://guineapigalliance.com/gpaw/>`__
+  (GPAW) is back (Oct 26-30, 2026)
+
 * Updated :ref:`summerschool26` :ref:`projects`
   (new :ref:`machinelearning` project added) (Aug 14, 2026)
 
