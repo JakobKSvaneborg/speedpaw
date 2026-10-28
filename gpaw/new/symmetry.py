@@ -71,7 +71,7 @@ def create_symmetries_object(atoms: Atoms,
     if extra_ids is not None:
         id_a = integer_ids((id, x) for id, x in zips(id_a, extra_ids))
 
-    relpos_ac = np.array(atoms.get_scaled_positions())
+    relpos_ac = atoms.get_scaled_positions()
     if rotation_scc is None:
         # Find symmetries from cell, ids and positions:
         if point_group:
@@ -80,8 +80,9 @@ def create_symmetries_object(atoms: Atoms,
                 guarantee_group, _backwards_compatible)
 
             rotation_scc, translation_sc, atommap_sa = prune_symmetries(
-                rotation_scc, cell_cv, relpos_ac, id_a,
-                tolerance, symmorphic, _backwards_compatible)
+                rotation_scc, cell_cv, relpos_ac, id_a, tolerance,
+                symmorphic=symmorphic, guarantee_group=guarantee_group,
+                _backwards_compatible=_backwards_compatible)
 
             sym = Symmetries(
                 cell=cell_cv,
@@ -134,7 +135,7 @@ class Symmetries:
                  translations: ArrayLike2D | None = None,
                  atommaps: ArrayLike2D | None = None,
                  tolerance: float | None = None,
-                 _backwards_compatible=False):
+                 _backwards_compatible: bool = False):
         """Symmetries object.
 
         "Rotations" here means rotations, mirror and inversion operations.
@@ -215,12 +216,15 @@ class Symmetries:
                           relative_positions: ArrayLike2D,
                           ids: Sequence[int],
                           *,
+                          guarantee_group: bool = True,
                           symmorphic: bool = True) -> Symmetries:
         relative_positions = np.asarray(relative_positions)
 
         rotation_scc, translation_sc, atommap_sa = prune_symmetries(
-            self.rotation_scc, self.cell_cv, relative_positions, ids,
-            self.tolerance, symmorphic, self._backwards_compatible)
+            self.rotation_scc, self.cell_cv,
+            relative_positions, ids, self.tolerance,
+            symmorphic=symmorphic, guarantee_group=guarantee_group,
+            _backwards_compatible=self._backwards_compatible)
 
         return Symmetries(cell=self.cell_cv,
                           rotations=rotation_scc,

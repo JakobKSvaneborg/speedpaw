@@ -50,3 +50,32 @@ def test_incomplete_point_group2():
         sym = create_symmetries_object(atoms, **kwargs, guarantee_group=False)
     sym = create_symmetries_object(atoms, **kwargs, guarantee_group=True)
     assert len(sym) == 2
+
+
+def test_incomplete_point_group_after_analyze_positions():
+
+    cell_cv = [[3.71699239, 0., 0.],
+               [0., 3.71699239, 0.],
+               [0., 0., 5.25820428]]
+    relpos_ac = [[0.50000102, 0.50000102, 0.],
+                 [0.50000102, 0., 0.74578203],
+                 [0., 0.50000102, 0.74578203],
+                 [0.50000102, 0., 0.25421797],
+                 [0., 0.50000102, 0.25421797],
+                 [0., 0., 0.5]]
+    id_a = [0, 1, 1, 1, 1, 2]
+
+    sym = Symmetries.from_cell(cell_cv,
+                               pbc=(True, True, True),
+                               tolerance=1e-5,
+                               guarantee_group=True)
+    assert len(sym) == 16
+
+    kwargs = {'relative_positions': relpos_ac,
+              'ids': id_a,
+              'symmorphic': True}
+
+    with pytest.raises(SymmetryAnalysisBug):
+        sym.analyze_positions(**kwargs, guarantee_group=False)
+    sym = sym.analyze_positions(**kwargs, guarantee_group=True)
+    assert len(sym) == 4
