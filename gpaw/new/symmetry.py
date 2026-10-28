@@ -431,7 +431,8 @@ class SymmetrizationPlan:
                        self.symmetries.translation_sc[symnum] -
                        relpos_ac[self.symmetries.atommap_sa[symnum]])
             assert np.abs(dpos_ac - np.round(dpos_ac)).max() < 1e-9
-            x_a = np.exp(-2j * np.pi * kpt_c @ dpos_ac.T)  # sign?
+            x_a = np.exp(2j * np.pi * kpt_c @ dpos_ac.T)
+
         P2_ani = P_ani.new()
         for a, P_ni in P_ani.items():
             R_ii = self.rotations(self.l_aj[a])[symnum]

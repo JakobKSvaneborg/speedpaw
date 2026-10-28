@@ -9,6 +9,10 @@ from gpaw.spinorbit import (basis_change, diagonalize, distribute_projections,
 
 
 def test_dist(capsys):
+    """Unit-test SOC code.
+
+    1 k-point, 2 atoms: diagonalize with and without Scalapack.
+    """
     layout = AtomArraysLayout([5, 13], world)
     l_aj = [[0, 0, 1], [0, 0, 1, 1, 2]]
     P_ani = layout.zeros(3)
@@ -31,4 +35,6 @@ def test_dist(capsys):
     out = capsys.readouterr().out
     n = int(world.size > 1)
     assert out.count('Diagonalizing 4x4 matrix using Scalapack') == n
-    assert eig1_m == pytest.approx(eig2_m)
+    eig0_m = [1 - 12**0.5, 1, 1, 1 + 12**0.5]  # don't ask me why!
+    assert eig1_m == pytest.approx(eig0_m)
+    assert eig2_m == pytest.approx(eig0_m)
