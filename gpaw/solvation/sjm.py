@@ -1084,13 +1084,13 @@ class SJMPower12Potential(Power12Potential):
         Exclude implicit solvent from the region under the electrode. In
         z-periodic calculations (PW mode), the solvent is ramped smoothly to
         vacuum, as 0.5 * erfc((z - (L - depth)) / width), defaulting to
-        (depth, width) = (1.2, 0.25) Angstroms; alternatively supply
+        (depth, width) = (1.0, 0.25) Angstroms; alternatively supply
         (depth, width).
     """
 
     depends_on_el_density = False
     depends_on_atomic_positions = True
-    default_top_ramp = (1.2, 0.25)  # Angstrom: depth, width
+    default_top_ramp = (1.0, 0.25)  # Angstrom: depth, width
 
     def __init__(self, atomic_radii=None, u0=0.180, pbc_cutoff=1e-6,
                  tiny=1e-10, H2O_layer=False,
