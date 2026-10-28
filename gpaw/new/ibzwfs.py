@@ -65,9 +65,6 @@ class IBZWaveFunctions(Generic[WFT]):
         self.fermi_levels: Array1D | None = None  # hartree
 
         self.xp = wfs.xp
-        if self.xp is not np:
-            if not GPU_AWARE_MPI:
-                pass  # self.kpt_comm = CuPyMPI(self.kpt_comm)  # type: ignore
 
         self.move_wave_functions: Callable[..., None] = lambda *args: None
 
