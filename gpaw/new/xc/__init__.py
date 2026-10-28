@@ -490,17 +490,3 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc) -> UGArray | None:
         taut_swR.scatter_from(taut1_swR)
         return taut_swR
     return None
-
-    ibzwfs.kpt_comm.sum(taut1_swR.data, 0)
-    if ibzwfs.kpt_comm.rank == 0:
-        ibzwfs.band_comm.sum(taut1_swR.data, 0)
-        if ibzwfs.band_comm.rank == 0:
-            domain_comm.sum(taut1_swR.data, 0)
-            if domain_comm.rank == 0:
-                symmetries = ibzwfs.ibz.symmetries
-                taut1_swR.symmetrize(symmetries.rotation_scc,
-                                     symmetries.translation_sc)
-            taut_swR = grid.empty((ibzwfs.nspins, 6))
-            taut_swR.scatter_from(taut1_swR)
-            return taut_swR
-    return None
