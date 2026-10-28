@@ -196,6 +196,8 @@ class DFTComponentsBuilder:
 
         size_c = self.calculate_number_of_grid_points()
 
+        # Figure out if we need to distribute the density
+        # from the 'd' to the 'x' communicator:
         self.distribute_density = params.parallel.get('distribute_density',
                                                       '_MISSING')
         if self.distribute_density == '_MISSING':
@@ -203,9 +205,8 @@ class DFTComponentsBuilder:
             self.distribute_density = (
                 xcfunc.name not in {'QNA', 'TB09'} and
                 np.prod(size_c) / comm.size >= gpts_limit)
-
-        # if self.communicators['d'].size == comm.size:
-        #     self.distribute_density = False  # already fully distributed
+        if self.communicators['d'].size == comm.size:
+            self.distribute_density = False  # already fully distributed
 
         if self.distribute_density:
             self.communicators['x'] = self.communicators['w']
