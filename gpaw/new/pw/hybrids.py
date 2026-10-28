@@ -514,7 +514,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                        Q_anL,
                        f1, f2_n, self.nbzk, self.delta_aiiL,
                        psit1.dP_anvi,
-                       n1, eikR_a, F1_av, w)
+                       n1, eikR_a, F1_av, w, self.exx_fraction)
                 continue
             if self.real:
                 ghat_GA[0] *= 0.5
@@ -537,9 +537,9 @@ class PWHybridHamiltonian(PWHamiltonian):
 
 
 def forces(ghat_aLG, vrhot2_nG, P2_ani, Q2_anL, f1, f2_n, nbzk, delta_aiiL,
-           dP_anvi, n1, eikR_a, F_av, w):
+           dP_anvi, n1, eikR_a, F_av, w, exx_fraction):
     f12_n = f1 * f2_n
-    w *= 1 / nbzk
+    w *= 1 / nbzk * exx_fraction * 4
     for a, F_nvL in ghat_aLG.derivative(vrhot2_nG).items():
         F_av[a] -= 0.25 * w * np.einsum('n, nL, nvL -> v',
                                         f12_n,

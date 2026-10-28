@@ -1,0 +1,44 @@
+import numpy as np
+from ase.units import Hartree
+
+from gpaw.response.bse import BSE, VChi
+
+
+def create_bse(gpwfile, comm, **kwargs):
+    return BSE(gpwfile, ecut=50., nbands=8, eshift=0.8, comm=comm, **kwargs)
+
+
+def check_write_excitons(bse, bse_matrix, comm):
+    bse.write_excitons('spectrum.npz')
+    w_w = np.linspace(0, 10, 51)
+    vchi = VChi.from_excitons_file('spectrum.npz', w_w, eta=0.1, comm=comm)
+    _, epsfile_w = vchi.dielectric_function(filename=None)
+    _, eps_w = bse.get_dielectric_function(filename=None, eta=0.1, w_w=w_w)
+    assert np.allclose(epsfile_w, eps_w, rtol=1e-10, atol=0)
+
+    bse.write_excitons('all.npz', neigenvectors='all')
+    w_T, _, exclude_S = bse.eig_data
+    nR = len(w_T)
+    N = min(-(-nR // comm.size) + 2, nR - 1)  # spans two ranks in parallel
+    bse.write_excitons('lowest.npz', neigenvectors=np.int64(N))
+
+    # Check that A_TKvc are the eigenvectors of the BSE Hamiltonian
+    H_SS = bse.collect_A_SS(bse_matrix.H_sS)
+    if comm.rank == 0:
+        with np.load('all.npz') as data, np.load('lowest.npz') as lowest, \
+             np.load('spectrum.npz') as spectrum:
+            A_TKvc, k_Kc = spectrum['A_TKvc'], spectrum['k_Kc']
+            assert spectrum['mode'].item() == 'BSE'
+            assert spectrum['spinors'].item() is False
+            assert spectrum['use_tammdancoff'].item() is True
+            assert A_TKvc.shape == (0, len(k_Kc), 3, 3)
+            assert (lowest['A_TKvc'] == data['A_TKvc'][:N]).all()
+            A_TS = data['A_TKvc'].reshape(nR, -1)
+            omega_T = data['omega_T']
+        assert not A_TS[:, exclude_S].any()
+        A_TR = np.delete(A_TS, exclude_S, axis=1)
+        H_RR = np.delete(np.delete(H_SS, exclude_S, 0), exclude_S, 1)
+        # H is not exactly Hermitian; the diagonalization uses its lower part
+        H_RR = np.tril(H_RR) + np.tril(H_RR, -1).conj().T
+        assert np.allclose(A_TR.conj() @ A_TR.T, np.eye(nR))
+        assert np.allclose(H_RR @ A_TR.T, A_TR.T * omega_T / Hartree)
