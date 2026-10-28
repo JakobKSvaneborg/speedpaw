@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
 
 class DFTComponentsBuilder:
-    use_zero_bc: bool
+    use_zero_bc: bool  # enforce zeros at non-periodic boundaries
 
     def __init__(self,
                  atoms: Atoms,
