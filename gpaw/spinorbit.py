@@ -355,7 +355,7 @@ class SOCResult:
         self.bzwfs = bzwfs
         self.e_band = e_band
         self.v_Kmn = v_Kmn
-        self.spin_prijections_Kmv = spin_projections_Kmv
+        self.spin_projections_Kmv = spin_projections_Kmv
         try:
             self.fermi_level = bzwfs.fermi_level * Ha
         except ValueError:
@@ -392,7 +392,7 @@ class SOCResult:
         """Spin projections for the whole BZ."""
         nbands = self.bzwfs.nbands
         sp_Kmn = np.zeros((len(self.bzwfs.ibz), nbands, 3))
-        for K, sp_mn in self.spin_prijections_Kmv.items():
+        for K, sp_mn in self.spin_projections_Kmv.items():
             sp_Kmn[K] = sp_mn
         self.bzwfs.kpt_comm.sum(sp_Kmn)
         return sp_Kmn
