@@ -190,13 +190,13 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
 
         self._vt_g = fft_and_scatter(
             potential.vt_sR, pw1, pw, self.fftplan, self.kpt_band_comm,
-            self.distributed_density)
+            self.distribute_density)
 
         dedtaut_sR = potential.dedtaut_sR
         if dedtaut_sR is not None:
             self._dedtaut_g = fft_and_scatter(
                 dedtaut_sR, pw1, pw, self.fftplan, self.kpt_band_comm,
-                self.distributed_density)
+                self.distribute_density)
         else:
             self._dedtaut_g = None
 
@@ -240,8 +240,8 @@ def fft_and_scatter(a_sR,
                     pw,
                     fftplan,
                     kpt_band_comm,
-                    distributed_density):
-    if not distributed_density:
+                    distribute_density):
+    if not distribute_density:
         a1_g = None
         a1_R = spinsum(a_sR, mean=True).gather()
         if a1_R is not None:

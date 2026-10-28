@@ -683,7 +683,7 @@ class DFT:
         builder = params.dft_component_builder(atoms, log=log,
                                                comm=self.comm)
 
-        if builder.distributed_density != self.pot_calc.distributed_density:
+        if builder.distribute_density != self.pot_calc.distribute_density:
             raise ReuseWaveFunctionsError
 
         kpt_kc = builder.ibz.kpt_kc
@@ -708,7 +708,7 @@ class DFT:
         # Not quite sure it is needed???
         # At the moment we skip it on GPU's because it doesn't
         # work!
-        if density.nt_sR.xp is np and not builder.distributed_density:
+        if density.nt_sR.xp is np and not builder.distribute_density:
             ibzwfs.kpt_band_comm.broadcast(density.nt_sR.data, 0)
 
         potential, energies, _ = pot_calc.calculate(density)
@@ -759,7 +759,7 @@ class DFT:
             raise ValueError
         self.params.mode = Mode.from_param(mode)
         self.params.parallel['distribute_density'] = \
-            self.pot_calc.distributed_density
+            self.pot_calc.distribute_density
         builder = self.params.dft_component_builder(
             self.atoms, log=self.log, comm=self.comm)
         self.scf_loop = builder.create_scf_loop()

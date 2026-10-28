@@ -196,17 +196,17 @@ class DFTComponentsBuilder:
 
         size_c = self.calculate_number_of_grid_points()
 
-        self.distributed_density = params.parallel.get('distribute_density',
-                                                       '_MISSING')
-        if self.distributed_density == '_MISSING':
-            self.distributed_density = (
+        self.distribute_density = params.parallel.get('distribute_density',
+                                                      '_MISSING')
+        if self.distribute_density == '_MISSING':
+            self.distribute_density = (
                 xcfunc.name not in {'QNA', 'TB09'} and
                 np.prod(size_c) / comm.size >= 8**3)
 
-        if self.communicators['d'].size == comm.size:
-            self.distributed_density = False  # already fully distributed
+        # if self.communicators['d'].size == comm.size:
+        #     self.distribute_density = False  # already fully distributed
 
-        if self.distributed_density:
+        if self.distribute_density:
             self.communicators['x'] = self.communicators['w']
             self.communicators['X'] = serial_comm
             log(f'Distributing density over all {comm.size} cores')
@@ -230,7 +230,7 @@ class DFTComponentsBuilder:
             self.grid.ranks_from_fractional_positions(self.relpos_ac),
             self.grid.comm)
 
-        if self.distributed_density:
+        if self.distribute_density:
             self.wf_grid = self.grid.new(comm=self.communicators['d'])
             self.wf_atomdist = AtomDistribution(
                 self.wf_grid.ranks_from_fractional_positions(self.relpos_ac),

@@ -54,9 +54,9 @@ class PotentialCalculator:
         self.soc = soc
         self.extensions: list = extensions or []
 
-        self.distributed_density = grid.comm.size != wf_grid.comm.size
+        self.distribute_density = grid.comm.size != wf_grid.comm.size
         self.domain_complementary_comm = (
-            serial_comm if self.distributed_density else kpt_band_comm)
+            serial_comm if self.distribute_density else kpt_band_comm)
         self.grid = grid
         self.wf_grid = wf_grid
         self.wf_atomdist = wf_atomdist
@@ -69,7 +69,7 @@ class PotentialCalculator:
         we redistribute it to self.wf_grid and self.wf_atomdist and the
         complementary communicator self.kpt_band_comm.
         """
-        if not self.distributed_density:
+        if not self.distribute_density:
             return potential
         return potential.redist(
             self.wf_grid,
