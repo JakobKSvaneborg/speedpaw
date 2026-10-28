@@ -543,7 +543,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                     occcalc: OccupationNumberCalculator = None,
                     projected: bool = False,
                     ignore_xc_potential: bool = False,
-                    zora: bool = MISSING
+                    zora: bool | str = MISSING
                     ) -> SOCResult:
     """Calculate SOC eigenstates.
 
@@ -603,7 +603,8 @@ def soc(a: Setup,
         ignore_xc_potential=False,
         zora=False) -> np.ndarray:
     """<phi_i|dU^a/dr / r * L_v|phi_j>"""
-    v_g = get_radial_potential_derivative(a, xc, D_sp, ignore_xc_potential, zora)
+    v_g = get_radial_potential_derivative(
+        a, xc, D_sp, ignore_xc_potential, zora)
     Ng = len(v_g)
     phi_jg = a.data.phi_jg
 
