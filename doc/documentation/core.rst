@@ -154,8 +154,10 @@ short name  description                            variable name
 ==========  =====================================  ==================
 
 The default behavior is to distribute the density (``'x'``) over the
-entire world.  Also, the potential is calculated in ``'x'`` and then redistributed to the ``'d'`` communicator used by the wave functions.
-In case there are too few grid-points to distribute over the entire world, ``'x'`` and ``'d'`` will be the the same.  This choise can be enforced
+entire world.  Also, the potential is calculated in ``'x'`` and then
+redistributed to the ``'d'`` communicator used by the wave functions.  In
+case there are too few grid-points to distribute over the entire world,
+``'x'`` and ``'d'`` will be the the same.  This choice can be enforced
 with ``parallel={'distribute_density': ...}``.
 
 We also have the upper case names D, B, K, W and X for the complementary
