@@ -199,9 +199,10 @@ class DFTComponentsBuilder:
         self.distribute_density = params.parallel.get('distribute_density',
                                                       '_MISSING')
         if self.distribute_density == '_MISSING':
+            gpts_limit = 8**3 if self.xp is np else 16**3
             self.distribute_density = (
                 xcfunc.name not in {'QNA', 'TB09'} and
-                np.prod(size_c) / comm.size >= 8**3)
+                np.prod(size_c) / comm.size >= gpts_limit)
 
         # if self.communicators['d'].size == comm.size:
         #     self.distribute_density = False  # already fully distributed
