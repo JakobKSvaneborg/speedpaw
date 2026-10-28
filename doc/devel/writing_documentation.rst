@@ -54,7 +54,7 @@ This will give you an editable install of gpaw
 (``-e`` or ``--editable`` option to pip) and the ``[docs]`` part will
 make ``pip`` install all the packages required to build the web-page
 such as ``sphinx-rtd-theme`` and the
-https://gitlab.com/gpaw/gpaw-web-page repository.
+https://gitlab.com/gpaw/gpaw-web-page-data repository.
 
 Then :command:`cd` to the :file:`doc` directory and build the html-pages::
 
