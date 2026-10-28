@@ -334,8 +334,9 @@ def diagonalize(P_amsi: AtomArrays,
         domain_comm.broadcast(v_nm, 0)
     else:
         rows, columns, blocksize = suggest_blocking(M, domain_comm.size)
-        log(f'Diagonalizing {M}x{M} matrix using Scalapack: '
-            f'{rows=}, {columns=}, {blocksize=}')
+        if log:
+            log(f'Diagonalizing {M}x{M} matrix using Scalapack: '
+                f'{rows=}, {columns=}, {blocksize=}')
         M_mm = Matrix(M, M,
                       dtype=complex,
                       dist=(domain_comm, 1, 1),
