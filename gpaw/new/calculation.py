@@ -211,7 +211,7 @@ class DFT:
         self.relpos_ac = np.ascontiguousarray(atoms.get_scaled_positions())
         self.comm.broadcast(self.relpos_ac, 0)
 
-        atomdist = self.density.D_asii.layout.atomdist
+        atomdist = self.density.atomdist
         grid = self.density.nt_sR.desc
         rank_a = grid.ranks_from_fractional_positions(self.relpos_ac)
         atomdist = AtomDistribution(rank_a, atomdist.comm)
@@ -360,7 +360,7 @@ class DFT:
         xc = self.pot_calc.xc
         assert not hasattr(xc.xc, 'setup_force_corrections')
 
-        domain_comm = self.density.nt_sR.desc.comm
+        domain_comm = self.density.comm
         wf_domain_comm = self.potential.vt_sR.desc.comm
 
         # Force from projector functions (and basis set, hybrids):

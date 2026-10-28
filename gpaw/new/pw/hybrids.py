@@ -641,6 +641,6 @@ def _semilocal_xc_energy(dft: DFT,
     for a, D_sii in dft.density.D_asii.items():
         D_sp = np.array([pack_density(D_ii.real) for D_ii in D_sii])
         energy += slxc.calculate_paw_correction(dft.setups[a], D_sp)
-    energy = dft.density.nt_sR.desc.comm.sum_scalar(energy)
+    energy = dft.density.comm.sum_scalar(energy)
     energy += slxc.calculate(nt_sr)[0]
     return energy

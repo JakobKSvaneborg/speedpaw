@@ -123,6 +123,7 @@ class Density:
         self.ndensities = self.ncomponents % 3
         self.collinear = self.ncomponents != 4
         self.natoms = len(delta0_a)
+        self.comm = self.grid.comm
 
         self._nct_R = None
         self._tauct_R = None
@@ -138,6 +139,10 @@ class Density:
                 f'  Components: {self.ncomponents}\n'
                 f'  Grid points: {self.nt_sR.desc.size}\n'
                 f'  Charge: {self.charge}  # |e|\n')
+
+    @property
+    def atomdist(self):
+        return self.D_asii.layout.atomdist
 
     @property
     def nct_R(self):
@@ -192,7 +197,7 @@ class Density:
         xp = self.D_asii.layout.xp
         ccc_aL = AtomArraysLayout(
             [delta_iiL.shape[2] for delta_iiL in self.delta_aiiL],
-            atomdist=self.D_asii.layout.atomdist,
+            atomdist=self.atomdist,
             xp=xp).empty()
 
         for a, D_sii in self.D_asii.items():
@@ -213,7 +218,7 @@ class Density:
             comp_charge += self.delta0_a[a]
         # comp_charge could be cupy.ndarray:
         comp_charge = float(comp_charge) * sqrt(4 * pi)
-        comp_charge = self.nt_sR.desc.comm.sum_scalar(comp_charge)
+        comp_charge = self.comm.sum_scalar(comp_charge)
         charge = comp_charge + self.charge - background_charge
         pseudo_charge = self.nt_sR[:self.ndensities].integrate().sum()
         if pseudo_charge != 0.0:
@@ -260,7 +265,7 @@ class Density:
         else:
             # GPU version does all the work in rank 0 for now
             D_asii = self.D_asii.gather(copy=True)
-            if self.D_asii.layout.atomdist.comm.rank == 0:
+            if self.comm.rank == 0:
                 if self.symplan is None:
                     self.symplan = GPUSymmetrizationPlan(
                         symmetries, self.l_aj, D_asii.layout)
@@ -311,7 +316,7 @@ class Density:
             if len(ccc_L) > 1:
                 y, z, x = ccc_L[1:4]
                 dip_v -= np.array([x, y, z]) * (4 * pi / 3)**0.5
-        self.nt_sR.desc.comm.sum(dip_v)
+        self.comm.sum(dip_v)
         for nt_R in self.nt_sR[:self.ndensities]:
             dip_v -= as_np(nt_R.moment())
         return dip_v
@@ -336,7 +341,7 @@ class Density:
     def calculate_magnetic_moments(self):
         magmom_av = np.zeros((self.natoms, 3))
         magmom_v = np.zeros(3)
-        domain_comm = self.nt_sR.desc.comm
+        domain_comm = self.comm
 
         if self.ncomponents == 2:
             for a, D_sii in self.D_asii.items():

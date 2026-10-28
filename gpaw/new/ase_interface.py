@@ -604,7 +604,7 @@ class ASECalculator:
             setup = self.setups[a]
             dexc += xc.calculate_paw_correction(
                 setup, np.array([pack_density(D_ii) for D_ii in D_sii.real]))
-        dexc = density.D_asii.layout.atomdist.comm.sum_scalar(dexc)
+        dexc = density.comm.sum_scalar(dexc)
         return (exct + dexc - dft.energies._energies['xc']) * Ha
 
     def diagonalize_full_hamiltonian(self,

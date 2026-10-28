@@ -224,7 +224,7 @@ def calculate_non_local_potential(setups,
     names = ['kinetic_correction', 'coulomb', 'zero', 'xc', 'external',
              'spinorbit']
     energies = np.array([energy_corrections[name] for name in names])
-    density.D_asii.layout.atomdist.comm.sum(energies)
+    density.comm.sum(energies)
 
     return (dH_asii.to_xp(density.D_asii.layout.xp) if xc_corr is None
             else dH_asii, dict(zips(names, energies)))
