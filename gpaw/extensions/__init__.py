@@ -71,7 +71,7 @@ class Extension:
     def post_converged(self, dft) -> None:
         """Hook called after the SCF-loop has converged.
 
-        Called from :meth:`gpaw.new.calculation.DFT.calculate_energy`
+        Called from :meth:`gpaw.dft.DFT.calculate_energy`
         once the energies have been logged and put into ``dft.results``.
         Can be used to write to ``dft.log`` and to add or replace entries
         in ``dft.results`` (which are handed on to ASE).  Any new key must
