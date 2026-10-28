@@ -30,10 +30,7 @@ Miscellaneous objects and functions
 .. autoclass:: gpaw.old.band_descriptor.BandDescriptor
     :members:
 
-.. autoclass:: gpaw.spinorbit.BZWaveFunctions
-    :members:
-
-.. autoclass:: gpaw.spinorbit.WaveFunction
+.. autoclass:: gpaw.spinorbit.SOCResult
     :members:
 
 .. autoclass:: gpaw.old.kpt_descriptor.KPointDescriptor

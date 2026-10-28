@@ -33,8 +33,8 @@ an instance of the GPAW calculator with converged wavefunctions the
 spin-orbit coupled states
 can be obtained with the :func:`~gpaw.spinorbit.soc_eigenstates`
 function which will return an instance of
-:class:`~gpaw.spinorbit.BZWaveFunctions`.  The eigenvalues are obtained
-by calling the :meth:`~gpaw.spinorbit.BZWaveFunctions.eigenvalues` method::
+:class:`~gpaw.spinorbit.SOCResult`.  The eigenvalues are obtained
+by calling the :meth:`~gpaw.spinorbit.SOCResult.eigenvalues` method::
 
     from gpaw.spinorbit import soc_eigenstates
     soc = soc_eigenstates(calc)
