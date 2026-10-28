@@ -125,7 +125,7 @@ def calculate_soc(dft: DFT,
         eig_sn = eig_skn[:, k, n1:n2]
         P_amsi, eig_m = to_spinors(P_sani, eig_sn)
         P_amsi, eig_m, v_mn, spin_projection_mv = diagonalize(
-            P_amsi, eig_m, dVL_avii, s_vss, C_ss)
+            P_amsi, eig_m, dVL_avii, s_vss, C_ss, log=log)
         eig_Km[K] = eig_m
         P_Kamsi[K] = P_amsi
         v_Kmn[K] = v_mn
@@ -298,7 +298,9 @@ def diagonalize(P_amsi: AtomArrays,
                 eig_m: np.ndarray,
                 dVL_avii: dict[int, np.ndarray],
                 s_vss: list[np.ndarray],
-                C_ss: np.ndarray) -> tuple[AtomArrays,
+                C_ss: np.ndarray,
+                log: Logger | None = None,
+                Mmin: int = 1000) -> tuple[AtomArrays,
                                            np.ndarray,
                                            np.ndarray,
                                            np.ndarray]:
@@ -325,14 +327,18 @@ def diagonalize(P_amsi: AtomArrays,
     if domain_comm.rank == 0:
         H_mm += np.diag(eig_m)
 
-    if domain_comm.size == 1 or M < 1000:
+    if domain_comm.size == 1 or M < Mmin:
         if domain_comm.rank == 0:
             eig_m, v_nm = np.linalg.eigh(H_mm)
         else:
             v_nm = np.empty((M, M), complex)
+        domain_comm.broadcast(eig_m, 0)
         domain_comm.broadcast(v_nm, 0)
     else:
         rows, columns, blocksize = suggest_blocking(M, domain_comm.size)
+        if log:
+            log(f'Diagonalizing {M}x{M} matrix using Scalapack: '
+                f'{rows=}, {columns=}, {blocksize=}')
         M_mm = Matrix(M, M,
                       dtype=complex,
                       dist=(domain_comm, 1, 1),
@@ -391,7 +397,7 @@ class SOCResult:
         self.bzwfs = bzwfs
         self.e_band = e_band
         self.v_Kmn = v_Kmn
-        self.spin_prijections_Kmv = spin_projections_Kmv
+        self.spin_projections_Kmv = spin_projections_Kmv
         try:
             self.fermi_level = bzwfs.fermi_level * Ha
         except ValueError:
@@ -428,7 +434,7 @@ class SOCResult:
         """Spin projections for the whole BZ."""
         nbands = self.bzwfs.nbands
         sp_Kmn = np.zeros((len(self.bzwfs.ibz), nbands, 3))
-        for K, sp_mn in self.spin_prijections_Kmv.items():
+        for K, sp_mn in self.spin_projections_Kmv.items():
             sp_Kmn[K] = sp_mn
         self.bzwfs.kpt_comm.sum(sp_Kmn)
         return sp_Kmn
@@ -565,7 +571,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
         zora:
             Include ZORA correction.
 
-    Returns a BZWaveFunctions object covering the whole BZ.
+    Returns a SOCResult object covering the whole BZ.
     """
     from gpaw import GPAW
 

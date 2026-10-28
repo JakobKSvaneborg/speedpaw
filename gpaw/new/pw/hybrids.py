@@ -123,9 +123,6 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
             psit2_nG = psit1_nG.transform(U_cc, complex_conjugate)
             if wfs.spin == 0:
                 kpt_Kc[K] = psit2_nG.desc.kpt_c
-            if K == 1:
-                print(k, psit2_nG.desc.kpt_c, ibz.bz.kpt_Kc[K])
-                print(s, U_cc, complex_conjugate)
             dk_c = psit2_nG.desc.kpt_c - ibz.bz.kpt_Kc[K]
             assert abs(dk_c - dk_c.round()).max() < 1e-8
             psit_KsnG[(K, wfs.spin)] = psit2_nG
@@ -514,7 +511,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                        Q_anL,
                        f1, f2_n, self.nbzk, self.delta_aiiL,
                        psit1.dP_anvi,
-                       n1, eikR_a, F1_av, w)
+                       n1, eikR_a, F1_av, w, self.exx_fraction)
                 continue
             if self.real:
                 ghat_GA[0] *= 0.5
@@ -537,9 +534,9 @@ class PWHybridHamiltonian(PWHamiltonian):
 
 
 def forces(ghat_aLG, vrhot2_nG, P2_ani, Q2_anL, f1, f2_n, nbzk, delta_aiiL,
-           dP_anvi, n1, eikR_a, F_av, w):
+           dP_anvi, n1, eikR_a, F_av, w, exx_fraction):
     f12_n = f1 * f2_n
-    w *= 1 / nbzk
+    w *= 1 / nbzk * exx_fraction * 4
     for a, F_nvL in ghat_aLG.derivative(vrhot2_nG).items():
         F_av[a] -= 0.25 * w * np.einsum('n, nL, nvL -> v',
                                         f12_n,
