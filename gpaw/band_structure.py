@@ -14,7 +14,7 @@ def band_structure(dft: DFT,
                    nbands: int | str | None = None,
                    parallel: dict | None = None,
                    random: bool | None = None,
-                   txt='-'):
+                   txt='-') -> DFT:
     old_params = dft.params.todict()
     old_params.pop('h', None)
     kwargs = {**old_params,
@@ -39,10 +39,11 @@ def band_structure(dft: DFT,
     kbcomm1 = dft.ibzwfs.kpt_band_comm
     kbcomm2 = builder.communicators['D']
     potential = dft.potential.redist(
-        builder.grid,
-        builder.electrostatic_potential_desc,
-        builder.atomdist,
+        builder.wf_grid,
+        builder.wf_atomdist,
         kbcomm1, kbcomm2)
+    kbcomm1 = dft.pot_calc.domain_complementary_comm
+    kbcomm2 = builder.communicators['X']
     density = dft.density.redist(builder.grid,
                                  builder.interpolation_desc,
                                  builder.atomdist,
@@ -70,4 +71,4 @@ def band_structure(dft: DFT,
         params=params,
         energies=dft.energies)
 
-    return dft.ibzwfs
+    return dft

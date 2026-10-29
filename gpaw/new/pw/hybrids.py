@@ -15,7 +15,7 @@ from gpaw.core import PWArray, PWDesc, UGArray, UGDesc
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays
 from gpaw.core.pwacf import PWAtomCenteredFunctions
-from gpaw.mpi import broadcast
+from gpaw.mpi import broadcast, serial_comm
 from gpaw.new import zips as zip
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.logger import Logger
@@ -203,7 +203,6 @@ class PWHybridHamiltonian(PWHamiltonian):
                  xc,
                  setups: Setups,
                  relpos_ac,
-                 atomdist,
                  log,
                  bz,
                  kpt_comm,
@@ -276,7 +275,7 @@ class PWHybridHamiltonian(PWHamiltonian):
 
     def apply_orbital_dependent(self,
                                 ibzwfs: IBZWaveFunctions,
-                                D_asii,
+                                D_asii: AtomArrays,
                                 psit2_nG: XArray,
                                 spin: int,
                                 Htpsit2_nG: XArray | None = None,
@@ -287,6 +286,10 @@ class PWHybridHamiltonian(PWHamiltonian):
         assert isinstance(psit2_nG, PWArray)
         assert Htpsit2_nG is None or isinstance(Htpsit2_nG, PWArray)
         assert isinstance(ibzwfs, PWFDIBZWaveFunctions)
+
+        if D_asii.layout.atomdist.comm.size != ibzwfs.atomdist.comm.size:
+            D_asii = D_asii.redist(
+                ibzwfs.atomdist, serial_comm, ibzwfs.kpt_band_comm)
 
         if F_av is not None:
             F1_av = np.zeros_like(F_av)
@@ -511,7 +514,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                        Q_anL,
                        f1, f2_n, self.nbzk, self.delta_aiiL,
                        psit1.dP_anvi,
-                       n1, eikR_a, F1_av, w)
+                       n1, eikR_a, F1_av, w, self.exx_fraction)
                 continue
             if self.real:
                 ghat_GA[0] *= 0.5
@@ -534,9 +537,9 @@ class PWHybridHamiltonian(PWHamiltonian):
 
 
 def forces(ghat_aLG, vrhot2_nG, P2_ani, Q2_anL, f1, f2_n, nbzk, delta_aiiL,
-           dP_anvi, n1, eikR_a, F_av, w):
+           dP_anvi, n1, eikR_a, F_av, w, exx_fraction):
     f12_n = f1 * f2_n
-    w *= 1 / nbzk
+    w *= 1 / nbzk * exx_fraction * 4
     for a, F_nvL in ghat_aLG.derivative(vrhot2_nG).items():
         F_av[a] -= 0.25 * w * np.einsum('n, nL, nvL -> v',
                                         f12_n,
@@ -580,7 +583,6 @@ def non_self_consistent_hybrid_xc_energy(
         exx,
         dft.setups,
         dft.relpos_ac,
-        dft.density.D_asii.layout.atomdist,
         log,
         ibzwfs.ibz.bz,
         ibzwfs.kpt_comm,
@@ -639,6 +641,6 @@ def _semilocal_xc_energy(dft: DFT,
     for a, D_sii in dft.density.D_asii.items():
         D_sp = np.array([pack_density(D_ii.real) for D_ii in D_sii])
         energy += slxc.calculate_paw_correction(dft.setups[a], D_sp)
-    energy = dft.density.nt_sR.desc.comm.sum_scalar(energy)
+    energy = dft.density.comm.sum_scalar(energy)
     energy += slxc.calculate(nt_sr)[0]
     return energy

@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 
 class DFTComponentsBuilder:
+    use_zero_bc: bool  # enforce zeros at non-periodic boundaries
+
     def __init__(self,
                  atoms: Atoms,
                  params: Parameters,
@@ -192,19 +194,50 @@ class DFTComponentsBuilder:
         else:
             raise ValueError(f'Unknown dtype {params.mode.dtype}')
 
-        self.distributed_density = (
-            params.parallel.get('distribute_density', not False) and
-            comm.size > self.communicators['d'].size)
+        size_c = self.calculate_number_of_grid_points()
 
-        self.grid, self.fine_grid = self.create_uniform_grids()
-        if self.distributed_density:
-            self.communicators['x'] = serial_comm
+        # Figure out if we need to distribute the density
+        # from the 'd' to the 'x' communicator:
+        self.distribute_density = params.parallel.get('distribute_density',
+                                                      '_MISSING')
+        if self.distribute_density == '_MISSING':
+            gpts_limit = 8**3 if self.xp is np else 16**3
+            self.distribute_density = (
+                xcfunc.name not in {'QNA', 'TB09'} and
+                np.prod(size_c) / comm.size >= gpts_limit)
+        if self.communicators['d'].size == comm.size:
+            self.distribute_density = False  # already fully distributed
+
+        if self.distribute_density:
+            self.communicators['x'] = self.communicators['w']
+            self.communicators['X'] = serial_comm
+            log(f'Distributing density over all {comm.size} cores')
+        else:
+            self.communicators['x'] = self.communicators['d']
+            self.communicators['X'] = self.communicators['D']
+
+        if self.use_zero_bc:
+            zerobc = ~atoms.pbc
+        else:
+            zerobc = [False, False, False]
+
+        self.grid = UGDesc(
+            cell=atoms.cell / Bohr,
+            pbc=atoms.pbc,
+            zerobc=zerobc,
+            size=size_c,
+            comm=self.communicators['x'])
+        self.fine_grid = self.grid.new(size=size_c * 2)
+        self.atomdist = AtomDistribution(
+            self.grid.ranks_from_fractional_positions(self.relpos_ac),
+            self.grid.comm)
+
+        if self.distribute_density:
             self.wf_grid = self.grid.new(comm=self.communicators['d'])
             self.wf_atomdist = AtomDistribution(
                 self.wf_grid.ranks_from_fractional_positions(self.relpos_ac),
                 self.wf_grid.comm)
         else:
-            self.communicators['x'] = self.communicators['D']
             self.wf_grid = self.grid
             self.wf_atomdist = self.atomdist
 
@@ -217,7 +250,11 @@ class DFTComponentsBuilder:
         return f'{self.__class__.__name__}({self.atoms}, {self.params})'
 
     def get_extensions(self):
-        return [ext.build(self) for ext in self.params.extensions]
+        extensions = []
+        for ext in self.params.extensions:
+            built = ext.build(self)  # one extension, or a list of them
+            extensions += built if isinstance(built, list) else [built]
+        return extensions
 
     @cached_property
     def charge(self) -> float:
@@ -227,13 +264,7 @@ class DFTComponentsBuilder:
     def nelectrons(self) -> float:
         return self.setups.nvalence - self.charge
 
-    @cached_property
-    def atomdist(self) -> AtomDistribution:
-        return AtomDistribution(
-            self.grid.ranks_from_fractional_positions(self.relpos_ac),
-            self.grid.comm)
-
-    def create_uniform_grids(self):
+    def calculate_number_of_grid_points(self) -> np.ndarray:
         raise NotImplementedError
 
     def check_cell(self, cell):
@@ -345,6 +376,8 @@ class DFTComponentsBuilder:
             orbital_free=any(setup.orbital_free for setup in self.setups))
 
     def create_poisson_solver(self, extensions):
+        """Poisson solver supplied by an extension, or None if no
+        extension supplies one."""
         poisson_solvers = []
         for ext in extensions:
             ps = ext.create_poisson_solver(
@@ -353,13 +386,22 @@ class DFTComponentsBuilder:
                 charge=self.charge,
                 xp=self.xp)
             if ps is not None:
-                poisson_solvers.append(ps)
+                poisson_solvers.append((ext.name, ps))
         if not poisson_solvers:
-            raise NotImplementedError
-        assert len(poisson_solvers) == 1
+            return None
+        names = ', '.join(repr(name) for name, _ in poisson_solvers)
+        if len(poisson_solvers) > 1:
+            raise ValueError(
+                f'Extensions {names} each supply a Poisson solver; '
+                'only one can be used.')
         psparams = self.params.poissonsolver.params
-        assert not psparams
-        return poisson_solvers[0]
+        if psparams:
+            raise ValueError(
+                f'poissonsolver={psparams} cannot be used with the {names} '
+                'extension, which supplies its own Poisson solver. Remove '
+                'poissonsolver and set any electrostatics options (such as '
+                'a dipole correction) on the extension instead.')
+        return poisson_solvers[0][1]
 
     def create_mixer(self):
         return self.params.mixer.build(desc=self.grid,
@@ -481,7 +523,10 @@ def create_communicators(comm: MPIComm,
              for key, comm in comms.items()}
 
     if xp is not np and not GPU_AWARE_MPI:
-        comms = {key: CuPyMPI(comm) for key, comm in comms.items()}
+        # comms = {key: comm if isinstance(comm, CuPyMPI) else CuPyMPI(comm)
+        #          for key, comm in comms.items()}
+        comms = {key: CuPyMPI(comm)
+                 for key, comm in comms.items()}
 
     return comms
 
@@ -603,25 +648,20 @@ def calculate_number_of_bands(nbands: int | str | None,
     return N
 
 
-def create_uniform_grid(mode: str,
-                        gpts,
-                        cell,
-                        pbc,
-                        symmetries,
-                        h: float | None = None,
-                        interpolation: int | str | None = None,
-                        ecut: float = None,
-                        comm: MPIComm = serial_comm) -> UGDesc:
+def calc_gpts(mode: str,
+              gpts,
+              cell,
+              pbc,
+              symmetries,
+              h: float | None = None,
+              interpolation: int | str | None = None,
+              ecut: float = None) -> np.ndarray:
     """Create grid in a backwards compatible way."""
     cell = cell / Bohr
     if h is not None:
         h /= Bohr
 
     realspace = (mode != 'pw' and interpolation != 'fft')
-    if realspace:
-        zerobc = [not periodic for periodic in pbc]
-    else:
-        zerobc = [False] * 3
 
     if gpts is not None:
         size = gpts
@@ -629,4 +669,4 @@ def create_uniform_grid(mode: str,
         modeobj = SimpleNamespace(name=mode, ecut=ecut)
         size = get_number_of_grid_points(cell, h, modeobj, realspace,
                                          symmetries)
-    return UGDesc(cell=cell, pbc=pbc, zerobc=zerobc, size=size, comm=comm)
+    return size

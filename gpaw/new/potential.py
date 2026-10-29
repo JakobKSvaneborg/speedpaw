@@ -6,7 +6,6 @@ from ase.units import Bohr, Ha
 from gpaw.core import PWArray, UGArray, UGDesc
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
-from gpaw.core.domain import Domain as XDesc
 from gpaw.mpi import MPIComm, broadcast_float
 from gpaw.new import zips
 
@@ -75,20 +74,15 @@ class Potential:
 
     def redist(self,
                grid: UGDesc,
-               desc: XDesc | None,
                atomdist: AtomDistribution,
                comm1: MPIComm,
                comm2: MPIComm) -> Potential:
-        vHt_x = self.vHt_x
-        if desc is not None and vHt_x is not None:
-            vHt_x = vHt_x.redist(desc, comm1, comm2)
-
         return Potential(
             self.vt_sR.redist(grid, comm1, comm2),
             self.dH_asii.redist(atomdist, comm1, comm2),
             None if self.dedtaut_sR is None else self.dedtaut_sR.redist(
                 grid, comm1, comm2),
-            vHt_x,
+            self.vHt_x,
             self.e_stress)
 
     def gather(self):

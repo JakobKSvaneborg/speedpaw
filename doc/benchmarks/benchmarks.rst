@@ -30,8 +30,6 @@ Parameters
 
 * 14 electron potential for Cr
 
-* Density convergence criterium: `10^{-4}`
-
 * PW: 800 eV plane-wave cutoff
 
 * LCAO: 0.15 Å grid-spacing and ``dzp`` basis sets
@@ -58,14 +56,6 @@ The total time for one material is the sum of two steps
 
 Results
 =======
-
-Figure shows:
-
-* `t_i^0 / t_i`
-* `\Delta t_2 / t`
-* Memory usage per core
-
-.. image:: benchmark.png
 
 PW-mode results for latest version:
 
@@ -124,3 +114,13 @@ History
 ------------
 
 * Using old default for density convergence.
+
+
+2026, October
+-------------
+
+* Using default for density convergence again.
+* No longer using "Xeon40" nodes.
+* Update reference timings to those from August 23, 2026, where the PW-score
+  was 135.37.
+* Using geometric mean for the score formula
