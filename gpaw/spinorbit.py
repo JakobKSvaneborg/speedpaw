@@ -163,7 +163,7 @@ def calculate_soc(dft: DFT,
         # (not a band-path): Calculate occupation numbers:
         nelectrons = (dft.density.nvalence - dft.density.charge +
                       dft.pot_calc.charge)
-        log('Calculationg occupations numbers for '
+        log('Calculating occupations numbers for '
             f'{nelectrons:.3f} electrons')
         occcalc = OccNumCalc(
             occ_calc_params or dft.params.occupations.params,
@@ -336,6 +336,8 @@ def diagonalize(P_amsi: AtomArrays,
         domain_comm.broadcast(eig_m, 0)
         domain_comm.broadcast(v_nm, 0)
     else:
+        # Everything is distributed over kpt_comm and domain_comm.
+        # Let's use all of domain_comm to diagonalize:
         rows, columns, blocksize = suggest_blocking(M, domain_comm.size)
         if log:
             log(f'Diagonalizing {M}x{M} matrix using Scalapack: '
