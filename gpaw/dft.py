@@ -146,6 +146,8 @@ class PW(Mode):
                  dedecut=None,
                  dtype: DTypeLike = 'double',
                  force_complex_dtype: bool = False,
+                 soc: bool = False,
+                 _no_zora: bool = False,
                  **kwargs):
         """PW-mode.
 
@@ -160,6 +162,8 @@ class PW(Mode):
         self.ecut = ecut
         self.qspiral = qspiral
         self.dedecut = dedecut
+        self.soc = bool(soc)
+        self._no_zora = bool(_no_zora)
         super().__init__(dtype=dtype,
                          force_complex_dtype=force_complex_dtype,
                          **kwargs)
@@ -167,6 +171,10 @@ class PW(Mode):
     def todict(self):
         dct = super().todict()
         dct |= self._not_none('ecut', 'qspiral', 'dedecut')
+        if self.soc:
+            dct['soc'] = True
+        if self._no_zora:
+            dct['_no_zora'] = True
         return dct
 
 
