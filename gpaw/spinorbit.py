@@ -321,7 +321,7 @@ def diagonalize(P_amsi: AtomArrays,
         H_ssii = np.tensordot(C_ss, H_ssii, (0, 1))
         H_ssii = np.tensordot(C_ss.T.conj(), H_ssii, (1, 1))
         H_mm += np.einsum('msi, szij, wzj -> mw',
-                          P_msi.conj(), H_ssii, P_msi)
+                          P_msi.conj(), H_ssii, P_msi, optimize=True)
 
     domain_comm = P_amsi.layout.atomdist.comm
     domain_comm.sum(H_mm, 0)
@@ -360,7 +360,7 @@ def diagonalize(P_amsi: AtomArrays,
 
     v_nsm = v_nm.reshape((M // 2, 2, M))
     spin_projection_mv = np.einsum(
-        'nsm, vsz, nzm -> mv', v_nsm.conj(), s_vss, v_nsm)
+        'nsm, vsz, nzm -> mv', v_nsm.conj(), s_vss, v_nsm, optimize=True)
 
     return Pout_amsi, eig_m, v_nm.T, spin_projection_mv
 
