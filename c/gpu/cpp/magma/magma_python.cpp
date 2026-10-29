@@ -6,7 +6,11 @@
 #include "gpu/cupy_interface/pybind_cupy_type_caster.hpp"
 #include "gpaw_utils.h"
 
-#include <cassert>
+#include <string>
+#include <stdexcept>
+#include <cstdint>
+#include <complex>
+#include <cstdio>
 
 namespace py = pybind11;
 
@@ -280,7 +284,7 @@ static void finalize_magma_internals()
 
 bool bind_magma_submodule(pybind11::module_ gpu_module)
 {
-    if (!gpu_module || gpu_module == Py_None)
+    if (!gpu_module || gpu_module.is_none())
     {
         return false;
     }

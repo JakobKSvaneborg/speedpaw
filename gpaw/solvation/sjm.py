@@ -21,6 +21,7 @@ from ase.parallel import paropen
 from ase.units import Bohr, Ha, _e, kB
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import find_peaks
+from scipy.special import erfc
 from scipy.stats import linregress
 
 import gpaw.mpi
@@ -30,28 +31,25 @@ from gpaw.fd_operators import Gradient
 from gpaw.jellium import Jellium, JelliumSlab
 from gpaw.old.hamiltonian import RealSpaceHamiltonian
 from gpaw.old.logger import indent
-from gpaw.solvation.calculator import OldSolvationGPAW
+from gpaw.old.solvation.calculator import SolvationGPAW
+from gpaw.old.solvation.hamiltonian import SolvationRealSpaceHamiltonian
+from gpaw.old.solvation.poisson import WeightedFDPoissonSolver
 from gpaw.solvation.cavity import Power12Potential
-from gpaw.solvation.hamiltonian import SolvationRealSpaceHamiltonian
-from gpaw.solvation.poisson import WeightedFDPoissonSolver
 
 
 def SJM(*args, legacy_gpaw=True, **kwargs):
-    """Backwards compatibility ..."""
-    if legacy_gpaw:
-        return OldSJM(*args, **kwargs)
-    from gpaw import GPAW
-    from gpaw.new.sjm import SJM
-    environment = SJM(cavity=kwargs.pop('cavity'),
-                      dielectric=kwargs.pop('dielectric'),
-                      interactions=kwargs.pop('interactions', None),
-                      **kwargs.pop('sj'))
-    return GPAW(
-        *args, **kwargs,
-        environment=environment)
+    """The legacy SJM calculator (an ``OldSJM``).
+
+    New GPAW uses :class:`gpaw.extensions.electrochemistry.SJM` instead."""
+    if not legacy_gpaw:
+        raise ValueError(
+            'For new GPAW, use gpaw.extensions.electrochemistry.SJM as an '
+            'extension: GPAW(..., extensions=[SJM(solvation=..., '
+            'potentiostat={...})]).')
+    return OldSJM(*args, **kwargs)
 
 
-class OldSJM(OldSolvationGPAW):
+class OldSJM(SolvationGPAW):
     r"""Solvated Jellium method.
     (Implemented as a subclass of the SolvationGPAW class.)
 
@@ -268,7 +266,7 @@ class OldSJM(OldSolvationGPAW):
                  'phi_pzc': None,
                  'filter': 10}})
 
-    default_parameters = copy.deepcopy(OldSolvationGPAW.default_parameters)
+    default_parameters = copy.deepcopy(SolvationGPAW.default_parameters)
     default_parameters.update({'poissonsolver': {'dipolelayer': 'xy'}})
     default_parameters['convergence'].update({'work function': 0.001})
     default_parameters.update({'sj': _sj_default_parameters})
@@ -987,7 +985,7 @@ class OldSJM(OldSolvationGPAW):
             if 'z1' in background_charge:
                 if background_charge['z1'] == 'cavity_like':
                     self.parameters['background_charge'] = None
-        OldSolvationGPAW.initialize(self=self, atoms=atoms, reading=reading)
+        SolvationGPAW.initialize(self=self, atoms=atoms, reading=reading)
 
     def create_hamiltonian(self, realspace, mode, xc):
         """This differs from SolvationGPAW's create_hamiltonian method by the
@@ -1082,13 +1080,17 @@ class SJMPower12Potential(Power12Potential):
             atoms in Angstroms. [default: 2/3 Bohr].  Note that the
             default is overly dense and leads to longer waiting times between
             SCF cycles. A spacing of 1.5 Bohr is likely sufficient.
-    unsolv_backside: bool
-        Exclude implicit solvent from the region behind the electrode
-
+    unsolv_backside: bool or (float, float)
+        Exclude implicit solvent from the region under the electrode. In
+        z-periodic calculations (PW mode), the solvent is ramped smoothly to
+        vacuum, as 0.5 * erfc((z - (L - depth)) / width), defaulting to
+        (depth, width) = (1.0, 0.25) Angstroms; alternatively supply
+        (depth, width).
     """
 
     depends_on_el_density = False
     depends_on_atomic_positions = True
+    default_top_ramp = (1.0, 0.25)  # Angstrom: depth, width
 
     def __init__(self, atomic_radii=None, u0=0.180, pbc_cutoff=1e-6,
                  tiny=1e-10, H2O_layer=False,
@@ -1130,6 +1132,16 @@ class SJMPower12Potential(Power12Potential):
         s += indent(f'  H2O layer: {self.H2O_layer}\n')
         s += indent(f'  Only solvate front side: {self.unsolv_backside}\n')
         return s
+
+    def allocate(self):
+        super().allocate()
+        if self.unsolv_backside and self.gd.pbc_c[2]:
+            ramp = self.unsolv_backside
+            if not isinstance(ramp, (tuple, list)):
+                ramp = self.default_top_ramp
+            depth, width = (value / Bohr for value in ramp)
+            self.g_factor_g = 0.5 * erfc(
+                (self.r_vg[2] - (self.gd.cell_cv[2, 2] - depth)) / width)
 
     def write(self, writer):
         writer.write(

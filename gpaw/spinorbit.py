@@ -98,7 +98,8 @@ def calculate_soc(dft: DFT,
     # <phi_i|dV_adr / r * L_v|phi_j>
     D_asii = dft.density.D_asii
     # Complemetary comm to D_asii:
-    comm1 = (serial_comm if D_asii.layout.atomdist.comm.size == ibzwfs.comm
+    comm1 = (serial_comm
+             if D_asii.layout.atomdist.comm.size == ibzwfs.comm.size
              else ibzwfs.kpt_band_comm)
     D_asii = D_asii.redist(atomdist=atomdist,
                            comm1=comm1,
@@ -391,7 +392,7 @@ class SOCResult:
         self.bzwfs = bzwfs
         self.e_band = e_band
         self.v_Kmn = v_Kmn
-        self.spin_prijections_Kmv = spin_projections_Kmv
+        self.spin_projections_Kmv = spin_projections_Kmv
         try:
             self.fermi_level = bzwfs.fermi_level * Ha
         except ValueError:
@@ -428,7 +429,7 @@ class SOCResult:
         """Spin projections for the whole BZ."""
         nbands = self.bzwfs.nbands
         sp_Kmn = np.zeros((len(self.bzwfs.ibz), nbands, 3))
-        for K, sp_mn in self.spin_prijections_Kmv.items():
+        for K, sp_mn in self.spin_projections_Kmv.items():
             sp_Kmn[K] = sp_mn
         self.bzwfs.kpt_comm.sum(sp_Kmn)
         return sp_Kmn
@@ -559,7 +560,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
             Ignore XC-contribution to dU/dr for the effective potential
             (dU/dr is dominated by the Hartree part).
 
-    Returns a BZWaveFunctions object covering the whole BZ.
+    Returns a SOCResult object covering the whole BZ.
     """
     from gpaw import GPAW
 
