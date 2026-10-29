@@ -91,8 +91,8 @@ Git master branch
     so constant inner potential (CIP) calculations still need the legacy
     ``gpaw.solvation.sjm.SJM`` calculator.
 
-* Calculations with enough grid-points (`8^3` per core) will
-  now distribute the density to all cores for better parallelization of
+* Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
+  will now distribute the density to all cores for better parallelization of
   the calculation of the Kohn-Sham potential.  Use
   ``parallel={'distribute_density': False}`` to disable this optimization.
 
