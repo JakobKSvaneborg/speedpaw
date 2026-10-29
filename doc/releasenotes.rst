@@ -91,10 +91,10 @@ Git master branch
     so constant inner potential (CIP) calculations still need the legacy
     ``gpaw.solvation.sjm.SJM`` calculator.
 
-* PW-mode calculations parallelized over spin, k-points and/or bands can
-  now distribute the density to all cores for netter parallelization of
+* Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
+  will now distribute the density to all cores for better parallelization of
   the calculation of the Kohn-Sham potential.  Use
-  ``parallel={'distribute_density': True}`` to enable this optimization.
+  ``parallel={'distribute_density': False}`` to disable this optimization.
 
 * Fixed bug preventing use of SG15-potentials with semi-core states.
 
