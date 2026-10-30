@@ -41,7 +41,7 @@ class PotentialCalculator:
                  *,
                  relpos_ac: Array2D,
                  extensions: list | None = None,
-                 soc: bool = False):
+                 soc: str = 'none'):
         self.poisson_solver = poisson_solver
         self.xc = xc
         self.setups = setups
@@ -168,7 +168,7 @@ def calculate_non_local_potential(setups,
                                   density,
                                   xc,
                                   V_aL,
-                                  soc: bool,
+                                  soc: str,
                                   extensions
                                   ) -> tuple[AtomArrays,
                                              dict[str, float]]:
@@ -207,7 +207,7 @@ def calculate_non_local_potential1(setup: Setup,
                                    xc: Functional,
                                    D_sii: Array3D,
                                    V_L: Array1D,
-                                   soc: bool,
+                                   soc: str,
                                    extensions,
                                    atom_index,
                                    xc_correction=None
