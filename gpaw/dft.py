@@ -85,6 +85,7 @@ class ExtensionInput(Parameter):
 
 class Mode(Parameter):
     qspiral = None
+    soc = False
 
     def __init__(self,
                  *,
