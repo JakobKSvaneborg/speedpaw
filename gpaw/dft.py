@@ -956,6 +956,7 @@ class Parameters:
             warnings.warn('Please use mode=PW(..., soc={soc})')
             assert not self.mode.soc
             self.mode.soc = soc
+            self._non_defaults.remove('soc')
         self.spinpol = spinpol or False
         self.symmetry = Symmetry.from_param(symmetry or 'on')
         self.xc = XC.from_param(xc or 'LDA')
