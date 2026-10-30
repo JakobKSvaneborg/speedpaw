@@ -99,7 +99,8 @@ def calculate_soc(dft: DFT,
     # <phi_i|dV_adr / r * L_v|phi_j>
     D_asii = dft.density.D_asii
     # Complemetary comm to D_asii:
-    comm1 = (serial_comm if D_asii.layout.atomdist.comm.size == ibzwfs.comm
+    comm1 = (serial_comm
+             if D_asii.layout.atomdist.comm.size == ibzwfs.comm.size
              else ibzwfs.kpt_band_comm)
     D_asii = D_asii.redist(atomdist=atomdist,
                            comm1=comm1,
@@ -164,7 +165,7 @@ def calculate_soc(dft: DFT,
         # (not a band-path): Calculate occupation numbers:
         nelectrons = (dft.density.nvalence - dft.density.charge +
                       dft.pot_calc.charge)
-        log('Calculationg occupations numbers for '
+        log('Calculating occupations numbers for '
             f'{nelectrons:.3f} electrons')
         occcalc = OccNumCalc(
             occ_calc_params or dft.params.occupations.params,
@@ -265,7 +266,9 @@ def distribute_projections(P_ksani: dict[tuple[int, int], AtomArrays],
                     P2_ksani[(k, spin)],
                     symnum=ibz.s_K[K],
                     time_reversal=ibz.time_reversal_K[K],
-                    ignore_phase=True)
+                    relpos_ac=relpos_ac,
+                    kpt_c=ibz.kpt_kc[k],
+                    ignore_phase=not True)
             else:
                 P0_ani = None
             P_ani = P_layout.new(atomdist=atomdist).empty(dims)
@@ -320,7 +323,7 @@ def diagonalize(P_amsi: AtomArrays,
         H_ssii = np.tensordot(C_ss, H_ssii, (0, 1))
         H_ssii = np.tensordot(C_ss.T.conj(), H_ssii, (1, 1))
         H_mm += np.einsum('msi, szij, wzj -> mw',
-                          P_msi.conj(), H_ssii, P_msi)
+                          P_msi.conj(), H_ssii, P_msi, optimize=True)
 
     domain_comm = P_amsi.layout.atomdist.comm
     domain_comm.sum(H_mm, 0)
@@ -335,6 +338,8 @@ def diagonalize(P_amsi: AtomArrays,
         domain_comm.broadcast(eig_m, 0)
         domain_comm.broadcast(v_nm, 0)
     else:
+        # Everything is distributed over kpt_comm and domain_comm.
+        # Let's use all of domain_comm to diagonalize:
         rows, columns, blocksize = suggest_blocking(M, domain_comm.size)
         if log:
             log(f'Diagonalizing {M}x{M} matrix using Scalapack: '
@@ -357,7 +362,7 @@ def diagonalize(P_amsi: AtomArrays,
 
     v_nsm = v_nm.reshape((M // 2, 2, M))
     spin_projection_mv = np.einsum(
-        'nsm, vsz, nzm -> mv', v_nsm.conj(), s_vss, v_nsm)
+        'nsm, vsz, nzm -> mv', v_nsm.conj(), s_vss, v_nsm, optimize=True)
 
     return Pout_amsi, eig_m, v_nm.T, spin_projection_mv
 
@@ -593,7 +598,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                          if occcalc is not None else None),
         ignore_xc_potential=ignore_xc_potential,
         zora=zora,
-        projected=projected)
+        projected=projected,
+        log=None)
     return SOCResult(ibzwfs, e_band, v_Kmn, spin_projections_Kmv)
 
 
