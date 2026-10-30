@@ -43,7 +43,7 @@ def test_response_bse_silicon(in_tmp_dir, scalapack, mpi):
         w_w, epsreal_w, epsimag_w = read_response_function('df_bse.csv')
     if check:
         w_ = 2.552
-        I_ = 421.15
+        I_ = 420.50
         w, I = findpeak(w_w, epsimag_w)
         assert w == pytest.approx(w_, abs=0.01)
         assert I == pytest.approx(I_, abs=0.1)

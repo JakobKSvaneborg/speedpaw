@@ -55,6 +55,11 @@ Git master branch
 
   There is also an LDA version of the potential.
 
+* BSE spectra in the Tamm-Dancoff approximation (dielectric function,
+  polarizability and EELS) now include the antiresonant poles at negative
+  frequencies, as ``BSE.get_chi_wGG()`` already did. This mostly changes the
+  real part, e.g. the static dielectric constant.
+
 * Implicit solvation calculations should now be used through the new interface,
   as extensions: ``GPAW(..., extensions=[Solvation(...)])``. The legacy
   interface is still available via ``gpaw.old.solvation``; in particular, the

@@ -108,7 +108,14 @@ are defined such that
 
 .. math:: v\chi(\omega) = \sum_T \frac{W_T}{\omega - \omega_T + i\eta},
 
-where `v = 4\pi/|\mathbf{q}|^2` is the Coulomb interaction and `\chi` is
+if ``use_tammdancoff`` is false. In the Tamm-Dancoff approximation, the file
+holds only the resonant excitations, and each one also has an antiresonant pole
+at `-\omega_T`:
+
+.. math:: v\chi(\omega) = \sum_T \left[\frac{W_T}{\omega - \omega_T + i\eta}
+          - \frac{W_T^{\ast}}{\omega + \omega_T + i\eta}\right].
+
+Here `v = 4\pi/|\mathbf{q}|^2` is the Coulomb interaction and `\chi` is
 the head, i.e. the `\mathbf{G}=\mathbf{G}'=0` component, of the density
 response function. With ``optical=True`` the long-range `\mathbf{G}=0` part of the
 exchange kernel is left out of the BSE Hamiltonian, so that
