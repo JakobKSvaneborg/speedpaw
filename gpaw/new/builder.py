@@ -76,7 +76,7 @@ class DFTComponentsBuilder:
         self.initial_magmom_av, self.ncomponents = normalize_initial_magmoms(
             atoms, params.magmoms, params.spinpol or params.hund)
 
-        self.soc = params.soc
+        self.soc = params.mode.soc
         self.nspins = self.ncomponents % 3
         self.spin_degeneracy = self.ncomponents % 2 + 1
 

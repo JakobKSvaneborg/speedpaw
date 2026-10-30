@@ -829,7 +829,7 @@ class Parameters:
         poissonsolver: dict | PoissonSolver | None = None,
         random: bool | None = None,
         setups: str | dict | None = None,
-        soc: bool | None = None,
+        soc: bool | None = None,  # deprecated
         spinpol: bool | None = None,
         symmetry: str | dict | Symmetry | None = None,
         xc: str | dict | XC | None = None,
@@ -907,7 +907,7 @@ class Parameters:
         setups:
             ...
         soc:
-            Enable spin-orbit coupling.
+            Enable spin-orbit coupling (deprecated).
         spinpol:
             Force spin-polarized calculation.
         symmetry:
@@ -951,7 +951,10 @@ class Parameters:
         setups = setups or 'paw'
         self.setups = ({'default': setups} if isinstance(setups, str)
                        else setups)
-        self.soc = soc or False
+        if soc is not None:
+            warnings.warn('Please use mode=PW(..., soc={soc})')
+            assert not self.mode.soc
+            self.mode.soc = soc
         self.spinpol = spinpol or False
         self.symmetry = Symmetry.from_param(symmetry or 'on')
         self.xc = XC.from_param(xc or 'LDA')
@@ -1135,7 +1138,7 @@ def GPAW(
     poissonsolver: dict | PoissonSolver | None = None,
     random: bool | None = None,
     setups: str | dict | None = None,
-    soc: bool | None = None,
+    soc: bool | None = None,  # deprecated
     spinpol: bool | None = None,
     symmetry: str | dict | Symmetry | None = None,
     xc: str | dict | XC | None = None,
