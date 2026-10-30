@@ -266,7 +266,7 @@ def distribute_projections(P_ksani: dict[tuple[int, int], AtomArrays],
                     time_reversal=ibz.time_reversal_K[K],
                     relpos_ac=relpos_ac,
                     kpt_c=ibz.kpt_kc[k],
-                    ignore_phase=not True)
+                    ignore_phase=True)
             else:
                 P0_ani = None
             P_ani = P_layout.new(atomdist=atomdist).empty(dims)
