@@ -15,7 +15,6 @@ def test_basics():
 
 @pytest.mark.gpu
 @pytest.mark.serial
-@pytest.mark.xfail
 def test_grr():
     a = cp.empty((2, 2))
     a[:] = 2.5
