@@ -1173,6 +1173,9 @@ class SJMPower12Potential(Power12Potential):
                     self.grad_u_vg[:, :, :, z] = 0
 
         ghost_aav = {}
+        self.ghosts_below_aav = {}  # ghosts that move with an atom
+        self.grid_del_z_ag = {}  # z-derivative of plane or ghost grid per atom
+        grid_t = []  # fraction t of each grid ghost, see below
         if self.H2O_layer:
             # Add ghost coordinates and indices to pos_aav dictionary if
             # a water layer is present.
@@ -1234,6 +1237,10 @@ class SJMPower12Potential(Power12Potential):
                         oxygen = np.concatenate(
                             (oxygen, self.pos_aav[windex] * Bohr))
 
+            # The lowest water oxygen, which the plane or ghost grid follow
+            ox_low = min(i_ox_in_h2o, default=None,
+                         key=lambda ox: self.pos_aav[ox][:, 2].min())
+
             # if isinstance(self.H2O_layer, str):
             if 'plane' in self.H2O_layer['style']:
                 # Add a virtual plane
@@ -1253,6 +1260,8 @@ class SJMPower12Potential(Power12Potential):
                 u_g /= r_diff_zg2
                 r_diff_zg *= u_g.copy()
                 self.grad_u_vg[2, :, :, :] += r_diff_zg
+                if i_ox_in_h2o:  # plane_z moves with the lowest oxygen
+                    self.grid_del_z_ag = {ox_low: r_diff_zg}
 
             elif self.H2O_layer['style'] == 'ghost_atoms':
                 # Ghost atoms are added below the explicit water layer
@@ -1275,11 +1284,21 @@ class SJMPower12Potential(Power12Potential):
                 nghatoms_z = int(round(oxygen[:, 2].min() -
                                  atoms.positions[:, 2].min()))
 
+                # A grid ghost at a fraction t of the way from the lowest
+                # atom up to plane_z moves along z with the lowest water
+                # oxygen by t and with the lowest atom by 1 - t; the
+                # energy loop below adds its z-derivative to theirs.
+                a_low = atoms.positions[:, 2].argmin()
+                self.grid_del_z_ag = {ox_low: self.gd.zeros(),
+                                      a_low: self.gd.zeros()}
+
 #                print('Ghost atoms added before the ones under Os')
                 for i in range(int(natoms_in_plane[0])):
                     for j in range(int(natoms_in_plane[1])):
-                        for k in np.linspace(atoms.positions[:, 2].min(),
-                                             plane_z, num=nghatoms_z):
+                        for k, t in zip(
+                                np.linspace(atoms.positions[:, 2].min(),
+                                            plane_z, num=nghatoms_z),
+                                np.linspace(0, 1, num=nghatoms_z)):
 
                             # Add ghost O atoms in a grid below the water layer
                             # ghost atoms span -1/4 unit cell to 1.25 unit cell
@@ -1291,14 +1310,16 @@ class SJMPower12Potential(Power12Potential):
                                  (1.5 * j - natoms_in_plane[1] / 4) /
                                  natoms_in_plane[1],
                                  k / Bohr]), cell))
+                            grid_t.append(t)
 
                 # Add additional ghost O-atoms below the actual water O atoms
                 # of water which frees the interface in case of corrugated
-                # water layers
+                # water layers.  They move with their oxygen, so they are
+                # kept under its index and add to its force.
                 if self.H2O_layer.get('ghosts_below_ox', True):
-                    for iox, ox in enumerate(oxygen.copy() / Bohr):
-                        O_layer.append(np.array([ox[0], ox[1], ox[2]
-                                                - 1.0 * r_vdw_O / Bohr]))
+                    for ox in i_ox_in_h2o:
+                        self.ghosts_below_aav[ox] = (
+                            self.pos_aav[ox] - [0, 0, r_vdw_O / Bohr])
 
                 r12_add = []
                 for i in range(len(O_layer)):
@@ -1310,7 +1331,8 @@ class SJMPower12Potential(Power12Potential):
                 self.r12_a = np.concatenate((self.r12_a, np.array(r12_add)))
 
         for index, pos_av in {**self.pos_aav, **ghost_aav}.items():
-            pos_av = np.array(pos_av)
+            pos_av = np.array([*pos_av,
+                               *self.ghosts_below_aav.get(index, [])])
             r12 = self.r12_a[index]
             for pos_v in pos_av:
                 origin_vg = pos_v[:, na, na, na]
@@ -1322,6 +1344,10 @@ class SJMPower12Potential(Power12Potential):
                 u_g /= r_diff2_g
                 r_diff_vg *= u_g[na, ...]
                 self.grad_u_vg += r_diff_vg
+                if index >= len(atoms):  # a grid ghost
+                    t = grid_t[index - len(atoms)]
+                    for a, w in zip(self.grid_del_z_ag, [t, 1 - t]):
+                        self.grid_del_z_ag[a] += w * r_diff_vg[2]
 
         self.u_g *= self.u0 / Ha
         self.grad_u_vg *= -12. * self.u0 / Ha
@@ -1329,6 +1355,24 @@ class SJMPower12Potential(Power12Potential):
         self.grad_u_vg[self.grad_u_vg > 1e20] = 1e20
 
         return True
+
+    def get_del_r_vg(self, atom_index, density):
+        """Power12Potential's derivative, plus that of the ghosts that move
+        with the atom: those below a water-layer oxygen, and, along z, the
+        plane or ghost grid that follows the lowest water oxygen (and, for
+        the ghost grid, the lowest atom)."""
+        na = np.newaxis
+        self.del_u_del_r_vg.fill(.0)
+        for pos_v in [*self.pos_aav[atom_index],
+                      *self.ghosts_below_aav.get(atom_index, [])]:
+            diff_vg = self.r_vg - pos_v[:, na, na, na]
+            diff2_g = (diff_vg ** 2).sum(0)
+            diff2_g[diff2_g < self.tiny] = self.tiny
+            self.del_u_del_r_vg += diff_vg / diff2_g[na] ** 7
+        self.del_u_del_r_vg *= self.r12_a[atom_index]
+        self.del_u_del_r_vg[2] += self.grid_del_z_ag.get(atom_index, 0)
+        self.del_u_del_r_vg *= 12 * self.u0 / Ha
+        return self.del_u_del_r_vg
 
 
 class SJM_RealSpaceHamiltonian(SolvationRealSpaceHamiltonian):
