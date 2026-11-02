@@ -46,7 +46,6 @@ def make_calculator(index):
             # Potentiostat parameters.
             potentiostat=dict(
                 target_potential=4.2,
-                tol=0.01,
                 excess_electrons=-0.00863))])  # guess from previous
     return calc
 

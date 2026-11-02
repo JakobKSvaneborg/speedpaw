@@ -36,7 +36,7 @@ class GaussianDerivativeDipole(Parameter):
     once the mode is known.
     """
 
-    def __init__(self, center: float = 1.1, width: float = 0.4,
+    def __init__(self, center: float = 1.1, width: float = 0.35,
                  zero_vacuum: bool = False):
         """
         Parameters
@@ -45,7 +45,7 @@ class GaussianDerivativeDipole(Parameter):
             Height (Å) of the layer above the bottom of the cell (default
             1.1 Å).
         width: float
-            Width (Å) of the layer (default 0.4 Å).
+            Width (Å) of the layer (default 0.35 Å).
         zero_vacuum: bool
             If True, set the potential in the vacuum at the top of the cell
             to zero. Otherwise uses the internal default potential reference

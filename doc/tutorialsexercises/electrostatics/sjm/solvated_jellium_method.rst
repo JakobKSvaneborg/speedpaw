@@ -42,15 +42,15 @@ After every SCF pass, the attempt is reported with its number of excess electron
 From the second attempt on, the slope is regressed over the last ``slope_regression_depth`` attempts (four by default, or as many as the equilibration has taken so far); on the first, the log states where the slope comes from: the ``slope`` keyword, the estimate of the previous equilibration, or the guess for 10 muF/cm^2.
 The report of the last attempt is followed by the Legendre-transformed energies::
 
-    Attempt 4/10: excess_electrons = 0.00652, potential = 4.19515 V, Grand potential energy: -21.26727 eV
-    Slope estimated from the last 4 attempts is -67.8947 V/electron (3.2738 muF/cm^2).
+    Attempt 4/10: excess_electrons = 0.00652, potential = 4.19516 V, Grand potential energy: -21.26727 eV
+    Slope estimated from the last 4 attempts is -67.8740 V/electron (3.2748 muF/cm^2).
     Potential is within tolerance. Equilibrated.
 
     Legendre-transformed energies (grand potential, Omega = E - N mu):
-      N (excess electrons):      +0.006522
-      mu (-potential):           -4.195149  # eV
-      (Grand) free energy:      -21.289865
-      (Grand) extrapolated:     -21.267271
+      N (excess electrons):      +0.006519
+      mu (-potential):           -4.195159  # eV
+      (Grand) free energy:      -21.289863
+      (Grand) extrapolated:     -21.267269
 
 These Legendre-transformed energies, `\Omega = E - N \mu`, are written into any ASE trajectories created, and are the quantity returned by ``atoms.get_potential_energy()``.
 As discussed in :ref:`grand-potential-energy`, these grand-potential energies are consistent with the forces in the grand-canonical scheme, and are thus compatible with methods such as saddle-point searches (*e.g.*, NEB) and energy optimizations (*e.g.*, BFGSLineSearch).
@@ -120,7 +120,7 @@ The open circles are potential-equilibration steps, while the filled circles rep
 In sequential mode, it always makes sure the potential is within tolerance before taking an ionic step, and you can see that it typically takes an extra DFT calculation (or two) before moving the atoms.
 In simultaneous mode, it moves the atoms with much higher frequency, and only when the potential gets very far from the target does it pause to equilibrate.
 Generally, this results in faster total convergence.
-At the end of the simultaneous optimization, we switched back to sequential mode to ensure that the final result was at the expected potential; this can add a few extra steps---here the structure was already converged within both of the tightened tolerances, so it added none---but overall the computational savings are typically worth it.
+At the end of the simultaneous optimization, we switched back to sequential mode to ensure that the final result was at the expected potential; this can add a few extra steps---here the structure was already converged, so it only re-equilibrated the potential to the tightened tolerance, which took three more DFT calculations---but overall the computational savings are typically worth it.
 
 .. image:: simultaneous.png
            :width: 600 px

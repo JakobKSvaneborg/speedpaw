@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import inspect
 import textwrap
+import warnings
 from collections import deque
 from typing import Any
 
@@ -84,6 +85,8 @@ class Potentiostat(Extension):
         self.attempts: list[tuple[float, float]] = []
         # Charge staged by always_adjust for the next geometry:
         self.pending_excess_electrons: float | None = None
+        # Has the jellium been checked against the cavity (once a geometry)?
+        self.region_checked = False
         # V, set by post_converged() with the energies of the calculation:
         self.electrode_potential = np.nan
 
@@ -157,6 +160,7 @@ class Potentiostat(Extension):
         if staged is not None:
             self.excess_electrons = staged
         self.attempts, self.reruns, self.pending_excess_electrons = [], 0, None
+        self.region_checked = False
         self.optimizer.forget_attempts()
         return staged
 
@@ -194,6 +198,24 @@ class Potentiostat(Extension):
         Returns ``True`` once the potential is equilibrated (always, in
         constant-charge mode) and ``False`` when another SCF pass is needed.
         """
+        # Once a geometry, warn if the jellium (scaled to a maximum of one)
+        # exceeds the cavity function anywhere: charge outside the solvent.
+        g_r = getattr(getattr(self.solvation, 'cavity', None), 'g_g', None)
+        mask_r = getattr(self.charging, 'mask_r', None)
+        if not self.region_checked and g_r is not None and mask_r is not None:
+            self.region_checked = True
+            comm = mask_r.desc.comm
+            excess = comm.max_scalar(
+                (mask_r.data / comm.max_scalar(mask_r.data.max()) - g_r).max())
+            if excess > 0.01:
+                msg = ('The jellium region exceeds the solvent cavity '
+                       f'function by up to {excess:.2f}, so part of the '
+                       'counter charge lies outside the solvent.  Lower the '
+                       'top of the jellium region, or check the upper ramp '
+                       'of the cavity (SJMPower12Potential(unsolv_backside='
+                       '...)).')
+                warnings.warn(msg)
+                log(f'WARNING: {msg}')
         if not self.constant_potential:
             return True
 
@@ -669,7 +691,7 @@ class SlabRegion(JelliumRegion):
                  bottom: float | str | None = None,  # Å; default: -3.0
                  thickness: float | None = None,  # Å
                  fix_bottom: bool = False,
-                 width: float = 0.3):  # Å
+                 width: float = 0.25):  # Å
         if isinstance(bottom, str):
             raise ValueError(
                 f'Unknown lower limit for the jellium region: {bottom!r}.  '

@@ -59,7 +59,7 @@ opt.run()
 
 # Tighten the tolerances again.  sjm.change() reaches the running
 # calculation, and keeps the wave functions.
-sjm.change(potentiostat={'tol': 0.01, 'always_adjust': False,
+sjm.change(potentiostat={'tol': 0.005, 'always_adjust': False,
                          'slope': None})
 opt = BFGS(atoms, trajectory='qn-Au111-H-sim-1.traj',
            logfile='qn-Au111-H-sim.log')
