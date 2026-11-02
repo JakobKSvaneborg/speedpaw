@@ -1062,11 +1062,11 @@ class SJMPower12Potential(Power12Potential):
         (exclusion of solvent from the electrode-water interface).
         It has 4 keys:
 
-        style: 'ghost_atoms' or 'plane'
-            'ghost_atoms': Add ghost atoms below the water layer to
-            exclude implicit solvent from the interface region.
-            'plane': Use a plane instead of ghost atoms for freeing the
-            surface.
+        style: 'plane' (default) or 'ghost_atoms'
+            'plane': Exclude implicit solvent below a plane under the
+            lowest water oxygen.
+            'ghost_atoms': Use a grid of ghost atoms below the water layer
+            instead.  It clears nearly the same region at a higher cost.
         nox: 'all' (default) or int
             'all': Free the interface only between the lowest lying O and
             the electrode.
@@ -1103,7 +1103,7 @@ class SJMPower12Potential(Power12Potential):
         if H2O_layer is not False:
             # Default parameters for cleaning the interface
             # 1/1.5 is just there to give exact results as before
-            self.H2O_layer = {'style': 'ghost_atoms', 'nox': 'all',
+            self.H2O_layer = {'style': 'plane', 'nox': 'all',
                               'ghosts_below_ox': True,
                               'ghost_spacing': 1 / 1.5}
             if not isinstance(H2O_layer, dict):
