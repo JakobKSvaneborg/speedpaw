@@ -101,8 +101,10 @@ Git master branch
   the calculation of the Kohn-Sham potential.  Use
   ``parallel={'distribute_density': False}`` to disable this optimization.
 
-* Spin-orbit coupling can now be calculated with the ZORA_ correction, which
-  is important for heavy elements.  In order to preserve backwards
+* Spin-orbit coupling can now be calculated with the zeroth order
+  regular approximation (ZORA) correction, which
+  is important for heavy elements (see :doi:`10.1063/1.466059`).
+  In order to preserve backwards
   compatibility, the new ``zora`` keyword argument of the
   :func:`~gpaw.spinorbit.soc_eigenstates` function, used for post-process
   non-selfconsistent SOC corrections, is now mandatory.  At some point
@@ -112,13 +114,10 @@ Git master branch
   object: ``mode=PW(..., soc=True)``.
 
 * **Breaking change**: Self-consistent noncollinear calculations with
-  spin-orbit coupling turned on will now use the ZORA_ correction.
+  spin-orbit coupling turned on will now use the ZORA correction.
   Use ``mode=PW(..., soc=True, _no_zora=True)`` to get the old behavior.
 
 * Fixed bug preventing use of SG15-potentials with semi-core states.
-
-
-.. _ZORA: ...
 
 
 Version 26.7.0

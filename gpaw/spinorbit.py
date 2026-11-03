@@ -61,6 +61,8 @@ def calculate_soc(dft: DFT,
             Angle in degrees.
         phi: float
             Angle in degrees.
+        zora:
+            Use zeroth-order regular approximation.
         occ_calc_params: dict
             By default, the one from *calc* will be used.
         ignore_xc_potential:
@@ -574,7 +576,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
             Ignore XC-contribution to dU/dr for the effective potential
             (dU/dr is dominated by the Hartree part).
         zora:
-            Include ZORA correction.
+            Use zeroth-order regular approximation:
+            :doi:`10.1063/1.466059`.
 
     Returns a SOCResult object covering the whole BZ.
     """
