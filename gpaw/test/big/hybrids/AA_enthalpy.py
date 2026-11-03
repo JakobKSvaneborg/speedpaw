@@ -3,13 +3,10 @@ from ase import Atom, Atoms
 from ase.build import molecule
 from ase.units import Hartree, kcal, mol
 
-from gpaw import GPAW
+from gpaw import GPAW, setup_paths
 from gpaw.mpi import world
 from gpaw.occupations import FermiDirac
 from gpaw.test import gen
-
-pytestmark = pytest.mark.skipif(world.size < 4,
-                                reason='world.size < 4')
 
 
 def _xc(name):
@@ -182,9 +179,9 @@ E_ref = {'H': {'B3LYP': -0.11369634560501423,
                'PBEH': -0.30365500626180042}}  # svnversion 5599 # -np 4
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize('xc', ['PBE0', 'B3LYP'])
-def test_exx_AA_enthalpy(in_tmp_dir, add_cwd_to_setup_paths, xc, comm):
+def exx_AA_enthalpy(xc, comm):
+    setup_paths[:0] = ['.']
+
     element = 'H'
     vacuum = 4.5
 
@@ -192,3 +189,13 @@ def test_exx_AA_enthalpy(in_tmp_dir, add_cwd_to_setup_paths, xc, comm):
     enable_exx = data[element][xc][3] == 'hyb_gga'  # only for hybrids
     gen(element, exx=enable_exx, xcname=setup, write_xml=True, world=comm)
     calculate(element, vacuum, xc, data[element]['magmom'], comm=comm)
+
+    del setup_paths[:1]
+
+
+def main():
+    for xc in ['B3LYP', 'PBE0']:
+        exx_AA_enthalpy(xc, world)
+
+
+main()

@@ -1,6 +1,8 @@
 #include "device_arrays/device_array.hpp"
 #include "lfc_gpu_impl.cuh"
 #include "lfc_gpu.cuh"
+#include <cstdint>
+#include <stdexcept>
 
 namespace py = pybind11;
 

@@ -5,6 +5,8 @@
 #include "device_arrays/pybind_cupy_type_caster.hpp"
 #include <vector>
 #include <string>
+#include <cstddef>
+#include <stdexcept>
 
 namespace py = pybind11;
 

@@ -11,7 +11,11 @@
 #endif
 #include "xc/xc_gpaw.h"
 #include "extensions.h"
-#include <assert.h>
+#include <cassert>
+#include <cstddef>
+#include <cstdlib>
+#include <cmath>
+#include <cstring>
 
 
 bool libxc_has_gpu_support()

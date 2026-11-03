@@ -11,6 +11,7 @@ from ase.units import Bohr
 
 from gpaw import debug
 from gpaw.core.domain import normalize_cell
+from gpaw.core.atom_arrays import AtomArrays
 from gpaw.new import zips
 from gpaw.rotation import rotation
 from gpaw.symmetry import Symmetry as OldSymmetry
@@ -27,59 +28,6 @@ class SymmetryBrokenError(Exception):
 
 class SymmetryAnalysisBug(Exception):
     """Symmetries do not form a proper group."""
-
-
-def spglib_remove_nonsymmorphic(spglib_data):
-    rotations = []
-    for r_cc, t_c in zips(spglib_data.rotations,
-                          np.round(spglib_data.translations, 10)):
-        if (np.abs(r_cc) > 1).any():
-            # Maybe we want to keep these symmetries from spglib in the future
-            continue
-        if is_zero_translation_vector(t_c):
-            rotations.append(r_cc)
-    return np.array(rotations)
-
-
-def is_zero_translation_vector(t_c):
-    zero_translation_vectors = [[0., 0., 0.],
-                                [1., 0., 0.],
-                                [0., 1., 0.],
-                                [0., 0., 1.],
-                                [1., 1., 0.],
-                                [1., 0., 1.],
-                                [0., 1., 1.],
-                                [1., 1., 1.]]
-    for zero_translation_vector in zero_translation_vectors:
-        if np.allclose(t_c, zero_translation_vector, atol=1e-5):
-            return True
-    return False
-
-
-def assert_same_rotations(sym, sym_spglib):
-    assert len(sym.rotation_scc) == len(sym_spglib.rotation_scc)
-    for r_cc in sym.rotation_scc:
-        checks = []
-        for r_spg_cc in sym_spglib.rotation_scc:
-            checks.append(np.array_equal(r_cc, r_spg_cc))
-        assert np.sum(checks) == 1  # Only one symmetry should match exactly.
-
-
-def assert_same_output(sym, sym_spglib):
-    assert len(sym.rotation_scc) == len(sym_spglib.rotation_scc)
-    for r_cc, t_c, amap_a in zips(sym.rotation_scc,
-                                  sym.translation_sc,
-                                  sym.atommap_sa):
-        checks = []
-        for r_spg_cc, t_spg_c, amap_spg_a in zips(sym_spglib.rotation_scc,
-                                                  sym_spglib.translation_sc,
-                                                  sym_spglib.atommap_sa):
-            checks.append(np.array([
-                np.array_equal(r_cc, r_spg_cc),
-                np.array_equal(t_c, t_spg_c),
-                np.array_equal(amap_a, amap_spg_a)],
-                int).all())
-        assert np.sum(checks) == 1  # Only one symmetry should match exactly.
 
 
 def create_symmetries_object(atoms: Atoms,
@@ -124,7 +72,7 @@ def create_symmetries_object(atoms: Atoms,
     if extra_ids is not None:
         id_a = integer_ids((id, x) for id, x in zips(id_a, extra_ids))
 
-    relpos_ac = np.array(atoms.get_scaled_positions())
+    relpos_ac = atoms.get_scaled_positions()
     if rotation_scc is None:
         # Find symmetries from cell, ids and positions:
         if point_group:
@@ -133,8 +81,9 @@ def create_symmetries_object(atoms: Atoms,
                 guarantee_group, _backwards_compatible)
 
             rotation_scc, translation_sc, atommap_sa = prune_symmetries(
-                rotation_scc, cell_cv, relpos_ac, id_a,
-                tolerance, symmorphic, _backwards_compatible)
+                rotation_scc, cell_cv, relpos_ac, id_a, tolerance,
+                symmorphic=symmorphic, guarantee_group=guarantee_group,
+                _backwards_compatible=_backwards_compatible)
 
             sym = Symmetries(
                 cell=cell_cv,
@@ -143,22 +92,6 @@ def create_symmetries_object(atoms: Atoms,
                 atommaps=atommap_sa,
                 tolerance=tolerance,
                 _backwards_compatible=_backwards_compatible)
-
-            if False and len(atoms) > 0:  # Switch + Ignore if jellium
-                sym_spglib = Symmetries.from_cell_and_atoms_spglib(
-                    cell_cv,
-                    pbc=pbc_c,
-                    tolerance=tolerance,
-                    _backwards_compatible=_backwards_compatible,
-                    relative_positions=relpos_ac,
-                    ids=id_a,
-                    symmorphic=symmorphic)
-
-                assert_same_rotations(sym, sym_spglib)
-
-                # Add atommaps
-                sym_spglib = sym_spglib.with_atom_maps(relpos_ac, id_a)
-                assert_same_output(sym, sym_spglib)
         else:
             # No symmetries (identity only):
             sym = Symmetries(cell=cell_cv,
@@ -203,7 +136,7 @@ class Symmetries:
                  translations: ArrayLike2D | None = None,
                  atommaps: ArrayLike2D | None = None,
                  tolerance: float | None = None,
-                 _backwards_compatible=False):
+                 _backwards_compatible: bool = False):
         """Symmetries object.
 
         "Rotations" here means rotations, mirror and inversion operations.
@@ -284,12 +217,15 @@ class Symmetries:
                           relative_positions: ArrayLike2D,
                           ids: Sequence[int],
                           *,
+                          guarantee_group: bool = True,
                           symmorphic: bool = True) -> Symmetries:
         relative_positions = np.asarray(relative_positions)
 
         rotation_scc, translation_sc, atommap_sa = prune_symmetries(
-            self.rotation_scc, self.cell_cv, relative_positions, ids,
-            self.tolerance, symmorphic, self._backwards_compatible)
+            self.rotation_scc, self.cell_cv,
+            relative_positions, ids, self.tolerance,
+            symmorphic=symmorphic, guarantee_group=guarantee_group,
+            _backwards_compatible=self._backwards_compatible)
 
         return Symmetries(cell=self.cell_cv,
                           rotations=rotation_scc,
@@ -297,55 +233,6 @@ class Symmetries:
                           atommaps=atommap_sa,
                           tolerance=self.tolerance,
                           _backwards_compatible=self._backwards_compatible)
-
-    @classmethod
-    def from_cell_and_atoms(cls,
-                            cell: ArrayLike1D | ArrayLike2D,
-                            *,
-                            pbc: ArrayLike1D = (True, True, True),
-                            tolerance: float | None = None,
-                            _backwards_compatible=False,
-                            relative_positions: ArrayLike2D,
-                            ids: Sequence[int],
-                            symmorphic: bool = True,
-                            guarantee_group: bool = True) -> Symmetries:
-
-        return cls.from_cell(
-            cell,
-            pbc=pbc,
-            tolerance=tolerance,
-            guarantee_group=guarantee_group,
-            _backwards_compatible=_backwards_compatible).analyze_positions(
-                relative_positions, ids, symmorphic=symmorphic)
-
-    @classmethod
-    def from_cell_and_atoms_spglib(cls,
-                                   cell: ArrayLike1D | ArrayLike2D,
-                                   *,
-                                   pbc: ArrayLike1D = (True, True, True),
-                                   tolerance: float | None = None,
-                                   _backwards_compatible=False,
-                                   relative_positions: ArrayLike2D,
-                                   ids: Sequence[int],
-                                   symmorphic: bool = True) -> Symmetries:
-
-        from spglib import get_symmetry_dataset
-        if tolerance is None:
-            tolerance = 1e-7 if _backwards_compatible else 1e-5
-        cell_cv = normalize_cell(cell)
-        data = get_symmetry_dataset(
-            cell=(cell_cv,
-                  np.asarray(relative_positions),
-                  ids),  # type: ignore
-            symprec=tolerance)
-        rotations = spglib_remove_nonsymmorphic(data)
-
-        return Symmetries(cell=cell,
-                          rotations=np.transpose(rotations, (0, 2, 1)),
-                          translations=None,  # Only symmorphic for now..
-                          atommaps=None,
-                          tolerance=tolerance,
-                          _backwards_compatible=_backwards_compatible)
 
     def with_atom_maps(self,
                        relpos_ac: Array2D,
@@ -367,22 +254,6 @@ class Symmetries:
                           atommaps=atommap_sa,
                           tolerance=self.tolerance,
                           _backwards_compatible=self._backwards_compatible)
-
-    @classmethod
-    def from_atoms(cls,
-                   atoms,
-                   *,
-                   ids: Sequence[int] | None = None,
-                   symmorphic: bool = True,
-                   tolerance: float | None = None):
-        sym = cls.from_cell(atoms.cell,
-                            pbc=atoms.pbc,
-                            tolerance=tolerance)
-        if ids is None:
-            ids = atoms.numbers
-        return sym.analyze_positions(atoms.get_scaled_positions(),
-                                     ids=ids,
-                                     symmorphic=symmorphic)
 
     def __len__(self):
         return len(self.rotation_scc)
@@ -543,6 +414,35 @@ class SymmetrizationPlan:
                 D_sii += np.einsum('ij, sjk, lk -> sil',
                                    rotation_ii, D_asii[a2], rotation_ii)
         dist_D_asii.data *= 1.0 / len(self.symmetries)
+
+    def rotate_projections(self,
+                           P_ani: AtomArrays,
+                           *,
+                           symnum: int,
+                           time_reversal: bool,
+                           ignore_phase=False,
+                           relpos_ac=None,
+                           kpt_c=None):
+        if kpt_c is None or not kpt_c.any():
+            ignore_phase = True
+        if not ignore_phase:
+            1 / 0  # not verified yet!
+            dpos_ac = (relpos_ac @ self.symmetries.rotation_scc[symnum] +
+                       self.symmetries.translation_sc[symnum] -
+                       relpos_ac[self.symmetries.atommap_sa[symnum]])
+            assert np.abs(dpos_ac - np.round(dpos_ac)).max() < 1e-9
+            x_a = np.exp(2j * np.pi * kpt_c @ dpos_ac.T)
+
+        P2_ani = P_ani.new()
+        for a, P_ni in P_ani.items():
+            R_ii = self.rotations(self.l_aj[a])[symnum]
+            b = self.symmetries.atommap_sa[symnum, a]
+            P2_ani[b][:] = P_ni @ R_ii.T
+            if not ignore_phase:
+                P2_ani[b] *= x_a[a]  # or b?
+        if time_reversal:
+            np.negative(P2_ani.data.imag, P2_ani.data.imag)
+        return P2_ani
 
 
 class GPUSymmetrizationPlan(SymmetrizationPlan):

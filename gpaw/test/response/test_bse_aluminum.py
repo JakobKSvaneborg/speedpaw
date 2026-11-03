@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from gpaw.response.bse import BSE, read_spectrum
+from gpaw.response.bse import BSE, VChi, read_spectrum
 from gpaw.response.df import DielectricFunction
 from gpaw.test import findpeak
 
@@ -30,6 +30,13 @@ def test_response_bse_aluminum(in_tmp_dir, gpw_files, mpi):
                               w_w=w_w,
                               eta=eta)
         omega_w, bse_w = read_spectrum('bse_eels.csv')
+        bse.write_excitons('bse_al.npz', optical=False)
+        with np.load('bse_al.npz') as data:
+            assert data['mode'].item() == 'RPA'
+            assert data['use_tammdancoff'].item() is False
+        vchi = VChi.from_excitons_file('bse_al.npz', w_w, eta, mpi.comm)
+        assert vchi.eels_spectrum(filename=None)[1] == pytest.approx(
+            bse_w, abs=1e-8)
 
     if df:
         df = DielectricFunction(calc=gpw_files['bse_al'],
