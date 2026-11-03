@@ -124,3 +124,10 @@ History
 * Update reference timings to those from August 23, 2026, where the PW-score
   was 135.37.
 * Using geometric mean for the score formula
+
+
+2026, November
+--------------
+
+* Using "epyc96" instead of "xeon56" for ``Mo60S120-1`` system.  Rescaled
+  the score to match old value.
