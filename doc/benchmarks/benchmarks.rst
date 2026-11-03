@@ -37,6 +37,8 @@ Parameters
 * FD: 0.15 Å grid-spacing
 
 * default parameters for everything else
+  (except for the :mol:`Au_309` cluster where a Fermi-Dirac smearing of
+  width 0.1 eV is used)
 
 
 PW-mode performance index

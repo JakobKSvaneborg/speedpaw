@@ -340,9 +340,9 @@ def c72():
     return atoms * (6, 6, 1)
 
 
-def au310_0():
+def au309_0():
     atoms = Icosahedron('Au', 5)
-    atoms.center(vacuum=5.5)
+    atoms.center(vacuum=4.5)
     return atoms
 
 
@@ -377,7 +377,7 @@ systems = {'H2': system_H2,
            'Ti2Br6-3': ti2br6,
            'Fe8O8-3M': fe8o8,
            'C72-2': c72,
-           'Au310-0': au310_0}
+           'Au309-0': au309_0}
 
 
 def parse_system(name):

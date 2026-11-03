@@ -26,7 +26,7 @@ PARAMS = dict(
 # 4) time in seconds for second SCF-loop
 # 5) number of cores
 REFERENCES = {
-    'Au309-0': (..., ...,),
+    'Au309-0': (0.0, 0.0, 1.0, 1.0, 96),
     'C60-0': (-530.925349, -0.448654, 109.893, 123.068, 24),
     'H2-0': (-6.774772, 0.116978, 2.010, 1.754, 24),
     'Mo60S120-1': (-1291.310448, 7.307662, 2507.594, 2312.544, 56),
@@ -123,6 +123,9 @@ def work(name: str,
     extra = Path('params.json')
     if extra.is_file():
         params |= json.loads(extra.read_text())
+
+    if name == 'Au309-0':
+        params['occupations'] = dict(name='fermi-dirac', width=0.1)
 
     atoms = systems[name]()
 
