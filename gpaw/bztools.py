@@ -141,7 +141,8 @@ def optimal_monkhorst_pack_grid(
     else:
         if minimize_ibz_points:
             nk_ibz = _map_parallel_array(
-                get_nk_ibz, mp_grids, comm, atoms, force_gamma, tolerance)
+                get_nk_ibz, mp_grids, comm, atoms,
+                force_gamma, not allow_nonsymmorphic, tolerance)
             return {'size': mp_grids[np.argmin(nk_ibz)],
                     'gamma': force_gamma}
         else:
