@@ -17,7 +17,9 @@ def test_orbmag_Ni(gpw_files, mpi):
 
     calc_col = mpi.NewGPAW(
         gpw_files['fcc_Ni_col'],
-        parallel={'domain': 1, 'band': 1})
+        parallel={'domain': 1,
+                  'distribute_density': False,
+                  'band': 1})
 
     energy_col = calc_col.get_potential_energy(calc_col.atoms)
     density = calc_col.dft.density
@@ -32,7 +34,9 @@ def test_orbmag_Ni(gpw_files, mpi):
     # Non-collinear calculation without self-consistent spin–orbit
     calc_ncol = mpi.NewGPAW(
         gpw_files['fcc_Ni_ncol'],
-        parallel={'domain': 1, 'band': 1})
+        parallel={'domain': 1,
+                  'distribute_density': False,
+                  'band': 1})
 
     energy_ncol = calc_ncol.get_potential_energy(calc_ncol.atoms)
     density = calc_ncol.dft.density
@@ -57,7 +61,9 @@ def test_orbmag_Ni(gpw_files, mpi):
     # Non-collinear calculation with self-consistent spin–orbit
     calc_ncolsoc = mpi.NewGPAW(
         gpw_files['fcc_Ni_ncolsoc'],
-        parallel={'domain': 1, 'band': 1})
+        parallel={'domain': 1,
+                  'distribute_density': False,
+                  'band': 1})
 
     energy_ncolsoc = calc_ncolsoc.get_potential_energy(calc_ncolsoc.atoms)
     assert energy_ncolsoc == pytest.approx(-8.478, abs=1.0e-3)

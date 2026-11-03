@@ -255,6 +255,7 @@ def take(a, *args, **kwargs):
 
 
 class ndarray:
+    __array_priority__ = 1000
 
     def __init__(self, data):
         if isinstance(data, (float, complex, int, np.int32, np.int64,

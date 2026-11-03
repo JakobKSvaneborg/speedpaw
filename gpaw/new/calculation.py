@@ -213,7 +213,7 @@ class DFT:
         self.relpos_ac = np.ascontiguousarray(atoms.get_scaled_positions())
         self.comm.broadcast(self.relpos_ac, 0)
 
-        atomdist = self.density.D_asii.layout.atomdist
+        atomdist = self.density.atomdist
         grid = self.density.nt_sR.desc
         rank_a = grid.ranks_from_fractional_positions(self.relpos_ac)
         atomdist = AtomDistribution(rank_a, atomdist.comm)
@@ -224,7 +224,7 @@ class DFT:
         else:
             wf_atomdist = atomdist
 
-        self.pot_calc.move(self.relpos_ac, atomdist)
+        self.pot_calc.move(self.relpos_ac, atomdist, wf_atomdist)
         self.ibzwfs.move(self.relpos_ac, wf_atomdist)
         self.density.move(self.relpos_ac, atomdist)
         if self.ibzwfs.has_wave_functions():
@@ -362,7 +362,7 @@ class DFT:
         xc = self.pot_calc.xc
         assert not hasattr(xc.xc, 'setup_force_corrections')
 
-        domain_comm = self.density.nt_sR.desc.comm
+        domain_comm = self.density.comm
         wf_domain_comm = self.potential.vt_sR.desc.comm
 
         # Force from projector functions (and basis set, hybrids):
@@ -497,7 +497,7 @@ class DFT:
             wfs = wfs.collect_bands(n1, n2)
             if wfs is not None:
                 basis = getattr(self.scf_loop.hamiltonian, 'basis', None)
-                grid = self.density.nt_sR.desc
+                grid = self.potential.vt_sR.desc
                 if collinear:
                     wfs = wfs.to_uniform_grid_wave_functions(grid, basis)
                     psit_nR = wfs.psit_nX
@@ -685,6 +685,9 @@ class DFT:
         builder = params.dft_component_builder(atoms, log=log,
                                                comm=self.comm)
 
+        if builder.distribute_density != self.pot_calc.distribute_density:
+            raise ReuseWaveFunctionsError
+
         kpt_kc = builder.ibz.kpt_kc
         old_kpt_kc = ibzwfs.ibz.kpt_kc
         if len(kpt_kc) != len(old_kpt_kc):
@@ -757,10 +760,13 @@ class DFT:
         if not isinstance(self.ibzwfs, LCAOIBZWaveFunctions):
             raise ValueError
         self.params.mode = Mode.from_param(mode)
+        self.params.parallel['distribute_density'] = \
+            self.pot_calc.distribute_density
         builder = self.params.dft_component_builder(
             self.atoms, log=self.log, comm=self.comm)
         self.scf_loop = builder.create_scf_loop()
         self.pot_calc = builder.create_potential_calculator()
+
         if builder.mode == 'pw':
             self.density.nct_aX = builder.get_pseudo_core_densities()
             self.density.tauct_aX = builder.get_pseudo_core_ked()
@@ -768,7 +774,8 @@ class DFT:
                                             builder.interpolation_desc)
             self.density.normalize(self.pot_calc.charge)
             if self.density.nt_sR.xp is np:
-                self.ibzwfs.kpt_band_comm.broadcast(self.density.nt_sR.data, 0)
+                self.pot_calc.domain_complementary_comm.broadcast(
+                    self.density.nt_sR.data, 0)
             self.potential, self.energies, _ = self.pot_calc.calculate(
                 self.density)
 

@@ -965,8 +965,6 @@ class BSEBackend:
                  mode_c=None, irreducible=False):
         """Returns v * chi where v is the bare Coulomb interaction"""
 
-        vchi_w = np.zeros(len(w_w), dtype=complex)
-
         self._cache_eig_data(irreducible, optical)
         self.context.print(f'Calculating response function at {len(w_w)} '
                            'frequency points')
@@ -981,10 +979,11 @@ class BSEBackend:
                 write_bse_eigenvalues(filename, self.mode,
                                       w_T * Hartree, C_T)
 
-        eta /= Hartree
-        for iw, w in enumerate(w_w / Hartree):
-            tmp_T = 1. / (w - w_T + 1j * eta)
-            vchi_w[iw] += np.dot(tmp_T, C_T)
+        # Do not add anti-resonant poles for non-TDA or magnetic susceptibility
+        # XXX: verify that this is correct!
+        add_antiresonant = self.use_tammdancoff and mode_c is None
+        vchi_w = sum_over_poles((w_w + 1j * eta) / Hartree, w_T, C_T,
+                                add_antiresonant=add_antiresonant)
         vchi_w *= self._vchi_prefactor()
 
         # Check f-sum rule
@@ -992,7 +991,9 @@ class BSEBackend:
         dw_w = (w_w[1:] - w_w[:-1]) / Hartree
         wvchi_w = (w_w[1:] * vchi_w[1:] + w_w[:-1] * vchi_w[:-1]) / Hartree / 2
         N = -np.dot(dw_w, wvchi_w.imag) * self.gs.volume / (2 * np.pi**2)
-        Nt = 2 * np.dot(w_T, C_T).real
+        Nt = np.dot(w_T, C_T).real
+        if add_antiresonant:
+            Nt *= 2  # multiply by 2 to account for antiresonant transitions
         self.context.print('', flush=False)
         self.context.print('Checking f-sum rule', flush=False)
         self.context.print(f'  Valence electrons : {nv}', flush=False)
@@ -1135,6 +1136,12 @@ class BSEBackend:
         defined such that (all in eV)
 
             v * chi(w) = sum_T weight_T / (w - omega_T + i eta),
+
+        In the Tamm-Dancoff approximation, the file holds only the resonant
+        poles, and the antiresonant poles must be added:
+
+            v * chi(w) = sum_T [weight_T / (w - omega_T + i eta)
+                                - weight_T^* / (w + omega_T + i eta)].
 
         The file can be loaded with VChi.from_excitons_file() using any
         broadening (eta) or frequency grid.
@@ -1374,6 +1381,25 @@ def read_spectrum(filename):
     return w_w, A_w
 
 
+def sum_over_poles(z_w, w_T, C_T, add_antiresonant=False):
+    """Return sum_T C_T / (z - w_T) for each complex frequency z in z_w.
+
+    If add_antiresonant is True, the antiresonant poles -w_T
+    with weights -C_T^* are included. This is done for each pair of poles
+    at once:
+
+        C / (z - w) - C^* / (z + w) = 2 (w Re C + i z Im C) / (z^2 - w^2)
+    """
+    vchi_w = np.empty(len(z_w), dtype=complex)
+    for iw, z in enumerate(z_w):
+        if add_antiresonant:
+            vchi_w[iw] = np.sum(2 * (w_T * C_T.real + 1j * z * C_T.imag)
+                                / (z**2 - w_T**2))
+        else:
+            vchi_w[iw] = np.sum(C_T / (z - w_T))
+    return vchi_w
+
+
 @dataclass
 class VChi:
     cd: CellDescriptor
@@ -1390,8 +1416,9 @@ class VChi:
             omega_T, weight_T = data['omega_T'], data['weight_T']
             cd = CellDescriptor(data['cell_cv'] / Bohr, data['pbc_c'])
             optical = bool(data['optical'])
-        vchi_w = np.array([np.sum(weight_T / (w - omega_T + 1j * eta))
-                           for w in w_w])
+            tammdancoff = bool(data['use_tammdancoff'])
+        vchi_w = sum_over_poles(np.asarray(w_w) + 1j * eta, omega_T,
+                                weight_T, add_antiresonant=tammdancoff)
         context = ResponseContext(txt=None, comm=comm)
         return cls(cd, context, w_w, vchi_w, optical)
 
