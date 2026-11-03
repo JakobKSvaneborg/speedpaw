@@ -12,6 +12,16 @@ Git master branch
 
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
 
+* **Breaking change**:
+  The deprecated ``gpaw -P N python SCRIPT`` syntax has been removed.
+  Use the new syntax ``mpiexec -n N gpaw python SCRIPT``
+  or a similar command to run
+  parallel computations, as documented :ref:`in GPAW 26.7.0 <mpichanges>`.
+
+* **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
+  :mr:`3552`/:issue:`1652`.  Hybrid functionals like HSE06 and PBE0
+  were fine!
+
 * GPAW compiled extension now requires a C++17 compliant compiler. Support for
   C99 compilation was dropped in the previous release.
 
@@ -33,6 +43,23 @@ Git master branch
 * GPAW will now default to using mpi4py for MPI handling, when
   available. The cgpaw wrappers are used as a fallback.
 
+* New flourine PAW potential added to our :ref:`setup releases`.
+  It should be as accurate as the old one but will converge faster with
+  number of plane-waves.  The old potential is still the default, but
+  it is recommended that the new one is used for production calculations.
+  You can use it by specifying
+  ``setups={'F': 'v2'}`` (see also :ref:`manual_setups`).
+  It has been generated with the following command::
+
+    $ gpaw dataset F -fPBE -w -t v2 -b
+
+  There is also an LDA version of the potential.
+
+* BSE spectra in the Tamm-Dancoff approximation (dielectric function,
+  polarizability and EELS) now include the antiresonant poles at negative
+  frequencies, as ``BSE.get_chi_wGG()`` already did. This mostly changes the
+  real part, e.g. the static dielectric constant.
+
 * Implicit solvation calculations should now be used through the new interface,
   as extensions: ``GPAW(..., extensions=[Solvation(...)])``. The legacy
   interface is still available via ``gpaw.old.solvation``; in particular, the
@@ -51,22 +78,28 @@ Git master branch
   :ref:`solvation dipole documentation<solvation_dipole>`
   for examples and options.
 
-* New flourine PAW potential added to our :ref:`setup releases`.
-  It should be as accurate as the old one but will converge faster with
-  number of plane-waves.  The old potential is still the default, but
-  it is recommended that the new one is used for production calculations.
-  You can use it by specifying
-  ``setups={'F': 'v2'}`` (see also :ref:`manual_setups`).
-  It has been generated with the following command::
+* The solvated jellium method (``gpaw.extensions.electrochemistry.SJM``) has been ported
+  to the :ref:`newgpaw` architecture. Other than before it is now used as an
+  extension to the GPAW calculator, and not as a separate calculator, as
+  described in :ref:`sjm`.  It now also allows the use of PW-mode.
+  ``SJM(solvation=..., potentiostat={...})`` takes the implicit-solvent
+  model and, in place of the ``sj`` dictionary, a ``potentiostat``
+  dictionary; ``sjm.change(potentiostat={...})``, called on that ``SJM``
+  object, substitutes the previous ``calc.set(sj={...})``.  Most of the
+  keys keep their names and meanings, with these exceptions:
 
-    $ gpaw dataset F -fPBE -w -t v2 -b
+  * ``max_step`` is now called ``max_potential_stepsize``; the old name is
+    not accepted.
+  * ``tol`` defaults to 0.005 V and ``mixer`` to 0.2, where the legacy
+    calculator used 0.01 V and 0.5.
+  * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
+    so constant inner potential (CIP) calculations still need the legacy
+    ``gpaw.solvation.sjm.SJM`` calculator.
 
-  There is also an LDA version of the potential.
-
-* PW-mode calculations parallelized over spin, k-points and/or bands can
-  now distribute the density to all cores for netter parallelization of
+* Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
+  will now distribute the density to all cores for better parallelization of
   the calculation of the Kohn-Sham potential.  Use
-  ``parallel={'distribute_density': True}`` to enable this optimization.
+  ``parallel={'distribute_density': False}`` to disable this optimization.
 
 * Fixed bug preventing use of SG15-potentials with semi-core states.
 
@@ -932,7 +965,7 @@ Oct 19, 2020: :git:`20.10.0 <../20.10.0>`
 
 * The ``gpaw.spinorbit.get_anisotropy()`` method has been removed.  Use the
   :func:`~gpaw.spinorbit.soc_eigenstates` function combined with the
-  :meth:`~gpaw.spinorbit.BZWaveFunctions.calculate_band_energy` method.
+  :meth:`~gpaw.spinorbit.SOCResult.calculate_band_energy` method.
   See this tutorial: :ref:`magnetic anisotropy`.
 
 * Improvements on GLLBSC and other GLLB-type exchange-correlation potentials:
