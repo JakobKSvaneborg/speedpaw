@@ -23,6 +23,10 @@ def workflow():
     for style in ['ghost_atoms', 'plane']:
         run(function=ext.test_water_layer_forces, args=[style],
             name=f'test_water_layer_forces-{style}', cores=4)
+        for softness in [0, 0.1]:
+            run(function=ext.test_water_layer_derivatives,
+                args=[style, softness],
+                name=f'test_water_layer_derivatives-{style}-{softness}')
     for flag in [False, True]:
         run(function=ext.test_step_reaches_the_next_geometry, args=[flag],
             name=f'test_step_reaches_the_next_geometry-{flag}', cores=4)

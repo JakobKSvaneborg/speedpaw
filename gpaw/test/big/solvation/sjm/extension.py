@@ -8,7 +8,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111, molecule
 from ase.calculators.fd import calculate_numerical_forces
-from ase.units import Bohr, Ha, Pascal, m
+from ase.units import Bohr, Ha, Pascal, kB, m
 
 from gpaw import GPAW, PW, FermiDirac
 from gpaw.extensions.electrochemistry import (SJM, PotentialOptimizer,
@@ -16,6 +16,7 @@ from gpaw.extensions.electrochemistry import (SJM, PotentialOptimizer,
 from gpaw.solvation import (EffectivePotentialCavity, GaussianDerivativeDipole,
                             GradientSurface, LinearDielectric,
                             SurfaceInteraction)
+from gpaw.old.grid_descriptor import GridDescriptor
 from gpaw.solvation.sjm import SJMPower12Potential
 from gpaw.test.big.solvation.forces_new import make_atoms as nacl_atoms
 from gpaw.test.big.solvation.forces_new import make_calc
@@ -276,6 +277,48 @@ def test_water_layer_forces(style: str):
     fd = calculate_numerical_forces(atoms, eps=0.01, iatoms=[o], icarts=[2],
                                     force_consistent=True)[0, 0]
     assert force == pytest.approx(fd, abs=0.01)
+
+
+def test_water_layer_derivatives(style: str, softness: float):
+    """The water-layer plane or ghost atoms follow the smooth minimum of the
+    water oxygen heights (the ghost grid also the lowest atom), so their
+    position derivative must be part of those atoms' get_del_r_vg.  The
+    second oxygen is 0.1 Å higher, so with softness both share it."""
+    atoms = fcc111('Au', size=(2, 1, 2), vacuum=4.0)
+    for a, dz in [(2, 0.0), (3, 0.1)]:
+        water = molecule('H2O')
+        water.rotate('y', 90)
+        water.translate(atoms[a].position + (0, 0, 4.4 + dz) -
+                        water[0].position)
+        atoms.extend(water)
+    atoms.cell[2, 2] += 4.0
+    atoms.pbc = (True, True, False)
+
+    gd = GridDescriptor(np.round(atoms.cell.lengths() / 0.18).astype(int),
+                        atoms.cell / Bohr, atoms.pbc)
+    pot = SJMPower12Potential(H2O_layer={'style': style, 'softness': softness,
+                                         'ghost_spacing': 1.5})
+    pot.set_grid_descriptor(gd)
+    pot.allocate()
+    pot.update_atoms(atoms, log=lambda *args: None)
+    beta = Ha / (kB * 298.15)
+
+    def volume(a=0, dz=0.0):
+        """Cavity volume, integral of exp(-beta u)."""
+        moved = atoms.copy()
+        moved.positions[a, 2] += dz
+        pot.update(moved, None)
+        return gd.integrate(np.exp(-beta * pot.u_g))
+
+    volume()
+    g_g = np.exp(-beta * pot.u_g)
+    a_i = [0, 4, 7]  # the lowest Au atom and the water oxygens
+    dvdz_i = [-beta / Bohr * gd.integrate(g_g * pot.get_del_r_vg(a, None)[2])
+              for a in a_i]
+    d = 1e-4
+    for a, dvdz in zip(a_i, dvdz_i):
+        fd = (volume(a, d) - volume(a, -d)) / (2 * d)
+        assert dvdz == pytest.approx(fd, rel=1e-6, abs=1e-6)
 
 
 def test_zero_vacuum_does_not_matter():
