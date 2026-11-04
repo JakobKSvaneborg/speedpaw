@@ -37,6 +37,8 @@ Parameters
 * FD: 0.15 Å grid-spacing
 
 * default parameters for everything else
+  (except for the :mol:`Au_309` cluster where a Fermi-Dirac smearing of
+  width 0.1 eV is used)
 
 
 PW-mode performance index
@@ -131,3 +133,4 @@ History
 
 * Using "epyc96" instead of "xeon56" for ``Mo60S120-1`` system.  Rescaled
   the score to match old value.
+* Add :mol:`Au_309` cluster.
