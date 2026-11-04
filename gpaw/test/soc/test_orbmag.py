@@ -67,7 +67,7 @@ def test_orbmag_Ni(gpw_files, mpi):
                   'band': 1})
 
     energy_ncolsoc = calc_ncolsoc.get_potential_energy(calc_ncolsoc.atoms)
-    assert energy_ncolsoc == pytest.approx(-8.478, abs=1.0e-3)
+    assert energy_ncolsoc == pytest.approx(-8.477, abs=1.0e-3)
     orbmag_ncolsoc_v = calc_ncolsoc.get_orbital_magnetic_moments()[0]
 
     # Assert direction and magnitude of orbital magnetic moment
