@@ -131,4 +131,6 @@ History
 2026, November
 --------------
 
+* Using "epyc96" instead of "xeon56" for ``Mo60S120-1`` system.  Rescaled
+  the score to match old value.
 * Add :mol:`Au_309` cluster.

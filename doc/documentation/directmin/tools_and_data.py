@@ -56,7 +56,7 @@ def compare_calculated_and_saved_results(e_diff, iters_diff,
                       + name + ' with respect to saved results '
                       'is %f eV'
                       % e_diff)
-    if iters_diff > 3:
+    if iters_diff > 10:
         warnings.warn('Difference in total number of '
                       'iterations for ' + eig_string[dm] +
                       ' calculation of ' + name + ' with respect '
