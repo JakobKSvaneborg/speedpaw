@@ -537,9 +537,6 @@ class KPointData:
             for a, P_msi in self.P_amsi.items()}
 
 
-MISSING = '_missing'
-
-
 def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                     n1: int = 0,
                     n2: int = None,
@@ -550,7 +547,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                     occcalc: OccupationNumberCalculator = None,
                     projected: bool = False,
                     ignore_xc_potential: bool = False,
-                    zora: bool | str = MISSING
+                    zora: bool | None = None
                     ) -> SOCResult:
     """Calculate SOC eigenstates.
 
@@ -586,7 +583,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
     if isinstance(calc, (str, Path)):
         calc = GPAW(calc)
 
-    if zora is MISSING:
+    if zora is None:
         raise ValueError('Please specify zora=...')
 
     assert eigenvalues is None
