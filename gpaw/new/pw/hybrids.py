@@ -522,7 +522,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                 mmm(1.0, rhot2_nG.data, 'N', ghat_GA, 'N', 0.0, Q_anL.data)
             x = self.exx_fraction * f1 / self.nbzk
             for rhot_G, Htpsit2_G in zip(rhot2_nG.data, Htpsit2_nG.data):
-                self.plan.ifft_sphere(rhot_G[None], pw)
+                self.plan.ifft_sphere(rhot_G[np.newaxis], pw)
                 tmp_R *= ut1_R.data
                 self.plan.fft()
                 # Htpsit2_G -= x / NR * pw2.cut(tmp_Q)
