@@ -48,7 +48,7 @@ REFERENCES = {
     'Fe8O8-3M': (-126.756356, -0.000000, 274.414, 65.307, 56),
     'Mn2O2-3M': (-19.122740, -0.006832, 40.559, 23.674, 24)}
 
-RESCALE_FACTOR = 1.3582
+RESCALE_FACTOR = 1.3675
 
 NAMES = sorted(REFERENCES, key=lambda name: name.split('-')[::-1])
 
