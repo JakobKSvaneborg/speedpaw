@@ -71,10 +71,13 @@ class DirOptPWFD(PWFDEigensolver):
             # self.nocc_s = find_number_of_occupied_bands(ibzwfs)
             self.nocc_s = find_highest_occupied_bands(ibzwfs)
 
-            if self.converge_bands == 'occupied':
-                self.nband_s = self.nocc_s.copy()
-            elif self.converge_bands == 'all':
+            if self.converge_unocc or self.converge_bands == 'all':
+                # converge all bands for converge_unocc as well
+                # otherwise highest occupied bands will be incorrect
+                # for excited states
                 self.nband_s = [ibzwfs.nbands for _ in self.nocc_s]
+            elif self.converge_bands == 'occupied':
+                self.nband_s = self.nocc_s.copy()
             else:
                 assert isinstance(self.converge_bands, int)
                 self.nband_s = [self.converge_bands for _ in self.nocc_s]
