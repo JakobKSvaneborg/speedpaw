@@ -25,8 +25,7 @@ PARAMS = dict(
 # 3) time in seconds for first SCF-loop
 # 4) time in seconds for second SCF-loop
 # 5) number of cores
-REFERENCES = {[
-
+REFERENCES = {
     'Au309-0': (-887.614304, -2.624100, 2974.199, 1465.183, 96),
     'C60-0': (-530.925349, -0.448654, 109.893, 123.068, 24),
     'H2-0': (-6.774772, 0.116978, 2.010, 1.754, 24),
