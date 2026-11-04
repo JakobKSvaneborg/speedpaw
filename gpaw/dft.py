@@ -953,9 +953,16 @@ class Parameters:
         self.setups = ({'default': setups} if isinstance(setups, str)
                        else setups)
         if soc is not None:
-            warnings.warn('Please use mode=PW(..., soc={soc})')
+            warnings.warn(
+                'I will do a calculation equivalent to '
+                f'mode=PW(..., soc={soc}, _no_zora=True).  Please use '
+                'this new syntax in the future.  Most likely, you will '
+                f'want to use mode=PW(..., soc={soc}) in order to include '
+                'the zeroth-order regular approximtion (ZORA) correction.',
+                category=DeprecationWarning)
             assert not self.mode.soc
             self.mode.soc = soc
+            self.mode._no_zora = True
             self._non_defaults.remove('soc')
         self.spinpol = spinpol or False
         self.symmetry = Symmetry.from_param(symmetry or 'on')
