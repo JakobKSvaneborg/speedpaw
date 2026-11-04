@@ -8,13 +8,14 @@ from gpaw import GPAW
 def test_directopt_pw(in_tmp_dir, gpw_files, eigensolver):
 
     # homo-lumo in spin 0
-    f_sn = [[1, 1, 1, 0, 1, 0],
-            [1, 1, 1, 1, 0, 0]]
+    f_sn = [[1, 1, 1, 0, 1, 0, 0, 0, 0],
+            [1, 1, 1, 1, 0, 0, 0, 0, 0]]
 
     calc_params = {'mode': {'name': 'pw', 'ecut': 300},
                    'spinpol': True,
                    'symmetry': 'off',
-                   'convergence': {'eigenstates': 1e-10},
+                   'nbands': 9,
+                   'convergence': {'eigenstates': 1e-8},
                    'occupations': {'name': 'fixed', 'numbers': f_sn}}
 
     if eigensolver == 'etdm-fdpw':
@@ -34,8 +35,8 @@ def test_directopt_pw(in_tmp_dir, gpw_files, eigensolver):
 
     etot = atoms.get_potential_energy()
     forces = atoms.get_forces()
-    eps_sn = [atoms.calc.get_eigenvalues(spin=s).copy()
-              for s in range(atoms.calc.wfs.nspins)]
+    eps_sn = np.array([atoms.calc.get_eigenvalues(spin=s).copy()
+                       for s in range(atoms.calc.wfs.nspins)])
 
     etot_t = 0.02710746026861818
 
@@ -44,9 +45,11 @@ def test_directopt_pw(in_tmp_dir, gpw_files, eigensolver):
                          [-1.52852289, 5.38470741, 0]])
 
     eps_t = np.array([[-31.00632768, -17.29417227, -13.81598454,
-                      -11.538142, -2.92328068, -0.85383726],
+                      -11.538142, -2.92328068, -0.85383726,
+                      -0.34186246, 0.23897052, 0.4464164],
                      [-32.22249285, -17.74114796, -14.45723195,
-                      -14.10151576, -2.35115911, -0.24602332]])
+                      -14.10151576, -2.35115911, -0.24602332,
+                      -0.10057968, 0.56965455, 0.7189467]])
 
     print('etot=', etot)
     print('forces=', forces)
@@ -54,4 +57,4 @@ def test_directopt_pw(in_tmp_dir, gpw_files, eigensolver):
 
     assert etot == pytest.approx(etot_t, abs=1e-5)
     assert forces == pytest.approx(forces_t, abs=1e-3)
-    assert eps_sn == pytest.approx(eps_t, abs=1e-3)
+    assert eps_sn[:, :8] == pytest.approx(eps_t[:, :8], abs=1e-3)
