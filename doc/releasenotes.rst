@@ -117,6 +117,10 @@ Git master branch
   spin-orbit coupling turned on will now use the ZORA correction.
   Use ``mode=PW(..., soc=True, _no_zora=True)`` to get the old behavior.
 
+* **Breaking change**: BSE (and BSE+) calculations with
+  ``add_soc=True`` (``bse_add_soc=True``) will now use the ZORA correction.
+  Use ``_no_zora=True`` to get the old behavior.
+
 * Fixed bug preventing use of SG15-potentials with semi-core states.
 
 

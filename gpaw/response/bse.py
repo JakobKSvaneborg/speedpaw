@@ -268,6 +268,7 @@ class BSEBackend:
                  deps_max=None,
                  add_soc=False,
                  soc_tol=0.0001,
+                 _no_zora=False,
                  ecut=10.,
                  scale=1.0,
                  nbands=None,
@@ -287,6 +288,7 @@ class BSEBackend:
         self.direction = direction
         self.context = context
         self.add_soc = add_soc
+        self._no_zora = _no_zora
         self.scale = scale
         self.q0_correction = q0_correction
         if q0_correction and truncation != '2D':
@@ -439,7 +441,9 @@ class BSEBackend:
         # We dont need ALL the screening bands to mix in the SOC here.
         # This will give us bands up to two times the highest conduction band.
         n2 = np.min([self.con_m[-1], self.nbands])
-        soc = self.gs.soc_eigenstates(n2=n2, scale=self.scale, zora=True)
+        soc = self.gs.soc_eigenstates(n2=n2,
+                                      scale=self.scale,
+                                      zora=not self._no_zora)
         f_km = np.array([wf.f_m for wf in soc])
         e_km = soc.eigenvalues()
         e_km /= Hartree
@@ -1536,6 +1540,7 @@ class BSEPlus:
                   q_c=self.q_c,
                   direction=self.bse_direction,
                   add_soc=self.bse_add_soc,
+                  _no_zora=self._no_zora,
                   txt='bse_calculation.txt',
                   comm=self.comm)
 
@@ -1577,8 +1582,10 @@ class BSEPlus:
                  rpa_gpw,
                  rpa_nbands,
                  w_w,
+                 *,
                  eshift=0.0,
                  bse_add_soc=False,
+                 _no_zora=False,
                  eta=0.1,
                  q_c=(0.0, 0.0, 0.0),
                  direction=0,
@@ -1636,6 +1643,7 @@ class BSEPlus:
         self.w_w = w_w
         self.eshift = eshift
         self.bse_add_soc = bse_add_soc
+        self._no_zora = _no_zora
         self.eta = eta
         self.q_c = list(q_c)
         self.bse_direction = direction
