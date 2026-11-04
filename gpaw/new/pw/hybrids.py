@@ -1,29 +1,34 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import pi
+from pathlib import Path
 from time import time
-from typing import Callable
+from typing import IO, TYPE_CHECKING
 
 import numpy as np
+from ase.units import Ha
 from scipy.linalg.blas import get_blas_funcs
 
 from gpaw.core import PWArray, PWDesc, UGArray, UGDesc
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays
 from gpaw.core.pwacf import PWAtomCenteredFunctions
-from gpaw.hybrids.paw import pawexxvv
-from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
-from gpaw.mpi import broadcast
+from gpaw.mpi import broadcast, serial_comm
 from gpaw.new import zips as zip
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.logger import Logger
 from gpaw.new.pw.hamiltonian import PWHamiltonian
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
+from gpaw.new.xc import create_functional
 from gpaw.setup import Setups
-from gpaw.utilities import unpack_hermitian
+from gpaw.utilities import pack_density, unpack_hermitian
 from gpaw.utilities.blas import mmm
+
+if TYPE_CHECKING:
+    from gpaw.dft import DFT
 
 
 @dataclass
@@ -38,7 +43,7 @@ class Psit:
 
 
 def truncated_coulomb(cell_cv,
-                      nkpt_c,
+                      bz,
                       omega: float = 0.11,
                       yukawa: bool = False) -> Callable[[PWDesc], np.ndarray]:
     """Fourier transform of truncated Coulomb.
@@ -58,6 +63,8 @@ def truncated_coulomb(cell_cv,
 
     (G+k=0 limit is pi/ω^2).
     """
+    from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
+
     if yukawa:
         return lambda pw: 2 * pi / (pw.ekin_G + 0.5 * omega**2)
 
@@ -71,7 +78,7 @@ def truncated_coulomb(cell_cv,
             return v_G
         return f
 
-    wstc = WignerSeitzTruncatedCoulomb(cell_cv, nkpt_c)
+    wstc = WignerSeitzTruncatedCoulomb(cell_cv, bz.size_c)
     return lambda pw: wstc.get_potential_new(pw)
 
 
@@ -85,6 +92,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
     """Compute BZ from IBZ and distribute."""
     log = log or Logger(None, None)
     nocc = ibzwfs.number_of_occupied_bands()
+
     nspins = ibzwfs.nspins
     ibz = ibzwfs.ibz
     log(ibz)
@@ -147,7 +155,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
                     comm.send(psit_nG.data[na:nb], rank,
                               block=False, tag=K * nspins + spin))
 
-    _, occ_skn = ibzwfs.get_all_eigs_and_occs(broadcast=True)
+    occ_skn = ibzwfs.get_all_occs(broadcast=True)
 
     pw = ibzwfs._wfs_u[0].psit_nX.desc.new(comm=None)
 
@@ -195,9 +203,8 @@ class PWHybridHamiltonian(PWHamiltonian):
                  xc,
                  setups: Setups,
                  relpos_ac,
-                 atomdist,
                  log,
-                 nkpt_c,
+                 bz,
                  kpt_comm,
                  band_comm,
                  comm):
@@ -212,7 +219,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         self.delta_aiiL = [setup.Delta_iiL for setup in setups]
         self.relpos_ac = relpos_ac
         self.setups = setups
-        self.nbzk = np.prod(nkpt_c)
+        self.nbzk = len(bz)
         self.real = np.issubdtype(pw.dtype, np.floating)
         self.zaxpy = get_blas_funcs('axpy', dtype=complex)
 
@@ -228,35 +235,61 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         # Cached potential for gamma-point calculation:
         self.coulomb = truncated_coulomb(
-            grid.cell_cv, nkpt_c, xc.exx_omega, xc.exx_yukawa)
+            grid.cell_cv, bz, xc.exx_omega, xc.exx_yukawa)
+
+        self.nupdates = 0
+        self.devc = np.nan
+        self.devv = np.nan
+        self.evv = np.nan
+        self.dekin = np.nan
 
     def update_wave_functions(self,
                               ibzwfs: PWFDIBZWaveFunctions,
-                              forces=False):
+                              forces=False) -> None:
         """Compute BZ from IBZ and distribute over the entire world!"""
         self.mypsits, _ = ibz2bz(
             ibzwfs, self.setups, self.relpos_ac, self.grid_local, self.plan,
-            self.log if self.nbzk == 0 else None, forces)
-        self.xc.energies = {'hybrid_xc': 0.0,
-                            'hybrid_kinetic_correction': 0.0}
+            self.log if self.nupdates == 0 else None, forces)
+        self.devc = 0.0
+        self.devv = 0.0
+        self.evv = 0.0
+        self.dekin = 0.0
+        self.nupdates += 1
+
+    def hybrid_energy_contributions(self) -> tuple[float, float, float, float]:
+        devc = self.comm.sum_scalar(self.devc)
+        devv = self.comm.sum_scalar(self.devv)
+        dekin = -devc - 2 * devv
+        energies = (self.exx_cc,
+                    devc,
+                    devv + self.evv,
+                    dekin + self.dekin)
+        self.devc = np.nan
+        self.devv = np.nan
+        self.evv = np.nan
+        self.dekin = np.nan
+        return energies
 
     def move(self, relpos_av: np.ndarray) -> None:
         self.relpos_ac = relpos_av
 
     def apply_orbital_dependent(self,
                                 ibzwfs: IBZWaveFunctions,
-                                D_asii,
+                                D_asii: AtomArrays,
                                 psit2_nG: XArray,
                                 spin: int,
                                 Htpsit2_nG: XArray | None = None,
                                 calculate_energy: bool = False,
                                 F_av: np.ndarray | None = None) -> None:
+        from gpaw.hybrids.paw import pawexxvv
+
         assert isinstance(psit2_nG, PWArray)
         assert Htpsit2_nG is None or isinstance(Htpsit2_nG, PWArray)
         assert isinstance(ibzwfs, PWFDIBZWaveFunctions)
-        assert len(ibzwfs.ibz) * ibzwfs.nspins % self.kpt_comm.size == 0
 
-        domain_comm = psit2_nG.desc.comm
+        if D_asii.layout.atomdist.comm.size != ibzwfs.atomdist.comm.size:
+            D_asii = D_asii.redist(
+                ibzwfs.atomdist, serial_comm, ibzwfs.kpt_band_comm)
 
         if F_av is not None:
             F1_av = np.zeros_like(F_av)
@@ -280,28 +313,30 @@ class PWHybridHamiltonian(PWHamiltonian):
             D_aii = D_aii.copy()
             D_aii.data *= 0.5
 
-        evv = 0.0  # valence-valence contribution
-        evc = 0.0  # valence-core contribution
+        # PAW-corrections:
         V_aii = D_aii.new()
         for a, D_ii in D_aii.items():
             VV_ii = pawexxvv(self.VV_app[a], D_ii)
             VC_ii = self.VC_aii[a]
             V_ii = -VC_ii - 2 * VV_ii
             V_aii[a] = V_ii
-            if calculate_energy:
-                ec = (D_ii * VC_ii).sum()
-                ev = (D_ii * VV_ii).sum()
-                evv -= ev
-                evc -= ec
+            if not calculate_energy:
+                continue
+            if wfs.k > 0 or self.band_comm.rank > 0:
+                # Doesn't depend on k
+                continue
+            if wfs.weight == 0.0:
+                # zero-padding
+                continue
+            ec = (D_ii * VC_ii).sum()
+            ev = (D_ii * VV_ii).sum()
+            self.devv -= ev * ibzwfs.spin_degeneracy
+            self.devc -= ec * ibzwfs.spin_degeneracy
 
         # distribute V_aii
         V2_aii = V_aii.gather(broadcast=True)
 
-        if calculate_energy:
-            nk = len(ibzwfs._wfs_u) / ibzwfs.nspins
-            evv = domain_comm.sum_scalar(evv) / nk
-            evc = domain_comm.sum_scalar(evc) / nk
-        elif F1_av is not None and u == 0:
+        if F1_av is not None and u == 0 and wfs.weight != 0.0:
             for a, V_ii in V2_aii.items():
                 for psit in self.mypsits:
                     dP_anvi = psit.dP_anvi
@@ -313,23 +348,15 @@ class PWHybridHamiltonian(PWHamiltonian):
                     force_v = 2 / self.nbzk * force_v
                     F1_av[a] += force_v
 
-        ekin = -evc - 2 * evv
+        evv = self._apply1(spin, D_aii, pt_aiG,
+                           psit2_nG, Htpsit2_nG,
+                           kweight, wfs.myocc_n, V_aii,
+                           calculate_energy, F1_av)
 
-        e = self._apply1(spin, D_aii, pt_aiG,
-                         psit2_nG, Htpsit2_nG,
-                         kweight, wfs.myocc_n, V_aii,
-                         calculate_energy, F1_av)
-
-        evv += 0.5 * e
-        ekin -= e
-
+        evv *= 0.5 * ibzwfs.spin_degeneracy
         if calculate_energy:
-            for name, e in [('hybrid_xc', evv + evc),
-                            ('hybrid_kinetic_correction', ekin)]:
-                e *= ibzwfs.spin_degeneracy
-                self.xc.energies[name] += e
-            if u == 0:
-                self.xc.energies['hybrid_xc'] += self.exx_cc
+            self.evv += evv
+            self.dekin -= 2 * evv
 
         if F1_av is not None:
             assert F_av is not None
@@ -487,7 +514,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                        Q_anL,
                        f1, f2_n, self.nbzk, self.delta_aiiL,
                        psit1.dP_anvi,
-                       n1, eikR_a, F1_av, w)
+                       n1, eikR_a, F1_av, w, self.exx_fraction)
                 continue
             if self.real:
                 ghat_GA[0] *= 0.5
@@ -510,9 +537,9 @@ class PWHybridHamiltonian(PWHamiltonian):
 
 
 def forces(ghat_aLG, vrhot2_nG, P2_ani, Q2_anL, f1, f2_n, nbzk, delta_aiiL,
-           dP_anvi, n1, eikR_a, F_av, w):
+           dP_anvi, n1, eikR_a, F_av, w, exx_fraction):
     f12_n = f1 * f2_n
-    w *= 1 / nbzk
+    w *= 1 / nbzk * exx_fraction * 4
     for a, F_nvL in ghat_aLG.derivative(vrhot2_nG).items():
         F_av[a] -= 0.25 * w * np.einsum('n, nL, nvL -> v',
                                         f12_n,
@@ -525,3 +552,95 @@ def forces(ghat_aLG, vrhot2_nG, P2_ani, Q2_anL, f1, f2_n, nbzk, delta_aiiL,
                                        dP_anvi[a][n1],
                                        P2_ani[a].conj(),
                                        f12_n).real
+
+
+def non_self_consistent_hybrid_xc_energy(
+    dft: DFT,
+    xc: str,
+    *,
+    log: str | Path | IO[str] | Logger | None = '-') -> np.ndarray:
+    """
+    The returned energy contributions are (in eV):
+
+    1. DFT total free energy (not extrapolated to zero smearing)
+    2. minus DFT XC energy
+    3. Hybrid semi-local XC energy
+    4. EXX core-core energy
+    5. EXX valence-core energy
+    6. EXX valence-valence energy
+    """
+    if not isinstance(log, Logger):
+        log = Logger(log, comm=dft.comm)
+
+    ibzwfs = dft.ibzwfs
+
+    exx = create_functional({'name': xc, 'backend': 'pw'},
+                            dft.pot_calc.fine_grid)
+
+    hybham = PWHybridHamiltonian(
+        dft.density.grid,
+        next(iter(ibzwfs)).psit_nX.desc,
+        exx,
+        dft.setups,
+        dft.relpos_ac,
+        log,
+        ibzwfs.ibz.bz,
+        ibzwfs.kpt_comm,
+        ibzwfs.band_comm,
+        dft.comm)
+
+    ibzwfs.make_sure_wfs_are_read_from_gpw_file()
+
+    assert isinstance(ibzwfs, PWFDIBZWaveFunctions)
+    hybham.update_wave_functions(ibzwfs)
+
+    edft = dft.energies.total_extrapolated
+    exc = dft.energies._energies['xc']
+    log(f'DFT energy: {edft * Ha} eV')
+    log(f'minus DFT-XC energy: {-exc * Ha} eV')
+
+    log('Semi-local contribution:', end=' ', flush=True)
+    t1 = time()
+    semilocal_energy = _semilocal_xc_energy(dft, xc)
+    t2 = time()
+    log(f'{semilocal_energy * Ha:.3f} eV ({t2 - t1:.3f} seconds)')
+
+    log('Calculating EXX contributions:', end=' ', flush=True)
+    for wfs in ibzwfs.zero_padded_iter():
+        hybham.apply_orbital_dependent(
+            ibzwfs,
+            dft.density.D_asii,
+            wfs.psit_nX,
+            spin=wfs.spin,
+            calculate_energy=True)
+    t3 = time()
+    log(f'{t3 - t2:.3f} seconds')
+
+    ecc, evc, evv, _ = hybham.hybrid_energy_contributions()
+    log(f'Core-core contribution:       {ecc * Ha:12.3f}')
+    log(f'Valence-core contribution:    {evc * Ha:12.3f}')
+    log(f'Valence-valence contribution: {evv * Ha:12.3f}', flush=True)
+
+    return np.array(
+        [dft.energies.total_extrapolated,
+         -dft.energies._energies['xc'],
+         semilocal_energy,
+         ecc,
+         evc,
+         evv]) * Ha
+
+
+def _semilocal_xc_energy(dft: DFT,
+                         xc: str) -> float:
+    from gpaw.hybrids import parse_name
+    semilocal_xc_name, exx_fraction, exx_omega, yukawa = parse_name(xc)
+    fine_grid = dft.pot_calc.fine_grid
+    slxc = create_functional(semilocal_xc_name, fine_grid)
+    nt_sr = dft.density.nt_sR.interpolate(grid=fine_grid)
+    energy = 0.0
+    for a, D_sii in dft.density.D_asii.items():
+        D_sp = np.array([pack_density(D_ii.real) for D_ii in D_sii])
+        energy += slxc.calculate_paw_correction(dft.setups[a], D_sp)
+    energy = dft.density.comm.sum_scalar(energy)
+    energy += slxc.calculate(nt_sr)[0]
+    return energy

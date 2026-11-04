@@ -3,7 +3,6 @@ import numpy as np
 import pytest
 
 # Script modules
-from gpaw import GPAW
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter
 from gpaw.response.chiks import ChiKSCalculator
 from gpaw.response.fxc_kernels import AdiabaticFXCCalculator
@@ -19,7 +18,7 @@ from gpaw.test.gpwfile import response_band_cutoff
 
 @pytest.mark.kspair
 @pytest.mark.response
-def test_response_cobalt_sf_gssALDA(in_tmp_dir, gpw_files):
+def test_response_cobalt_sf_gssALDA(in_tmp_dir, gpw_files, mpi):
     # ---------- Inputs ---------- #
 
     fxc = 'ALDA'
@@ -40,8 +39,9 @@ def test_response_cobalt_sf_gssALDA(in_tmp_dir, gpw_files):
     # ---------- Script ---------- #
 
     # Initialize objects to calculat Chi
-    context = ResponseContext()
-    calc = GPAW(gpw_files['co_pw'], parallel=dict(domain=1))
+    context = ResponseContext(comm=mpi.comm)
+    calc = mpi.GPAW(gpw_files['co_pw'],
+                    parallel=dict(domain=1, distribute_density=False))
     nbands = response_band_cutoff['co_pw']
     gs = ResponseGroundStateAdapter(calc)
     chiks_calc = ChiKSCalculator(gs, context,

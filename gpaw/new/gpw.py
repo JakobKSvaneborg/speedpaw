@@ -18,13 +18,15 @@ Versions:
 
 6) Write energy contributions to "energy_contributions".
 
+7) Changed sign of wave_functions.kpts.translations.
+
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 import ase.io.ulm as ulm
 import numpy as np
@@ -35,15 +37,16 @@ from ase.units import Bohr, Ha
 import gpaw
 import gpaw.mpi as mpi
 from gpaw.core.atom_arrays import AtomArraysLayout
-from gpaw.dft import Parameters
 from gpaw.new.builder import DFTComponentsBuilder
-from gpaw.new.calculation import DFTCalculation, units
 from gpaw.new.density import Density
 from gpaw.new.energies import DFTEnergies
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.logger import Logger
 from gpaw.new.potential import Potential
 from gpaw.utilities import as_dtype_precision, unpack_density, unpack_hermitian
+
+if TYPE_CHECKING:
+    from gpaw.dft import DFT, Parameters
 
 
 def as_single_precision(array):
@@ -88,9 +91,9 @@ class GPWFlags:
 
 
 def write_gpw(filename: str | Path,
-              dft: DFTCalculation,
+              dft: DFT,
               flags: GPWFlags) -> None:
-
+    from gpaw.new.calculation import units
     comm = dft.comm
 
     writer: ulm.Writer | ulm.DummyWriter
@@ -100,7 +103,7 @@ def write_gpw(filename: str | Path,
         writer = ulm.DummyWriter()
 
     with writer:
-        writer.write(version=6,
+        writer.write(version=7,
                      gpaw_version=gpaw.__version__,
                      ha=Ha,
                      bohr=Bohr,
@@ -141,7 +144,7 @@ def write_dft_state(writer: ulm.Writer | ulm.DummyWriter,
                     potential: Potential,
                     energies: DFTEnergies,
                     flags: GPWFlags) -> None:
-    """ Common function shared between DFTCalculation and RTTDDFT. """
+    """Common function shared between DFT and RTTDDFT. """
     density.write_to_gpw(writer.child('density'), flags)
     potential.write_to_gpw(writer.child('hamiltonian'), flags)
     writer.write(e_stress=potential.e_stress * Ha)
@@ -195,10 +198,9 @@ def read_gpw(filename: str | Path | IO[str],
              dtype=None,
              force_complex_dtype: bool = False,
              object_hooks: dict[str, Callable[[dict], Any]] | None = None
-             ) -> tuple[Atoms,
-                        DFTCalculation,
-                        Parameters,
-                        DFTComponentsBuilder]:
+             ) -> tuple[Atoms, DFT, DFTComponentsBuilder]:
+    from gpaw.dft import DFT, Parameters
+    from gpaw.new.calculation import units
     """
     Read gpw file
 
@@ -250,14 +252,15 @@ def read_gpw(filename: str | Path | IO[str],
         singlep=singlep, log=log, **kwargs)
     ibzwfs, density, potential, energies = state
 
-    dft = DFTCalculation(
+    dft = DFT.from_components(
         atoms, ibzwfs, density, potential,
         builder.setups,
         builder.create_scf_loop(),
         pot_calc=builder.create_potential_calculator(),
         params=params,
         energies=energies,
-        log=log)
+        log=log,
+        converge=False)
 
     results = {key: value / units[key]
                for key, value in reader.results.asdict().items()}
@@ -279,7 +282,7 @@ def read_gpw(filename: str | Path | IO[str],
     else:
         reader.close()
 
-    return atoms, dft, params, builder
+    return atoms, dft, builder
 
 
 def read_dft_state(reader: ulm.Reader,
@@ -296,6 +299,7 @@ def read_dft_state(reader: ulm.Reader,
                                     Density,
                                     Potential,
                                     DFTEnergies]]:
+    from gpaw.dft import Parameters
     bohr = reader.bohr
     ha = reader.ha
 
@@ -345,18 +349,20 @@ def read_dft_state(reader: ulm.Reader,
         kwargs['symmetry'] = {'rotations': rotation_scc,
                               'translations': kpts.translations,
                               'atommaps': kpts.atommap}
+        if reader.version < 7:
+            kwargs['symmetry']['translations'] *= -1
         params = Parameters(**kwargs)
         builder = params.dft_component_builder(atoms, log=log)
 
-    (kpt_comm, band_comm, domain_comm, kpt_band_comm) = (
-        builder.communicators[x] for x in 'kbdD')
+    (kpt_comm, band_comm, domain_complementary_comm, kpt_band_comm) = (
+        builder.communicators[x] for x in 'kbXD')
 
     nt_sR = builder.grid.empty(builder.ncomponents)
-    vt_sR = builder.grid.empty(builder.ncomponents)
+    vt_sR = builder.wf_grid.empty(builder.ncomponents)
 
     if builder.xc.type == 'MGGA':
         taut_sR = builder.grid.empty(builder.ncomponents)
-        dedtaut_sR = builder.grid.empty(builder.ncomponents)
+        dedtaut_sR = builder.wf_grid.empty(builder.ncomponents)
     else:
         taut_sR = None
         dedtaut_sR = None
@@ -366,26 +372,31 @@ def read_dft_state(reader: ulm.Reader,
         [(setup.ni * (setup.ni + 1) // 2) for setup in builder.setups],
         atomdist=builder.atomdist, dtype=dtype)
     D_asp = atom_array_layout.empty(builder.ncomponents)
-    dH_asp = atom_array_layout.empty(builder.ncomponents)
+    wf_atom_array_layout = AtomArraysLayout(
+        [(setup.ni * (setup.ni + 1) // 2) for setup in builder.setups],
+        atomdist=builder.wf_atomdist, dtype=dtype)
+    dH_asp = wf_atom_array_layout.empty(builder.ncomponents)
 
-    if kpt_band_comm.rank == 0:
+    if domain_complementary_comm.rank == 0:
         nt_sR.scatter_from(nt_sR_array)
-        vt_sR.scatter_from(vt_sR_array)
-        if builder.xc.type == 'MGGA':
+        if taut_sR is not None:
             taut_sR.scatter_from(taut_sR_array)
-            dedtaut_sR.scatter_from(dedtaut_sR_array)
         D_asp.scatter_from(D_sap_array)
+    if kpt_band_comm.rank == 0:
+        vt_sR.scatter_from(vt_sR_array)
+        if dedtaut_sR is not None:
+            dedtaut_sR.scatter_from(dedtaut_sR_array)
         dH_asp.scatter_from(dH_sap_array)
     if reader.version < 4:
         convert_to_new_packing_convention(D_asp, density=True)
         convert_to_new_packing_convention(dH_asp)
 
-    kpt_band_comm.broadcast(nt_sR.data, 0)
+    domain_complementary_comm.broadcast(nt_sR.data, 0)
     kpt_band_comm.broadcast(vt_sR.data, 0)
-    if builder.xc.type == 'MGGA':
-        kpt_band_comm.broadcast(taut_sR.data, 0)
+    if taut_sR is not None and dedtaut_sR is not None:
+        domain_complementary_comm.broadcast(taut_sR.data, 0)
         kpt_band_comm.broadcast(dedtaut_sR.data, 0)
-    kpt_band_comm.broadcast(D_asp.data, 0)
+    domain_complementary_comm.broadcast(D_asp.data, 0)
     kpt_band_comm.broadcast(dH_asp.data, 0)
 
     # if reader.version >= 4:
@@ -397,14 +408,26 @@ def read_dft_state(reader: ulm.Reader,
         else:
             vHt_x_array = None
         vHt_x = builder.electrostatic_potential_desc.empty()
-        if kpt_band_comm.rank == 0:
+        if domain_complementary_comm.rank == 0:
             vHt_x.scatter_from(vHt_x_array)
-        kpt_band_comm.broadcast(vHt_x.data, 0)
+        domain_complementary_comm.broadcast(vHt_x.data, 0)
     else:
         vHt_x = None
 
+    ibzwfs = builder.read_ibz_wave_functions(reader)
+    vt_sR = vt_sR.to_xp(ibzwfs.xp)
+    nt_sR = nt_sR.to_xp(ibzwfs.xp)
+    D_asp = D_asp.to_full().to_xp(ibzwfs.xp)
+    dH_asp = dH_asp.to_full().to_xp(ibzwfs.xp)
+    if vHt_x is not None:
+        vHt_x = vHt_x.to_xp(ibzwfs.xp)
+    if taut_sR is not None:
+        taut_sR = taut_sR.to_xp(ibzwfs.xp)
+    if dedtaut_sR is not None:
+        dedtaut_sR = dedtaut_sR.to_xp(ibzwfs.xp)
+
     density = Density.from_data_and_setups(
-        nt_sR, taut_sR, D_asp.to_full(),
+        nt_sR, taut_sR, D_asp,
         builder.params.charge,
         builder.setups,
         builder.get_pseudo_core_densities(),
@@ -421,6 +444,8 @@ def read_dft_state(reader: ulm.Reader,
                  'band', 'stress', 'spinorbit']
         ec = {name: reader.hamiltonian.get(f'e_{name}', np.nan) / ha
               for name in NAMES}
+        if np.isnan(ec['spinorbit']):
+            ec['spinorbit'] = 0.0
         ec['kinetic_correction'] = ec['kinetic'] - ec['band']
         ec['extrapolation'] = (ec.pop('total_extrapolated') -
                                ec.pop('total_free'))
@@ -428,8 +453,7 @@ def read_dft_state(reader: ulm.Reader,
 
     energies = DFTEnergies(**ec)
 
-    potential = Potential(vt_sR, dH_asp.to_full(), dedtaut_sR, vHt_x, e_stress)
-    ibzwfs = builder.read_ibz_wave_functions(reader)
+    potential = Potential(vt_sR, dH_asp, dedtaut_sR, vHt_x, e_stress)
 
     return builder, params, (ibzwfs, density, potential, energies)
 

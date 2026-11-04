@@ -59,6 +59,7 @@ def generate_analytical_integrals():
 
 @pytest.mark.parametrize('analytical_integral',
                          generate_analytical_integrals())
+@pytest.mark.serial
 def test_radial_trapz(analytical_integral):
     func, integrate, rtol = analytical_integral
     # Create radial grid and evaluate the function
@@ -74,6 +75,7 @@ def test_radial_trapz(analytical_integral):
 
 
 @pytest.mark.parametrize('rc', np.linspace(0.5, 4.5, 9))
+@pytest.mark.serial
 def test_smooth_truncation_function(rc):
     # Define radial grid
     r_g = np.linspace(0., 5.0, 501)
@@ -170,6 +172,7 @@ def test_fe_periodic_truncation_function(gpw_files):
     assert abs(vol - diff_vol) > 1e-2 * ref
 
 
+@pytest.mark.serial
 def test_co_spherical_truncation_function_collection(gpw_files):
     # Extract grid information from the cobalt fixture
     calc = GPAW(gpw_files['co_pw'], txt=None)

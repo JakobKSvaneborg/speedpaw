@@ -1,6 +1,6 @@
 import pytest
 from ase import Atom, Atoms
-from ase.parallel import parprint
+from ase.parallel import parprint as pp
 
 from gpaw.lrtddft import LrTDDFT
 from gpaw.pes.dos import DOSPES
@@ -9,7 +9,10 @@ from gpaw.poisson import FDPoissonSolver
 
 
 @pytest.mark.lrtddft
-def test_lrtddft_pes(in_tmp_dir, mpi):
+def test_lrtddft_pes(in_tmp_dir, mpi, comm):
+    def parprint(*args):
+        pp(*args, comm=comm)
+
     txt = None
     R = 0.7  # approx. experimental bond length
     a = 3.0
@@ -32,10 +35,15 @@ def test_lrtddft_pes(in_tmp_dir, mpi):
     e_H2 = H2.get_potential_energy()
 
     calc_plus = mpi.GPAW(
-        mode='fd', gpts=(12, 12, 12), xc=xc, nbands=2,
+        legacy_gpaw=True,
+        mode='fd',
+        gpts=(12, 12, 12),
+        xc=xc,
+        nbands=2,
         poissonsolver=FDPoissonSolver(),
         parallel={'domain': mpi.comm.size},
-        spinpol=True, txt=txt)
+        spinpol=True,
+        txt=txt)
     calc_plus = calc_plus.new(charge=+1)
     H2_plus.calc = calc_plus
     e_H2_plus = H2_plus.get_potential_energy()

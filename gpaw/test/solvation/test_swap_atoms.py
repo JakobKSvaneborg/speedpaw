@@ -1,13 +1,17 @@
+import pytest
 from ase.build import molecule
 from ase.units import Pascal, m
 
+from gpaw import GPAW
+from gpaw.old.solvation import SolvationGPAW
 from gpaw.solvation import (EffectivePotentialCavity, GradientSurface,
-                            LinearDielectric, Power12Potential, SolvationGPAW,
+                            LinearDielectric, Power12Potential, Solvation,
                             SurfaceInteraction)
 from gpaw.utilities.adjust_cell import adjust_cell
 
 
-def test_solvation_swap_atoms():
+@pytest.mark.parametrize('gpaw_new', [False, True])
+def test_solvation_swap_atoms(gpaw_new):
     h = 0.3
     vac = 3.0
     u0 = 0.180
@@ -26,25 +30,26 @@ def test_solvation_swap_atoms():
     atoms = molecule('H2O')
     adjust_cell(atoms, vac, h)
 
-    calc = SolvationGPAW(
-        mode='fd',
-        xc='LDA',
-        h=h,
-        convergence=convergence,
+    solvation = dict(
         cavity=EffectivePotentialCavity(
             effective_potential=Power12Potential(atomic_radii, u0),
             temperature=T,
             surface_calculator=GradientSurface()),
         dielectric=LinearDielectric(epsinf=epsinf),
         interactions=[SurfaceInteraction(surface_tension=st)])
+    kwargs = dict(mode='fd', xc='LDA', h=h, convergence=convergence)
+    if gpaw_new:
+        calc = GPAW(**kwargs, extensions=[Solvation(**solvation)])
+    else:
+        calc = SolvationGPAW(**kwargs, **solvation)
     atoms.calc = calc
     atoms.get_potential_energy()
     atoms.get_forces()
 
     def env(calc):
-        if calc.old:
-            return calc.hamiltonian
-        return calc.dft.solvation
+        if gpaw_new:
+            return calc.dft.solvation
+        return calc.hamiltonian
 
     eps_gradeps = env(calc).dielectric.eps_gradeps
 

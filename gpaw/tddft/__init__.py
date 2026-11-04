@@ -8,12 +8,11 @@ from math import log
 
 import numpy as np
 
-from gpaw import GPAW_NEW
 from gpaw.lcaotddft.dipolemomentwriter import DipoleMomentWriter
 from gpaw.lcaotddft.magneticmomentwriter import MagneticMomentWriter
 from gpaw.lcaotddft.restartfilewriter import RestartFileWriter
-from gpaw.mixer import DummyMixer
 from gpaw.old.calculator import GPAW
+from gpaw.old.mixer import DummyMixer
 from gpaw.old.wavefunctions.fd import FD
 from gpaw.preconditioner import Preconditioner
 from gpaw.tddft.propagators import AbsorptionKick, create_propagator
@@ -32,19 +31,21 @@ __all__ = ['TDDFT', 'photoabsorption_spectrum',
            'RestartFileWriter']
 
 
-def TDDFT(filename: str, **kwargs):
-    if GPAW_NEW == 1:
-        from gpaw.new.rttddft.backwards_compatibility import RTTDDFTAdapter
-        kwargs.pop('txt', None)  # Ignore silently
-        kwargs.pop('parallel', None)  # Ignore silently
-        kwargs.pop('communicator', None)  # Ignore silently
-        assert kwargs.pop('solver', None) in [None], \
-            'solver not implemented yet'
-        assert kwargs.pop('td_potential', None) in [None], \
-            'td_potential not implemented yet'
-        new_tddft = RTTDDFTAdapter.from_file(filename, **kwargs)
-        return new_tddft
-    return OldTDDFT(filename, **kwargs)
+def TDDFT(filename: str,
+          legacy_gpaw: bool = True,
+          **kwargs):
+    if legacy_gpaw:
+        return OldTDDFT(filename, **kwargs)
+    from gpaw.new.rttddft.backwards_compatibility import RTTDDFTAdapter
+    kwargs.pop('txt', None)  # Ignore silently
+    kwargs.pop('parallel', None)  # Ignore silently
+    kwargs.pop('communicator', None)  # Ignore silently
+    assert kwargs.pop('solver', None) in [None], \
+        'solver not implemented yet'
+    assert kwargs.pop('td_potential', None) in [None], \
+        'td_potential not implemented yet'
+    new_tddft = RTTDDFTAdapter.from_file(filename, **kwargs)
+    return new_tddft
 
 
 # T^-1

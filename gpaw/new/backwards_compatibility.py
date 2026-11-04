@@ -64,9 +64,9 @@ class FakeWFS:
         ibz = ibzwfs.ibz
         self.kd = ibz._old_kd(ibzwfs.nspins, ibzwfs.kpt_comm)
         self.bd = BandDescriptor(ibzwfs.nbands, ibzwfs.band_comm)
-        self.grid = density.nt_sR.desc
+        self.grid = potential.vt_sR.desc
         self.gd = self.grid._gd
-        atomdist = density.D_asii.layout.atomdist
+        atomdist = potential.dH_asii.layout.atomdist
         self.atom_partition = AtomPartition(atomdist.comm, atomdist.rank_a)
         # self.setups.set_symmetry(ibzwfs.ibz.symmetries.symmetry)
         self.occ_calc = occ_calc
@@ -232,7 +232,7 @@ class FakeWFS:
         if self.mode == 'fd':
             return self.gd.integrate(a_nX, b_nX, global_integral)
         x = self.pd.integrate(a_nX, b_nX, global_integral)
-        return self.ngpts**2 * x
+        return x
 
     def calculate_density_matrix(self, f_n, C_nM, rho_MM=None):
         assert self.ibzwfs.band_comm.size == 1
@@ -250,7 +250,7 @@ class FakeWFS:
         self.ibzwfs._write_wave_functions(writer, spin_k_shape, flags)
 
     def write_occupations(self, writer):
-        _, occ_skn = self.ibzwfs.get_all_eigs_and_occs()
+        occ_skn = self.ibzwfs.get_all_occs()
         if not self.ibzwfs.collinear:
             occ_skn = occ_skn[0]
         writer.write(occupations=occ_skn)
@@ -292,7 +292,7 @@ class KPT:
             self.psit_nX = wfs.psit_nX
         else:
             self.C_nM = wfs.C_nM.data
-            self.S_MM = wfs.S_MM.data
+            self.S_MM = wfs.S_MM.data.conj()
             self.P_aMi = wfs.P_aMi
         if mode == 'fd':
             self.phase_cd = wfs.psit_nX.desc.phase_factor_cd
@@ -325,7 +325,8 @@ class KPT:
         if self.scale == 1:
             return data
         if 1:  # isinstance(data, np.ndarray):
-            return data * self.scale
+            # Use data[:] to read from file if needed ...
+            return data[:] * self.scale
         data.scale *= self.scale
         return data
 
@@ -353,7 +354,6 @@ class FakeDensity:
     def __init__(self,
                  ibzwfs: IBZWaveFunctions,
                  density: Density,
-                 potential: Potential,
                  pot_calc: PotentialCalculator,
                  densities: Densities | None = None):
         self.setups = pot_calc.setups

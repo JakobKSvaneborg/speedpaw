@@ -1,20 +1,38 @@
-from functools import cached_property
+from functools import cache, cached_property
 
 import numpy as np
+
+
+@cache
+def _mpi4py_major_version() -> int:
+    import mpi4py
+    return int(mpi4py.__version__.split('.')[0])
 
 
 def maybe_sync(arr):
     from gpaw.gpu import cupy, cupy_is_fake
     if not cupy_is_fake and isinstance(arr, cupy.ndarray):
-        cupy.cuda.deviceSynchronize()
+        cupy.cuda.runtime.deviceSynchronize()
 
 
 class MPI4PYWrapper:
+    backend = 'mpi4py'
+
     def __init__(self, comm, parent=None):
         self.comm = comm
         self.size = comm.size
         self.rank = comm.rank
         self.parent = parent  # XXX check C-object against comm.parent?
+
+    def __del__(self):
+        # Communicators passed to the root wrapper are borrowed (and may be
+        # predefined communicators such as MPI.COMM_WORLD).  A communicator
+        # with a parent was created by new_communicator() and is ours to free.
+        if self.parent is not None and not self._MPI.Is_finalized():
+            self.comm.Free()
+
+    def __repr__(self):
+        return f'MPIComm({self.rank}/{self.size})'
 
     @cached_property
     def _MPI(self):
@@ -132,7 +150,11 @@ class MPI4PYWrapper:
         self.comm.Abort(errcode)
 
     def compare(self, othercomm):
-        code = self.comm.Compare(othercomm.comm)
+        if _mpi4py_major_version() >= 4:
+            code = self.comm.Compare(othercomm.comm)
+        else:
+            # mpi4py < 4: Compare is a class method
+            code = self.comm.Compare(self.comm, othercomm.comm)
         if code == self._MPI.IDENT:
             return 'ident'
         elif code == self._MPI.CONGRUENT:
@@ -145,9 +167,16 @@ class MPI4PYWrapper:
             raise ValueError(f'Unknown compare code {code}')
 
     def translate_ranks(self, other, ranks):
-        return np.array(
-            self.comm.Get_group().Translate_ranks(ranks,
-                                                  other.comm.Get_group()))
+        group = self.comm.Get_group()
+        other_group = other.comm.Get_group()
+        if _mpi4py_major_version() >= 4:
+            translated = group.Translate_ranks(ranks, other_group)
+        else:
+            # mpi4py < 4: Translate_ranks is a class method
+            translated = group.Translate_ranks(group, ranks, other_group)
+        other_group.Free()
+        group.Free()
+        return np.array(translated)
 
     def get_members(self):
         return self.translate_ranks(self.parent, np.arange(self.size))

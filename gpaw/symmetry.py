@@ -12,8 +12,7 @@ import gpaw.mpi as mpi
 
 def frac(f: float,
          *,
-         max_denominator: int = 50,
-         tol: float = 1e-6) -> tuple[int, int]:
+         max_denominator: int = 50) -> tuple[int, int]:
     """Convert to fraction.
 
     >>> frac(0.5)
@@ -190,7 +189,7 @@ class Symmetry:
                 ftrans_jc -= np.rint(ftrans_jc)
                 for ft_c in ftrans_jc:
                     try:
-                        nom_c, denom_c = np.array([frac(ft, tol=self.tol)
+                        nom_c, denom_c = np.array([frac(ft)
                                                    for ft in ft_c]).T
                     except ValueError:
                         continue
@@ -595,6 +594,7 @@ class CLICommand:
         from ase.io import read
 
         from gpaw.dft import MonkhorstPack
+        from gpaw.new.logger import Logger
         from gpaw.new.symmetry import create_symmetries_object
 
         if args.filename == '-':
@@ -605,15 +605,11 @@ class CLICommand:
             atoms,
             tolerance=args.tolerance,
             symmorphic=args.symmorphic)
-        txt = str(symmetries)
-        if not args.verbose:
-            txt = txt.split('  rotations', 1)[0]
-        print(txt)
+        log = Logger('-', None)
+        symmetries.summary(log, args.verbose)
+        log()
         if args.k_points:
             k = str2dict('kpts=' + args.k_points)['kpts']
             bz = MonkhorstPack.from_param(k).build(atoms)
             ibz = bz.reduce(symmetries)
-            txt = str(ibz)
-            if not args.verbose:
-                txt = txt.split('  points and weights:', 1)[0]
-            print(txt)
+            ibz.summary(log, args.verbose)

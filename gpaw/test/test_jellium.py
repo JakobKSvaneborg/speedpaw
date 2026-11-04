@@ -3,10 +3,9 @@ import pytest
 from ase import Atoms
 from ase.units import Bohr
 
-from gpaw import Mixer
+from gpaw import Mixer, GPAW
 from gpaw.core import UGArray
-from gpaw.jellium import JelliumSlab
-from gpaw.new.extensions import Jellium
+from gpaw.extensions.jellium import Jellium
 
 rs = 5.0 * Bohr  # Wigner-Seitz radius
 h = 0.24  # grid-spacing
@@ -19,7 +18,7 @@ ne = a**2 * L / (4 * np.pi / 3 * rs**3)
 
 
 @pytest.mark.libxc
-def test_jellium(in_tmp_dir, gpaw_new, mpi):
+def test_jellium(in_tmp_dir):
     x = h / 4  # make sure surfaces are between grid-points
     z1 = v - x
     z2 = v + L + x
@@ -36,16 +35,13 @@ def test_jellium(in_tmp_dir, gpaw_new, mpi):
         convergence={'density': 1e-5},
         mixer=Mixer(0.3, 7, 100),
         nbands=int(ne / 2) + 15)
-    if gpaw_new:
-        class MyJellium(Jellium):
-            def update_mask(self, mask_r: UGArray) -> None:
-                z = mask_r.desc.xyz()[0, 0, :, 2] * Bohr
-                mask_r.data[:] = np.logical_and(z > z1, z < z2)
 
-        surf.calc = mpi.GPAW(**params, extensions=[MyJellium(charge=ne)])
-    else:
-        bc = JelliumSlab(ne, z1=z1, z2=z2)
-        surf.calc = mpi.GPAW(**params, background_charge=bc)
+    class MyJellium(Jellium):
+        def update_mask(self, mask_r: UGArray) -> None:
+            z = mask_r.desc.xyz()[0, 0, :, 2] * Bohr
+            mask_r.data[:] = np.logical_and(z > z1, z < z2)
+
+    surf.calc = GPAW(**params, extensions=[MyJellium(charge=ne)])
 
     surf.get_potential_energy()
 
@@ -60,3 +56,7 @@ def test_jellium(in_tmp_dir, gpaw_new, mpi):
     # r_s = 5, work function = 2.73 eV
 
     surf.calc.write('jellium.gpw')
+
+
+if __name__ == '__main__':
+    test_jellium(117)

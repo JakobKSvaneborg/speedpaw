@@ -2,7 +2,7 @@ from ase.io import read
 from numpy import dot, reshape
 
 import gpaw.dscf as dscf
-from gpaw import GPAW, GPAW_NEW
+from gpaw import GPAW
 from gpaw.mixer import MixerSum
 
 filename = 'excited'
@@ -12,10 +12,11 @@ c_mol = GPAW(mode='fd',
              h=0.2,
              xc='RPBE',
              kpts=(4, 6, 1),
-             eigensolver='ppcg' if GPAW_NEW else 'cg',
+             eigensolver='cg',
              spinpol=True,
              convergence={'bands': -2},
-             txt='CO.txt')
+             txt='CO.txt',
+             legacy_gpaw=True)
 
 calc = GPAW(mode='fd',
             nbands=120,
@@ -23,11 +24,13 @@ calc = GPAW(mode='fd',
             xc='RPBE',
             kpts=(4, 6, 1),
             setups={'Pt': '10'},
-            eigensolver='ppcg' if GPAW_NEW else 'cg',
+            eigensolver='cg',
             spinpol=True,
             mixer=MixerSum(nmaxold=5, beta=0.1, weight=100),
             convergence={'eigenstates': 1.0e-4,
-                         'bands': -10}, txt=filename + '.txt')
+                         'bands': -10},
+            txt=filename + '.txt',
+            legacy_gpaw=True)
 
 # Import Slab with relaxed CO
 slab = read('CO_Pt.traj')
@@ -80,8 +83,8 @@ for d in ds:
 
     # Lumo projector overlaps
     mol = [12, 13]
-    p_uai = [dict([(mol[a], P_ni[band_k[kpt.k]])
-                   for a, P_ni in kpt.P_ani.items()])
+    p_uai = [{mol[a]: P_ni[band_k[kpt.k]]
+              for a, P_ni in kpt.P_ani.items()}
              for kpt in c_mol.wfs.kpt_u]
 
     # Slab with adsorbed molecule

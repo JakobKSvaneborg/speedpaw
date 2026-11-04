@@ -12,7 +12,7 @@ from gpaw.core.domain import Domain
 from gpaw.core.plane_waves import PWArray
 from gpaw.gpu import as_xp
 from gpaw.new import zips
-from gpaw.new.builder import create_uniform_grid
+from gpaw.new.builder import calc_gpts
 from gpaw.new.pw.bloechl_poisson import BloechlPAWPoissonSolver
 from gpaw.new.pw.hamiltonian import PWHamiltonian, SpinorPWHamiltonian
 from gpaw.new.pw.hybrids import PWHybridHamiltonian
@@ -25,6 +25,8 @@ from gpaw.typing import Array1D
 
 
 class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
+    use_zero_bc = False
+
     def __init__(self,
                  atoms,
                  params,
@@ -48,8 +50,8 @@ class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
         # return AtomDistribution.from_number_of_atoms(len(self.relpos_ac),
         #                                              self.communicators['d'])
 
-    def create_uniform_grids(self):
-        grid = create_uniform_grid(
+    def calculate_number_of_grid_points(self) -> np.ndarray:
+        return calc_gpts(
             'pw',
             self.params.gpts,
             self.atoms.cell,
@@ -57,17 +59,14 @@ class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
             self.ibz.symmetries,
             h=self.params.h,
             interpolation=self.params.interpolation or 'fft',
-            ecut=self.ecut,
-            comm=self.communicators['d'])
-        fine_grid = grid.new(size=grid.size_c * 2)
-        # decomposition=[2 * d for d in grid.decomposition]
-        return grid, fine_grid
+            ecut=self.ecut)
 
     def create_wf_description(self) -> Domain:
         return PWDesc(ecut=self.ecut,
                       cell=self.grid.cell,
-                      comm=self.grid.comm,
-                      dtype=self.dtype)
+                      comm=self.communicators['d'],
+                      dtype=self.dtype,
+                      _lazy=True)
 
     def create_xc_functional(self):
         return create_functional(self._xc,
@@ -120,11 +119,8 @@ class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
         return self._tauct_ag
 
     def create_poisson_solver(self, extensions):
-        try:
-            ps = super().create_poisson_solver(extensions)
-        except NotImplementedError:
-            pass
-        else:
+        ps = super().create_poisson_solver(extensions)
+        if ps is not None:
             return SlowPAWPoissonSolver(
                 self.interpolation_desc,
                 self.setups,
@@ -166,18 +162,22 @@ class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
             self.create_poisson_solver(extensions),
             relpos_ac=self.relpos_ac,
             atomdist=self.atomdist,
-            soc=self.soc,
+            wf_grid=self.wf_grid,
+            wf_atomdist=self.wf_atomdist,
+            kpt_band_comm=self.communicators['D'],
+            soc='none' if not self.soc else (
+                'legacy' if self.params.mode._no_zora else 'zora'),
             xp=self.xp,
             extensions=extensions)
 
     def create_hamiltonian_operator(self, blocksize=10):
         if self.ncomponents < 4:
             if self.xc.exx_fraction == 0.0:
-                return PWHamiltonian(self.grid, self.dtype, self.xp)
+                return PWHamiltonian(self.wf_grid, self.dtype, self.xp)
             return PWHybridHamiltonian(
-                self.grid, self.wf_desc, self.xc, self.setups,
-                self.relpos_ac, self.atomdist, self.log,
-                self.ibz.bz.size_c,
+                self.wf_grid, self.wf_desc, self.xc, self.setups,
+                self.relpos_ac, self.log,
+                self.ibz.bz,
                 self.communicators['k'],
                 self.communicators['b'],
                 self.communicators['w'])
@@ -215,10 +215,11 @@ class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
         shape = (self.nbands, 2) if self.ncomponents == 4 else (self.nbands,)
 
         for wfs in ibzwfs:
-            pw = self.wf_desc.new(kpt=wfs.kpt_c, dtype=self.dtype)
+            pw = self.wf_desc.new(kpt=wfs.kpt_c,
+                                  dtype=self.dtype,
+                                  _lazy=True)
             if wfs.spin == 0:
                 check_g_vector_ordering(self.grid, pw, index_kG[wfs.k])
-
             index = (wfs.spin, wfs.k) if self.ncomponents != 4 else (wfs.k,)
             data = reader.wave_functions.proxy('coefficients', *index)
             data.scale = c
@@ -258,6 +259,9 @@ def check_g_vector_ordering(grid: UGDesc,
     if np.issubdtype(pw.dtype, np.floating):
         size = (size[0], size[1], size[2] // 2 + 1)
     index0_G = pw.indices(size)
+    if pw._ekin_G is None:
+        # Save some memory (pw is in _lazy=True mode):
+        pw._indices_cache.clear()
     nG = len(index0_G)
     assert (index0_G == index_G[:nG]).all()
     assert (index_G[nG:] == -1).all()

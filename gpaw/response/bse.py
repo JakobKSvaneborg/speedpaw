@@ -104,6 +104,12 @@ class BSEMatrix:
         """
         H_sS = self.H_sS
         comm = bse.context.comm
+        if comm.size == 1:
+            H_rS = np.delete(H_sS, exclude_S, axis=0)
+            H_rr = np.delete(H_rS, exclude_S, axis=1)
+            bse.context.print('  Eliminated %s pair orbitals' % len(
+                exclude_S))
+            return np.ascontiguousarray(H_rr), None
         grid = BlacsGrid(comm, comm.size, 1)
         nS = bse.nS
         ns = bse.ns
@@ -262,6 +268,7 @@ class BSEBackend:
                  deps_max=None,
                  add_soc=False,
                  soc_tol=0.0001,
+                 _no_zora=False,
                  ecut=10.,
                  scale=1.0,
                  nbands=None,
@@ -281,6 +288,7 @@ class BSEBackend:
         self.direction = direction
         self.context = context
         self.add_soc = add_soc
+        self._no_zora = _no_zora
         self.scale = scale
         self.q0_correction = q0_correction
         if q0_correction and truncation != '2D':
@@ -433,7 +441,9 @@ class BSEBackend:
         # We dont need ALL the screening bands to mix in the SOC here.
         # This will give us bands up to two times the highest conduction band.
         n2 = np.min([self.con_m[-1], self.nbands])
-        soc = self.gs.soc_eigenstates(n2=n2, scale=self.scale)
+        soc = self.gs.soc_eigenstates(n2=n2,
+                                      scale=self.scale,
+                                      zora=not self._no_zora)
         f_km = np.array([wf.f_m for wf in soc])
         e_km = soc.eigenvalues()
         e_km /= Hartree
@@ -477,11 +487,6 @@ class BSEBackend:
         kptpair_factory = KPointPairFactory(gs=self.gs, context=context)
         pair_calc = kptpair_factory.pair_calculator()
         pawcorr = self.gs.pair_density_paw_corrections(qpd0)
-
-        if self.mode != 'RPA':
-            screened_potential = self.calculate_screened_potential()
-        else:
-            screened_potential = None
 
         # Calculate pair densities, eigenvalues and occupations
         self.context.timer.start('Pair densities')
@@ -587,8 +592,7 @@ class BSEBackend:
         comm.sum(df_Kmm)
         comm.sum(rhoex_KmmG)
 
-        self.rhoG0_S = np.reshape(rhoex_KmmG[:, :, :, 0], -1)
-        self.rho_SG = np.reshape(rhoex_KmmG, (len(self.rhoG0_S), -1))
+        self.rho_SG = rhoex_KmmG.reshape((self.nS, -1))
         if self.susc_component != '00':
             comm.sum(rhomag_KmmG)
             self.rhomag_SG = np.reshape(rhomag_KmmG, (self.nS, -1))
@@ -598,17 +602,6 @@ class BSEBackend:
 
         # Calculate Hamiltonian
         self.context.timer.start('Calculate Hamiltonian')
-        t0 = time()
-
-        def update_progress(iK1):
-            dt = time() - t0
-            tleft = dt * self.myKsize / (iK1 + 1) - dt
-
-            self.context.print(
-                '  Finished %s pair orbitals in %s - Estimated %s left'
-                % ((iK1 + 1) * self.nv * self.nc * comm.size,
-                    timedelta(seconds=round(dt)),
-                    timedelta(seconds=round(tleft))))
 
         self.context.print('Calculating {} matrix elements at q_c = {}'.format(
             self.mode, self.q_c))
@@ -620,10 +613,10 @@ class BSEBackend:
 
         # Add kernels to buffer array
         self.add_indirect_kernel(kptpair_factory, rhoex_KmmG, H_kmmKmm)
+
         if self.mode != 'RPA':
-            self.add_direct_kernel(kptpair_factory, pair_calc,
-                                   screened_potential, update_progress,
-                                   H_kmmKmm)
+            self._direct_kernel_t0 = time()
+            self.add_direct_kernel(kptpair_factory, pair_calc, H_kmmKmm)
         H_kmmKmm /= self.gs.volume
         self.context.timer.stop('Calculate Hamiltonian')
 
@@ -649,60 +642,125 @@ class BSEBackend:
         return BSEMatrix(df_S, H_sS, deps_S, self.deps_max)
 
     @timer('add_direct_kernel')
-    def add_direct_kernel(self, kptpair_factory, pair_calc, screened_potential,
-                          update_progress, H_kmmKmm):
+    def add_direct_kernel(self, kptpair_factory, pair_calc, H_kmmKmm):
+        """Add the direct (screened exchange) kernel to the BSE Hamiltonian.
+
+        The loop is organized with IBZ q-points in the outer loop so that
+        W_GG is computed on the fly for one q-point at a time. This avoids
+        storing all W_qGG simultaneously, which can require tens of GB for
+        dense k-grids with large plane-wave cutoffs.
+        """
         kpf = kptpair_factory
-        for ik1, iK1 in enumerate(self.myKrange):
-            kptv1_s = [kpf.get_k_point(s, iK1, self.vi, self.vf)
-                       for s in range(self.nspins)]
-            kptc1_s = [kpf.get_k_point(s, self.ikq_k[iK1], self.ci, self.cf)
-                       for s in range(self.nspins)]
-            for Q_c in self.qd.bzk_kc:
-                iK2 = self.kd.find_k_plus_q(Q_c, [kptv1_s[0].K])[0]
-                kptv2_s = [kptpair_factory.get_k_point(s, iK2, self.vi,
-                                                       self.vf)
-                           for s in range(self.nspins)]
-                kptc2_s = [kptpair_factory.get_k_point(s, self.ikq_k[iK2],
-                                                       self.ci, self.cf)
-                           for s in range(self.nspins)]
 
-                rho3_nnG, iq = self.get_density_matrix(
-                    pair_calc, screened_potential, kptv1_s[0], kptv2_s[0])
+        # Build reverse mapping from IBZ q-point index to all BZ indices.
+        # (ibz2bz_k maps each IBZ point to one representative BZ point,
+        # but here we need all BZ points that reduce to each IBZ point.)
+        bz2ibz = self.qd.bz2ibz_k
+        iq_to_bz_indices = [np.where(bz2ibz == iq)[0]
+                            for iq in range(self.qd.nibzkpts)]
 
-                rho4_nnG, iq = self.get_density_matrix(
-                    pair_calc, screened_potential, kptc1_s[0], kptc2_s[0])
+        n_iterations_done = 0
+        # Total (k, Q) loop iterations for progress tracking
+        total_iterations = self.myKsize * len(self.qd.bzk_kc)
 
-                if self.nspins == 2:
-                    rho3s1_nnG, iq = self.get_density_matrix(
-                        pair_calc, screened_potential, kptv1_s[1], kptv2_s[1])
+        self.context.print('Calculating screened potential and direct kernel')
 
-                    rho4s1_nnG, iq = self.get_density_matrix(
-                        pair_calc, screened_potential, kptc1_s[1], kptc2_s[1])
+        # Outer loop over IBZ q-points: compute W_GG once per IBZ q-point
+        for iq in range(self.qd.nibzkpts):
+            q_c = self.qd.ibzk_kc[iq]
+            bz_indices = iq_to_bz_indices[iq]
+
+            # Compute W_GG, PAW corrections, and PW descriptor for this
+            # q-point. Only one W_GG is in memory at a time.
+            self.context.timer.start('Compute W_GG')
+            W_GG, pawcorr_q, qpd_q = \
+                self._compute_screened_potential_for_q(q_c)
+            self.context.timer.stop('Compute W_GG')
+
+            # Process all BZ q-points that map to this IBZ q-point
+            for iQ in bz_indices:
+                Q_c = self.qd.bzk_kc[iQ]
+                for ik1, iK1 in enumerate(self.myKrange):
+                    kptv1_s = [kpf.get_k_point(s, iK1, self.vi, self.vf)
+                               for s in range(self.nspins)]
+                    kptc1_s = [kpf.get_k_point(s, self.ikq_k[iK1],
+                                               self.ci, self.cf)
+                               for s in range(self.nspins)]
+                    iK2 = self.kd.find_k_plus_q(Q_c, [kptv1_s[0].K])[0]
+                    kptv2_s = [kpf.get_k_point(s, iK2, self.vi, self.vf)
+                               for s in range(self.nspins)]
+                    kptc2_s = [kpf.get_k_point(s, self.ikq_k[iK2],
+                                               self.ci, self.cf)
+                               for s in range(self.nspins)]
+
+                    rho3_nnG, _, sign = self.get_density_matrix(
+                        pair_calc, kptv1_s[0], kptv2_s[0],
+                        pawcorr0=pawcorr_q, qpd=qpd_q)
+
+                    rho4_nnG, _, _sign4 = self.get_density_matrix(
+                        pair_calc, kptc1_s[0], kptc2_s[0],
+                        pawcorr0=pawcorr_q, qpd=qpd_q)
+                    assert sign == _sign4
+
+                    if self.nspins == 2:
+                        rho3s1_nnG, _, _sign3 = self.get_density_matrix(
+                            pair_calc, kptv1_s[1], kptv2_s[1],
+                            pawcorr0=pawcorr_q, qpd=qpd_q)
+
+                        rho4s1_nnG, _, _sign4 = self.get_density_matrix(
+                            pair_calc, kptc1_s[1], kptc2_s[1],
+                            pawcorr0=pawcorr_q, qpd=qpd_q)
+                        assert sign == _sign3
+                        assert sign == _sign4
+                    else:
+                        rho3s1_nnG = None
+                        rho4s1_nnG = None
+
+                    if self.add_soc:
+                        rho3_nnG = self.spinors_data.rho_valence_valence(
+                            kptv1_s[0].K, kptv2_s[0].K,
+                            rho3_nnG, rho3s1_nnG)
+
+                        rho4_nnG = self.spinors_data.rho_conduction_conduction(
+                            kptc1_s[0].K, kptc2_s[0].K,
+                            rho4_nnG, rho4s1_nnG)
+
+                    # When the symmetry operation involves time-reversal
+                    # (sign == -1), the physical W at the BZ q-point is the
+                    # complex conjugate of W at the IBZ q-point:
+                    # W(Q+G_BZ, Q+G_BZ') = conj(W_ibz[G, G'])
+                    W_GG_eff = W_GG.conj() if sign == -1 else W_GG
+
+                    self.context.timer.start('Screened exchange')
+                    W_mmmm = np.einsum(
+                        'ijk,km,pqm->ipjq',
+                        rho3_nnG.conj(),
+                        W_GG_eff,
+                        rho4_nnG,
+                        optimize='optimal')
+                    H_kmmKmm[ik1, :, :, iK2] -= \
+                        W_mmmm * (self.add_soc + 1) / 2
+                    self.context.timer.stop('Screened exchange')
+
+                    n_iterations_done += 1
+
+            # update progress
+            if iq % (self.qd.nibzkpts // 5 + 1) == 0:
+                dt = time() - self._direct_kernel_t0
+                if total_iterations > 0:
+                    frac = n_iterations_done / total_iterations
                 else:
-                    rho3s1_nnG = None
-                    rho4s1_nnG = None
-
-                # Here we use n instead of m for the soc indices to save memory
-                if self.add_soc:
-                    rho3_nnG = self.spinors_data.rho_valence_valence(
-                        kptv1_s[0].K, kptv2_s[0].K, rho3_nnG, rho3s1_nnG)
-
-                    rho4_nnG = self.spinors_data.rho_conduction_conduction(
-                        kptc1_s[0].K, kptc2_s[0].K, rho4_nnG, rho4s1_nnG)
-
-                self.context.timer.start('Screened exchange')
-                W_mmmm = np.einsum(
-                    'ijk,km,pqm->ipjq',
-                    rho3_nnG.conj(),
-                    screened_potential.W_qGG[iq],
-                    rho4_nnG,
-                    optimize='optimal')
-                # Only include 0.5*W for spinpaired calculations without soc
-                H_kmmKmm[ik1, :, :, iK2] -= W_mmmm * (self.add_soc + 1) / 2
-                self.context.timer.stop('Screened exchange')
-
-            if iK1 % (self.myKsize // 5 + 1) == 0:
-                update_progress(iK1=iK1)
+                    frac = 1
+                if frac > 0:
+                    tleft = dt / frac - dt
+                else:
+                    tleft = 0
+                self.context.print(
+                    '  Finished IBZ q-point %d/%d (%d iterations) in %s'
+                    ' - Estimated %s left'
+                    % (iq + 1, self.qd.nibzkpts, n_iterations_done,
+                       timedelta(seconds=round(dt)),
+                       timedelta(seconds=round(tleft))))
 
     @timer('add_indirect_kernel')
     def add_indirect_kernel(self, kptpair_factory, rhoex_KmmG, H_kmmKmm):
@@ -720,14 +778,24 @@ class BSEBackend:
                 self.context.timer.stop('Coulomb')
 
     @timer('get_density_matrix')
-    def get_density_matrix(self, pair_calc, screened_potential, kpt1, kpt2):
+    def get_density_matrix(self, pair_calc, kpt1, kpt2,
+                           pawcorr0=None, qpd=None,
+                           screened_potential=None):
+        """Compute pair density matrix for a k-point pair.
+
+        Either (pawcorr0, qpd) or screened_potential must be provided.
+        Using (pawcorr0, qpd) directly avoids the need to store a
+        ScreenedPotential object with all W_qGG.
+        """
         self.context.timer.start('Symop')
         from gpaw.response.g0w0 import QSymmetryOp, get_nmG
         symop, iq = QSymmetryOp.get_symop_from_kpair(self.kd, self.qd,
                                                      kpt1, kpt2)
-        qpd = screened_potential.qpd_q[iq]
+        if qpd is None:
+            qpd = screened_potential.qpd_q[iq]
+        if pawcorr0 is None:
+            pawcorr0 = screened_potential.pawcorr_q[iq]
         nG = qpd.ngmax
-        pawcorr0 = screened_potential.pawcorr_q[iq]
         pawcorr, I_G = symop.apply_symop_q(qpd, pawcorr0, kpt1, kpt2)
         self.context.timer.stop('Symop')
 
@@ -736,7 +804,7 @@ class BSEBackend:
             rho_nnG[n] = get_nmG(kpt1, kpt2, pawcorr, n, qpd, I_G,
                                  pair_calc, timer=self.context.timer)
 
-        return rho_nnG, iq
+        return rho_nnG, iq, symop.sign
 
     @cached_property
     def _chi0calc(self):
@@ -769,7 +837,13 @@ class BSEBackend:
 
     @timer('calculate_screened_potential')
     def calculate_screened_potential(self):
-        """Calculate W_GG(q)."""
+        """Calculate W_GG(q).
+
+        Note: This method is no longer called during the standard BSE
+        calculation path. It is kept for backward compatibility.
+        The direct kernel now computes W_GG on the fly, one IBZ q-point
+        at a time, to avoid storing all W_qGG simultaneously.
+        """
 
         pawcorr_q = []
         W_qGG = []
@@ -798,6 +872,22 @@ class BSEBackend:
 
         return ScreenedPotential(pawcorr_q, W_qGG, qpd_q)
 
+    def _compute_screened_potential_for_q(self, q_c):
+        """Compute chi0, W_GG, PAW corrections, and PW descriptor for one
+        q-point.
+
+        Returns (W_GG, pawcorr, qpd) tuple. This is used by the direct
+        kernel to process one IBZ q-point at a time without storing all
+        W_qGG in memory.
+        """
+        chi0 = self._chi0calc.calculate(q_c)
+        W_wGG = self._wcalc.calculate_W_wGG(chi0)
+        assert W_wGG.shape[0] == 1  # there should only be 1 frequency point
+        W_GG = W_wGG[0]
+        pawcorr = self._chi0calc.chi0_body_calc.pawcorr
+        qpd = chi0.qpd
+        return W_GG, pawcorr, qpd
+
     @timer('diagonalize')
     def diagonalize_bse_matrix(self, bsematrix):
         self.context.print('Diagonalizing Hamiltonian')
@@ -814,7 +904,7 @@ class BSEBackend:
     @timer('get_spectral_weights')
     def get_spectral_weights(self, eig_data, df_S, mode_c):
         if mode_c is None:
-            rho_S = self.rhoG0_S
+            rho_S = self.rho_SG[:, 0]
         else:
             G_Gc = self.G_Gc
             index = np.where(np.all(np.round(G_Gc) == mode_c, axis=1))[0][0]
@@ -854,26 +944,34 @@ class BSEBackend:
 
         return w_T, C_T
 
-    def _cache_eig_data(self, irreducible, optical, w_w):
+    def _cache_eig_data(self, irreducible, optical):
         if (not hasattr(self, 'eig_data')
             or self.eig_data_irreducible != irreducible
             or self.eig_data_optical != optical):
             bsematrix = self.get_bse_matrix(optical=optical,
                                             irreducible=irreducible)
-            self.context.print('Calculating response function at %s frequency '
-                               'points' % len(w_w))
             self.eig_data = self.diagonalize_bse_matrix(bsematrix)
             self.eig_data_irreducible = irreducible
             self.eig_data_optical = optical
+
+    def _vchi_prefactor(self):
+        """Prefactor 4 pi / (V q^2) of v * chi, where q^2 = 1 for q = 0."""
+        prefactor = 4 * np.pi / self.gs.volume
+        if not np.allclose(self.q_c, 0.0):
+            cell_cv = self.gs.gd.cell_cv
+            rcell_cv = 2 * np.pi * np.linalg.inv(cell_cv).T
+            q_v = np.dot(self.q_c, rcell_cv)
+            prefactor /= np.dot(q_v, q_v)
+        return prefactor
 
     @timer('get_vchi')
     def get_vchi(self, w_w=None, eta=0.1, optical=True, write_eig=None,
                  mode_c=None, irreducible=False):
         """Returns v * chi where v is the bare Coulomb interaction"""
 
-        vchi_w = np.zeros(len(w_w), dtype=complex)
-
-        self._cache_eig_data(irreducible, optical, w_w)
+        self._cache_eig_data(irreducible, optical)
+        self.context.print(f'Calculating response function at {len(w_w)} '
+                           'frequency points')
 
         w_T, C_T = self.get_spectral_weights(self.eig_data,
                                              self.df_S, mode_c)
@@ -885,24 +983,21 @@ class BSEBackend:
                 write_bse_eigenvalues(filename, self.mode,
                                       w_T * Hartree, C_T)
 
-        eta /= Hartree
-        for iw, w in enumerate(w_w / Hartree):
-            tmp_T = 1. / (w - w_T + 1j * eta)
-            vchi_w[iw] += np.dot(tmp_T, C_T)
-        vchi_w *= 4 * np.pi / self.gs.volume
-
-        if not np.allclose(self.q_c, 0.0):
-            cell_cv = self.gs.gd.cell_cv
-            B_cv = 2 * np.pi * np.linalg.inv(cell_cv).T
-            q_v = np.dot(self.q_c, B_cv)
-            vchi_w /= np.dot(q_v, q_v)
+        # Do not add anti-resonant poles for non-TDA or magnetic susceptibility
+        # XXX: verify that this is correct!
+        add_antiresonant = self.use_tammdancoff and mode_c is None
+        vchi_w = sum_over_poles((w_w + 1j * eta) / Hartree, w_T, C_T,
+                                add_antiresonant=add_antiresonant)
+        vchi_w *= self._vchi_prefactor()
 
         # Check f-sum rule
         nv = self.gs.nvalence
         dw_w = (w_w[1:] - w_w[:-1]) / Hartree
         wvchi_w = (w_w[1:] * vchi_w[1:] + w_w[:-1] * vchi_w[:-1]) / Hartree / 2
         N = -np.dot(dw_w, wvchi_w.imag) * self.gs.volume / (2 * np.pi**2)
-        Nt = 2 * np.dot(w_T, C_T).real
+        Nt = np.dot(w_T, C_T).real
+        if add_antiresonant:
+            Nt *= 2  # multiply by 2 to account for antiresonant transitions
         self.context.print('', flush=False)
         self.context.print('Checking f-sum rule', flush=False)
         self.context.print(f'  Valence electrons : {nv}', flush=False)
@@ -917,7 +1012,7 @@ class BSEBackend:
                     irreducible=False):
         """Returns chi_wGG'"""
 
-        self._cache_eig_data(irreducible, optical, w_w)
+        self._cache_eig_data(irreducible, optical)
 
         w_T, v_Rt, exclude_S = \
             self.eig_data[0], self.eig_data[1], self.eig_data[2]
@@ -952,27 +1047,24 @@ class BSEBackend:
                 flat_C_tGG = np.empty(nR * nG * nG, dtype=complex)
             comm.broadcast(flat_C_tGG, 0)
             C_tGG = flat_C_tGG.reshape((nR, nG, nG))[self.blocks.myslice]
-            C_tGG1 = None
+            C1_tGG = None
         else:
             A_Gt = rho_RG.T @ v_Rt
             B_Gt = (rho_RG.T * df_R[np.newaxis]) @ v_Rt
             '''The following computes
-               C_tGG1 = A_Gt.T.conj()[..., np.newaxis] * B_Gt.T[:, np.newaxis]
+               C1_tGG = A_Gt.T.conj()[..., np.newaxis] * B_Gt.T[:, np.newaxis]
                C_tGG = B_Gt.T.conj()[..., np.newaxis] * A_Gt.T[:, np.newaxis]
                '''
-            grid = BlacsGrid(comm, comm.size, 1)
-            desc = grid.new_descriptor(nR, nG * nG, nr, nG * nG)
-            C_tGG = desc.empty(dtype=complex)
-            np.einsum('Gt,Ht->tGH', B_Gt.conj(), A_Gt,
-                      out=C_tGG.reshape((-1, nG, nG)))
-            desc1 = grid.new_descriptor(nR, nG * nG, nr, nG * nG)
-            C_tGG1 = desc1.empty(dtype=complex)
-            np.einsum('Gt,Ht->tGH', A_Gt.conj(), B_Gt,
-                      out=C_tGG1.reshape((-1, nG, nG)))
-            print(f'shape is {C_tGG.shape}')
-            C_tGG = C_tGG[:C_tGG.shape[0]].reshape((C_tGG.shape[0], nG, nG))
-            C_tGG1 = C_tGG1[:C_tGG1.shape[0]].reshape(
-                (C_tGG1.shape[0], nG, nG))
+            if comm.size == 1:
+                C_tGG = np.einsum('Gt,Ht->tGH', B_Gt.conj(), A_Gt)
+                C1_tGG = np.einsum('Gt,Ht->tGH', A_Gt.conj(), B_Gt)
+            else:
+                grid = BlacsGrid(comm, comm.size, 1)
+                desc = grid.new_descriptor(nR, nG * nG, nr, nG * nG)
+                C_tGG = desc.empty(dtype=complex).reshape((-1, nG, nG))
+                np.einsum('Gt,Ht->tGH', B_Gt.conj(), A_Gt, out=C_tGG)
+                C1_tGG = desc.empty(dtype=complex).reshape((-1, nG, nG))
+                np.einsum('Gt,Ht->tGH', A_Gt.conj(), B_Gt, out=C1_tGG)
 
         eta /= Hartree
 
@@ -980,14 +1072,15 @@ class BSEBackend:
             tmp_tw = 1 / (w_w[None, :] / Hartree - w_t[:, None] + 1j * eta)
             chi_wGG_local = np.einsum('tw,tAB->wAB', tmp_tw, C_tGG)
 
-            if C_tGG1 is not None:
+            if C1_tGG is not None:
                 n_tmp_tw = - 1 / (w_w[None, :] / Hartree
                                   + w_t[:, None] + 1j * eta)
-                chi_wGG_local += np.einsum('tw,tAB->wAB', n_tmp_tw, C_tGG1)
+                chi_wGG_local += np.einsum('tw,tAB->wAB', n_tmp_tw, C1_tGG)
 
             chi_wGG_local *= 1 / self.gs.volume
 
-        comm.sum(chi_wGG_local)
+        if comm.size > 1:
+            comm.sum(chi_wGG_local)
         chi_wGG = chi_wGG_local
 
         return np.swapaxes(chi_wGG, -1, -2)
@@ -1040,6 +1133,87 @@ class BSEBackend:
                                write_eig=write_eig, mode_c=mode_c)
         return VChi(self.gs.cd, self.context, w_w, vchi_w, optical=optical)
 
+    def write_excitons(self, filename, optical=True, neigenvectors=0):
+        """Write BSE eigenvalues, spectral weights and eigenvectors to .npz.
+
+        The excitation energies omega_T and spectral weights weight_T are
+        defined such that (all in eV)
+
+            v * chi(w) = sum_T weight_T / (w - omega_T + i eta),
+
+        In the Tamm-Dancoff approximation, the file holds only the resonant
+        poles, and the antiresonant poles must be added:
+
+            v * chi(w) = sum_T [weight_T / (w - omega_T + i eta)
+                                - weight_T^* / (w + omega_T + i eta)].
+
+        The file can be loaded with VChi.from_excitons_file() using any
+        broadening (eta) or frequency grid.
+
+        neigenvectors must be a nonnegative integer (default 0), or 'all'
+        for all eigenvectors. A_TKvc holds the eigenvectors of the lowest
+        excitons: the amplitude of the transition from valence band
+        val_v[v] at k-point k_Kc[K] to conduction band con_c[c] at
+        k_Kc[K] + q_c. Pairs excluded by deps_max are zero.
+        Without the Tamm-Dancoff approximation, omega_T is complex and
+        unsorted, and only neigenvectors=0 and neigenvectors='all' are
+        supported.
+
+        Metadata includes mode ('BSE' or 'RPA'), use_tammdancoff, and spinors.
+        If spinors is true, val_v and con_c index spinor states.
+        """
+        assert str(filename).endswith('.npz')
+        write_all = (neigenvectors == 'all')
+        if not write_all:
+            if (isinstance(neigenvectors, (bool, np.bool_))
+                or not isinstance(neigenvectors, (int, np.integer))
+                or neigenvectors < 0):
+                raise ValueError('neigenvectors must be a nonnegative integer '
+                                 "or 'all'")
+            if neigenvectors != 0 and not self.use_tammdancoff:
+                raise NotImplementedError(
+                    'A reduced number of eigenvectors can '
+                    'only be written in the Tamm-Dancoff '
+                    "approximation; use neigenvectors='all'")
+        self._cache_eig_data(irreducible=False, optical=optical)
+        w_T, C_T = self.get_spectral_weights(self.eig_data, self.df_S, None)
+        _, v_Rt, exclude_S = self.eig_data
+        nR = len(w_T)
+        N = nR if write_all else min(neigenvectors, nR)
+
+        # Collect the lowest N eigenvectors v_TR on master only
+        comm = self.context.comm
+        if comm.size > 1 and N > 0 and self.use_tammdancoff:
+            # Row t of v_Rt.T is eigenvector T, distributed as in
+            # diagonalize_tammdancoff(). Without Tamm-Dancoff, all
+            # eigenvectors are already on rank 0.
+            grid = BlacsGrid(comm, comm.size, 1)
+            desc_tR = grid.new_descriptor(nR, nR, -(-nR // comm.size), nR)
+            desc_TR = grid.new_descriptor(N, nR, N, nR)
+            v_TR = desc_tR.redistribute(desc_TR, v_Rt.T, subM=N)
+        elif comm.rank == 0:
+            v_TR = v_Rt[:, :N].T
+
+        if comm.rank == 0:
+            A_TS = np.zeros((N, self.nS), complex)
+            A_TS[:, np.delete(np.arange(self.nS), exclude_S)] = v_TR
+            np.savez(filename,
+                     omega_T=w_T * Hartree,
+                     weight_T=C_T * self._vchi_prefactor() * Hartree,
+                     A_TKvc=A_TS.reshape(N, self.nK, self.nv, self.nc),
+                     k_Kc=self.kd.bzk_kc,
+                     q_c=self.q_c,
+                     val_v=self.val_m,
+                     con_c=self.con_m,
+                     direction=self.direction,
+                     optical=optical,
+                     mode=self.mode,
+                     spinors=self.add_soc,
+                     use_tammdancoff=self.use_tammdancoff,
+                     cell_cv=self.gs.cd.cell_cv * Bohr,
+                     pbc_c=self.gs.cd.pbc_c)
+        comm.barrier()
+
     def collect_A_SS(self, A_sS):
         comm = self.context.comm
         if comm.rank == 0:
@@ -1047,10 +1221,12 @@ class BSEBackend:
             A_SS[:len(A_sS)] = A_sS
             Ntot = len(A_sS)
             for rank in range(1, comm.size):
-                buf = np.empty((self.ns, self.nS), dtype=complex)
+                _, myKsize = self.parallelisation_kpoints(rank)
+                nrows = myKsize * self.nv * self.nc
+                buf = np.empty((nrows, self.nS), dtype=complex)
                 comm.receive(buf, rank, tag=123)
-                A_SS[Ntot:Ntot + self.ns] = buf
-                Ntot += self.ns
+                A_SS[Ntot:Ntot + nrows] = buf
+                Ntot += nrows
         else:
             comm.send(A_sS, 0, tag=123)
         comm.barrier()
@@ -1209,6 +1385,25 @@ def read_spectrum(filename):
     return w_w, A_w
 
 
+def sum_over_poles(z_w, w_T, C_T, add_antiresonant=False):
+    """Return sum_T C_T / (z - w_T) for each complex frequency z in z_w.
+
+    If add_antiresonant is True, the antiresonant poles -w_T
+    with weights -C_T^* are included. This is done for each pair of poles
+    at once:
+
+        C / (z - w) - C^* / (z + w) = 2 (w Re C + i z Im C) / (z^2 - w^2)
+    """
+    vchi_w = np.empty(len(z_w), dtype=complex)
+    for iw, z in enumerate(z_w):
+        if add_antiresonant:
+            vchi_w[iw] = np.sum(2 * (w_T * C_T.real + 1j * z * C_T.imag)
+                                / (z**2 - w_T**2))
+        else:
+            vchi_w[iw] = np.sum(C_T / (z - w_T))
+    return vchi_w
+
+
 @dataclass
 class VChi:
     cd: CellDescriptor
@@ -1216,6 +1411,20 @@ class VChi:
     w_w: np.ndarray
     vchi_w: np.ndarray
     optical: bool
+
+    @classmethod
+    def from_excitons_file(cls, filename, w_w, eta=0.1, comm=None):
+        """Calculate v * chi at frequencies w_w (eV) with broadening eta (eV)
+        from a file written by BSE.write_excitons()."""
+        with np.load(filename) as data:
+            omega_T, weight_T = data['omega_T'], data['weight_T']
+            cd = CellDescriptor(data['cell_cv'] / Bohr, data['pbc_c'])
+            optical = bool(data['optical'])
+            tammdancoff = bool(data['use_tammdancoff'])
+        vchi_w = sum_over_poles(np.asarray(w_w) + 1j * eta, omega_T,
+                                weight_T, add_antiresonant=tammdancoff)
+        context = ResponseContext(txt=None, comm=comm)
+        return cls(cd, context, w_w, vchi_w, optical)
 
     def epsilon(self):
         assert self.optical
@@ -1331,6 +1540,7 @@ class BSEPlus:
                   q_c=self.q_c,
                   direction=self.bse_direction,
                   add_soc=self.bse_add_soc,
+                  _no_zora=self._no_zora,
                   txt='bse_calculation.txt',
                   comm=self.comm)
 
@@ -1372,8 +1582,10 @@ class BSEPlus:
                  rpa_gpw,
                  rpa_nbands,
                  w_w,
+                 *,
                  eshift=0.0,
                  bse_add_soc=False,
+                 _no_zora=False,
                  eta=0.1,
                  q_c=(0.0, 0.0, 0.0),
                  direction=0,
@@ -1431,6 +1643,7 @@ class BSEPlus:
         self.w_w = w_w
         self.eshift = eshift
         self.bse_add_soc = bse_add_soc
+        self._no_zora = _no_zora
         self.eta = eta
         self.q_c = list(q_c)
         self.bse_direction = direction

@@ -11,7 +11,7 @@ from gpaw.core.atom_centered_functions import (AtomArraysLayout,
 from gpaw.core.plane_waves import PWDesc
 from gpaw.core.uniform_grid import UGArray, UGDesc
 from gpaw.gpu import as_np
-from gpaw.mpi import MPIComm
+from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import trace, zips
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.symmetry import GPUSymmetrizationPlan, SymmetrizationPlan
@@ -24,7 +24,7 @@ class Density:
     @classmethod
     def from_data_and_setups(cls,
                              nt_sR: UGArray,
-                             taut_sR: UGArray,
+                             taut_sR: UGArray | None,
                              D_asii: AtomArrays,
                              charge: float,
                              setups: Setups,
@@ -59,7 +59,6 @@ class Density:
                            hund=False,
                            mgga=False):
         xp = nct_aX.xp
-        nt_sR = grid.zeros(ncomponents, xp=xp)
         atom_array_layout = AtomArraysLayout(
             [(setup.ni, setup.ni) for setup in setups],
             atomdist=atomdist, dtype=float if ncomponents < 4 else complex)
@@ -71,7 +70,10 @@ class Density:
                                               charge / len(setups))
                  for a, (setup, magmom_v)
                  in enumerate(zips(setups, magmom_av))}
+        nt_sR = basis_set.grid.zeros(ncomponents, xp=xp)
         basis_set.add_to_density(nt_sR.data, f_asi)
+        if nt_sR.desc.comm.size != grid.comm.size:
+            nt_sR = nt_sR.redist(grid, basis_set.kpt_band_comm, serial_comm)
         for a, D_sii in D_asii.items():
             D_sii[:] = unpack_density(
                 setups[a].initialize_density_matrix(f_asi[a]))
@@ -121,6 +123,7 @@ class Density:
         self.ndensities = self.ncomponents % 3
         self.collinear = self.ncomponents != 4
         self.natoms = len(delta0_a)
+        self.comm = self.grid.comm
 
         self._nct_R = None
         self._tauct_R = None
@@ -131,11 +134,15 @@ class Density:
         return f'Density({self.nt_sR}, {self.D_asii}, charge={self.charge})'
 
     def __str__(self) -> str:
-        return (f'density:\n'
-                f'  valence electrons: {self.nvalence}\n'
-                f'  components: {self.ncomponents}\n'
-                f'  grid points: {self.nt_sR.desc.size}\n'
-                f'  charge: {self.charge}  # |e|\n')
+        return (f'Density:\n'
+                f'  Valence electrons: {self.nvalence}\n'
+                f'  Components: {self.ncomponents}\n'
+                f'  Grid points: {self.nt_sR.desc.size}\n'
+                f'  Charge: {self.charge}  # |e|\n')
+
+    @property
+    def atomdist(self):
+        return self.D_asii.layout.atomdist
 
     @property
     def nct_R(self):
@@ -190,7 +197,7 @@ class Density:
         xp = self.D_asii.layout.xp
         ccc_aL = AtomArraysLayout(
             [delta_iiL.shape[2] for delta_iiL in self.delta_aiiL],
-            atomdist=self.D_asii.layout.atomdist,
+            atomdist=self.atomdist,
             xp=xp).empty()
 
         for a, D_sii in self.D_asii.items():
@@ -211,7 +218,7 @@ class Density:
             comp_charge += self.delta0_a[a]
         # comp_charge could be cupy.ndarray:
         comp_charge = float(comp_charge) * sqrt(4 * pi)
-        comp_charge = self.nt_sR.desc.comm.sum_scalar(comp_charge)
+        comp_charge = self.comm.sum_scalar(comp_charge)
         charge = comp_charge + self.charge - background_charge
         pseudo_charge = self.nt_sR[:self.ndensities].integrate().sum()
         if pseudo_charge != 0.0:
@@ -220,9 +227,7 @@ class Density:
 
     @trace
     def update(self, ibzwfs: IBZWaveFunctions, ked=False):
-        self.nt_sR.data[:] = 0.0
-        self.D_asii.data[:] = 0.0
-        ibzwfs.add_to_density(self.nt_sR, self.D_asii)
+        ibzwfs.calculate_density(self.nt_sR, self.D_asii)
         self.nt_sR.data[:self.ndensities] += self.nct_R.data
 
         # LCAO ...:
@@ -235,10 +240,8 @@ class Density:
 
     def update_ked(self, ibzwfs, symmetrize=True):
         if self.taut_sR is None:
-            self.taut_sR = self.nt_sR.new(zeroed=True)
-        else:
-            self.taut_sR.data[:] = 0.0
-        ibzwfs.add_to_ked(self.taut_sR)
+            self.taut_sR = self.nt_sR.new()
+        ibzwfs.add_to_ked(self.taut_sR)  # should be renamed to calc_ked() XXX
         self.taut_sR.data[:self.ndensities] += self.tauct_R.data
         if symmetrize:
             symmetries = ibzwfs.ibz.symmetries
@@ -262,7 +265,7 @@ class Density:
         else:
             # GPU version does all the work in rank 0 for now
             D_asii = self.D_asii.gather(copy=True)
-            if self.D_asii.layout.atomdist.comm.rank == 0:
+            if self.comm.rank == 0:
                 if self.symplan is None:
                     self.symplan = GPUSymmetrizationPlan(
                         symmetries, self.l_aj, D_asii.layout)
@@ -313,7 +316,7 @@ class Density:
             if len(ccc_L) > 1:
                 y, z, x = ccc_L[1:4]
                 dip_v -= np.array([x, y, z]) * (4 * pi / 3)**0.5
-        self.nt_sR.desc.comm.sum(dip_v)
+        self.comm.sum(dip_v)
         for nt_R in self.nt_sR[:self.ndensities]:
             dip_v -= as_np(nt_R.moment())
         return dip_v
@@ -338,7 +341,7 @@ class Density:
     def calculate_magnetic_moments(self):
         magmom_av = np.zeros((self.natoms, 3))
         magmom_v = np.zeros(3)
-        domain_comm = self.nt_sR.desc.comm
+        domain_comm = self.comm
 
         if self.ncomponents == 2:
             for a, D_sii in self.D_asii.items():

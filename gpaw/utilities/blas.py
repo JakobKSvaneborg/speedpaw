@@ -16,12 +16,15 @@ import numpy as np
 import scipy.linalg.blas as blas
 
 import gpaw.cgpaw as cgpaw
-from gpaw import debug
+from gpaw import GPAW_NO_C_EXTENSION, debug
 from gpaw.gpu import cupy_is_fake
 from gpaw.new import prod
 from gpaw.new.timer import trace
 from gpaw.typing import Array2D, ArrayND
 from gpaw.utilities import is_contiguous
+
+no_c_blas = GPAW_NO_C_EXTENSION or not hasattr(cgpaw, "mmm")
+"""True if using GPAW_NO_C_EXTENSION, or a noblas = True build"""
 
 
 def is_finite(array, tril=False):
@@ -518,57 +521,9 @@ def _gemmdot(a, b, alpha=1.0, beta=1.0, out=None, trans='n'):
     return out.reshape(outshape)
 
 
-if not hasattr(cgpaw, 'mmm'):
-    # These are the functions used with noblas=True
-    # TODO: move these functions elsewhere so that
-    # they can be used for unit tests
-
-    def op(o, m):
-        if o.upper() == 'N':
-            return m
-        if o.upper() == 'T':
-            return m.T
-        if o.upper() == 'C':
-            return m.conj().T
-        raise ValueError(f'unknown op: {o}')
-
-    def rk(alpha, a, beta, c, trans='c'):  # noqa
-        if c.size == 0:
-            return
-        if beta == 0:
-            c[:] = 0.0
-        else:
-            c *= beta
-        if trans == 'n':
-            c += alpha * a.conj().T.dot(a)
-        else:
-            a = a.reshape((len(a), -1))
-            c += alpha * a.dot(a.conj().T)
-
-    def r2k(alpha, a, b, beta, c, trans='c'):  # noqa
-        if c.size == 0:
-            return
-        if beta == 0.0:
-            c[:] = 0.0
-        else:
-            c *= beta
-        if trans == 'c':
-            c += (alpha * a.reshape((len(a), -1))
-                  .dot(b.reshape((len(b), -1)).conj().T) +
-                  alpha * b.reshape((len(b), -1))
-                  .dot(a.reshape((len(a), -1)).conj().T))
-        else:
-            c += alpha * (a.conj().T @ b + b.conj().T @ a)
-
-    def mmm(alpha: T, a: np.ndarray, opa: str,  # noqa
-            b: np.ndarray, opb: str,
-            beta: T, c: np.ndarray) -> None:
-        if beta == 0.0:
-            c[:] = 0.0
-        else:
-            c *= beta
-        c += alpha * op(opa, a).dot(op(opb, b))
-
+if no_c_blas:
+    from gpaw.utilities.blas_purepython import (mmm, op,  # noqa: F401, F811
+                                                r2k, rk)
     gemmdot = _gemmdot
 
 elif not debug:

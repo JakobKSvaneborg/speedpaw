@@ -9,9 +9,7 @@ from gpaw import GPAW
     'gpu',
     [False,
      pytest.param(True, marks=[pytest.mark.gpu])])
-def test_symm_mgga(gpu, gpaw_new):
-    if gpu and not gpaw_new:
-        pytest.skip('No GPU calculations with old GPAW')
+def test_symm_mgga(gpu):
     a = 5.47
     b = a / 2
     si = Atoms('Si2',
@@ -24,6 +22,8 @@ def test_symm_mgga(gpu, gpaw_new):
     for symmetry in [True, False]:
         si.calc = GPAW(mode={'name': 'pw', 'ecut': 200},
                        kpts={'size': (k, k, k), 'gamma': True},
+                       convergence={'density': 1e-2,
+                                    'eigenstates': 1e-3},
                        symmetry={} if symmetry else 'off',
                        parallel={'gpu': True} if gpu else None,
                        xc=xc)

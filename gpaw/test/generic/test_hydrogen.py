@@ -8,9 +8,9 @@ from ase.io import iread, read, write
 from ase.units import Bohr
 
 from gpaw import GPAW, FermiDirac
+from gpaw.io.log_file_reader import parse_file
 
 
-@pytest.mark.old_gpaw_only
 def test_generic_hydrogen(in_tmp_dir):
     a = 4.0
     h = 0.2
@@ -39,16 +39,16 @@ def test_generic_hydrogen(in_tmp_dir):
 
     # Test ase.db a bit:
     for name in ['h.json', 'h.db']:
-        con = connect(name, append=False)
-        con.write(hydrogen)
-        id = con.write(hydrogen, foo='bar', data={'abc': [1, 2, 3]})
-        assert id == 2
-        assert con.reserve(foo='bar') is None
-        row = con.get(foo='bar')
-        assert row.energy == e2
-        assert sum(row.data.abc) == 6
-        del con[1]
-        assert con.reserve(x=42) == 3
+        with connect(name, append=False) as con:
+            con.write(hydrogen)
+            id = con.write(hydrogen, foo='bar', data={'abc': [1, 2, 3]})
+            assert id == 2
+            assert con.reserve(foo='bar') is None
+            row = con.get(foo='bar')
+            assert row.energy == e2
+            assert sum(row.data.abc) == 6
+            del con[1]
+            assert con.reserve(x=42) == 3
 
         write('x' + name, hydrogen)
         write('xx' + name, [hydrogen, hydrogen])
@@ -57,12 +57,10 @@ def test_generic_hydrogen(in_tmp_dir):
         for n, h in zip([1, 0], iread(name + '@:')):
             assert n == len(h)
 
-    if hydrogen.calc.old:
-        # Test parsing of GPAW's text output:
-        h = read('h.txt')
-        error = abs(h.calc.get_eigenvalues() -
-                    hydrogen.calc.get_eigenvalues()).max()
-        assert error < 1e-5, error
+    # Test parsing of GPAW's text output:
+    eigs = [eig for _, eig, _ in
+            parse_file('h.txt', {'eigenvalues'})[0]['eigenvalues']]
+    assert eigs == pytest.approx(hydrogen.calc.get_eigenvalues(), abs=0.001)
 
     # Test get_electrostatic_potential() method
     v = hydrogen.calc.get_electrostatic_potential()

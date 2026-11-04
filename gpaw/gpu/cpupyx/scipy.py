@@ -1,4 +1,5 @@
 import gpaw.gpu.cpupyx.fft as fft
+import gpaw.gpu.cpupyx.interpolate as interpolate
 import gpaw.gpu.cpupyx.sparse as sparse
 
-__all__ = ['fft', 'sparse']
+__all__ = ['fft', 'sparse', 'interpolate']

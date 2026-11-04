@@ -3,7 +3,7 @@ The solvated jellium method is contained in this module.
 This enables electronically grand-canonical calculations to be calculated,
 typically for simulating electrochemical interfaces.
 
-This version the the solvated jellium method has been modified
+This version of the solvated jellium method has been modified
 and includes the Fluctuation Dissipation Theorem.
 """
 
@@ -21,37 +21,35 @@ from ase.parallel import paropen
 from ase.units import Bohr, Ha, _e, kB
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import find_peaks
+from scipy.special import erfc
 from scipy.stats import linregress
 
 import gpaw.mpi
-from gpaw import GPAW_NEW, ConvergenceError
+from gpaw import ConvergenceError
 from gpaw.dipole_correction import DipoleCorrection
 from gpaw.fd_operators import Gradient
 from gpaw.jellium import Jellium, JelliumSlab
 from gpaw.old.hamiltonian import RealSpaceHamiltonian
 from gpaw.old.logger import indent
-from gpaw.solvation.calculator import OldSolvationGPAW
+from gpaw.old.solvation.calculator import SolvationGPAW
+from gpaw.old.solvation.hamiltonian import SolvationRealSpaceHamiltonian
+from gpaw.old.solvation.poisson import WeightedFDPoissonSolver
 from gpaw.solvation.cavity import Power12Potential
-from gpaw.solvation.hamiltonian import SolvationRealSpaceHamiltonian
-from gpaw.solvation.poisson import WeightedFDPoissonSolver
 
 
-def SJM(*args, **kwargs):
-    """Backwards compatibility ..."""
-    if GPAW_NEW == 1:
-        from gpaw.new.ase_interface import GPAW
-        from gpaw.new.sjm import SJM
-        environment = SJM(cavity=kwargs.pop('cavity'),
-                          dielectric=kwargs.pop('dielectric'),
-                          interactions=kwargs.pop('interactions', None),
-                          **kwargs.pop('sj'))
-        return GPAW(
-            *args, **kwargs,
-            environment=environment)
+def SJM(*args, legacy_gpaw=True, **kwargs):
+    """The legacy SJM calculator (an ``OldSJM``).
+
+    New GPAW uses :class:`gpaw.extensions.electrochemistry.SJM` instead."""
+    if not legacy_gpaw:
+        raise ValueError(
+            'For new GPAW, use gpaw.extensions.electrochemistry.SJM as an '
+            'extension: GPAW(..., extensions=[SJM(solvation=..., '
+            'potentiostat={...})]).')
     return OldSJM(*args, **kwargs)
 
 
-class OldSJM(OldSolvationGPAW):
+class OldSJM(SolvationGPAW):
     r"""Solvated Jellium method.
     (Implemented as a subclass of the SolvationGPAW class.)
 
@@ -196,9 +194,10 @@ class OldSJM(OldSolvationGPAW):
 
         'dt': float
             Time step for the FDT calculation in fs. Default: 0.5.
-        'po_time': float
-            Relaxation-time constant of potentiostat. Default: 100.
-        'th_temp': float
+        'capacitance': float, capacitance in the equation. Default 1 muF
+        'resistance': float, resistance, Default 100 so that
+            the relaxation-time constant of potentiostat. Default: 100.
+        'temp_K': float
             Thermal temperature for the FDT calculation in K. Default: 300.
 
     slope_regression_depth : int
@@ -267,7 +266,7 @@ class OldSJM(OldSolvationGPAW):
                  'phi_pzc': None,
                  'filter': 10}})
 
-    default_parameters = copy.deepcopy(OldSolvationGPAW.default_parameters)
+    default_parameters = copy.deepcopy(SolvationGPAW.default_parameters)
     default_parameters.update({'poissonsolver': {'dipolelayer': 'xy'}})
     default_parameters['convergence'].update({'work function': 0.001})
     default_parameters.update({'sj': _sj_default_parameters})
@@ -445,15 +444,17 @@ class OldSJM(OldSolvationGPAW):
             # Default parameters if fdt is True
             self.parameters['sj']['fdt'] = {
                 'dt': 0.5,
-                'po_time': 100.0,
-                'th_temp': 300.0}
+                'capacitance': 1.0,
+                'resistance': 100.,
+                'temp_K': 300.0}
         elif isinstance(self.parameters['sj']['fdt'], dict):
             # If fdt is a dict, ensure the dictionary is complete
             fdt_dict = self.parameters['sj']['fdt']
             self.parameters['sj']['fdt'] = {
                 'dt': fdt_dict.get('dt', 0.5),
-                'po_time': fdt_dict.get('po_time', 100.0),
-                'th_temp': fdt_dict.get('th_temp', 300.0)}
+                'capacitance': fdt_dict.get('capacitance', 1.0),
+                'resistance': fdt_dict.get('resistance', 100.0),
+                'temp_K': fdt_dict.get('temp_K', 300.0)}
 
     def _quick_reinitialization(self):
         """Minimal reinitialization of electronic-structure stuff when only
@@ -624,7 +625,7 @@ class OldSJM(OldSolvationGPAW):
                 slope = linregress(previous_electrons,
                                    previous_potentials)[0]
                 self.log(f'Slope regressed from last {len(previous_electrons)}'
-                         f'attempts is {slope:.4f} V/electron,')
+                         f' attempts is {slope:.4f} V/electron,')
 
                 # get capacitance in muF/cm^2
                 area = np.linalg.det(atoms.cell[:2, :2])
@@ -665,8 +666,9 @@ class OldSJM(OldSolvationGPAW):
             if p.fdt:
                 fdt_dict = p['fdt']
                 dt = fdt_dict['dt']
-                po_time = fdt_dict['po_time']
-                th_temp = fdt_dict['th_temp']
+                capacitance = fdt_dict['capacitance']
+                resistance = fdt_dict['resistance']
+                temp_K = fdt_dict['temp_K']
 
                 rn = np.random.standard_normal(1)
 
@@ -677,20 +679,16 @@ class OldSJM(OldSolvationGPAW):
                     raise ValueError(
                         "Slope cannot be zero when calculating capacitance.")
 
-                capacitance = - _e * 1e22 / (area * p.slope)
-
                 p.excess_electrons += (
                     capacitance * (true_potential - p.target_potential)
-                    * (1 - np.exp(-dt / po_time))
+                    * (1 - np.exp(-dt / (capacitance * resistance)))
                     + rn[0] * np.sqrt(
-                        kB * th_temp * capacitance
-                            * (1 - np.exp(-2 * dt / po_time))
-                    )
-                )
+                        kB * temp_K * capacitance
+                        * (1 - np.exp(-2 * dt / (capacitance * resistance)))))
                 self.log(
                     f'Number of electrons is {p.excess_electrons:.4f} '
                     f'using the FDT, with slope of {p.slope:.4f} V/electron '
-                    f'and capacitance of ({capacitance:.4f} muF/cm2).'
+                    f'and vacuum capacitance of ({capacitance:.4f} muF/cm2).'
                 )
 
             else:
@@ -987,7 +985,7 @@ class OldSJM(OldSolvationGPAW):
             if 'z1' in background_charge:
                 if background_charge['z1'] == 'cavity_like':
                     self.parameters['background_charge'] = None
-        OldSolvationGPAW.initialize(self=self, atoms=atoms, reading=reading)
+        SolvationGPAW.initialize(self=self, atoms=atoms, reading=reading)
 
     def create_hamiltonian(self, realspace, mode, xc):
         """This differs from SolvationGPAW's create_hamiltonian method by the
@@ -1082,13 +1080,17 @@ class SJMPower12Potential(Power12Potential):
             atoms in Angstroms. [default: 2/3 Bohr].  Note that the
             default is overly dense and leads to longer waiting times between
             SCF cycles. A spacing of 1.5 Bohr is likely sufficient.
-    unsolv_backside: bool
-        Exclude implicit solvent from the region behind the electrode
-
+    unsolv_backside: bool or (float, float)
+        Exclude implicit solvent from the region under the electrode. In
+        z-periodic calculations (PW mode), the solvent is ramped smoothly to
+        vacuum, as 0.5 * erfc((z - (L - depth)) / width), defaulting to
+        (depth, width) = (1.0, 0.25) Angstroms; alternatively supply
+        (depth, width).
     """
 
     depends_on_el_density = False
     depends_on_atomic_positions = True
+    default_top_ramp = (1.0, 0.25)  # Angstrom: depth, width
 
     def __init__(self, atomic_radii=None, u0=0.180, pbc_cutoff=1e-6,
                  tiny=1e-10, H2O_layer=False,
@@ -1130,6 +1132,16 @@ class SJMPower12Potential(Power12Potential):
         s += indent(f'  H2O layer: {self.H2O_layer}\n')
         s += indent(f'  Only solvate front side: {self.unsolv_backside}\n')
         return s
+
+    def allocate(self):
+        super().allocate()
+        if self.unsolv_backside and self.gd.pbc_c[2]:
+            ramp = self.unsolv_backside
+            if not isinstance(ramp, (tuple, list)):
+                ramp = self.default_top_ramp
+            depth, width = (value / Bohr for value in ramp)
+            self.g_factor_g = 0.5 * erfc(
+                (self.r_vg[2] - (self.gd.cell_cv[2, 2] - depth)) / width)
 
     def write(self, writer):
         writer.write(

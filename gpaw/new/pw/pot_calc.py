@@ -19,14 +19,28 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
                  *,
                  relpos_ac,
                  atomdist,
+                 wf_grid,  # grid for wave functions
+                 wf_atomdist,  # atom-distribution for wave functions
+                 kpt_band_comm,  # complementary comm for wave functions
                  extensions,
                  soc=False,
                  xp=np):
+        """PW-mode potential calculator.
+
+        The distribution of the density is described by grid, fine_grid,
+        pw and atomsdist.
+
+        The wave functions are distributes via wf_grid and wf_atomdist.
+        """
         self.xp = xp
         self.pw = pw
         super().__init__(xc, poisson_solver, setups,
                          relpos_ac=relpos_ac,
                          extensions=extensions,
+                         grid=grid,
+                         wf_grid=wf_grid,
+                         wf_atomdist=wf_atomdist,
+                         kpt_band_comm=kpt_band_comm,
                          soc=soc)
 
         self.vbar_ag = setups.create_local_potentials(
@@ -48,7 +62,7 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
         self._dedtaut_g = None
 
     def interpolate(self, a_R, a_r=None):
-        return a_R.interpolate(self.fftplan, self.fftplan2,
+        return a_R.interpolate(plan1=self.fftplan, plan2=self.fftplan2,
                                grid=self.fine_grid, out=a_r)
 
     def restrict(self, a_r, a_R=None):
@@ -92,7 +106,7 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
         return e_xc
 
     @trace
-    def calculate_pseudo_potential(self, density, ibzwfs, vHt_h=None):
+    def calculate_pseudo_potential(self, density, vHt_h=None):
         nt_sr, nt0_g, taut_sr, e_xc, vxct_sr, dedtaut_sr = (
             self._interpolate_and_calculate_xc(self.xc, density))
 
@@ -128,8 +142,8 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
             vt_sR.data[1] = vt_sR.data[0]
         vt_sR.data[density.ndensities:] = 0.0
 
-        # e_external = self.external_potential.update_potential(vt_sR, density)
-        e_external = 0.0
+        for ext in self.extensions:
+            ext.update2pw(nt0_g, vHt_h, vxct_sr)
 
         vtmp_R = vt_sR.desc.empty(xp=self.xp)
         for spin, (vt_R, vxct_r) in enumerate(zips(vt_sR, vxct_sr)):
@@ -142,16 +156,15 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
 
         return ({'coulomb': e_coulomb,
                  'zero': e_zero,
-                 'xc': e_xc,
-                 'external': e_external},
+                 'xc': e_xc},
                 vt_sR,
                 dedtaut_sr,
                 vHt_h,
                 V_aL,
                 e_stress)
 
-    def move(self, relpos_ac, atomdist):
-        super().move(relpos_ac, atomdist)
+    def move(self, relpos_ac, atomdist, wf_atomdist):
+        super().move(relpos_ac, atomdist, wf_atomdist)
         self.poisson_solver.move(relpos_ac, atomdist)
         self.vbar_ag.move(relpos_ac, atomdist)
         self.vbar_g.data[:] = 0.0
@@ -169,15 +182,21 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
         if self._vt_g is not None:
             return self._vt_g, self._nt_g, self._dedtaut_g
 
+        pw1 = self.vbar0_g.desc if self.vbar0_g is not None else None
+        pw = self.pw
+
         nt_R = spinsum(density.nt_sR)
-        vt_R = spinsum(potential.vt_sR, mean=True)
-        self._vt_g = vt_R.fft(self.fftplan, pw=self.pw)
         self._nt_g = nt_R.fft(self.fftplan, pw=self.pw)
+
+        self._vt_g = fft_and_scatter(
+            potential.vt_sR, pw1, pw, self.fftplan, self.kpt_band_comm,
+            self.distribute_density)
 
         dedtaut_sR = potential.dedtaut_sR
         if dedtaut_sR is not None:
-            dedtaut_R = spinsum(dedtaut_sR, mean=True)
-            self._dedtaut_g = dedtaut_R.fft(self.fftplan, pw=self.pw)
+            self._dedtaut_g = fft_and_scatter(
+                dedtaut_sR, pw1, pw, self.fftplan, self.kpt_band_comm,
+                self.distribute_density)
         else:
             self._dedtaut_g = None
 
@@ -214,6 +233,35 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
         for ext in self.extensions:
             stress_vv += ext.stress_contribution()
         return stress_vv
+
+
+def fft_and_scatter(a_sR,
+                    pw1,
+                    pw,
+                    fftplan,
+                    kpt_band_comm,
+                    distribute_density):
+    if not distribute_density:
+        a1_g = None
+        a1_R = spinsum(a_sR, mean=True).gather()
+        if a1_R is not None:
+            a1_g = a1_R.fft(fftplan, pw=pw1)
+        if pw.comm.size == 1:
+            return a1_g
+        a_g = pw.empty(xp=a_sR.xp)
+        a_g.scatter_from(a1_g)
+        return a_g
+
+    a1_g = None
+    if kpt_band_comm.rank == 0:
+        a1_R = spinsum(a_sR, mean=True).gather()
+        if a1_R is not None:
+            a1_g = a1_R.fft(fftplan, pw=pw1)
+    if pw.comm.size == 1:
+        return a1_g
+    a_g = pw.empty(xp=a_sR.xp)
+    a_g.scatter_from(a1_g)
+    return a_g
 
 
 ERROR = (

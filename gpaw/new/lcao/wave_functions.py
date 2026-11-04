@@ -12,6 +12,7 @@ from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 from gpaw.new.wave_functions import WaveFunctions
 from gpaw.setup import Setups
 from gpaw.typing import Array2D
+from gpaw.utilities.blas import mmm
 
 
 class LCAOWaveFunctions(WaveFunctions, XP):
@@ -27,7 +28,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                  relpos_ac: Array2D,
                  atomdist: AtomDistribution,
                  kpt_c=(0.0, 0.0, 0.0),
-                 domain_comm: MPIComm = serial_comm,
+                 domain_band_comm: MPIComm = serial_comm,
                  spin: int = 0,
                  q: int = 0,
                  k: int = 0,
@@ -44,7 +45,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                          atomdist=atomdist,
                          ncomponents=ncomponents,
                          dtype=C_nM.dtype,
-                         domain_comm=domain_comm,
+                         domain_band_comm=domain_band_comm,
                          band_comm=C_nM.dist.comm)
         XP.__init__(self, C_nM.xp)
         self.tci_derivatives = tci_derivatives
@@ -56,9 +57,6 @@ class LCAOWaveFunctions(WaveFunctions, XP):
 
         self.bytes_per_band = (self.array_shape(global_shape=True)[0] *
                                C_nM.data.itemsize)
-
-        # This is for TB-mode (and MYPY):
-        self.V_MM: Matrix
 
         self._L_MM = None
 
@@ -124,7 +122,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
     @property
     def _layout(self):
         atomdist = AtomDistribution.from_atom_indices(
-            list(self.P_aMi),
+            list(self.P_aMi.keys()),
             self.domain_comm,
             natoms=len(self.setups))
         return AtomArraysLayout([setup.ni for setup in self.setups],
@@ -141,10 +139,15 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             # C_nM.data in order for us to be able to tell that the
             # data is uninitialized:
             if not isinstance(self.C_nM, Matrix):
-                raise RuntimeError('There are no projections or wavefunctions')
+                raise RuntimeError(
+                    'Can not calculate projections due to '
+                    'wave function collapse!')
 
-            for a, P_Mi in self.P_aMi.items():
-                self._P_ani[a][:] = self.C_nM.data @ P_Mi
+            if self.xp is np:
+                mmm(1.0, self.C_nM.data, 'N', self.P_aMi.data, 'N',
+                    0.0, self._P_ani.data)
+            else:
+                self._P_ani.data[:] = self.C_nM.data @ self.P_aMi.data
 
         return self._P_ani
 
@@ -160,7 +163,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         f_n = self.weight * self.spin_degeneracy * self.myocc_n
         self.add_to_atomic_density_matrices(f_n, D_asii)
 
-    def gather_wave_function_coefficients(self) -> np.ndarray:
+    def gather_wave_function_coefficients(self) -> np.ndarray | None:
         C_nM = self.C_nM.gather()
         if C_nM is not None:
             return C_nM.data
@@ -235,7 +238,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             P_aMi=self.P_aMi,
             relpos_ac=self.relpos_ac,
             atomdist=self.atomdist,
-            domain_comm=self.domain_comm,
+            domain_band_comm=self.domain_band_comm,
             kpt_c=self.kpt_c,
             spin=self.spin,
             q=self.q,
@@ -245,6 +248,16 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         wfs.eig_n = self.eig_n[n1:n2]
         wfs._occ_n = self.occ_n[n1:n2]
         return wfs
+
+    def collect_bands_and_domain(self,
+                                 n1: int = 0,
+                                 n2: int = 0) -> LCAOWaveFunctions | None:
+        """Collect range of bands to master of band and domain comms."""
+        wfs = self.collect_bands(n1, n2)
+        if wfs is None or self.domain_comm.size == 1:
+            return wfs
+        else:
+            raise NotImplementedError
 
     def force_contribution(self, potential: Potential, F_av: Array2D):
         from gpaw.new.lcao.forces import add_force_contributions
@@ -261,6 +274,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                                 P_aMi=self.P_aMi,
                                 relpos_ac=self.relpos_ac,
                                 atomdist=self.atomdist,
+                                domain_band_comm=self.domain_band_comm,
                                 kpt_c=self.kpt_c,
                                 spin=self.spin,
                                 q=self.q,
@@ -306,6 +320,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         return wfs
 
     def to_pw_expansion(self, nbands, pw):
+        """Evaluate wave-functions in real-space, then FFT to plane-waves."""
         grid = self.basis.grid.new(kpt=self.kpt_c, dtype=self.dtype)
         pw = pw.new(kpt=self.kpt_c)
 
@@ -315,20 +330,33 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         mynbands, M = self.C_nM.dist.shape
         if self.ncomponents < 4:
             psit_nG = pw.empty(nbands, self.band_comm)
-            psit_R = grid.empty()
+            assert mynbands <= psit_nG.data.shape[0]
+
+            # In order to save memory for the wave functions in real-space,
+            # we do maximum 30 bands at a time:
+            B = max(min(mynbands, 30), 1)
+            psit_bR = grid.empty(B)
 
             if grid.dtype != pw.dtype:
-                psit0_R = grid.new(dtype=pw.dtype).empty()
-            for C_M, psit_G in zip(self.C_nM.data, psit_nG, strict=False):
-                psit_R.data[:] = 0.0
-                self.basis.lcao_to_grid(as_np(C_M), psit_R.data, self.q)
+                psit0_bR = grid.new(dtype=pw.dtype).empty(B)
+            for n1 in range(0, mynbands, B):
+                n2 = n1 + B
+                if n2 > mynbands:
+                    n2 = mynbands
+                    psit_bR = psit_bR[:n2 - n1]
+                    if grid.dtype != pw.dtype:
+                        psit0_bR = psit0_bR[:n2 - n1]
+                C_bM = self.C_nM.data[n1:n2]
+                psit_bR.data[:] = 0.0
+                self.basis.lcao_to_grid(as_np(C_bM), psit_bR.data, self.q,
+                                        block_size=n2 - n1)
                 if np.issubdtype(self.dtype, np.complexfloating):
-                    psit_R.data *= emikr_R
+                    psit_bR.data *= emikr_R
                 if grid.dtype != pw.dtype:
-                    psit0_R.data[:] = psit_R.data
-                    psit0_R.fft(out=psit_G)
+                    psit0_bR.data[:] = psit_bR.data
+                    psit0_bR.fft(out=psit_nG[n1:n2])
                 else:
-                    psit_R.to_pbc_grid().fft(out=psit_G)
+                    psit_bR.to_pbc_grid().fft(out=psit_nG[n1:n2])
             return psit_nG.to_xp(self.xp)
 
         psit_nsG = pw.empty((nbands, 2), self.band_comm)
@@ -342,10 +370,11 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             psit_sR.fft(out=psit_sG)
         return psit_nsG
 
-    def to_uniform_grid(self, nbands, grid):
-        grid = grid.new(kpt=self.kpt_c, dtype=self.dtype)
+    def to_uniform_grid(self, n1, n2):
+        nbands = n2 - n1
+        grid = self.basis.grid.new(kpt=self.kpt_c, dtype=self.dtype)
         psit_nR = grid.zeros(nbands, self.band_comm)
         mynbands = len(self.C_nM.data)
-        self.basis.lcao_to_grid(self.C_nM.to_xp(np).data,
+        self.basis.lcao_to_grid(self.C_nM.to_xp(np).data[n1:n2],
                                 psit_nR.data[:mynbands], self.q)
         return psit_nR.to_xp(self.xp)

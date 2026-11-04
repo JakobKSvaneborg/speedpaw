@@ -1,6 +1,8 @@
-==========
-Benchmarks
-==========
+.. _benchmarks:
+
+===========================
+Perfomance index benchmarks
+===========================
 
 .. image:: pw-perf-index.svg
 .. image:: lcao-perf-index.svg
@@ -19,7 +21,7 @@ Test systems
     :header-rows: 1
 
 
-Paramaters
+Parameters
 ==========
 
 * PBE
@@ -28,11 +30,15 @@ Paramaters
 
 * 14 electron potential for Cr
 
-  * PW: 800 eV plane-wave cutoff
-  * LCAO: 0.15 Å grid-spacing and ``dzp`` basis sets
-  * FD: 0.15 Å grid-spacing
+* PW: 800 eV plane-wave cutoff
+
+* LCAO: 0.15 Å grid-spacing and ``dzp`` basis sets
+
+* FD: 0.15 Å grid-spacing
 
 * default parameters for everything else
+  (except for the :mol:`Au_309` cluster where a Fermi-Dirac smearing of
+  width 0.1 eV is used)
 
 
 PW-mode performance index
@@ -41,7 +47,7 @@ PW-mode performance index
 The total time for one material is the sum of two steps
 (`t=\Delta t_1 + \Delta t_2`):
 
-1) time for for a complete SCF calculation
+1) time for a complete SCF calculation
 2) time for second SCF calculation after a small displacement
    of positions (or cell)
 
@@ -52,14 +58,6 @@ The total time for one material is the sum of two steps
 
 Results
 =======
-
-Figure shows:
-
-* `t_i^0 / t_i`
-* `\Delta t_2 / t`
-* Memory usage per core
-
-.. image:: benchmark.png
 
 PW-mode results for latest version:
 
@@ -105,7 +103,34 @@ History
 * Added two more systems (``ErGe-2M``, ``Fe8O8-3M``).
 
 
-The future
-----------
+2026, April
+-----------
 
 * Added one more system: ``Mn2O2-3M``.
+* Modified all the initial magnetic moments, s.t. the correct ground
+  states are found.
+* Modified expected timings, s.t. the PW score remains unchanged.
+
+
+2026, August
+------------
+
+* Using old default for density convergence.
+
+
+2026, October
+-------------
+
+* Using default for density convergence again.
+* No longer using "Xeon40" nodes.
+* Update reference timings to those from August 23, 2026, where the PW-score
+  was 135.37.
+* Using geometric mean for the score formula
+
+
+2026, November
+--------------
+
+* Using "epyc96" instead of "xeon56" for ``Mo60S120-1`` system.  Rescaled
+  the score to match old value.
+* Add :mol:`Au_309` cluster.

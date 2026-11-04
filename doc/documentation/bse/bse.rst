@@ -459,6 +459,20 @@ Tamm-Dancoff approximation
 ==========================
 
 The Tamm-Dancoff approximation corresponds to `\epsilon_S >= 0` in Eq. :eq:`epsilon_S`.
+Only the resonant block of the Hamiltonian is then diagonalized, and it gives
+the excitation energies `E_{\lambda} > 0` with weights `C_{\lambda}`.
+For every resonant pole, the density response function also has an
+antiresonant pole at `-E_{\lambda}` with weight `-C_{\lambda}^{\ast}`:
+
+.. math::
+
+   \chi(\omega) \propto \sum_{\lambda}
+   \left[\frac{C_{\lambda}}{\omega - E_{\lambda} + i\eta}
+   - \frac{C^{\ast}_{\lambda}}{\omega + E_{\lambda} + i\eta}\right]
+
+The antiresonant term changes the imaginary part of the spectrum very little,
+but it is needed for the correct real part, e.g. for the static dielectric
+constant.
 
 .. [#Review] G. Onida, L. Reining and A. Rubio,
             Electronic excitations: density-functional versus many-body Green's-function approaches,

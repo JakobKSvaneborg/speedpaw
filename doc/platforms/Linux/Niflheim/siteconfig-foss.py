@@ -2,11 +2,13 @@ import os
 
 scalapack = True
 fftw = True
+mpi = True
+compiler = "mpic++"
+use_cpp = True
 
 # Clean out any autodetected things, we only want the EasyBuild
 # definitions to be used.
 libraries = ['openblas', 'fftw3', 'readline', 'gfortran']
-mpi_libraries = []
 include_dirs = []
 undef_macros = []
 
@@ -52,15 +54,15 @@ if cupy:
     library_dirs += [os.path.join(cupy, 'lib'), os.path.join(cuda, 'lib')]
 
     cpuarch = os.getenv('CPU_ARCH')
-    if cpuarch == 'icelake':  # Also covers sapphirelake
+    if cpuarch in ['icelake', 'icelake_el9']:  # Also covers sapphirelake
         gpu_compile_args = ['-O3',
                             '-g',
                             '-gencode', 'arch=compute_80,code=sm_80']
-    elif cpuarch == 'sapphirerapids':
+    elif cpuarch == 'sapphirerapids_el9':
         gpu_compile_args = ['-O3',
                             '-g',
                             '-gencode', 'arch=compute_90,code=sm_90']
-    elif cpuarch == 'skylake_el8':
+    elif cpuarch in ['skylake_el8', 'skylake_el9']:
         gpu_compile_args = ['-O3',
                             '-g',
                             '-gencode', 'arch=compute_86,code=sm_86']
@@ -70,6 +72,3 @@ if cupy:
         raise RuntimeError(f'CuPy loaded but unknown $CPU_ARCH={cpuarch}')
 else:
     gpu = False
-
-compiler = "mpic++"
-use_cpp = True

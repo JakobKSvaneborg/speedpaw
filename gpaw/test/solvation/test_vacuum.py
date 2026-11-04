@@ -1,14 +1,17 @@
 import numpy as np
 import pytest
 from ase.build import molecule
+from ase.units import Ha
 
 from gpaw import GPAW
+from gpaw.old.solvation import SolvationGPAW
 from gpaw.solvation import (EffectivePotentialCavity, LinearDielectric,
-                            Power12Potential, SolvationGPAW)
+                            Power12Potential, Solvation)
 from gpaw.utilities.adjust_cell import adjust_cell
 
 
-def test_solvation_vacuum():
+@pytest.mark.parametrize('gpaw_new', [False, True])
+def test_solvation_vacuum(gpaw_new):
     SKIP_REF_CALC = True
 
     energy_eps = 0.0005 / 8
@@ -25,8 +28,8 @@ def test_solvation_vacuum():
     adjust_cell(atoms, vac, h)
 
     convergence = {
-        'energy': energy_eps * 0.1,
-        'forces': forces_eps * 0.1,
+        'energy': energy_eps * 1e-2,
+        'forces': forces_eps * 1e-2,
         'density': 10.0,
         'eigenstates': 10.0}
 
@@ -42,21 +45,25 @@ def test_solvation_vacuum():
                          [0.0, 1.60924, 0.05999],
                          [0.0, -1.60924, 0.05999]])
 
-    atoms.calc = SolvationGPAW(
-        mode='fd',
-        xc='LDA',
-        h=h,
-        convergence=convergence,
+    solvation = dict(
         cavity=EffectivePotentialCavity(
             effective_potential=Power12Potential(atomic_radii=atomic_radii,
                                                  u0=u0),
             temperature=T),
         dielectric=LinearDielectric(epsinf=1.0))
-    Etest = atoms.get_potential_energy()
-    if atoms.calc.old:
-        Eeltest = atoms.calc.get_electrostatic_energy()
+    kwargs = dict(mode='fd', xc='LDA', h=h,
+                  eigensolver={'name': 'davidson', 'niter': 3},
+                  convergence=convergence)
+    if gpaw_new:
+        atoms.calc = GPAW(**kwargs, extensions=[Solvation(**solvation)])
     else:
-        Eeltest = Etest - atoms.calc.dft.solvation.interaction_energy()
+        atoms.calc = SolvationGPAW(**kwargs, **solvation)
+    Etest = atoms.get_potential_energy()
+    if gpaw_new:
+        e_ia = atoms.calc.dft.solvation.get_energy_contributions()
+        Eeltest = Etest - Ha * sum(e_ia.values())
+    else:
+        Eeltest = atoms.calc.get_electrostatic_energy()
     Ftest = atoms.get_forces()
     assert Etest == pytest.approx(
         Eref, abs=energy_eps * atoms.calc.get_number_of_electrons())

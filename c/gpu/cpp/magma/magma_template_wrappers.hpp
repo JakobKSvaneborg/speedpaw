@@ -1,8 +1,13 @@
 #pragma once
 
 #include "magma_gpaw.hpp"
-#include "gpu/cpp/utils.hpp"
+#include "utils.hpp"
 #include "gpu/cpp/gpu_core.hpp"
+
+// Thin template wrappers around MAGMA's C-API
+
+namespace gpaw
+{
 
 // Templated in-place transpose, works for both real and complex matrices
 template<typename T>
@@ -305,3 +310,5 @@ magma_int_t magma_Xheevd_gpu(const MagmaEighContext& context, magmaComplex<RealT
         workspace.iwork, workspace.liwork, &info
     );
 }
+
+} // namespace gpaw

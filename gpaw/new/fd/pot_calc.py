@@ -7,11 +7,12 @@ import numpy as np
 from gpaw.core import UGDesc
 from gpaw.new import spinsum, trace, zips
 from gpaw.new.pot_calc import PotentialCalculator
+from gpaw.mpi import serial_comm
 
 
 class FDPotentialCalculator(PotentialCalculator):
     def __init__(self,
-                 wf_grid: UGDesc,
+                 grid: UGDesc,
                  fine_grid: UGDesc,
                  setups,
                  xc,
@@ -19,11 +20,13 @@ class FDPotentialCalculator(PotentialCalculator):
                  *,
                  relpos_ac,
                  atomdist,
+                 wf_grid,  # grid for wave functions
+                 wf_atomdist,  # atom-distribution for wave functions
+                 kpt_band_comm,  # complementary comm for wave functions
                  interpolation_stencil_range=3,
                  extensions=None,
                  xp=np):
         self.fine_grid = fine_grid
-        self.grid = wf_grid
 
         self.vbar_ar = setups.create_local_potentials(fine_grid, relpos_ac,
                                                       atomdist, xp=xp)
@@ -37,12 +40,16 @@ class FDPotentialCalculator(PotentialCalculator):
 
         n = interpolation_stencil_range
         self.interpolation_stencil_range = n
-        self._interpolate = wf_grid.transformer(fine_grid, n, xp=xp)
-        self._restrict = fine_grid.transformer(wf_grid, n, xp=xp)
+        self._interpolate = grid.transformer(fine_grid, n, xp=xp)
+        self._restrict = fine_grid.transformer(grid, n, xp=xp)
 
         self.xp = xp
 
         super().__init__(xc, poisson_solver, setups,
+                         grid=grid,
+                         wf_grid=wf_grid,
+                         wf_atomdist=wf_atomdist,
+                         kpt_band_comm=kpt_band_comm,
                          relpos_ac=relpos_ac,
                          extensions=extensions)
 
@@ -80,7 +87,7 @@ class FDPotentialCalculator(PotentialCalculator):
         return nt_sr, None, None
 
     @trace
-    def calculate_pseudo_potential(self, density, ibzwfs, vHt_r):
+    def calculate_pseudo_potential(self, density, vHt_r):
         nt_sr, _, _ = self._interpolate_density(density.nt_sR)
         grid2 = nt_sr.desc
 
@@ -122,28 +129,24 @@ class FDPotentialCalculator(PotentialCalculator):
         vt_sr = vxct_sr
         vt_sr.data += vHt_r.data + self.vbar_r.data
 
-        e_env = 0.0
         for ext in self.extensions:
-            e_env += ext.update2(nt_r, vHt_r, vt_sr)
+            ext.update2(nt_r, vHt_r, vt_sr)
 
         vt_sR = self.restrict(vt_sr)
-
-        e_external = e_env
 
         V_aL = self.ghat_aLr.integrate(vHt_r)
 
         return ({'coulomb': e_coulomb,
                  'zero': e_zero,
-                 'xc': e_xc,
-                 'external': e_external},
+                 'xc': e_xc},
                 vt_sR,
                 dedtaut_sr,
                 vHt_r,
                 V_aL,
                 np.nan)
 
-    def move(self, relpos_ac, atomdist):
-        super().move(relpos_ac, atomdist)
+    def move(self, relpos_ac, atomdist, wf_atomdist):
+        super().move(relpos_ac, atomdist, wf_atomdist)
         self.ghat_aLr.move(relpos_ac, atomdist)
         self.vbar_ar.move(relpos_ac, atomdist)
         self.vbar_ar.to_uniform_grid(out=self.vbar_r)
@@ -151,6 +154,9 @@ class FDPotentialCalculator(PotentialCalculator):
     def force_contributions(self, Q_aL, density, potential):
         nt_R = spinsum(density.nt_sR)
         vt_R = spinsum(potential.vt_sR, mean=True)
+        if self.distribute_density:
+            vt_R = vt_R.redist(nt_R.desc, self.kpt_band_comm, serial_comm)
+
         dedtaut_sR = potential.dedtaut_sR
         if dedtaut_sR is not None:
             dedtaut_R = spinsum(dedtaut_sR, mean=True)
@@ -160,8 +166,10 @@ class FDPotentialCalculator(PotentialCalculator):
 
         nt_r = self.interpolate(nt_R)
         if not nt_r.desc.pbc_c.all():
-            scale = nt_R.integrate() / nt_r.integrate()
-            nt_r.data *= scale
+            Nt = nt_r.integrate()
+            if Nt != 0.0:
+                scale = nt_R.integrate() / Nt
+                nt_r.data *= scale
 
         F_avL = self.ghat_aLr.derivative(potential.vHt_x)
         force_av = np.zeros((len(Q_aL), 3))

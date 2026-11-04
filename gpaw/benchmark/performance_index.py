@@ -18,63 +18,37 @@ PARAMS = dict(
     kpts={'density': 5.0},
     setups={'Cr': '14'})
 
-
-# Reference numbers:
+# Reference numbers for 93a9f38a (2026-08-23) where the score was 135.37
 #
 # 1) energy
 # 2) change in energy after first step
-# 3) number of cores
-# 4) time in seconds
-#
-# Initial set of 14 materials for the first bechmark-run
-# with old GPAW (version 25.7.0):
-REFERENCES0 = {
-    'Bi2Se3-3': (-21.46195, -0.18655, 24, 46.74),
-    'C60-0': (-530.92535, -0.44820, 24, 204.56),
-    'C72-2': (-530.92535, -0.44820, 24, 389.18),
-    'C2-3': (-18.19611, -0.00000, 24, 11.11),
-    'Ga2F4N4H10-3': (-99.08900, 0.00013, 40, 80.28),
-    'H2-0': (-6.77477, 0.11710, 24, 3.78),
-    'LiC8-3': (-75.37653, 0.66102, 24, 32.01),
-    'Fe8-3M': (-72.37710, -0.00713, 24, 114.55),
-    'Al96-2': (-350.06299, -0.01156, 40, 1434.00),
-    'Mo60S120-1': (-1291.31046, 7.55276, 56, 6239.00),
-    'OPt24-2': (-153.25143, -1.61599, 40, 999.75),
-    'CrSi2As4-2M': (-38.89434, -0.17154, 24, 100.10),
-    'VI2-2M': (-9.29013, -0.77486, 24, 31.65),
-    'Ti2Br6-3': (-32.64699, -0.00286, 24, 155.44)}
+# 3) time in seconds for first SCF-loop
+# 4) time in seconds for second SCF-loop
+# 5) number of cores
+REFERENCES = {
+    'Au309-0': (-887.614304, -2.624100, 2974.199, 1465.183, 96),
+    'C60-0': (-530.925349, -0.448654, 109.893, 123.068, 24),
+    'H2-0': (-6.774772, 0.116978, 2.010, 1.754, 24),
+    'Mo60S120-1': (-1291.310448, 7.307662, 1190.626, 1094.077, 96),
+    'Al96-2': (-350.063003, -0.011439, 471.479, 313.554, 56),
+    'C72-2': (-663.738614, 3.402337, 196.032, 160.110, 24),
+    'OPt24-2': (-153.251314, -1.615132, 387.286, 371.150, 56),
+    'CrSi2As4-2M': (-38.894335, -0.171535, 65.472, 53.413, 24),
+    'ErGe-2M': (-6.368646, -0.060517, 35.275, 25.881, 24),
+    'MnVS2-2M': (-29.117767, -0.000157, 31.617, 21.416, 24),
+    'PtLi2O6-2M': (-41.787156, -1.634611, 205.021, 229.426, 24),
+    'VI2-2M': (-12.964885, -0.000175, 22.765, 14.061, 24),
+    'V3Cl6-2N': (-51.117283, -0.101856, 1213.712, 1047.167, 24),
+    'Bi2Se3-3': (-8.910546, -0.000791, 34.835, 18.053, 24),
+    'C2-3': (-18.196111, -0.000001, 5.178, 2.142, 24),
+    'Ga2F4N4H10-3': (-99.089000, 0.000040, 34.035, 19.443, 56),
+    'LiC8-3': (-75.376528, 0.646791, 16.008, 12.937, 24),
+    'Ti2Br6-3': (-32.647000, -0.002832, 90.360, 67.567, 24),
+    'Fe8-3M': (-72.377091, -0.007147, 54.416, 37.512, 24),
+    'Fe8O8-3M': (-126.756356, -0.000000, 274.414, 65.307, 56),
+    'Mn2O2-3M': (-19.122740, -0.006832, 40.559, 23.674, 24)}
 
-RESCALE_FACTOR = 1.0
-
-# New materials for second run
-# (new GPAW, master branch Nov. 11 2025):
-REFERENCES0 |= {
-    'MnVS2-2M': (-29.11777, -0.00014, 24, 98.608),
-    'PtLi2O6-2M': (-40.713, -2.068, 24, 454.22),
-    'V3Cl6-2N': (-51.117, -0.102, 24, 3364.039)}
-
-# Score for the 14 systems was 94.34.
-# Rescaling to 17 systems:
-old = 94.34
-new = (old / 100 * 14 + 3) / 17 * 100
-RESCALE_FACTOR *= old / new
-
-# New initial magmoms for MnVS2-2M (new GPAW, master branch Nov 25 2025).
-# Time for MnVS2-2M system changed from 98.608 to 68.767 seconds:
-REFERENCES0['MnVS2-2M'] = (-29.11777, -0.00014, 24, 68.767)
-
-# New score for 17 systems: 115.80
-old = 115.80
-# Adding two more converged systems:
-REFERENCES0 |= {
-    'ErGe-2M': (-5.557, -0.0578, 24, 72.937),
-    'Fe8O8-3M': (-126.756, 0.000025, 40, 316.031)}
-new = (old / 100 * 17 + 2) / 19 * 100
-RESCALE_FACTOR *= old / new
-
-# Not yet included in benchmark:
-REFERENCES = REFERENCES0 | {
-    'Mn2O2-3M': (0.0, 0.0, 24, 9999999)}
+RESCALE_FACTOR = 1.3675
 
 NAMES = sorted(REFERENCES, key=lambda name: name.split('-')[::-1])
 
@@ -82,45 +56,54 @@ NAMES = sorted(REFERENCES, key=lambda name: name.split('-')[::-1])
 def score(data: dict[str, float]) -> tuple[float, int]:
     """GPAW's PW-index (or score).
 
-    With `N` materials and times for completion of each
+    With `N` materials out of `N_{tot}` converging and
+    times for completion of each
     material `t_i`, we get this index (normalized to 100
-    for the first run with reference times `t_i^0`):::
+    for the first run with reference times `t_i^0`)::
 
-                   0
-              N   t
-       100 α ---   i
-       ----- >   ----.
-         N   ---  t
-             i=1   i
 
-    The rescaling factor α is used for rescaling the
+                N
+               ---  0       1/N
+       100 α ( | | t  / t  )    N / N_tot.
+               i=1  i    i
+
+
+    The rescaling factor α (RESCALE_FACTOR) is used for rescaling the
     index when new materials are added or hardware is updated.
     """
-    s = 0.0
-    n = 0
-    for name, (_, _, _, tref) in REFERENCES0.items():
-        if name in data:
-            s += tref / data[name]
-            n += 1
-    return 100 * RESCALE_FACTOR * s / len(REFERENCES0), n
+    s = 1.0
+    N = 0
+    Ntot = len(REFERENCES)
+    for name, (_, _, tref1, tref2, _) in REFERENCES.items():
+        t = data[name]
+        if np.isinf(t):
+            continue
+        s *= (tref1 + tref2) / t
+        N += 1
+    return 100 * RESCALE_FACTOR * s**(1 / N) * N / Ntot, N
 
 
 def workflow(skip: list[str] | None = None) -> list:
     """MyQueue workflow."""
     from myqueue.workflow import run
     handles = []
-    for name, (_, _, cores, _) in REFERENCES.items():
+    for name, (_, _, t1, t2, cores) in REFERENCES.items():
         if skip and name in skip:
             continue
         tmax = '2h'
         if cores == 24:
-            nodename = 'xeon24el8'
-        if cores == 40:
-            nodename = 'xeon40el8_clx'
-            tmax = '3h'
+            est_time = t1 + t2
+            if est_time > 180:
+                nodename = 'xeon24el9'
+            else:
+                nodename = 'xeon24el9_test'
+                tmax = '10m'
         elif cores == 56:
-            nodename = 'xeon56'
+            nodename = 'xeon56el9'
             tmax = '7h'
+        elif cores == 96:
+            nodename = 'epyc96el9'
+            tmax = '3h'
 
         handle = run(function=work,
                      args=[name],
@@ -143,6 +126,9 @@ def work(name: str,
     extra = Path('params.json')
     if extra.is_file():
         params |= json.loads(extra.read_text())
+
+    if name == 'Au309-0':
+        params['occupations'] = dict(name='fermi-dirac', width=0.1)
 
     atoms = systems[name]()
 
@@ -210,14 +196,14 @@ def read(folder: Path,
          eps: float = 0.001) -> dict[str, tuple[float, int]]:
     """Read <name>.json files."""
     data = {}
-    for name, (e0, de0, _, _) in REFERENCES.items():
+    for name, (e0, de0, _, _, _) in REFERENCES.items():
         path = folder / f'{name}.json'
         if path.is_file():
             x = json.loads(path.read_text())
             if abs(x[0] - e0) > eps:
-                pass  # print(path, x[0] - e0)
-            if abs(x[4] - (e0 + de0)) > eps / 10:
-                pass  # print(path, 'D', x[4] - (e0 + de0))
+                print(path, x[0], x[0] - e0)
+            if abs((x[4] - x[0] - de0) / e0) > eps:
+                print(path, 'D', x[4] - x[0], x[4] - (e0 + de0))
             if mode == 1:
                 t = x[1]
                 i = x[2]
@@ -235,43 +221,43 @@ def read(folder: Path,
 
 
 def summary(folders: list[Path], mode: int) -> None:
-    from gpaw.new.logger import GREEN, RESET
+    from gpaw.new.logger import GREEN, RED, RESET
     alldata = [read(folder, mode) for folder in folders]
     for i, folder in enumerate(folders):
         print(i + 1, folder)
-    print('-----------------' + '+---------------------' * len(folders))
+    print('-----------------' + '+-----------------------' * len(folders))
     scores = [0.0] * len(folders)
     N = 0
     for r, name in enumerate(REFERENCES):
         print(f'{r + 1:2} {name:12} ', end='')
         times = [data[name][0] for data in alldata]
         iters = [data[name][1] for data in alldata]
-        t0 = min(times)
-        if t0 == np.inf:
-            print()
-            continue
+        t0 = times[0]
         if max(times) < np.inf:
             N += 1
         for n, (t, i) in enumerate(zip(times, iters)):
             if t == np.inf:
-                line = ' | ------(---) ------%'
+                line = ' | -------(---) -------%'
             else:
-                percent = f'{(t / t0 - 1) * 100:+6.1f}%'
-                if t == t0:
+                percent = f'{(t / t0 - 1) * 100:+7.1f}%'
+                if t < (0.98 * t0):
                     percent = GREEN + percent + RESET
-                line = f' | {t:6.1f}({i:3}) {percent}'
+                elif t > (1.02 * t0):
+                    percent = RED + percent + RESET
+                line = f' | {t:7.1f}({i:3}) {percent}'
             print(line, end='')
             if max(times) < np.inf:
                 scores[n] += t / t0
         print()
-    print('-----------------' + '+---------------------' * len(folders) +
+    print('-----------------' + '+-----------------------' * len(folders) +
           '\n           ', end='')
     for s in scores:
         print(f'{(s / N - 1) * 100:+21.1f}%', end='')
-    print('\n           ', end='')
-    for data in alldata:
-        s, _ = score({name: t for name, (t, i) in data.items()})
-        print(f'{s:22.2f}', end='')
+    if mode == 3:
+        print('\n           ', end='')
+        for data in alldata:
+            s, _ = score({name: t for name, (t, i) in data.items()})
+            print(f'{s:22.2f}', end='')
     print()
 
 
@@ -316,7 +302,7 @@ def main(arguments: list[str] | None = None, world=None):
 
     print('name       natoms ndim IBZ spin bands cores  vol '
           '(lengths)          (angles)')
-    for name, (e, de, cores, t) in REFERENCES.items():
+    for name, (e, de, t1, t2, cores) in REFERENCES.items():
         atoms = systems[name]()
         info = get_calculation_info(atoms, comm=world, **PARAMS)
         print(f'{name:12} {len(atoms):4}    {atoms.pbc.sum()}',

@@ -6,7 +6,7 @@ from functools import cached_property
 import numpy as np
 import pytest
 
-from gpaw import debug, setup_paths, GPAW_NEW
+from gpaw import debug, setup_paths
 from gpaw.cli.info import info
 from gpaw.mpi import broadcast, world
 from gpaw.test.gpwfile import GPWFiles, _all_gpw_methodnames
@@ -31,16 +31,6 @@ def execute_in_tmp_path(request, tmp_path_factory):
         yield path
     finally:
         os.chdir(cwd)
-
-
-@pytest.fixture(scope='module')
-def set_device():
-    from gpaw.gpu import set_device
-
-    def log(*args, **kwargs):
-        kwargs.pop('parallel', None)
-        print(*args, **kwargs)
-    set_device(log, world)
 
 
 @pytest.fixture(scope='module')
@@ -302,12 +292,12 @@ def all_gpw_files(request, gpw_files, pytestconfig):
 
 
 @pytest.fixture(scope='session')
-def mme_files(request, gpw_files):
+def mme_files(request, gpw_files, _not_world):
     """Reuse mme files"""
     cache = request.config.cache
     mme_cachedir = cache.mkdir('gpaw_test_mmefiles')
 
-    return MMEFiles(mme_cachedir, gpw_files)
+    return MMEFiles(mme_cachedir, gpw_files, comm=_not_world)
 
 
 class GPAWPlugin:
@@ -349,6 +339,17 @@ def pytest_configure(config):
         else:
             tw._file = devnull
     config.pluginmanager.register(GPAWPlugin(), 'pytest_gpaw')
+
+    # Select the GPU device
+    # The device id is printed in pytest_report_header()
+
+    from gpaw.gpu import cupy_is_fake, set_device
+    if not cupy_is_fake:
+
+        def log(*args, **kwargs):
+            pass
+
+        set_device(log, world)
 
 
 def pytest_runtest_setup(item):
@@ -401,18 +402,14 @@ def require_real_mpi(_not_world):
         pytest.skip('This test requires actual MPI to be enabled')
 
 
-@pytest.fixture
-def needs_ase_master():
-    from ase.utils.filecache import MultiFileJSONCache
-    try:
-        MultiFileJSONCache('bla-bla', comm=None)
-    except TypeError:
-        pytest.skip('ASE is too old')
-
-
 def pytest_report_header(config, start_path):
+    from gpaw.gpu import cupy_is_fake, device_id
+
     # Use this to add custom information to the pytest printout.
-    yield f'GPAW MPI rank={world.rank}, size={world.size}'
+    msg = f'GPAW MPI rank={world.rank}, size={world.size}'
+    if not cupy_is_fake:
+        msg += f', GPU={device_id}'
+    yield msg
 
     # We want the user to be able to see where gpw files are cached,
     # but the only way to see the cache location is to make a directory
@@ -425,8 +422,9 @@ def pytest_report_header(config, start_path):
 @pytest.fixture
 def no_touch_world(monkeypatch, _not_world):
     # We might also need module-scoped/session-scoped
-    import gpaw.mpi as mpi
     import ase.parallel
+
+    import gpaw.mpi as mpi
 
     # ase communicator is lazy-initialized.  Make sure it is initialized
     # by accessing rank.
@@ -445,11 +443,6 @@ def no_touch_world(monkeypatch, _not_world):
         # for obj in [mpi.world, ase.parallel.world]:
         for attr in 'comm', 'rank', 'size':
             monkeypatch.delattr(mpi.world, attr)
-
-        # XXX This is pretty brittle wrt. ASE internals
-        # (also requires new ASE master 2025-11-28)
-        import ase.parallel
-        monkeypatch.setattr(ase.parallel.world, 'comm', None)
 
 
 @pytest.fixture(scope='session')
@@ -501,9 +494,3 @@ class MPIHelper:
 @pytest.fixture
 def mpi(comm):
     return MPIHelper(comm)
-
-
-@pytest.fixture
-def gpaw_new() -> bool:
-    """Are we testing the new code?"""
-    return GPAW_NEW

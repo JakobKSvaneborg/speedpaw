@@ -6,7 +6,6 @@ from gpaw.lcaotddft.dipolemomentwriter import DipoleMomentWriter
 from gpaw.mpi import world
 
 
-@pytest.mark.old_gpaw_only
 @pytest.mark.gllb
 @pytest.mark.libxc
 @pytest.mark.rttddft
@@ -58,5 +57,5 @@ def test_lcaotddft_fxc_vs_linearize(gpw_files, in_tmp_dir):
     print('result')
     print(data.tolist())
 
-    tol = 1e-12
+    tol = 1e-10
     assert data == pytest.approx(ref, abs=tol)

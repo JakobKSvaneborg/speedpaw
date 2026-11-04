@@ -11,7 +11,7 @@ from ase.dft.kpoints import get_monkhorst_pack_size_and_offset
 from gpaw import GPAW
 from gpaw.ibz2bz import (get_overlap, get_overlap_coefficients,
                          get_phase_shifted_overlap_coefficients)
-from gpaw.mpi import normalize_communicator, serial_comm, rank0_call
+from gpaw.mpi import normalize_communicator, rank0_call, serial_comm
 from gpaw.spinorbit import soc_eigenstates
 from gpaw.utilities.blas import gemmdot
 
@@ -170,7 +170,9 @@ def get_berry_phases(calc, spin=0, dir=0, check2d=False):
     return indices_kk, phases
 
 
-def polarization_phase(gpw_wfs: Path, comm, cleanup: bool = False):
+def polarization_phase(*, calc=None,
+                       gpw_wfs: Path = None,
+                       comm=serial_comm):
     """
 
     Polarization phase based on evaluation of
@@ -194,14 +196,24 @@ def polarization_phase(gpw_wfs: Path, comm, cleanup: bool = False):
 
     phi_v = 2 * pi * vol * P_v
 
+    NewGPAW: take calculation object and gather on master
+    OldGPAW: read on master from gpw_wfs
+
     """
 
-    return rank0_call(_polarization_phase, comm)(gpw_wfs, cleanup=cleanup)
+    if calc is None:
+        # legacy version: read from gpw_file
+        assert gpw_wfs is not None
+        calc = GPAW(gpw_wfs, communicator=serial_comm, legacy_gpaw=True)
+        return rank0_call(_polarization_phase, comm)(calc)
+    else:
+        # gather dft calculation master, None elsewhere
+        dft_rank0 = calc.dft.gather()
+        calc = dft_rank0.ase_calculator() if dft_rank0 else None
+        return rank0_call(_polarization_phase, comm)(calc)
 
 
-def _polarization_phase(gpw_wfs: Path, cleanup: bool = False):
-    print(f'Reading wfs from {gpw_wfs}')
-    calc = GPAW(gpw_wfs, communicator=serial_comm, txt=None)
+def _polarization_phase(calc):
     atoms = calc.get_atoms()
 
     print('Calculating polarization')
@@ -217,10 +229,6 @@ def _polarization_phase(gpw_wfs: Path, cleanup: bool = False):
     pbc_c = atoms.get_pbc()
     phase_c = electronic_phase_c + atomic_phase_c
     phase_c[~pbc_c] = dipole_phase_c[~pbc_c]
-
-    # remove file gpw_wfs
-    if cleanup:
-        gpw_wfs.unlink()
 
     phases_c = {
         'phase_c': phase_c,
@@ -352,10 +360,13 @@ def parallel_transport(calc, direction=0, name=None, scale=1.0, bands=None,
     phase_shifted_dO_aii = get_phase_shifted_overlap_coefficients(
         dO_aii, calc.spos_ac, -b_c)
 
-    soc_kpts = soc_eigenstates(calc, scale=scale, theta=theta, phi=phi)
+    soc_kpts = soc_eigenstates(calc, scale=scale, theta=theta, phi=phi,
+                               zora=True)
 
     def projections(bz_index):
         proj = soc_kpts[bz_index].projections
+        if hasattr(proj, 'copy'):
+            return proj.copy()
         new_proj = proj.new()
         new_proj.matrix.array = proj.matrix.array.copy()
         return new_proj
@@ -391,8 +402,8 @@ def parallel_transport(calc, direction=0, name=None, scale=1.0, bands=None,
             u_msxyz = np.swapaxes(u_mxsyz, 1, 2)
             u2_nsG[bands] = u_msxyz
             for a in range(len(calc.atoms)):
-                assert not proj2.collinear
                 P2_msi = proj2[a][bands]
+                assert P2_msi.ndim == 3
                 for s in range(2):
                     P2_mi = P2_msi[:, s]
                     P2_mi = np.dot(U_mm, P2_mi)
@@ -422,8 +433,8 @@ def parallel_transport(calc, direction=0, name=None, scale=1.0, bands=None,
         u_msxyz = np.swapaxes(u_mxsyz, 1, 2)
         u2_nsG[bands] = u_msxyz
         for a in range(len(calc.atoms)):
-            assert not proj2.collinear
             P2_msi = proj2[a][bands]
+            assert P2_msi.ndim == 3
             for s in range(2):
                 P2_mi = P2_msi[:, s]
                 P2_mi = np.dot(U_mm, P2_mi)

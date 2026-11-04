@@ -10,10 +10,249 @@ Git master branch
 
 :git:`master <>`.
 
-* Minimum version requirements: Python 3.10, ASE 3.27.0.
+* Minimum version requirements: Python 3.11, ASE 3.29.0.
+
+* **Breaking change**:
+  The deprecated ``gpaw -P N python SCRIPT`` syntax has been removed.
+  Use the new syntax ``mpiexec -n N gpaw python SCRIPT``
+  or a similar command to run
+  parallel computations, as documented :ref:`in GPAW 26.7.0 <mpichanges>`.
+
+* **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
+  :mr:`3552`/:issue:`1652`.  Hybrid functionals like HSE06 and PBE0
+  were fine!
+
+* GPAW compiled extension now requires a C++17 compliant compiler. Support for
+  C99 compilation was dropped in the previous release.
+
+    * If you encounter issues during compilation or linking or while loading
+      the ``_gpaw`` extension, please ensure your ``siteconfig.py`` is
+      configured to use a C++ compiler instead of a C compiler. Eg. ``mpic++``
+      instead of ``mpicc``.
+
+* GPAW GPU-extension now requires a CUDA device with compute capability 7.0 or
+  newer for Nvidia GPUs, and ROCm version 5.0 or newer for AMD GPUs.
+
+* The default value for density convergence has been changed from
+  ``1.0e-4`` to ``1.0e-6`` (see :ref:`manual_convergence`).
+  This will lead to a few more steps in the SCF loop, but also more
+  accurate forces, stress tensors and magnetic moments.
+
+* Improved MGGA initialization (see :mr:`3451`).
+
+* GPAW will now default to using mpi4py for MPI handling, when
+  available. The cgpaw wrappers are used as a fallback.
+
+* New flourine PAW potential added to our :ref:`setup releases`.
+  It should be as accurate as the old one but will converge faster with
+  number of plane-waves.  The old potential is still the default, but
+  it is recommended that the new one is used for production calculations.
+  You can use it by specifying
+  ``setups={'F': 'v2'}`` (see also :ref:`manual_setups`).
+  It has been generated with the following command::
+
+    $ gpaw dataset F -fPBE -w -t v2 -b
+
+  There is also an LDA version of the potential.
+
+* BSE spectra in the Tamm-Dancoff approximation (dielectric function,
+  polarizability and EELS) now include the antiresonant poles at negative
+  frequencies, as ``BSE.get_chi_wGG()`` already did. This mostly changes the
+  real part, e.g. the static dielectric constant.
+
+* Implicit solvation calculations should now be used through the new interface,
+  as extensions: ``GPAW(..., extensions=[Solvation(...)])``. The legacy
+  interface is still available via ``gpaw.old.solvation``; in particular, the
+  special Poisson solvers ``ADM12PoissonSolver`` and
+  ``PolarizationPoissonSolver`` have not been ported from the legacy code.
+
+* Implicit solvation calculations are now supported in plane-wave mode, using
+  an updated conjugate-gradient Poisson solver.
+
+* The solvation extension now has a dipole correction, in both plane-wave
+  and finite-difference modes. A Gaussian-derivative dipole layer is added
+  to the vacuum region, and its potential is solved in the same dielectric
+  as the system, so that the potential is flat at both ends of the cell and
+  both work functions are well-defined. Enable it with
+  ``Solvation(..., dipolelayer=True)``; see the
+  :ref:`solvation dipole documentation<solvation_dipole>`
+  for examples and options.
+
+* The solvated jellium method (``gpaw.extensions.electrochemistry.SJM``) has been ported
+  to the :ref:`newgpaw` architecture. Other than before it is now used as an
+  extension to the GPAW calculator, and not as a separate calculator, as
+  described in :ref:`sjm`.  It now also allows the use of PW-mode.
+  ``SJM(solvation=..., potentiostat={...})`` takes the implicit-solvent
+  model and, in place of the ``sj`` dictionary, a ``potentiostat``
+  dictionary; ``sjm.change(potentiostat={...})``, called on that ``SJM``
+  object, substitutes the previous ``calc.set(sj={...})``.  Most of the
+  keys keep their names and meanings, with these exceptions:
+
+  * ``max_step`` is now called ``max_potential_stepsize``; the old name is
+    not accepted.
+  * ``tol`` defaults to 0.005 V and ``mixer`` to 0.2, where the legacy
+    calculator used 0.01 V and 0.5.
+  * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
+    so constant inner potential (CIP) calculations still need the legacy
+    ``gpaw.solvation.sjm.SJM`` calculator.
+
+* Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
+  will now distribute the density to all cores for better parallelization of
+  the calculation of the Kohn-Sham potential.  Use
+  ``parallel={'distribute_density': False}`` to disable this optimization.
+
+* Spin-orbit coupling can now be calculated with the zeroth order
+  regular approximation (ZORA) correction, which
+  is important for heavy elements (see :doi:`10.1063/1.466059`).
+  In order to preserve backwards
+  compatibility, the new ``zora`` keyword argument of the
+  :func:`~gpaw.spinorbit.soc_eigenstates` function, used for post-process
+  non-selfconsistent SOC corrections, is now mandatory.  At some point
+  in the future, ``zora=True`` will become the default.
+
+* The ``soc`` keyword has been deprecated.  It is now part of the "mode"
+  object: ``mode=PW(..., soc=True)``.
+
+* **Breaking change**: Self-consistent noncollinear calculations with
+  spin-orbit coupling turned on will now use the ZORA correction.
+  Use ``mode=PW(..., soc=True, _no_zora=True)`` to get the old behavior.
+
+* **Breaking change**: BSE (and BSE+) calculations with
+  ``add_soc=True`` (``bse_add_soc=True``) will now use the ZORA correction.
+  Use ``_no_zora=True`` to get the old behavior.
+
+* Fixed bug preventing use of SG15-potentials with semi-core states.
+
+
+Version 26.7.0
+==============
+
+July 6, 2026: :git:`26.7.0 <../26.7.0>`
+
+.. _new gpaw notes:
+
+* Minimum version requirements: Python 3.10, ASE 3.29.0.
+
+* **Important changes in launching GPAW with MPI parallelization**
+  (see also :ref:`parallel_running_jobs`)
+
+  .. _mpichanges:
+
+  * GPAW no longer enables MPI automatically when imported from a normal
+    Python interpreter (``python``).
+    To run GPAW with MPI parallelization, use ``gpaw python`` or
+    ``python -m gpaw python``.
+
+  * GPAW now makes a clear distinction between **library use** and
+    **application use**:
+
+    * **Library use**: run ``python`` and import ``gpaw`` in the script
+
+      * MPI is not initialized automatically.
+      * This behavior can be changed explicitly through an
+        environment variable (see below).
+        The default behavior is equivalent to ``GPAW_MPI_BACKEND=serial``.
+
+    * **Application use**: run the ``gpaw`` executable or run
+      the gpaw module (``python -m gpaw``), e.g.,
+      ``gpaw python`` or ``gpaw test``
+
+      * MPI is initialized automatically, including serial runs.
+      * To use multiple MPI ranks, GPAW must be launched through an
+        MPI launcher, for example ``mpiexec -n N gpaw python`` or
+        ``srun gpaw python``.
+      * This behavior can be changed explicitly through an
+        environment variable (see below).
+        The default behavior is equivalent to ``GPAW_MPI_BACKEND=cgpaw``.
+
+  * The default MPI backend selection can be overridden by setting
+    ``GPAW_MPI_BACKEND`` environment variable.
+
+    * Supported values are:
+
+      * ``serial``: disable MPI parallelism
+      * ``cgpaw``: use GPAW's internal MPI implementation
+      * ``mpi4py``: use ``mpi4py`` as the MPI backend
+
+    * The active backend can be inspected by ``backend`` attribute of the
+      communicator object, for example:
+
+      .. code::
+
+          from gpaw.mpi import world
+          world.backend  # 'serial', 'cgpaw', or 'mpi4py'
+
+  * The parallel ``gpaw-python`` interpreter has been removed.
+
+    * Use ``gpaw python`` instead.
+    * The ``parallel_python_interpreter`` setting in ``siteconfig.py``
+      is no longer used and should be removed.
+
+  * The ``gpaw -P N python`` shortcut and ``GPAW_MPI_OPTIONS`` environment
+    variable has been deprecated.
+
+    Instead of the previous
+    ``GPAW_MPI_OPTIONS="--mpi-options" gpaw -P N python``
+    triggering hard-coded ``mpiexec``,
+    GPAW should now be launched explicitly through the MPI
+    launcher, for example with ``mpiexec -n N --mpi-options gpaw python`` or
+    ``srun gpaw python``.
+
+* :ref:`newgpaw` is now the default.
+
+  Not all features in the GPAW codebase has been ported to the
+  :ref:`newgpaw` architecture:
+
+  * linear-response TDDFT (both :ref:`lrtddft` and :ref:`lrtddft2`)
+  * TimeLimiter
+  * QMMM
+  * DSCF
+  * :ref:`los tutorial`
+  * external potentials
+  * CDFT
+  * partitioning (Hirshfeld and Wigner-Seitz)
+  * XAS
+  * real-space density interpolation for PW-mode
+  * Special XC-functionals: FD-mode hybrids, GLLBSC, TB09 and RALDA
+
+  For these you will need to explicitly create old-style GPAW calculator
+  objects like this:
+
+  .. code::
+
+      calc = GPAW(..., legacy_gpaw=True)
+
+  Some features have a work-in-progress incomplete new implementation
+  (SolvationGPAW, SJM, time-propagation (LCAO)TDDFT and direct-optimization),
+  but the default is to use the old implementation.  Use
+  ``legacy_gpaw=False`` if you want to play with the new implementations.
+
+  Performance of the new implementation is, in most cases, better
+  than the old.  See :ref:`benchmarks` for some numbers.
+  However, some optimizations are still missing in the new implementation
+  (use of ELPA/Scalapack in LCAO and ``augment_grids=True``) so you may
+  want to compare ``legacy_gpaw=True``  and ``legacy_gpaw=False`` if your
+  are dealing with many atoms.
+
+* New :ref:`benchmarks` introduced.  These benchmarks run every Sunday
+  and will allow us to discover performance regressions
+  (and improvements).
+
+* Self-consistent band-structure calculations using hybrid functionals has
+  been implemented (see this tutorial: :ref:`hse06 on lda`).
+
+* Fixed bug in BSE code for systems without inversion symmetry.
+  Some off-diagonal elements of `W_{GG'}` were wrongly conjugated,
+  resulting in the BSE Hamiltonian not being Hermitian under
+  the Tamm-Dancoff approximation.
+  Systems with inversion symmetry and calculations with ``symmetry='off'``
+  were not affected by this bug.
+
+* PW and FD eigensolvers will now automatically use Scalapack for sub-space
+  diagonalization when we have 1000 or more bands.
 
 * `pybind11 <https://pybind11.readthedocs.io/en/stable/>`__ is now a required
-  dependency when building GPAW with GPU support. It should be installed
+  dependency when building GPAW. It should be installed
   automatically by ``pip`` when you install GPAW. If this doesn't happen for
   whatever reason, you can get it with ``pip install pybind11``.
 
@@ -21,28 +260,38 @@ Git master branch
   Unix-like systems. Convenient for developers who frequently need to modify
   the C/C++ backend. See :ref:`workflow_c_extension` for details.
 
-* GPAW C-extension can now be built as C++ code. You can enable this
-  experimental feature in ``siteconfig.py`` by setting ``use_cpp = True`` and
-  choosing a valid C++ compiler.
+* GPAW C-extension will now be built as C++ code.
 
 * Ongoing work with optimizng the defaults of GPAW, so far the following
   changes have been made:
 
-  * mixer (with pbc):
+  * mixer (with pbc, old gpaw only):
 
+    * backend: 'pulay' -> 'msr1'
     * spin-driver: 'difference' -> 'fullspin'
-    * beta: 0.05 -> 0.08
-    * nmaxold: 5 -> 16
-    * weight: 50 -> 70
+    * beta: 0.05 -> 0.05
+    * nmaxold: 5 -> 10
+    * weight: 50 -> 20
 
-  * mixer (without pbc):
+  * mixer (without pbc, old gpaw only):
 
+    * backend: 'pulay' -> 'msr1'
     * spin-driver: 'difference' -> 'fullspin'
-    * beta: 0.25 -> 0.25
-    * nmaxold: 3 -> 16
+    * beta: 0.25 -> 0.2
+    * nmaxold: 3 -> 10
     * weight: 1 -> 1
 
+  * mixer (:ref:`newgpaw` only):
+
+    * Complete refactor with newly optimized defaults,
+      compensation charges, and improved reciprocal metric.
+
   * eigensolver (:ref:`newgpaw` only): 'davidson' -> 'ppcg'
+
+* Experimental support for :ref:`gpu` calculations in PW-mode.
+  Both single and double precision calculations are possible.
+
+* :ref:`newgpaw`: Ported the dipole moment writer to the new RT-TDDFT interface.
 
 * :ref:`newgpaw`: Calculations can now be parallelized over
   spins.
@@ -66,21 +315,6 @@ Git master branch
   finer grid.  This is equivalent to the way things are done in PW-mode.
   Turn this on by using ``experimental={'pw_pot_calc': True}``.
 
-* The parallel ``gpaw-python`` interpreter has been removed.
-  You can use ``gpaw python`` as a replacement. The variable
-  ``parallel_python_interpreter`` in ``siteconfig.py``
-  should not be used.
-
-* GPAW will no longer run in parallel when imported from a normal
-  Python interpreter.
-  To run in parallel, be sure to use ``gpaw python``
-  or see below.
-
-* To control MPI parallelism with the ``gpaw python`` command,
-  use the environment ``GPAW_MPI_BACKEND``.
-  Current valid values are ``serial``, ``cgpaw`` for GPAW's C implementation,
-  and ``mpi4py``.
-
 * The FDTD code has been removed.  If this code is important to you,
   please contact the developers.  You will probably need to port the code
   to :ref:`newgpaw` in order to use it in the future.
@@ -89,6 +323,31 @@ Git master branch
   or using GPAW.
   If you know of a project which should be listed here, but isn’t,
   please open a merge request adding link and descriptive paragraph.
+
+* Introducing a new mixer backend: The MSR1 mixer which promises faster and
+  more stable convergence in most cases, see
+  :ref:`density mixing <densitymix>`
+  and https://pubs.acs.org/doi/full/10.1021/acs.jctc.1c00630 for more details.
+
+* Introducing a complete mixer refactor for :ref:`newgpaw`. Utilizing the new
+  MSR1 mixer.
+
+* ASE will now :func:`~ase.io.read` GPAW's log-files using a plugin
+  in GPAW (:mod:`gpaw.ase_plugin`).
+  Parsing the log-file is done with the new
+  :func:`gpaw.io.log_file_reader.parse` and
+  :func:`gpaw.io.log_file_reader.parse_file` functions.  Try also
+  ``python -m gpaw.io.log_file_reader logfile.txt``.
+
+* Added symmetry labels to symmetry-matrices in log-file
+  (E, i, σ, C\ `_n`, S\ `_n`).
+
+* Removed the old stencil metric in mixing, due to it being wrong for non-
+  orthorhombic cells. The metric is now applied in reciprocal space instead.
+
+* Updated the reciprocal density metric to not deal with the G=(0,0,0)
+  component in an arbitrary manner. This should ensure more consistent SCF
+  performance.
 
 
 Version 25.7.0
@@ -726,7 +985,7 @@ Oct 19, 2020: :git:`20.10.0 <../20.10.0>`
 
 * The ``gpaw.spinorbit.get_anisotropy()`` method has been removed.  Use the
   :func:`~gpaw.spinorbit.soc_eigenstates` function combined with the
-  :meth:`~gpaw.spinorbit.BZWaveFunctions.calculate_band_energy` method.
+  :meth:`~gpaw.spinorbit.SOCResult.calculate_band_energy` method.
   See this tutorial: :ref:`magnetic anisotropy`.
 
 * Improvements on GLLBSC and other GLLB-type exchange-correlation potentials:
@@ -955,7 +1214,8 @@ Aug 1, 2019: :git:`19.8.0 <../19.8.0>`
   other convergence criteria (energy, eigenstates and density) are fulfilled.
   This can save a bit of time.
 
-* Experimental support for JTH_ PAW-datasets.
+* Experimental support for JTH_ PAW-datasets
+  (see also :git:`gpaw/utilities/jth.py`).
 
 * Fast C implementation of bond-length constraints and associated hidden
   constraints for water models. This allows efficient explicit solvent QMMM
@@ -970,7 +1230,7 @@ Aug 1, 2019: :git:`19.8.0 <../19.8.0>`
 * Removed unnecessary application of H-operator in Davidson algorithm making
   it a bit faster.
 
-.. _JTH: https://www.abinit.org/psp-tables
+.. _JTH: https://www.abinit.org/atomic_data/paw/
 
 
 Version 1.5.2
@@ -1331,7 +1591,7 @@ Mar 17, 2016: :git:`1.0.0 <../1.0.0>`.
   within the accuracy of the model.
 
 * New `f_{\text{xc}}` kernels for correlation energy calculations.  See this
-  updated :ref:`tutorial <rapbe_tut>`.
+  updated :ref:`tutorial <ralda_tut>`.
 
 * Correlation energies within the range-separated RPA.
 
@@ -1501,7 +1761,7 @@ Mar 7, 2012: :git:`0.9.0 <../0.9.0>`.
 * Much improved :ref:`cli` now based on the `new tool`_ in ASE.
 
 
-.. _new tool: https://ase-lib.org/ase/cmdline.html
+.. _new tool: https://docs.ase-lib.org/ase/cmdline.html
 
 
 Version 0.8.0

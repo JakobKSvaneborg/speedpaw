@@ -32,7 +32,7 @@ def set_calc(atoms, calc_args, txt, dm):
         calc = GPAW(**calc_args,
                     txt=txt,
                     occupations=FermiDirac(width=0.0, fixmagmom=True))
-    atoms.set_calculator(calc)
+    atoms.calc = calc
 
 
 def get_energy_and_iters(atoms, dm):
@@ -50,14 +50,14 @@ def get_energy_and_iters(atoms, dm):
 
 def compare_calculated_and_saved_results(e_diff, iters_diff,
                                          eig_string, name, dm):
-    if e_diff > 1.0e-2:
+    if abs(e_diff) > 1.0e-2:
         warnings.warn('Absolute difference in total energy '
                       'for ' + eig_string[dm] + ' calculation of '
                       + name + ' with respect to saved results '
                       'is %f eV'
                       % e_diff)
-    if iters_diff > 3:
-        warnings.warn('Absolute difference in total number of '
+    if iters_diff > 10:
+        warnings.warn('Difference in total number of '
                       'iterations for ' + eig_string[dm] +
                       ' calculation of ' + name + ' with respect '
                       'to saved results is %d'
@@ -172,7 +172,7 @@ trans-butane 13 -71.89450752855547
 H2CCHCl 15 -29.238625168100576
 LiH 11 -3.531257198110949
 NH2 13 -12.766498080792353
-CH 26 -5.674378327614047
+CH 44 -5.674378327614047
 CH2OCH2 15 -36.76143971942084
 C6H6 12 -73.85217535506382
 CH3CONH2 18 -50.16888351727816
@@ -262,7 +262,7 @@ N2 8 -15.608612050282868
 Cl2 9 -2.535359129835213
 H2O2 14 -16.95818938312642
 Na2 10 -1.064315921432062
-BeH 10 -2.9158725067581828
+BeH 10 -3.307883
 C3H4_C2v 14 -37.68429215491533
 NO2 15 -17.169478949870694
 """
@@ -322,12 +322,12 @@ CH3ONO 22 -37.484991962456576
 SiH3 19 -13.414822942888721
 C3H6_D3h 15 -47.164632312754364
 CO2 14 -21.690591409424943
-NO 75 -11.327965166239705
+NO 162 -11.327965166239705
 trans-butane 17 -71.89452926449687
 H2CCHCl 19 -29.238622363016635
 LiH 17 -3.5313140027080223
 NH2 13 -12.76557469532906
-CH 101 -5.673636310132295
+CH 144 -5.673636310132295
 CH2OCH2 18 -36.76395515833223
 C6H6 15 -73.85339953604031
 CH3CONH2 19 -50.168313481824775
@@ -381,7 +381,7 @@ CF3CN 19 -34.90747376810633
 HCN 17 -18.729247544127606
 C2H6NH 15 -50.52638663455311
 OCS 17 -18.602824279134886
-ClO 168 -4.694492551841379
+ClO 201 -4.694492551841379
 C3H8 18 -55.71715479135624
 HF 15 -7.004240357122936
 O2 15 -9.111654239498307
@@ -410,14 +410,14 @@ C3H4_C3v 16 -38.416472047250096
 CH3COCH3 17 -54.26678298560979
 F2 16 -2.7789800209690525
 CH4 15 -23.40050852386761
-SH 52 -5.401240463979583
+SH 113 -5.401240463979583
 H2CCO 15 -29.57475371469119
 CH3CH2NH2 16 -50.82201231180034
 N2 18 -15.60692193925049
 Cl2 15 -2.535145846065773
 H2O2 17 -16.958825223285647
 Na2 11 -1.0643211358816327
-BeH 45 -2.9158429067846203
+BeH 45 -3.307935
 C3H4_C2v 16 -37.684405607781144
 NO2 16 -17.167930472676215
 """

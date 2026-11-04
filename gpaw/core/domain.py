@@ -84,7 +84,8 @@ class Domain(Generic[X]):
             *,
             kpt=None,
             dtype=None,
-            comm: MPIComm | Literal['inherit'] | None = 'inherit'
+            comm: MPIComm | Literal['inherit'] | None = 'inherit',
+            _lazy=False
             ) -> Self:
         raise NotImplementedError
 
@@ -99,7 +100,7 @@ class Domain(Generic[X]):
         else:
             cell = self.cell_cv.tolist()
         return (f'Domain(cell={cell}, '
-                f'pbc={self.pbc_c.tolist()}, '
+                f'pbc={self.pbc_c.astype(int).tolist()}, '
                 f'comm={comm.rank}/{comm.size}, '
                 f'dtype={self.dtype}{k})')
 

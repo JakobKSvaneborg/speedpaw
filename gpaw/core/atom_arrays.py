@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import numbers
-from collections.abc import Sequence
+from collections.abc import Sequence, Iterable
 from typing import Literal, overload
 
 import numpy as np
@@ -129,6 +129,9 @@ class AtomDistribution:
         # convert from np.int64 -> int:
         self.indices = [int(a) for a in np.where(self.rank_a == comm.rank)[0]]
 
+    def __bool__(self):
+        return True
+
     def __len__(self) -> int:
         return len(self.rank_a)
 
@@ -210,8 +213,10 @@ class AtomArrays:
         self.comm = comm
         self.domain_comm = domain_comm
 
-        # convert int to tuple:
-        self.dims = tuple(dims) if not isinstance(dims, int) else (dims,)
+        if isinstance(dims, Iterable):
+            self.dims = tuple(dims)
+        else:
+            self.dims = (dims,)  # convert int to tuple
 
         if self.dims:
             d1, d2 = self.my_slice()
@@ -270,7 +275,8 @@ class AtomArrays:
 
         return self._matrix
 
-    def new(self, *, comm='inherit', layout=None, data=None, xp=None):
+    def new(self, *, comm='inherit', layout=None, data=None, xp=None,
+            dtype=None):
         """Create new AtomArrays object of same kind.
 
         Parameters
@@ -285,6 +291,10 @@ class AtomArrays:
             assert data is None
             if self.layout.xp is not xp:
                 layout = self.layout.new(xp=xp)
+        if dtype is not None:
+            assert layout is None
+            if dtype != self.layout.dtype:
+                layout = self.layout.new(dtype=dtype)
         comm = self.comm if comm == 'inherit' else (comm or serial_comm)
         return AtomArrays(layout or self.layout,
                           self.dims,
@@ -346,6 +356,9 @@ class AtomArrays:
     def values(self):
         return self._arrays.values()
 
+    def __iter__(self):
+        return self._arrays.keys()
+
     @overload
     def gather(self, broadcast: Literal[False] = False, copy: bool = False
                ) -> AtomArrays | None:
@@ -400,8 +413,10 @@ class AtomArrays:
         a_axi = self.gather()  # gather a (atoms)
         if a_axi is not None:
             m_xI = a_axi.matrix.gather()  # gather x
-            if m_xI.dist.comm.rank == 0:
-                return AtomArrays(a_axi.layout, self.dims, data=m_xI.data)
+            if m_xI is not None:
+                data = m_xI.data.reshape(self.dims + (-1,))
+                return AtomArrays(a_axi.layout, self.dims,
+                                  data=data)
         return None
 
     def scatter_from(self,
@@ -590,3 +605,21 @@ class AtomArrays:
             realdtype = as_real_dtype(self.data.dtype)
             dH_aii_times_P_ani_gpu(xp.asarray(data, dtype=realdtype),
                                    ni_a, self.data, out_ani.data)
+
+
+def block_diag_product(P_aMi: AtomArrays,
+                       block_aii: AtomArrays,
+                       out_MM: Matrix) -> None:
+    """Perform out += P*blocks*P.T operation.
+
+    Pseudo code::
+
+        out_MM += P_aMi[a].conj() @ block_aii[a] @ P_aMi[a].T for all a
+    """
+    M1, M2 = out_MM.dist.my_row_range()
+    P1_aMi = P_aMi[:, M1:M2]
+    PB_aMi = P1_aMi.new()
+    P1_aMi.block_diag_multiply(block_aii, PB_aMi)
+    PB_MI = PB_aMi.matrix
+    PB_MI.complex_conjugate()
+    PB_MI.multiply(P_aMi.matrix, opa='N', opb='T', beta=1.0, out=out_MM)

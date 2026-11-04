@@ -2,11 +2,16 @@
 
 #include "magma_gpaw.hpp"
 #include "magma_template_wrappers.hpp"
-#include "gpu/cpp/utils.hpp"
+#include "utils.hpp"
+#include <cstddef>
 
+// Defines "plug & play" solvers that handle workspace creation and call the low-level solver routines.
+
+namespace gpaw
+{
 
 template<typename T>
-EighErrorType magma_symmetric_solver_host(
+magma_int_t magma_symmetric_solver_host(
     const MagmaEighContext& context,
     T* inout_matrix,
     T* inout_eigvals)
@@ -26,11 +31,11 @@ EighErrorType magma_symmetric_solver_host(
     gpaw::TFree(workspace.work);
     gpaw::TFree(workspace.iwork);
 
-    return interpret_magma_status(status);
+    return status;
 }
 
 template<typename T>
-EighErrorType magma_hermitian_solver_host(
+magma_int_t magma_hermitian_solver_host(
     const MagmaEighContext& context,
     magmaComplex<T>* inout_matrix,
     T* inout_eigvals)
@@ -52,11 +57,11 @@ EighErrorType magma_hermitian_solver_host(
     gpaw::TFree(workspace.iwork);
     gpaw::TFree(workspace.rwork);
 
-    return interpret_magma_status(status);
+    return status;
 }
 
 template<typename T>
-EighErrorType magma_symmetric_solver_gpu(
+magma_int_t magma_symmetric_solver_gpu(
     const MagmaEighContext& context,
     T* inout_matrix,
     T* inout_eigvals)
@@ -87,11 +92,11 @@ EighErrorType magma_symmetric_solver_gpu(
     MAGMA_CHECK(magma_host_free(workspace.iwork));
     MAGMA_CHECK(magma_host_free(workspace.work));
 
-    return interpret_magma_status(status);
+    return status;
 }
 
 template<typename T>
-EighErrorType magma_hermitian_solver_gpu(
+magma_int_t magma_hermitian_solver_gpu(
     const MagmaEighContext& context,
     magmaComplex<T>* inout_matrix,
     T* inout_eigvals)
@@ -124,5 +129,7 @@ EighErrorType magma_hermitian_solver_gpu(
     MAGMA_CHECK(magma_host_free(workspace.iwork));
     MAGMA_CHECK(magma_host_free(workspace.work));
 
-    return interpret_magma_status(status);
+    return status;
 }
+
+} // namespace gpaw
