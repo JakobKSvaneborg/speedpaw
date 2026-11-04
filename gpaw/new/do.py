@@ -7,13 +7,16 @@ class DirectOptimization(Eigensolver):
 
     def __init__(self,
                  converge_unocc: bool = False,
+                 excited_state: bool = False,
                  **kwargs):
         if kwargs:
             raise LegacyGPAWError
         self.converge_unocc = converge_unocc
+        self.excited_state = excited_state
 
     def todict(self):
-        return {'converge_unocc': self.converge_unocc}
+        return {'converge_unocc': self.converge_unocc,
+                'excited_state': self.excited_state}
 
     def build(self,
               nbands,
@@ -27,6 +30,7 @@ class DirectOptimization(Eigensolver):
               atoms):
         return DirOptPWFD(
             converge_unocc=self.converge_unocc,
+            excited_state=self.excited_state,
             convergence=convergence,
             hamiltonian=hamiltonian,
             domain_band_comm=domain_band_comm,

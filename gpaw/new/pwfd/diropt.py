@@ -34,6 +34,7 @@ class DirOptPWFD(PWFDEigensolver):
         self.nocc_s: list[int] = []
         self.scalapack = scalapack_params
         self.alpha = alpha
+        self.excited_state = excited_state
         self.converge_unocc = converge_unocc
         super().__init__(
             hamiltonian=hamiltonian,
@@ -91,7 +92,13 @@ class DirOptPWFD(PWFDEigensolver):
                      ibzwfs, density.D_asii)
 
         # build wfs
-        psit_unX = build_wfs(ibzwfs, self.nocc_s)
+        # Excited-state optimization must include the empty states as well:
+        # they are allowed to mix with the occupied manifold while the
+        # occupation calculator (for example MOM) tracks the excited
+        # configuration.
+        nband_s = ([ibzwfs.nbands] * nspins
+                   if self.excited_state else self.nocc_s)
+        psit_unX = build_wfs(ibzwfs, nband_s)
 
         if len(self.grad_unX) == 0:
             # build first gradient vector
