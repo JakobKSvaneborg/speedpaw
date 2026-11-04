@@ -177,7 +177,7 @@ class DOSCalculator:
 
         wfs: IBZWaveFunctions | SOCResult
         if soc:
-            wfs = soc_eigenstates(calc, theta=theta, phi=phi)
+            wfs = soc_eigenstates(calc, theta=theta, phi=phi, zora=True)
         else:
             wfs = IBZWaveFunctions(calc)
 

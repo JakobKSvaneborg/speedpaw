@@ -8,7 +8,7 @@ from gpaw.spinorbit import soc_eigenstates
 def test_soc_eigenvectors_parallel_collect(gpw_files):
     calc = GPAW(gpw_files['mos2_pw'],
                 parallel=dict(distribute_density=False))
-    soc = soc_eigenstates(calc)
+    soc = soc_eigenstates(calc, zora=True)
 
     # This call crashed on master in parallel:
     v_kmn = soc.eigenvectors()
