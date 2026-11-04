@@ -145,15 +145,12 @@ def test_eigensolver(mode, element, eigensolver):
 
 
 @pytest.mark.parametrize('eigensolver', ['ppcg', 'davidson', 'etdm-fdpw'])
-def test_li2(eigensolver, gpaw_new):
+def test_li2(eigensolver):
 
     et = 2.0823375
     f1 = 0.6843574
     ft = np.array([[-f1, -f1, 0], [f1, f1, 0]])
     eigt = [4.82160777, 11.61745515, 12.92459604, 13.99053004]
-
-    if not gpaw_new:
-        pytest.skip('Only implemented for new GPAW')
 
     atoms = Atoms('Li2',
                   [[0, 0, 0], [0.9, 0.9, 0]],
