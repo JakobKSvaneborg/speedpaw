@@ -73,7 +73,7 @@ def test_non_collinear_plus_soc():
         **params)
     a.get_potential_energy()
 
-    bzwfs = soc_eigenstates(a.calc, n2=28)
+    bzwfs = soc_eigenstates(a.calc, n2=28, zora=True)
     eigs = bzwfs.eigenvalues()[8]
     check(eigs, 0.15, 0.007)
 
@@ -89,12 +89,12 @@ def test_soc_non_self_consistent():
                   **params)
     a.get_potential_energy()
 
-    bzwfs = soc_eigenstates(a.calc, n2=14)
+    bzwfs = soc_eigenstates(a.calc, n2=14, zora=True)
     eigs = bzwfs.eigenvalues()
     print(eigs[:, 5])
     check(eigs[8], 0.15, 0.007)
 
     # Ignoring XC should not make a big difference:
-    bzwfs = soc_eigenstates(a.calc, n2=14, ignore_xc_potential=True)
+    bzwfs = soc_eigenstates(a.calc, n2=14, ignore_xc_potential=True, zora=True)
     eigs = bzwfs.eigenvalues()[8]
     check(eigs, 0.15, 0.007)

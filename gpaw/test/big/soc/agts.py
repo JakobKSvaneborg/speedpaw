@@ -26,9 +26,9 @@ def soc(params: dict) -> list:
     name = 'Fe-sym-' + params.get('symmetry', 'on')
     atoms.calc = GPAW(txt=name + '.txt', **params)
     atoms.get_potential_energy()
-    s1 = soc_eigenstates(atoms.calc)
+    s1 = soc_eigenstates(atoms.calc, zora=True)
     atoms.calc.write(name + '.gpw')
-    s2 = soc_eigenstates(name + '.gpw')
+    s2 = soc_eigenstates(name + '.gpw', zora=True)
     assert abs(s1.fermi_level - s2.fermi_level) < 1e-8
     assert abs(s1.eigenvalues() - s2.eigenvalues()).max() < 1e-6
     p1 = s1.spin_projections()

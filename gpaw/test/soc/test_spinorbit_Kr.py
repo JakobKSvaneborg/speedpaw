@@ -16,7 +16,7 @@ def test_spinorbit_Kr():
     a.get_potential_energy()
 
     e_n = calc.get_eigenvalues()
-    e_m = soc_eigenstates(calc).eigenvalues()[0]
+    e_m = soc_eigenstates(calc, zora=False).eigenvalues()[0]
     ez_m = soc_eigenstates(calc, zora=True).eigenvalues()[0]
     print(e_n)
     print(e_m)

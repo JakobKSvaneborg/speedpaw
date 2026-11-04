@@ -439,7 +439,7 @@ class BSEBackend:
         # We dont need ALL the screening bands to mix in the SOC here.
         # This will give us bands up to two times the highest conduction band.
         n2 = np.min([self.con_m[-1], self.nbands])
-        soc = self.gs.soc_eigenstates(n2=n2, scale=self.scale)
+        soc = self.gs.soc_eigenstates(n2=n2, scale=self.scale, zora=True)
         f_km = np.array([wf.f_m for wf in soc])
         e_km = soc.eigenvalues()
         e_km /= Hartree
