@@ -51,8 +51,8 @@ def test_optimal_monkhorst_pack_grid(gpw_files):
 
 
 def test_optimal_monkhorst_pack_grid_nonsymmorphic():
-    # Use crystal with space group 9, a fixed-point free space group for which
-    # all k-point reduction/mapping is done by nonsymmorphic symmetries.
+    # Use crystal with space group 9 (a fixed-point free space group!) for
+    # which all k-point reduction/mapping is done by nonsymmorphic symmetries.
 
     positions_av = [[-1.9823518834734382, 3.5156056101501094, 2.4563271182147917],
                     [0.04117396990125729, 5.43767321419576, 5.237178478313351],
@@ -94,10 +94,10 @@ def test_parallel_no_compliant_grid(mpi):
 
 
 def test_distributed_grid_exception(mpi):
-    def evaluate(grids):
+    def evaluate(grids, atoms):
         if mpi.comm.rank == mpi.comm.size - 1:
             raise ValueError('candidate failed')
         return np.zeros(len(grids), dtype=int)
 
     with pytest.raises(ValueError, match='candidate failed'):
-        _map_parallel_array(evaluate, np.ones((2, 3), int), mpi.comm)
+        _map_parallel_array(evaluate, np.ones((2, 3), int), mpi.comm, None)
