@@ -660,13 +660,14 @@ class IBZWaveFunctions(Generic[WFT]):
                                  tolerance: float = 1e-5) -> int:
 
         # return the highest occupied band
-        nocc = 0
+        nocc_s = [0 for _ in range(self.nspins)]
         for wfs in self:
             mask = wfs.occ_n > tolerance
             highest_occupied = np.flatnonzero(mask)[-1] if np.any(mask) else -1
-            nocc = max(nocc, highest_occupied + 1)
+            nocc_s[wfs.spin] = max(nocc_s[wfs.spin], highest_occupied + 1)
 
-        return int(self.kpt_comm.max_scalar(nocc))
+        self.kpt_comm.max(nocc_s)
+        return nocc_s
 
 
 def bytes_for_projectors(ibzwfs: IBZWaveFunctions) -> int:
