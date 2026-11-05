@@ -4,14 +4,16 @@ import pytest
 from gpaw import GPAW
 
 
+@pytest.mark.parametrize('xc', ['LDA'])
 @pytest.mark.parametrize('eigensolver', ['ppcg', 'etdm-fdpw'])
-def test_directopt_pw(in_tmp_dir, gpw_files, eigensolver):
+def test_directopt_pw(in_tmp_dir, gpw_files, xc, eigensolver):
 
     # homo-lumo in spin 0
     f_sn = [[1, 1, 1, 0, 1, 0, 0, 0, 0],
             [1, 1, 1, 1, 0, 0, 0, 0, 0]]
 
-    calc_params = {'mode': {'name': 'pw', 'ecut': 300},
+    calc_params = {'xc': xc,
+                   'mode': {'name': 'pw', 'ecut': 300},
                    'spinpol': True,
                    'symmetry': 'off',
                    'nbands': 9,
@@ -38,23 +40,27 @@ def test_directopt_pw(in_tmp_dir, gpw_files, eigensolver):
     eps_sn = np.array([atoms.calc.get_eigenvalues(spin=s).copy()
                        for s in range(atoms.calc.wfs.nspins)])
 
-    etot_t = 0.02710746026861818
+    etot_pbe_t = 0.02710746026861818
 
-    forces_t = np.array([[-4.07592398, -5.43988215, 0],
-                         [5.57278083, -0.100626154, 0],
-                         [-1.52852289, 5.38470741, 0]])
+    forces_pbe_t = np.array([[-4.07592398, -5.43988215, 0],
+                             [5.57278083, -0.100626154, 0],
+                             [-1.52852289, 5.38470741, 0]])
 
-    eps_t = np.array([[-31.00632768, -17.29417227, -13.81598454,
-                      -11.538142, -2.92328068, -0.85383726,
-                      -0.34186246, 0.23897052, 0.4464164],
-                     [-32.22249285, -17.74114796, -14.45723195,
-                      -14.10151576, -2.35115911, -0.24602332,
-                      -0.10057968, 0.56965455, 0.7189467]])
+    eps_pbe_t = np.array([[-31.00632768, -17.29417227, -13.81598454,
+                           -11.538142, -2.92328068, -0.85383726,
+                           -0.34186246, 0.23897052, 0.4464164],
+                          [-32.22249285, -17.74114796, -14.45723195,
+                           -14.10151576, -2.35115911, -0.24602332,
+                           -0.10057968, 0.56965455, 0.7189467]])
+
+    etot_t = {'LDA': etot_pbe_t}
+    forces_t = {'LDA': forces_pbe_t}
+    eps_t = {'LDA': eps_pbe_t}
 
     print('etot=', etot)
     print('forces=', forces)
     print('eps_sn=', eps_sn)
 
-    assert etot == pytest.approx(etot_t, abs=1e-5)
-    assert forces == pytest.approx(forces_t, abs=1e-3)
-    assert eps_sn[:, :8] == pytest.approx(eps_t[:, :8], abs=1e-3)
+    assert etot == pytest.approx(etot_t[xc], abs=1e-5)
+    assert forces == pytest.approx(forces_t[xc], abs=1e-3)
+    assert eps_sn[:, :8] == pytest.approx(eps_t[xc][:, :8], abs=1e-3)
