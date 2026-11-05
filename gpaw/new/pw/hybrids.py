@@ -92,7 +92,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
     """Compute BZ from IBZ and distribute."""
     log = log or Logger(None, None)
     nocc_s = ibzwfs.highest_occupied_bands()
-    nocc = np.max(nocc_s)
+    nocc = int(np.max(nocc_s))
 
     nspins = ibzwfs.nspins
     ibz = ibzwfs.ibz
