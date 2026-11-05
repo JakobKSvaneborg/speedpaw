@@ -665,8 +665,8 @@ class IBZWaveFunctions(Generic[WFT]):
             highest_occupied = np.flatnonzero(mask)[-1] if np.any(mask) else -1
             nocc_s[wfs.spin] = max(nocc_s[wfs.spin], highest_occupied + 1)
 
-        self.kpt_comm.max(nocc_s)
-        return nocc_s
+        self.kpt_comm.max(np.array(nocc_s))
+        return list(nocc_s)
 
 
 def bytes_for_projectors(ibzwfs: IBZWaveFunctions) -> int:
