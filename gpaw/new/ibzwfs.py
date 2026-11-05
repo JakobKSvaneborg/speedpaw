@@ -656,7 +656,7 @@ class IBZWaveFunctions(Generic[WFT]):
 
         return e_kin + e_kin_paw
 
-    def highest_occupied_bands(self, tolerance: float = 1e-5) -> int:
+    def highest_occupied_bands(self, tolerance: float = 1e-5) -> list[int]:
 
         # return the highest occupied band
         nocc_s = [0 for _ in range(self.nspins)]
