@@ -68,8 +68,7 @@ class DirOptPWFD(PWFDEigensolver):
             # cp -> cupy
             xp = ibzwfs.xp
 
-            # self.nocc_s = find_number_of_occupied_bands(ibzwfs)
-            self.nocc_s = find_highest_occupied_bands(ibzwfs)
+            self.nocc_s = ibzwfs.highest_occupied_bands()
 
             if self.converge_unocc or self.converge_bands == 'all':
                 # converge all bands for converge_unocc as well

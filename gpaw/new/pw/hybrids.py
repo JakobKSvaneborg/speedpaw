@@ -91,7 +91,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
            forces: bool = False) -> tuple[list[Psit], int]:
     """Compute BZ from IBZ and distribute."""
     log = log or Logger(None, None)
-    nocc_s = ibzwfs.number_of_occupied_bands()
+    nocc_s = ibzwfs.highest_occupied_bands()
     nocc = np.max(nocc_s)
 
     nspins = ibzwfs.nspins
