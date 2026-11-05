@@ -74,6 +74,6 @@ def test_directopt_pw(in_tmp_dir, gpw_files, xc, eigensolver):
     print('forces=', forces)
     print('eps_sn=', eps_sn)
 
+    assert etot == pytest.approx(etot_t[xc], abs=1e-5)
     assert eps_sn[:, :8] == pytest.approx(eps_t[xc][:, :8], abs=1e-3)
     assert forces == pytest.approx(forces_t[xc], abs=1e-3)
-    assert etot == pytest.approx(etot_t[xc], abs=1e-5)
