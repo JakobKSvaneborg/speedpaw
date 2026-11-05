@@ -87,7 +87,7 @@ def optimal_monkhorst_pack_grid(
     if comm is None:
         comm = SerialCommunicator()
 
-    msg = ('Searching for a Monkhorst-Pack grid which is '
+    msg = ('\nSearching for a Monkhorst-Pack grid which is '
            'compliant with the following predicates:')
 
     msg += ('\n\nThe grid should effectively yield a Born-von Kármán supercell'
@@ -142,7 +142,8 @@ def optimal_monkhorst_pack_grid(
         if minimize_ibz_points:
             nk_ibz = _map_parallel_array(
                 get_nk_ibz, mp_grids, comm, atoms,
-                force_gamma, not allow_nonsymmorphic, tolerance)
+                gamma=force_gamma, symmorphic=not allow_nonsymmorphic,
+                tolerance=tolerance)
             return {'size': mp_grids[np.argmin(nk_ibz)],
                     'gamma': force_gamma}
         else:
@@ -151,7 +152,7 @@ def optimal_monkhorst_pack_grid(
                     'gamma': force_gamma}
 
 
-def _map_parallel_array(function, mp_grids, comm, *args, **kwargs):
+def _map_parallel_array(function, mp_grids, comm, atoms, **kwargs):
     """Evaluate a grid function collectively while retaining input order.
 
        The mpgrids needs to be the same on all cores. It's first dimension
@@ -167,7 +168,7 @@ def _map_parallel_array(function, mp_grids, comm, *args, **kwargs):
     indices = np.arange(comm.rank, len(mp_grids), comm.size)
     with broadcast_exception(comm):
         local_values = np.asarray(
-            function(mp_grids[indices], *args, **kwargs))
+            function(mp_grids[indices], atoms, **kwargs))
 
     # Each candidate has exactly one owner. Use integers for boolean masks
     # because MPI_SUM does not support boolean arrays.
@@ -241,6 +242,7 @@ def get_mp_grid_from_min_distance_criteria(atoms: Atoms,
 
 def contains_ibz_vertices_predicate(mp_grids: NDArray,
                                     atoms: Atoms,
+                                    *,
                                     gamma: bool,
                                     symmorphic: bool,
                                     tolerance: float):
@@ -285,7 +287,7 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
     # Expand IBZ vertices from lattice group to crystal group.
 
     cU_scc, _, _ = prune_symmetries(
-        lU_scc, cell_cv, relpos_ac=np.asarray(atoms.get_scaled_positions()),
+        lU_scc, cell_cv, relpos_ac=atoms.get_scaled_positions(),
         id_a=atoms.numbers, symmorphic=symmorphic, tolerance=tolerance)
 
     ibzk_kc = expand_ibz(lU_scc, cU_scc, latibz_vert_kc, pbc_c,
@@ -313,6 +315,7 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
 
 def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
                                    atoms: Atoms,
+                                   *,
                                    gamma: bool,
                                    symmorphic: bool,
                                    tolerance: float):
@@ -359,6 +362,7 @@ def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
 
 def get_nk_ibz(mp_grids: NDArray,
                atoms: Atoms,
+               *,
                gamma: bool,
                symmorphic: bool,
                tolerance: float):
