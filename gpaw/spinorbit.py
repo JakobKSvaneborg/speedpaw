@@ -590,7 +590,6 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
     if zora is None:
         raise ValueError('Please specify zora=...')
 
-    assert eigenvalues is None
     ibzwfs, e_band, v_Kmn, spin_projections_Kmv = calculate_soc(
         calc.dft,
         n1=n1,
@@ -602,6 +601,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                          if occcalc is not None else None),
         ignore_xc_potential=ignore_xc_potential,
         zora=zora,
+        eigenvalues=eigenvalues,
         projected=projected,
         log=None)
     return SOCResult(ibzwfs, e_band, v_Kmn, spin_projections_Kmv)
