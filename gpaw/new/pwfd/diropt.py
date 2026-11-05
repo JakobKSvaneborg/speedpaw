@@ -21,7 +21,6 @@ class DirOptPWFD(PWFDEigensolver):
                  hamiltonian,
                  nbands,
                  domain_band_comm,
-                 excited_state: bool = False,
                  converge_unocc: bool = False,
                  convergence: dict,
                  alpha: float = 0.2,
@@ -34,7 +33,6 @@ class DirOptPWFD(PWFDEigensolver):
         self.nocc_s: list[int] = []
         self.scalapack = scalapack_params
         self.alpha = alpha
-        self.excited_state = excited_state
         self.converge_unocc = converge_unocc
         super().__init__(
             hamiltonian=hamiltonian,
