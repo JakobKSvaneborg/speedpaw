@@ -40,6 +40,7 @@ def calculate_soc(dft: DFT,
                   phi: float = 0.0,  # degrees
                   ignore_xc_potential: bool = False,
                   occ_calc_params: dict | None = None,
+                  eigenvalues: np.ndarray | None = None,  # eV
                   projected=False,
                   zora=True,
                   log: str | Path | Logger | None = '-'
@@ -96,7 +97,10 @@ def calculate_soc(dft: DFT,
 
     C_ss, s_vss = basis_change(theta=theta, phi=phi)
 
-    eig_skn = ibzwfs.get_all_eigs(broadcast=True)
+    eig_skn = ibzwfs.get_all_eigs(broadcast=True)[:, :, n1:n2]
+    if eigenvalues is not None:
+        assert eigenvalues.shape == eig_skn.shape
+        eig_skn = eigenvalues * Ha
 
     # <phi_i|dV_adr / r * L_v|phi_j>
     D_asii = dft.density.D_asii
@@ -125,7 +129,7 @@ def calculate_soc(dft: DFT,
     spin_projections_Kmv: dict[int, np.ndarray] = {}
     for K, P_sani in P_Ksani.items():
         k = ibz.bz2ibz_K[K]
-        eig_sn = eig_skn[:, k, n1:n2]
+        eig_sn = eig_skn[:, k]
         P_amsi, eig_m = to_spinors(P_sani, eig_sn)
         P_amsi, eig_m, v_mn, spin_projection_mv = diagonalize(
             P_amsi, eig_m, dVL_avii, s_vss, C_ss, log=log)
