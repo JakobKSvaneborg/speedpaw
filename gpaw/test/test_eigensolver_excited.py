@@ -4,7 +4,7 @@ import pytest
 from gpaw import GPAW
 
 
-@pytest.mark.parametrize('xc', ['HSE06'])
+@pytest.mark.parametrize('xc', ['LDA', 'HSE06'])
 @pytest.mark.parametrize('eigensolver', ['ppcg', 'etdm-fdpw'])
 def test_directopt_pw(in_tmp_dir, gpw_files, xc, eigensolver):
 
@@ -17,7 +17,7 @@ def test_directopt_pw(in_tmp_dir, gpw_files, xc, eigensolver):
                    'spinpol': True,
                    'symmetry': 'off',
                    'nbands': 9,
-                   'convergence': {'eigenstates': 1e-8},
+                   'convergence': {'eigenstates': 1e-10},
                    'occupations': {'name': 'fixed', 'numbers': f_sn}}
 
     if eigensolver == 'etdm-fdpw':
@@ -53,18 +53,18 @@ def test_directopt_pw(in_tmp_dir, gpw_files, xc, eigensolver):
                            -14.10151576, -2.35115911, -0.24602332,
                            -0.10057968, 0.56965455, 0.7189467]])
 
-    etot_hse_t = -0.4561754822662329
+    etot_hse_t = -1.0482493853020138
 
-    forces_hse_t = np.array([[-3.21592862, -4.54205791, 0],
-                             [4.49170887, -0.128457142, 0],
-                             [-1.28803399,  4.32413486, 0]])
+    forces_hse_t = np.array([[-3.50206478, -4.96334691, 0],
+                             [4.86012086, -8.73646523e-02, 0],
+                             [-1.34597662, 4.70391796, 0]])
 
-    eps_hse_t= np.array([[-33.93357669, -19.25213471, -15.75706217,
-                          -9.34771005, -2.43256177, -0.4390339,
-                          -0.08672652, 0.45015941, 0.59127039],
-                         [-35.97648905, -19.69407775, -16.42530844,
-                          -16.4074677, -1.49553319, 0.51778299,
-                          0.88848706, 1.44770075, 1.62843372]])
+    eps_hse_t = np.array([[-33.71841736, -18.94684907, -15.50821912,
+                           -9.07793969, -3.15340337, -0.58466522,
+                           -0.1950216, 0.42453821, 0.60167435],
+                          [-35.55109836, -19.30099, -16.05288483,
+                           -16.04693733, -1.31718473, 0.58846755,
+                           1.00429329, 1.45746429, 1.6155918]])
 
     etot_t = {'LDA': etot_lda_t, 'HSE06': etot_hse_t}
     forces_t = {'LDA': forces_lda_t, 'HSE06': forces_hse_t}
@@ -74,6 +74,6 @@ def test_directopt_pw(in_tmp_dir, gpw_files, xc, eigensolver):
     print('forces=', forces)
     print('eps_sn=', eps_sn)
 
+    assert eps_sn[:, :8] == pytest.approx(eps_t[xc][:, :8], abs=1e-3)
     assert forces == pytest.approx(forces_t[xc], abs=1e-3)
     assert etot == pytest.approx(etot_t[xc], abs=1e-5)
-    assert eps_sn[:, :8] == pytest.approx(eps_t[xc][:, :8], abs=1e-3)

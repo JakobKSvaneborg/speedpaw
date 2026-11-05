@@ -658,9 +658,14 @@ class IBZWaveFunctions(Generic[WFT]):
 
     def number_of_occupied_bands(self,
                                  tolerance: float = 1e-5) -> int:
+
+        # return the highest occupied band
         nocc = 0
         for wfs in self:
-            nocc = max(nocc, int((wfs.occ_n > tolerance).sum()))
+            mask = wfs.occ_n > tolerance
+            highest_occupied = np.flatnonzero(mask)[-1] if np.any(mask) else -1
+            nocc = max(nocc, highest_occupied + 1)
+
         return int(self.kpt_comm.max_scalar(nocc))
 
 
