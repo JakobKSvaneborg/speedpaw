@@ -32,25 +32,20 @@ class CLIError(Exception):
     the error() method of the argument parser."""
 
 
-def hook(parser, args):
-    parser.suggest_on_error = True
-    parser.add_argument('-P', '--parallel', type=int, metavar='N',
-                        help='Run on N CPUs.')
-    args = parser.parse_args(args)
+def figure_out_mpi_backend():
+    try:
+        import mpi4py  # noqa
 
-    if args.command == 'python':
-        args.traceback = True
+        return 'mpi4py'
+    except ImportError:
+        pass
 
-    if hasattr(args, 'dry_run'):
-        N = int(args.dry_run)
-        if N:
-            import gpaw
-            gpaw.dry_run = N
-            import gpaw.mpi as mpi
-            mpi.world = mpi.SerialCommunicator()
-            mpi.world.size = N
+    import gpaw.cgpaw as cgpaw
 
-    return args
+    if cgpaw.have_mpi:
+        return 'cgpaw'
+    else:
+        return 'serial'
 
 
 def gpaw_python_init_magic():
@@ -88,17 +83,22 @@ def gpaw_python_init_magic():
     assert ase_world.size == world.size
 
 
-def main(args=None,
+def main(arguments: list[str] | str | None = None,
          *,
          initialize_globals: bool = True):
-    args = args or sys.argv[1:]
+    if arguments is None:
+        arguments = sys.argv[1:]
+    elif isinstance(arguments, str):
+        arguments = arguments.split()
+
+    # Before importing too much, we need to figure out if we need to
+    # initialize MPI (python and test subcommands).
     subcommand = ''
-    for arg in args:
+    for arg in arguments:
         if not arg.startswith('-'):
             subcommand = arg
             break
-    if subcommand == 'python':
-        from gpaw.__main__ import figure_out_mpi_backend
+    if subcommand in {'python', 'test'}:
         import gpaw
         if gpaw.GPAW_MPI_BACKEND is None:
             gpaw.GPAW_MPI_BACKEND = figure_out_mpi_backend()
@@ -110,49 +110,42 @@ def main(args=None,
         prog='gpaw',
         description='GPAW command-line tool',
         formatter_class=Formatter)
+    parser.suggest_on_error = True
     parser.add_argument(
-        '--version', action='version', version=f'%(prog)s-{__version__}')
+        '--version', action='version', version=f'gpaw-{__version__}')
     parser.add_argument('-T', '--traceback', action='store_true')
     subparsers = parser.add_subparsers(title='Sub-commands', dest='command')
 
     subparser = subparsers.add_parser(
-        'help', description='Help', help='Help for sub-command.'
-    )
+        'help', description='Help', help='Help for sub-command.')
     subparser.add_argument(
         'helpcommand',
         nargs='?',
         metavar='sub-command',
-        help='Provide help for sub-command.',
-    )
+        help='Provide help for sub-command.')
 
     functions = {}
     parsers = {}
     for command, module_name in commands:
         cmd = import_module(module_name).CLICommand
         docstring = cmd.__doc__
-        if docstring is None:
-            # Backwards compatibility with GPAW
-            short = cmd.short_description
-            long = getattr(cmd, 'description', short)
+        parts = docstring.split('\n', 1)
+        if len(parts) == 1:
+            short = docstring
+            long = docstring
         else:
-            parts = docstring.split('\n', 1)
-            if len(parts) == 1:
-                short = docstring
-                long = docstring
-            else:
-                short, body = parts
-                long = short + '\n' + textwrap.dedent(body)
+            short, body = parts
+            long = short + '\n' + textwrap.dedent(body)
         subparser = subparsers.add_parser(
-            command, formatter_class=Formatter, help=short, description=long
-        )
+            command, formatter_class=Formatter, help=short, description=long)
         cmd.add_arguments(subparser)
         functions[command] = cmd.run
         parsers[command] = subparser
 
-    if hook:
-        args = hook(parser, args)
-    else:
-        args = parser.parse_args(args)
+    args = parser.parse_args(arguments)
+
+    if args.command == 'python':
+        args.traceback = True
 
     if args.command == 'help':
         if args.helpcommand is None:
@@ -164,10 +157,7 @@ def main(args=None,
     else:
         f = functions[args.command]
         try:
-            if f.__code__.co_argcount == 1:
-                f(args)
-            else:
-                f(args, parsers[args.command])
+            f(args)
         except KeyboardInterrupt:
             pass
         except CLIError as x:
@@ -176,11 +166,9 @@ def main(args=None,
             if args.traceback:
                 raise
             else:
-                l1 = f'{x.__class__.__name__}: {x}\n'
-                l2 = 'To get a full traceback, use: gpaw -T {} ...'.format(
-                    args.command
-                )
-                parser.error(l1 + l2)
+                parser.error(
+                    f'{x.__class__.__name__}: {x}\n' +
+                    'To get a full traceback, use: gpaw -T {args.command} ...')
 
 
 class Formatter(argparse.HelpFormatter):

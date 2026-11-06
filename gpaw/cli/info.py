@@ -184,7 +184,7 @@ def info(comm=None) -> None:
 
 
 class CLICommand:
-    """Show versions of GPAW and its dependencies"""
+    """Show versions of `GPAW` and its dependencies"""
 
     @staticmethod
     def add_arguments(parser):
