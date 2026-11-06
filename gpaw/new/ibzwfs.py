@@ -11,11 +11,10 @@ from ase.units import Bohr, Ha
 
 from gpaw.core import UGArray
 from gpaw.gpu import as_np
-from gpaw.gpu.mpi import CuPyMPI
+# from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import zips
 from gpaw.new.brillouin import IBZ
-from gpaw.new.c import GPU_AWARE_MPI
 from gpaw.new.potential import Potential
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 from gpaw.new.timer import trace
@@ -65,9 +64,6 @@ class IBZWaveFunctions(Generic[WFT]):
         self.fermi_levels: Array1D | None = None  # hartree
 
         self.xp = wfs.xp
-        if self.xp is not np:
-            if not GPU_AWARE_MPI:
-                self.kpt_comm = CuPyMPI(self.kpt_comm)  # type: ignore
 
         self.move_wave_functions: Callable[..., None] = lambda *args: None
 
@@ -130,7 +126,8 @@ class IBZWaveFunctions(Generic[WFT]):
     @property
     def fermi_level(self) -> float:
         fl = self.fermi_levels
-        assert fl is not None and len(fl) == 1
+        if fl is None or len(fl) != 1:
+            raise ValueError('No Fermi-level!')
         return fl[0]
 
     def summary(self, log):
@@ -173,6 +170,10 @@ class IBZWaveFunctions(Generic[WFT]):
 
     def __iter__(self) -> Generator[WFT]:
         yield from self._wfs_u
+
+    @property
+    def atomdist(self):
+        return self._wfs_u[0].P_ani.layout.atomdist
 
     def zero_padded_iter(self):
         """Load-balancing for kpt_comm when doing hybrid functionals."""
@@ -245,8 +246,8 @@ class IBZWaveFunctions(Generic[WFT]):
         """Compute density and place in ``nt_sR`` and ``D_asii``."""
         if nt_sR.desc.comm.size != self.domain_comm.size:
             my_nt_sR = nt_sR.desc.new(
-                comm=self.domain_comm).zeros(self.ncomponents, xp=self.xp)
-            atomdist = self._wfs_u[0].P_ani.layout.atomdist
+                comm=self.domain_comm).empty(self.ncomponents, xp=self.xp)
+            atomdist = self.atomdist
             my_D_asii = D_asii.layout.new(
                 atomdist=atomdist, xp=self.xp).zeros(self.ncomponents)
             self.calculate_density(my_nt_sR, my_D_asii)
@@ -273,6 +274,14 @@ class IBZWaveFunctions(Generic[WFT]):
         pass  # overwritten in LCAOIBZWaveFunctions class
 
     def add_to_ked(self, taut_sR) -> None:
+        if taut_sR.desc.comm.size != self.domain_comm.size:
+            my_taut_sR = taut_sR.desc.new(
+                comm=self.domain_comm).empty(self.ncomponents, xp=self.xp)
+            self.add_to_ked(my_taut_sR)
+            my_taut_sR.redist_to(
+                taut_sR, self.kpt_band_comm, serial_comm)
+            return
+        taut_sR.data[:] = 0.0
         for wfs in self:
             wfs.add_to_ked(taut_sR)
         self.kpt_comm.sum(taut_sR.data)
@@ -375,8 +384,10 @@ class IBZWaveFunctions(Generic[WFT]):
 
     def _get_all_eigs_or_occs(self, what: str, broadcast: bool):
         nkpts = len(self.ibz)
-        mynbands = self.nbands if self.comm.rank == 0 or broadcast else 0
-        x_skn = np.empty((self.nspins, nkpts, mynbands))
+        if broadcast or self.comm.rank == 0:
+            x_skn = np.empty((self.nspins, nkpts, self.nbands))
+        else:
+            x_skn = np.empty((0, 0, 0))
         for k in range(nkpts):
             for s in range(self.nspins):
                 x_n = self._get_eigs_or_occs(what, k, s)
@@ -411,13 +422,14 @@ class IBZWaveFunctions(Generic[WFT]):
         """
         eig_skn = self.get_all_eigs()
         occ_skn = self.get_all_occs()
-        if not self.collinear:
-            eig_skn = eig_skn[0]
-            occ_skn = occ_skn[0]
         assert self.fermi_levels is not None
-        writer.write(fermi_levels=self.fermi_levels * Ha,
-                     eigenvalues=eig_skn * Ha,
-                     occupations=occ_skn)
+        if self.comm.rank == 0:
+            if not self.collinear:
+                eig_skn = eig_skn[0]
+                occ_skn = occ_skn[0]
+            writer.write(fermi_levels=self.fermi_levels * Ha,
+                         eigenvalues=eig_skn * Ha,
+                         occupations=occ_skn)
         ibz = self.ibz
         writer.child('kpts').write(
             atommap=ibz.symmetries.atommap_sa,

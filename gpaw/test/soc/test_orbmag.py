@@ -17,7 +17,9 @@ def test_orbmag_Ni(gpw_files, mpi):
 
     calc_col = mpi.NewGPAW(
         gpw_files['fcc_Ni_col'],
-        parallel={'domain': 1, 'band': 1})
+        parallel={'domain': 1,
+                  'distribute_density': False,
+                  'band': 1})
 
     energy_col = calc_col.get_potential_energy(calc_col.atoms)
     density = calc_col.dft.density
@@ -25,14 +27,17 @@ def test_orbmag_Ni(gpw_files, mpi):
     with pytest.raises(CalculationModeError, match='Calculator is in*'):
         calc_col.get_orbital_magnetic_moments()
     orbmag_col_v = soc_eigenstates(calc_col,
+                                   zora=True,
                                    theta=theta,
                                    phi=phi).get_orbital_magnetic_moments()[0]
+    print(orbmag_col_v)
 
     # Non-collinear calculation without self-consistent spin–orbit
-
     calc_ncol = mpi.NewGPAW(
         gpw_files['fcc_Ni_ncol'],
-        parallel={'domain': 1, 'band': 1})
+        parallel={'domain': 1,
+                  'distribute_density': False,
+                  'band': 1})
 
     energy_ncol = calc_ncol.get_potential_energy(calc_ncol.atoms)
     density = calc_ncol.dft.density
@@ -40,7 +45,8 @@ def test_orbmag_Ni(gpw_files, mpi):
     with pytest.warns(UserWarning, match='Non-collinear calculation*'):
         calc_ncol.get_orbital_magnetic_moments()
     orbmag_ncol_v = soc_eigenstates(
-        calc_ncol).get_orbital_magnetic_moments()[0]
+        calc_ncol, zora=True).get_orbital_magnetic_moments()[0]
+    print(orbmag_ncol_v)
 
     # Test that col and ncol give the same groundstate (with rotated magmoms)
     # and the same orbital magnetic moments from the soc_eigenstates module
@@ -56,10 +62,12 @@ def test_orbmag_Ni(gpw_files, mpi):
     # Non-collinear calculation with self-consistent spin–orbit
     calc_ncolsoc = mpi.NewGPAW(
         gpw_files['fcc_Ni_ncolsoc'],
-        parallel={'domain': 1, 'band': 1})
+        parallel={'domain': 1,
+                  'distribute_density': False,
+                  'band': 1})
 
     energy_ncolsoc = calc_ncolsoc.get_potential_energy(calc_ncolsoc.atoms)
-    assert energy_ncolsoc == pytest.approx(-8.478, abs=1.0e-3)
+    assert energy_ncolsoc == pytest.approx(-8.477, abs=1.0e-3)
     orbmag_ncolsoc_v = calc_ncolsoc.get_orbital_magnetic_moments()[0]
 
     # Assert direction and magnitude of orbital magnetic moment

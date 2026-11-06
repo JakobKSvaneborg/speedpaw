@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from gpaw.response.bse import BSE
+from gpaw.response.bse import BSE, VChi
 from gpaw.response.df import read_response_function
 from gpaw.test import findpeak
 
@@ -30,6 +30,11 @@ def test_response_bse_MoS2_cut(in_tmp_dir, scalapack, gpw_files, mpi):
 
     outw_w, outalpha_w = bse.get_polarizability(eta=0.02,
                                                 w_w=np.linspace(0., 5., 5001))
+    bse.write_excitons('mos2.npz')
+    with np.load('mos2.npz') as data:
+        assert data['spinors'].item() is True
+    vchi = VChi.from_excitons_file('mos2.npz', outw_w, 0.02, comm)
+    assert np.allclose(vchi.polarizability(filename=None)[1], outalpha_w)
     comm.barrier()
     w_w, alphareal_w, alphaimag_w = read_response_function('pol_bse.csv')
 

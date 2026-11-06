@@ -607,7 +607,7 @@ class PWArray(XArray[PWDesc]):
         fro.redist(to)
 
     def integrate(self, other: PWArray | None = None) -> np.ndarray:
-        """Integral of self or self time cc(other)."""
+        """Integral of self or self times cc(other)."""
         dv = self.dv
         if other is not None:
             assert self.comm.size == 1

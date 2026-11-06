@@ -31,6 +31,7 @@ from gpaw.spinorbit import soc as soc_terms
 from gpaw.typing import Array1D, Array2D, Array3D
 from gpaw.gpu import as_np, cupy as cp
 from gpaw.utilities import pack_density, pack_hermitian, unpack_hermitian
+from gpaw.mpi import serial_comm
 
 
 class PotentialCalculator:
@@ -39,15 +40,42 @@ class PotentialCalculator:
                  poisson_solver,
                  setups: list[Setup],
                  *,
+                 grid,
+                 wf_grid,  # grid for wave functions
+                 wf_atomdist,  # atom-distribution for wave functions
+                 kpt_band_comm,  # complementary comm for wave functions
                  relpos_ac: Array2D,
                  extensions: list | None = None,
-                 soc: bool = False):
+                 soc: str = 'none'):
         self.poisson_solver = poisson_solver
         self.xc = xc
         self.setups = setups
         self.relpos_ac = relpos_ac
         self.soc = soc
         self.extensions: list = extensions or []
+
+        self.distribute_density = grid.comm.size != wf_grid.comm.size
+        self.domain_complementary_comm = (
+            serial_comm if self.distribute_density else kpt_band_comm)
+        self.grid = grid
+        self.wf_grid = wf_grid
+        self.wf_atomdist = wf_atomdist
+        self.kpt_band_comm = kpt_band_comm
+
+    def redist(self, potential: Potential) -> Potential:
+        """Redistribute potential.
+
+        If the density is distributed over the entire "world" then
+        we redistribute it to self.wf_grid and self.wf_atomdist and the
+        complementary communicator self.kpt_band_comm.
+        """
+        if not self.distribute_density:
+            return potential
+        return potential.redist(
+            self.wf_grid,
+            self.wf_atomdist,
+            serial_comm,
+            self.kpt_band_comm)
 
     def __str__(self):
         return (f'{self.poisson_solver}\n'
@@ -68,7 +96,8 @@ class PotentialCalculator:
                                               float]:
         raise NotImplementedError
 
-    def move(self, relpos_ac, atomdist):
+    def move(self, relpos_ac, atomdist, wf_atomdist):
+        self.wf_atomdist = wf_atomdist
         self.xc.paw_xc_batches = None
         for ext in self.extensions:
             ext.move_atoms(relpos_ac)
@@ -159,16 +188,13 @@ class PotentialCalculator:
                 DFTEnergies(**energies),
                 V_aL)
 
-    def redist(self, potential: Potential):
-        return potential
-
 
 @trace
 def calculate_non_local_potential(setups,
                                   density,
                                   xc,
                                   V_aL,
-                                  soc: bool,
+                                  soc: str,
                                   extensions
                                   ) -> tuple[AtomArrays,
                                              dict[str, float]]:
@@ -197,7 +223,7 @@ def calculate_non_local_potential(setups,
     names = ['kinetic_correction', 'coulomb', 'zero', 'xc', 'external',
              'spinorbit']
     energies = np.array([energy_corrections[name] for name in names])
-    density.D_asii.layout.atomdist.comm.sum(energies)
+    density.comm.sum(energies)
 
     return (dH_asii.to_xp(density.D_asii.layout.xp) if xc_corr is None
             else dH_asii, dict(zips(names, energies)))
@@ -207,7 +233,7 @@ def calculate_non_local_potential1(setup: Setup,
                                    xc: Functional,
                                    D_sii: Array3D,
                                    V_L: Array1D,
-                                   soc: bool,
+                                   soc: str,
                                    extensions,
                                    atom_index,
                                    xc_correction=None
@@ -231,9 +257,9 @@ def calculate_non_local_potential1(setup: Setup,
         dH_sp = np.zeros_like(
             D_sp, dtype=float if ncomponents < 4 else complex)
 
-        if soc:
-            dHsoc_sii = soc_terms(setup, xc.xc, D_sp)
-            e_soc += (D_sii[1:4] * dHsoc_sii).sum().real
+        if soc != 'none':
+            dHsoc_sii = soc_terms(setup, xc.xc, D_sp, zora=(soc == 'zora'))
+            e_soc = (D_sii[1:4] * dHsoc_sii).sum().real
             dH_sp[1:4] = pack_hermitian(dHsoc_sii)
 
         e_xc = xc.calculate_paw_correction(

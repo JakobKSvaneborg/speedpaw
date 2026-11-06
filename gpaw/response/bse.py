@@ -268,6 +268,7 @@ class BSEBackend:
                  deps_max=None,
                  add_soc=False,
                  soc_tol=0.0001,
+                 _no_zora=False,
                  ecut=10.,
                  scale=1.0,
                  nbands=None,
@@ -287,6 +288,7 @@ class BSEBackend:
         self.direction = direction
         self.context = context
         self.add_soc = add_soc
+        self._no_zora = _no_zora
         self.scale = scale
         self.q0_correction = q0_correction
         if q0_correction and truncation != '2D':
@@ -439,7 +441,9 @@ class BSEBackend:
         # We dont need ALL the screening bands to mix in the SOC here.
         # This will give us bands up to two times the highest conduction band.
         n2 = np.min([self.con_m[-1], self.nbands])
-        soc = self.gs.soc_eigenstates(n2=n2, scale=self.scale)
+        soc = self.gs.soc_eigenstates(n2=n2,
+                                      scale=self.scale,
+                                      zora=not self._no_zora)
         f_km = np.array([wf.f_m for wf in soc])
         e_km = soc.eigenvalues()
         e_km /= Hartree
@@ -940,26 +944,34 @@ class BSEBackend:
 
         return w_T, C_T
 
-    def _cache_eig_data(self, irreducible, optical, w_w):
+    def _cache_eig_data(self, irreducible, optical):
         if (not hasattr(self, 'eig_data')
             or self.eig_data_irreducible != irreducible
             or self.eig_data_optical != optical):
             bsematrix = self.get_bse_matrix(optical=optical,
                                             irreducible=irreducible)
-            self.context.print('Calculating response function at %s frequency '
-                               'points' % len(w_w))
             self.eig_data = self.diagonalize_bse_matrix(bsematrix)
             self.eig_data_irreducible = irreducible
             self.eig_data_optical = optical
+
+    def _vchi_prefactor(self):
+        """Prefactor 4 pi / (V q^2) of v * chi, where q^2 = 1 for q = 0."""
+        prefactor = 4 * np.pi / self.gs.volume
+        if not np.allclose(self.q_c, 0.0):
+            cell_cv = self.gs.gd.cell_cv
+            rcell_cv = 2 * np.pi * np.linalg.inv(cell_cv).T
+            q_v = np.dot(self.q_c, rcell_cv)
+            prefactor /= np.dot(q_v, q_v)
+        return prefactor
 
     @timer('get_vchi')
     def get_vchi(self, w_w=None, eta=0.1, optical=True, write_eig=None,
                  mode_c=None, irreducible=False):
         """Returns v * chi where v is the bare Coulomb interaction"""
 
-        vchi_w = np.zeros(len(w_w), dtype=complex)
-
-        self._cache_eig_data(irreducible, optical, w_w)
+        self._cache_eig_data(irreducible, optical)
+        self.context.print(f'Calculating response function at {len(w_w)} '
+                           'frequency points')
 
         w_T, C_T = self.get_spectral_weights(self.eig_data,
                                              self.df_S, mode_c)
@@ -971,24 +983,21 @@ class BSEBackend:
                 write_bse_eigenvalues(filename, self.mode,
                                       w_T * Hartree, C_T)
 
-        eta /= Hartree
-        for iw, w in enumerate(w_w / Hartree):
-            tmp_T = 1. / (w - w_T + 1j * eta)
-            vchi_w[iw] += np.dot(tmp_T, C_T)
-        vchi_w *= 4 * np.pi / self.gs.volume
-
-        if not np.allclose(self.q_c, 0.0):
-            cell_cv = self.gs.gd.cell_cv
-            B_cv = 2 * np.pi * np.linalg.inv(cell_cv).T
-            q_v = np.dot(self.q_c, B_cv)
-            vchi_w /= np.dot(q_v, q_v)
+        # Do not add anti-resonant poles for non-TDA or magnetic susceptibility
+        # XXX: verify that this is correct!
+        add_antiresonant = self.use_tammdancoff and mode_c is None
+        vchi_w = sum_over_poles((w_w + 1j * eta) / Hartree, w_T, C_T,
+                                add_antiresonant=add_antiresonant)
+        vchi_w *= self._vchi_prefactor()
 
         # Check f-sum rule
         nv = self.gs.nvalence
         dw_w = (w_w[1:] - w_w[:-1]) / Hartree
         wvchi_w = (w_w[1:] * vchi_w[1:] + w_w[:-1] * vchi_w[:-1]) / Hartree / 2
         N = -np.dot(dw_w, wvchi_w.imag) * self.gs.volume / (2 * np.pi**2)
-        Nt = 2 * np.dot(w_T, C_T).real
+        Nt = np.dot(w_T, C_T).real
+        if add_antiresonant:
+            Nt *= 2  # multiply by 2 to account for antiresonant transitions
         self.context.print('', flush=False)
         self.context.print('Checking f-sum rule', flush=False)
         self.context.print(f'  Valence electrons : {nv}', flush=False)
@@ -1003,7 +1012,7 @@ class BSEBackend:
                     irreducible=False):
         """Returns chi_wGG'"""
 
-        self._cache_eig_data(irreducible, optical, w_w)
+        self._cache_eig_data(irreducible, optical)
 
         w_T, v_Rt, exclude_S = \
             self.eig_data[0], self.eig_data[1], self.eig_data[2]
@@ -1123,6 +1132,87 @@ class BSEBackend:
         vchi_w = self.get_vchi(w_w=w_w, eta=eta, optical=optical,
                                write_eig=write_eig, mode_c=mode_c)
         return VChi(self.gs.cd, self.context, w_w, vchi_w, optical=optical)
+
+    def write_excitons(self, filename, optical=True, neigenvectors=0):
+        """Write BSE eigenvalues, spectral weights and eigenvectors to .npz.
+
+        The excitation energies omega_T and spectral weights weight_T are
+        defined such that (all in eV)
+
+            v * chi(w) = sum_T weight_T / (w - omega_T + i eta),
+
+        In the Tamm-Dancoff approximation, the file holds only the resonant
+        poles, and the antiresonant poles must be added:
+
+            v * chi(w) = sum_T [weight_T / (w - omega_T + i eta)
+                                - weight_T^* / (w + omega_T + i eta)].
+
+        The file can be loaded with VChi.from_excitons_file() using any
+        broadening (eta) or frequency grid.
+
+        neigenvectors must be a nonnegative integer (default 0), or 'all'
+        for all eigenvectors. A_TKvc holds the eigenvectors of the lowest
+        excitons: the amplitude of the transition from valence band
+        val_v[v] at k-point k_Kc[K] to conduction band con_c[c] at
+        k_Kc[K] + q_c. Pairs excluded by deps_max are zero.
+        Without the Tamm-Dancoff approximation, omega_T is complex and
+        unsorted, and only neigenvectors=0 and neigenvectors='all' are
+        supported.
+
+        Metadata includes mode ('BSE' or 'RPA'), use_tammdancoff, and spinors.
+        If spinors is true, val_v and con_c index spinor states.
+        """
+        assert str(filename).endswith('.npz')
+        write_all = (neigenvectors == 'all')
+        if not write_all:
+            if (isinstance(neigenvectors, (bool, np.bool_))
+                or not isinstance(neigenvectors, (int, np.integer))
+                or neigenvectors < 0):
+                raise ValueError('neigenvectors must be a nonnegative integer '
+                                 "or 'all'")
+            if neigenvectors != 0 and not self.use_tammdancoff:
+                raise NotImplementedError(
+                    'A reduced number of eigenvectors can '
+                    'only be written in the Tamm-Dancoff '
+                    "approximation; use neigenvectors='all'")
+        self._cache_eig_data(irreducible=False, optical=optical)
+        w_T, C_T = self.get_spectral_weights(self.eig_data, self.df_S, None)
+        _, v_Rt, exclude_S = self.eig_data
+        nR = len(w_T)
+        N = nR if write_all else min(neigenvectors, nR)
+
+        # Collect the lowest N eigenvectors v_TR on master only
+        comm = self.context.comm
+        if comm.size > 1 and N > 0 and self.use_tammdancoff:
+            # Row t of v_Rt.T is eigenvector T, distributed as in
+            # diagonalize_tammdancoff(). Without Tamm-Dancoff, all
+            # eigenvectors are already on rank 0.
+            grid = BlacsGrid(comm, comm.size, 1)
+            desc_tR = grid.new_descriptor(nR, nR, -(-nR // comm.size), nR)
+            desc_TR = grid.new_descriptor(N, nR, N, nR)
+            v_TR = desc_tR.redistribute(desc_TR, v_Rt.T, subM=N)
+        elif comm.rank == 0:
+            v_TR = v_Rt[:, :N].T
+
+        if comm.rank == 0:
+            A_TS = np.zeros((N, self.nS), complex)
+            A_TS[:, np.delete(np.arange(self.nS), exclude_S)] = v_TR
+            np.savez(filename,
+                     omega_T=w_T * Hartree,
+                     weight_T=C_T * self._vchi_prefactor() * Hartree,
+                     A_TKvc=A_TS.reshape(N, self.nK, self.nv, self.nc),
+                     k_Kc=self.kd.bzk_kc,
+                     q_c=self.q_c,
+                     val_v=self.val_m,
+                     con_c=self.con_m,
+                     direction=self.direction,
+                     optical=optical,
+                     mode=self.mode,
+                     spinors=self.add_soc,
+                     use_tammdancoff=self.use_tammdancoff,
+                     cell_cv=self.gs.cd.cell_cv * Bohr,
+                     pbc_c=self.gs.cd.pbc_c)
+        comm.barrier()
 
     def collect_A_SS(self, A_sS):
         comm = self.context.comm
@@ -1295,6 +1385,25 @@ def read_spectrum(filename):
     return w_w, A_w
 
 
+def sum_over_poles(z_w, w_T, C_T, add_antiresonant=False):
+    """Return sum_T C_T / (z - w_T) for each complex frequency z in z_w.
+
+    If add_antiresonant is True, the antiresonant poles -w_T
+    with weights -C_T^* are included. This is done for each pair of poles
+    at once:
+
+        C / (z - w) - C^* / (z + w) = 2 (w Re C + i z Im C) / (z^2 - w^2)
+    """
+    vchi_w = np.empty(len(z_w), dtype=complex)
+    for iw, z in enumerate(z_w):
+        if add_antiresonant:
+            vchi_w[iw] = np.sum(2 * (w_T * C_T.real + 1j * z * C_T.imag)
+                                / (z**2 - w_T**2))
+        else:
+            vchi_w[iw] = np.sum(C_T / (z - w_T))
+    return vchi_w
+
+
 @dataclass
 class VChi:
     cd: CellDescriptor
@@ -1302,6 +1411,20 @@ class VChi:
     w_w: np.ndarray
     vchi_w: np.ndarray
     optical: bool
+
+    @classmethod
+    def from_excitons_file(cls, filename, w_w, eta=0.1, comm=None):
+        """Calculate v * chi at frequencies w_w (eV) with broadening eta (eV)
+        from a file written by BSE.write_excitons()."""
+        with np.load(filename) as data:
+            omega_T, weight_T = data['omega_T'], data['weight_T']
+            cd = CellDescriptor(data['cell_cv'] / Bohr, data['pbc_c'])
+            optical = bool(data['optical'])
+            tammdancoff = bool(data['use_tammdancoff'])
+        vchi_w = sum_over_poles(np.asarray(w_w) + 1j * eta, omega_T,
+                                weight_T, add_antiresonant=tammdancoff)
+        context = ResponseContext(txt=None, comm=comm)
+        return cls(cd, context, w_w, vchi_w, optical)
 
     def epsilon(self):
         assert self.optical
@@ -1417,6 +1540,7 @@ class BSEPlus:
                   q_c=self.q_c,
                   direction=self.bse_direction,
                   add_soc=self.bse_add_soc,
+                  _no_zora=self._no_zora,
                   txt='bse_calculation.txt',
                   comm=self.comm)
 
@@ -1458,8 +1582,10 @@ class BSEPlus:
                  rpa_gpw,
                  rpa_nbands,
                  w_w,
+                 *,
                  eshift=0.0,
                  bse_add_soc=False,
+                 _no_zora=False,
                  eta=0.1,
                  q_c=(0.0, 0.0, 0.0),
                  direction=0,
@@ -1517,6 +1643,7 @@ class BSEPlus:
         self.w_w = w_w
         self.eshift = eshift
         self.bse_add_soc = bse_add_soc
+        self._no_zora = _no_zora
         self.eta = eta
         self.q_c = list(q_c)
         self.bse_direction = direction

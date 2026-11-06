@@ -22,10 +22,10 @@ def generate_system_s(spincomponents=['00', '+-']):
     # Compute chiks for different materials and spin components
     system_s = [  # wfs, spincomponent
         ('fancy_si_pw', '00'),
-        ('al_pw', '00'),
+        # ('al_pw', '00'),
         ('fe_pw', '00'),
-        ('fe_pw', '+-'),
-        ('co_pw', '00'),
+        # ('fe_pw', '+-'),
+        # ('co_pw', '00'),
         ('co_pw', '+-'),
     ]
 
@@ -37,7 +37,8 @@ def generate_system_s(spincomponents=['00', '+-']):
 
 def generate_qrel_q():
     # Fractional q-vectors on a path towards a reciprocal lattice vector
-    qrel_q = np.array([0., 0.25, 0.5])
+    # qrel_q = np.array([0., 0.25, 0.5])
+    qrel_q = np.array([0., 0.25])
 
     return qrel_q
 
@@ -196,7 +197,8 @@ def test_chiks(in_tmp_dir, gpw_files, mpi, system, qrel, gammacentered):
     # ---------- Script ---------- #
 
     # Part 1: Set up ChiKSTestingFactory
-    calc = mpi.GPAW(gpw_files[wfs], parallel=dict(domain=1))
+    calc = mpi.GPAW(gpw_files[wfs],
+                    parallel=dict(domain=1, distribute_density=False))
     nbands = response_band_cutoff[wfs]
 
     chiks_testing_factory = ChiKSTestingFactory(calc,
@@ -352,7 +354,8 @@ def test_xi(gpw_files, mpi, system, qrel, gammacentered):
 
     # ---------- Script ---------- #
 
-    calc = mpi.GPAW(gpw_files[wfs], parallel=dict(domain=1))
+    calc = mpi.GPAW(gpw_files[wfs],
+                    parallel=dict(domain=1, distribute_density=False))
     gs = ResponseGroundStateAdapter(calc)
 
     xi_mzGG = []

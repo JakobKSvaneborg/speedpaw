@@ -26,9 +26,9 @@ def soc(params: dict) -> list:
     name = 'Fe-sym-' + params.get('symmetry', 'on')
     atoms.calc = GPAW(txt=name + '.txt', **params)
     atoms.get_potential_energy()
-    s1 = soc_eigenstates(atoms.calc)
+    s1 = soc_eigenstates(atoms.calc, zora=True)
     atoms.calc.write(name + '.gpw')
-    s2 = soc_eigenstates(name + '.gpw')
+    s2 = soc_eigenstates(name + '.gpw', zora=True)
     assert abs(s1.fermi_level - s2.fermi_level) < 1e-8
     assert abs(s1.eigenvalues() - s2.eigenvalues()).max() < 1e-6
     p1 = s1.spin_projections()
@@ -36,12 +36,12 @@ def soc(params: dict) -> list:
     p12 = p1 - p2
     p12[3] = 0.0
     assert abs(p12).max() < 1e-7
-    for wf1, wf2 in zip(s1, s2):
-        assert wf1.bz_index == wf2.bz_index
-        P1_msI = wf1.projections.array
-        P2_msI = wf2.projections.array
-        if wf1.bz_index != 3:
-            check(P1_msI, P2_msI, wf1.bz_index)
+    for wfs1, wfs2 in zip(s1.bzwfs, s2.bzwfs):
+        assert wfs1.k == wfs2.k
+        P1_msI = wfs1.P_ani.data
+        P2_msI = wfs2.P_ani.data
+        if wfs1.k != 3:
+            check(P1_msI, P2_msI, wfs1.k)
     return s1, atoms.calc
 
 

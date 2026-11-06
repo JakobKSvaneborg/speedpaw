@@ -255,6 +255,7 @@ def take(a, *args, **kwargs):
 
 
 class ndarray:
+    __array_priority__ = 1000
 
     def __init__(self, data):
         if isinstance(data, (float, complex, int, np.int32, np.int64,
@@ -268,6 +269,8 @@ class ndarray:
         self.flags = data.flags
         self.ndim = data.ndim
         self.nbytes = data.nbytes
+        self.strides = data.strides
+        self.itemsize = data.itemsize
         self.data = SimpleNamespace(ptr=data.ctypes.data)
 
     @property

@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 from ase.build import fcc111
 
 from gpaw import FermiDirac
@@ -9,8 +8,7 @@ from gpaw.solvation import (EffectivePotentialCavity, GradientSurface,
 from gpaw.solvation.sjm import SJM, SJMPower12Potential
 
 
-@pytest.mark.slow
-def test_cip(in_tmp_dir):
+def test_cip():
     # Solvent parameters
     u0 = 0.180  # eV
     epsinf = 78.36  # Dielectric constant of water at 298 K

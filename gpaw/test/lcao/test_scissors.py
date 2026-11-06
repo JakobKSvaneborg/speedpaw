@@ -20,6 +20,7 @@ def test_scissors():
                    symmetry='off',
                    parallel={'domain': 1,
                              'band': world.size,
+                             'distribute_density': False,
                              'sl_auto': True},
                    txt=None)
     h2.get_potential_energy()
@@ -39,7 +40,7 @@ def test_scissors():
     assert eigs3 == pytest.approx(eigs1)
 
     # SOC corrections:
-    eigs4 = soc_eigenstates(calc).eigenvalues()[0]
+    eigs4 = soc_eigenstates(calc, zora=True).eigenvalues()[0]
     assert eigs4[::2] == pytest.approx(eigs1)
     assert eigs4[1::2] == pytest.approx(eigs1)
 

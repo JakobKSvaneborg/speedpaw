@@ -15,7 +15,7 @@ from gpaw.spinorbit import soc_eigenstates
 
 
 def check(E, hsplit, lsplit):
-    print(E)
+    # print(E)
     h1, h2, l1, l2 = E[24:28]  # HOMO-1, HOMO, LUMO, LUMO+1
     print(h2 - h1)
     print(l2 - l1)
@@ -29,8 +29,8 @@ def check_pol(phi_c):
     assert abs(pol_c[1] - 1 / 3) < 0.01
 
 
-params = dict(mode={'name': 'pw', 'ecut': 350},
-              kpts={'size': (3, 3, 1), 'gamma': True})
+params = dict(kpts={'size': (3, 3, 1),
+                    'gamma': True})
 
 
 @pytest.mark.soc
@@ -39,11 +39,16 @@ def test_soc_self_consistent():
     a = mx2('MoS2')
     a.center(vacuum=3, axis=2)
 
-    kwargs = {**params, 'symmetry': 'off',
-              'magmoms': np.zeros((3, 3)), 'soc': True}
-
-    a.calc = GPAW(convergence={'bands': 28},
-                  **kwargs)
+    a.calc = GPAW(
+        convergence={'bands': 28,
+                     'density': 1e-3,
+                     'eigenstates': 1e-4},
+        **params,
+        symmetry='off',
+        magmoms=np.zeros((3, 3)),
+        mode={'name': 'pw',
+              'ecut': 350,
+              'soc': True})
     a.get_potential_energy()
     eigs = a.calc.get_eigenvalues(kpt=0)
     check(eigs, 0.15, 0.002)
@@ -60,16 +65,19 @@ def test_non_collinear_plus_soc():
     a = mx2('MoS2')
     a.center(vacuum=3, axis=2)
 
-    kwargs = {'magmoms': np.zeros((3, 3)), 'soc': False}
     a.calc = GPAW(
-        convergence={'bands': 28},
+        convergence={'bands': 28,
+                     'density': 1e-3,
+                     'eigenstates': 1e-4},
         symmetry='off',
-        parallel={'domain': 1},
-        **kwargs,
+        parallel={'domain': 1, 'distribute_density': False},
+        magmoms=np.zeros((3, 3)),
+        mode={'name': 'pw',
+              'ecut': 350},
         **params)
     a.get_potential_energy()
 
-    bzwfs = soc_eigenstates(a.calc, n2=28)
+    bzwfs = soc_eigenstates(a.calc, n2=28, zora=True)
     eigs = bzwfs.eigenvalues()[8]
     check(eigs, 0.15, 0.007)
 
@@ -80,14 +88,20 @@ def test_soc_non_self_consistent():
     a = mx2('MoS2')
     a.center(vacuum=3, axis=2)
 
-    a.calc = GPAW(convergence={'bands': 14}, **params)
+    a.calc = GPAW(
+        convergence={'bands': 14},
+        parallel={'distribute_density': False},
+        mode={'name': 'pw',
+              'ecut': 350},
+        **params)
     a.get_potential_energy()
 
-    bzwfs = soc_eigenstates(a.calc, n2=14)
-    eigs = bzwfs.eigenvalues()[8]
-    check(eigs, 0.15, 0.007)
+    bzwfs = soc_eigenstates(a.calc, n2=14, zora=True)
+    eigs = bzwfs.eigenvalues()
+    print(eigs[:, 5])
+    check(eigs[8], 0.15, 0.007)
 
     # Ignoring XC should not make a big difference:
-    bzwfs = soc_eigenstates(a.calc, n2=14, ignore_xc_potential=True)
+    bzwfs = soc_eigenstates(a.calc, n2=14, ignore_xc_potential=True, zora=True)
     eigs = bzwfs.eigenvalues()[8]
     check(eigs, 0.15, 0.007)
