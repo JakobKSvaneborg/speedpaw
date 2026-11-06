@@ -69,6 +69,12 @@ def optimal_monkhorst_pack_grid(
     is_symmetric_mp_grid:
         Should the function only accept k-point samplings which are as
         symmetric as the crystal?
+    allow_nonsymmorphic:
+        While generating symmetries from the atoms, should nonsymmorphic
+        symmetries be accepted?
+    tolerance:
+        While generating symmetries from the atoms, what should the
+        tolerance be?
     nmaxperdim:
         When searching for compliant k-point samplings, how large should the
         maximum sampling size be (along each crystal axes) compared to the
@@ -285,11 +291,9 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
     latibz_vert_kc = get_ibz_vertices(cell_cv, U_scc=lU_scc)
 
     # Expand IBZ vertices from lattice group to crystal group.
-
     cU_scc, _, _ = prune_symmetries(
         lU_scc, cell_cv, relpos_ac=atoms.get_scaled_positions(),
         id_a=atoms.numbers, symmorphic=symmorphic, tolerance=tolerance)
-
     ibzk_kc = expand_ibz(lU_scc, cU_scc, latibz_vert_kc, pbc_c,
                          comm=SerialCommunicator())
 
