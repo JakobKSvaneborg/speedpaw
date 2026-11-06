@@ -153,6 +153,16 @@ def parse(lines: str | list[str], n: int = None) -> str:
         p4 = parse(cut(lines, i2), n)
         return rf'{p1} \sum^{{{p2}}}_{{{p3}}} {p4}'.strip()
 
+    i = line.find('| |')
+    if i != -1 and n > 0 and lines[n - 1][i:i + 3] == '---':
+        line1 = lines[n - 1]
+        i2 = i + 3
+        p1 = parse(cut(lines, 0, i), n)
+        p2 = parse(cut(lines[:n - 1], i, i2))
+        p3 = parse(cut(lines[n + 1:], i, i2))
+        p4 = parse(cut(lines, i2), n)
+        return rf'{p1} \prod^{{{p2}}}_{{{p3}}} {p4}'.strip()
+
     i = line.find('|')
     if i != -1:
         if n > 0 and lines[n - 1][i] == '/':
