@@ -161,7 +161,7 @@ def main(arguments: list[str] | str | None = None,
         except KeyboardInterrupt:
             pass
         except CLIError as x:
-            parser.error(x)
+            parser.error(str(x))
         except Exception as x:
             if args.traceback:
                 raise

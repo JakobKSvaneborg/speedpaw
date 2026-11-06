@@ -86,7 +86,7 @@ def update(path: Path,
     b = lines.index('# End of computer generated data\n')
 
     if test:
-        if ''.join(lines[a + 1 : b]) != txt:
+        if ''.join(lines[a + 1:b]) != txt:
             raise ValueError(
                 'Please update gpaw/cli/complete.py using '
                 '"python3 -m gpaw.cli.completion".')
@@ -101,5 +101,3 @@ def update(path: Path,
 
 if __name__ == '__main__':
     update(path, commands)
-
-
