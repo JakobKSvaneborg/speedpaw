@@ -31,6 +31,7 @@ from gpaw import GPAW_NO_C_EXTENSION
 # Set default MPI backend to 'serial' if no-one has set it yet.
 # This should happen if the environment variable was not set
 # and user is executing plain `python` (not `gpaw python`)
+print(gpaw.GPAW_MPI_BACKEND)
 if gpaw.GPAW_MPI_BACKEND is None:
     gpaw.GPAW_MPI_BACKEND = "serial"
 GPAW_MPI_BACKEND = gpaw.GPAW_MPI_BACKEND

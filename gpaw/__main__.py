@@ -20,8 +20,8 @@ def figure_out_mpi_backend():
 
 # Set MPI backend to 'cgpaw' by default if executing
 # `gpaw` or `python -m gpaw`
-if gpaw.GPAW_MPI_BACKEND is None:
-    gpaw.GPAW_MPI_BACKEND = figure_out_mpi_backend()
+#if gpaw.GPAW_MPI_BACKEND is None:
+#    gpaw.GPAW_MPI_BACKEND = figure_out_mpi_backend()
 
 
 if __name__ == '__main__':

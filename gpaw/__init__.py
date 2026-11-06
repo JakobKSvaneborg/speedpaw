@@ -57,7 +57,7 @@ ENVVAR_GPAW_NO_GPU_MPI = _get_gpaw_env_vars('GPAW_NO_GPU_MPI')
 # - 'cgpaw' in __main__.py if executing gpaw as an application or
 # - 'serial' in _broadcast_imports.py if using gpaw as a library
 GPAW_MPI_BACKEND = os.environ.get('GPAW_MPI_BACKEND')
-
+print(GPAW_MPI_BACKEND,777)
 # Deprecated
 GPAW_MPI_OPTIONS = os.environ.get('GPAW_MPI_OPTIONS')
 if GPAW_MPI_OPTIONS is not None:
