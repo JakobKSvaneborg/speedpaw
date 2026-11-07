@@ -90,11 +90,11 @@ Git master branch
 
   * ``max_step`` is now called ``max_potential_stepsize``; the old name is
     not accepted.
-  * ``tol`` :defaults to 0.005 V and ``mixer`` to 0.2, where the legacy
+  * ``tol`` defaults to 0.005 V and ``mixer`` to 0.2, where the legacy
     calculator used 0.01 V and 0.5.
   * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
-    so constant inner potential (CIP) calculations still need the legacy
-    ``gpaw.solvation.sjm.SJM`` calculator.
+    so constant inner potential (CIP) and fluctuation-dissipation theorem
+    calculations still need the legacy ``gpaw.solvation.sjm.SJM`` calculator.
   * The `plane` style for the ``H2O_layer`` keys has been made the default and
     will be used if ``H2O_layer`` is set to ``True``. To return to the legacy
     behavior set ``H2O_layer={'style': 'ghost_atoms'}``.
