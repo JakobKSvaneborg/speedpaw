@@ -98,7 +98,7 @@ def main(arguments: list[str] | str | None = None,
         if not arg.startswith('-'):
             subcommand = arg
             break
-    if subcommand in {'python', 'test'}:
+    if subcommand == 'python':
         import gpaw
         if gpaw.GPAW_MPI_BACKEND is None:
             gpaw.GPAW_MPI_BACKEND = figure_out_mpi_backend()
