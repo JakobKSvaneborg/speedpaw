@@ -101,7 +101,7 @@ def workflow(skip: list[str] | None = None) -> list:
             tmax = '7h'
         elif cores == 96:
             nodename = 'epyc96el9'
-            tmax = '3h'
+            tmax = '2h'
 
         handle = run(function=work,
                      args=[name],
