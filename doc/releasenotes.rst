@@ -102,7 +102,8 @@ November ??, 2026: :git:`26.11.0 <../26.11.0>`
   * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
     so constant inner potential (CIP) and fluctuation-dissipation theorem
     calculations still need the legacy ``gpaw.solvation.sjm.SJM`` calculator.
-  * The `plane` style for the ``H2O_layer`` keys has been made the default and
+  * The ``plane`` style for the ``H2O_layer`` keys has been made
+    the default and
     will be used if ``H2O_layer`` is set to ``True``. To return to the legacy
     behavior set ``H2O_layer={'style': 'ghost_atoms'}``.
   * We note that numerical values of potentials, energies and excess electrons
