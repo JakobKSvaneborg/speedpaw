@@ -132,13 +132,12 @@ class _Layer(PoissonSolver, ABC):
         self.alpha = self.width**-2
         self.zero_vacuum = zero_vacuum
         self._vacuum_levels = (nan, nan)
-        self.dipole_region_problem: str | None = None  # see _check_region()
+        self._region_problem: str | None = None  # see _check_region()
         self._drho: Any = None  # layer's charge (fixed)
         self._dphi: Any = None  # layer's potential (cached, unscaled)
         self._value_dip = nan  # _dphi at z=0 (cached, unscaled)
         self._slope_dip = nan  # _dphi slope at z=0 (cached, unscaled)
         self._above_dip = nan  # _dphi at center + 4 width (cached, unscaled)
-        self._last_eps: Any = None  # dielectric _dphi was solved with
         self._scale = nan  # amplitude of the applied layer
 
     @property
@@ -155,19 +154,23 @@ class _Layer(PoissonSolver, ABC):
     def vacuum_levels(self, potential) -> tuple[float, float]:
         return self._vacuum_levels
 
+    @property
+    def dipole_region_problem(self) -> str | None:
+        """A message describing a problem with the layer's surroundings in
+        the last solve, or None. See _check_region()."""
+        return self._region_problem
+
     def _profile(self, z):
         """The layer's charge density at height z (bohr)."""
         z = z - self.center
         return (4 * self.alpha**1.5 / np.sqrt(np.pi) * z *
                 np.exp(-self.alpha * z**2))
 
-    def _correct(self, vHt, rhot, eps) -> None:
+    def _correct(self, vHt, eps) -> None:
         """Correct the solved potential vHt in place.
 
-        rhot is the charge density that produced vHt, which is just used
-        to check for overlap with the dipole layer. The layer's own
-        potential is only re-solved when the dielectric eps has changed
-        since the last call.
+        The layer's Poisson equation is only re-solved when the dielectric eps
+        has changed since the last call.
         """
         if self._layer_calculation_needed(eps):
             self._dphi = self._solve_layer()
@@ -182,7 +185,6 @@ class _Layer(PoissonSolver, ABC):
                  else self._standard_shift(top_plateau, bottom_plateau))
         self._subtract_correction(vHt, self._scale, shift)
         self._vacuum_levels = (top_plateau - shift, bottom_plateau - shift)
-        self._check_region(rhot, eps)
 
     def applied_profile(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The layer applied in the last correction, xy-averaged.
@@ -238,14 +240,13 @@ class _Layer(PoissonSolver, ABC):
 
     @abstractmethod
     def _check_region(self, rhot, eps) -> None:
-        """Check the layer's surroundings; set self.dipole_region_problem
+        """Check the layer's surroundings; set self._region_problem
         to a message describing the problem, or None."""
 
     @abstractmethod
     def _layer_calculation_needed(self, new_eps) -> bool:
-        """Return True if the layer's potential needs to be recalculated, based
-        upon comparing the new value of eps to the stored one.
-        Store the new one."""
+        """Return True if the layer's potential needs to be recalculated
+        because the dielectric has changed since the last call."""
 
     @abstractmethod
     def _solve_layer(self):
@@ -321,6 +322,7 @@ class _FDLayer(_Layer):
         self.b_m = np.cumsum(a_m[::-1])[::-1] / h
 
         self.vcorr_g = None  # total correction subtracted in the last solve
+        self._last_eps: Any = None  # dielectric _dphi was solved with
 
     def __str__(self) -> str:
         return f'{self.ps}\n    {self._description()}'
@@ -331,8 +333,9 @@ class _FDLayer(_Layer):
             # Restore the uncorrected potential as the initial guess.
             vHt_g += self.vcorr_g
         self.ps.solve(vHt_r, rhot_r)
-        self._correct(vHt_g, rhot_r.data,
-                      self.ps.solver.dielectric.eps_gradeps[0])
+        eps_g = self.ps.solver.dielectric.eps_gradeps[0]
+        self._correct(vHt_g, eps_g)
+        self._check_region(rhot_r.data, eps_g)
         return nan
 
     def _plane_averages(self, a_g, g_z):
@@ -394,7 +397,7 @@ class _FDLayer(_Layer):
         eps_r = eps_g[:, :, :neps]
         eps_min = gd.comm.min_scalar(eps_r.min() if eps_r.size else np.inf)
         eps_max = gd.comm.max_scalar(eps_r.max() if eps_r.size else -np.inf)
-        self.dipole_region_problem = _layer_region_problem(
+        self._region_problem = _layer_region_problem(
             charge, f'the bottom {self.g_extent * h * Bohr:.2f} Å of the cell',
             eps_min, eps_max,
             f'the bottom {2 * self.nn * h * Bohr:.2f} Å of the cell')
@@ -410,6 +413,9 @@ class _PWLayer(_Layer):
     def __init__(self, ps, center: float, width: float,
                  zero_vacuum: bool = False):
         super().__init__(ps, center, width, zero_vacuum)
+        # ps.eps_version that _dphi was solved at
+        self._eps_version: int | None = None
+        self._region_checked = True  # for the charge ps.rhot0_g
         self.pw = self.ps.pw  # read by SlowPAWPoissonSolver
         self._check_cell(self.ps.grid.pbc_c, self.pw.cell_cv)
         Lz = self.pw.cell_cv[2, 2]
@@ -431,15 +437,27 @@ class _PWLayer(_Layer):
         return f'{self.ps}  {self._description()}\n'
 
     def solve(self, vHt_g, rhot_g) -> float:
-        self.ps.solve(vHt_g, rhot_g)
-        eps_R = self.ps.grid.from_data(self.ps.dielectric.eps_gradeps[0])
-        self._correct(vHt_g, rhot_g.gather(), eps_R.gather())
-        return 0.5 * vHt_g.integrate(rhot_g)
+        epot = self.ps.solve(vHt_g, rhot_g)
+        # The solver's variational correction to 1/2 <rho|vHt>, if any.
+        ecorr = epot - 0.5 * vHt_g.integrate(rhot_g)
+        self._region_checked = False
+        self._correct(vHt_g, self.ps.eps0_R)
+        return 0.5 * vHt_g.integrate(rhot_g) + ecorr
+
+    @property
+    def dipole_region_problem(self) -> str | None:
+        # Checked lazily.
+        if not self._region_checked:
+            self._check_region(self.ps.rhot0_g, self.ps.eps0_R)
+            self._region_checked = True
+        return self._region_problem
 
     def _solve_layer(self):
+        # Start from the previous solution, if any.
         dphi_g = self.pw.zeros()
+        x0_g = self.pw.zeros() if self._dphi is None else self._dphi
         try:
-            self.ps.solve(dphi_g, self._drho, warm_start=False)
+            self.ps.solve(dphi_g, self._drho, x0_g=x0_g)
         except PoissonConvergenceError as error:
             msg = f'Dipole-layer solve: {error}'
             raise PoissonConvergenceError(msg) from error
@@ -488,20 +506,18 @@ class _PWLayer(_Layer):
         return np.arange(len(drho_z)) * L / len(drho_z), drho_z, dphi_z
 
     def _layer_calculation_needed(self, new_eps):
-        eps0_R = new_eps
-        # eps0_R is gathered on rank 0 only.
-        same = False
-        if self.ps.grid.comm.rank == 0:
-            same = np.array_equal(eps0_R.data, self._last_eps)
-            if not same:
-                self._last_eps = eps0_R.data.copy()
-        return not broadcast_float(same, self.ps.grid.comm)
+        if self.ps.eps_version == self._eps_version:
+            return False
+        self._eps_version = self.ps.eps_version
+        return True
 
-    def _check_region(self, rhot0_g: PWArray, eps0_R: UGArray) -> None:
+    def _check_region(self, rhot0_g: PWArray | None,
+                      eps0_R: UGArray | None) -> None:
         """Check that the layer region holds no net charge, and the dielectric
         is uniform where the field is read."""
         if self.pw.comm.rank != 0:
             return
+        assert rhot0_g is not None and eps0_R is not None  # for mypy
         width = self.width
         top = self.extent
         wrap = max(4 * width - self.center, 0.0)
@@ -520,7 +536,7 @@ class _PWLayer(_Layer):
         where = f'the bottom {top * Bohr:.2f} Å'
         if wrap > 0:
             where += f' (and top {wrap * Bohr:.2f} Å)'
-        self.dipole_region_problem = _layer_region_problem(
+        self._region_problem = _layer_region_problem(
             charge, where + ' of the cell', eps_r.min(), eps_r.max(),
             f'{reach * Bohr:.2f} Å of the bottom/top face of the cell')
 
