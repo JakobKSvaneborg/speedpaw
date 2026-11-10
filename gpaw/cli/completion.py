@@ -1,4 +1,4 @@
-"""TAB-completion sub-command and update helper funtion.
+"""TAB-completion sub-command and `update` helper-funtion.
 
 Run this when ever options are changed::
 
@@ -17,7 +17,7 @@ path = Path(__file__).with_name('complete.py')
 class CLICommand:
     """Add tab-completion for Bash.
 
-    Will show the command that needs to be added to your '~/.bashrc file.
+    Will show the command that needs to be added to your `~/.bashrc` file.
     """
 
     cmd = f'complete -o default -C "{sys.executable} {path}" gpaw'

@@ -6,7 +6,7 @@ import textwrap
 from importlib import import_module
 
 # Important: Following any change to command-line parameters, use
-# python3 -m ase.cli.completion to update autocompletion.
+# python3 -m gpaw.cli.completion to update autocompletion.
 commands = [
     ('info', 'gpaw.cli.info'),
     ('test', 'gpaw.cli.test'),
@@ -92,7 +92,7 @@ def main(arguments: list[str] | str | None = None,
         arguments = arguments.split()
 
     # Before importing too much, we need to figure out if we need to
-    # initialize MPI (python and test subcommands).
+    # initialize MPI (python subcommand):
     subcommand = ''
     for arg in arguments:
         if not arg.startswith('-'):
