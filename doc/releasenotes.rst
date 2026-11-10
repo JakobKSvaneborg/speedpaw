@@ -10,20 +10,27 @@ Git master branch
 
 :git:`master <>`.
 
+
+Version 26.11.0
+===============
+
+November ??, 2026: :git:`26.11.0 <../26.11.0>`
+
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
 
 * **Breaking change**:
   The deprecated ``gpaw -P N python SCRIPT`` syntax has been removed.
   Use the new syntax ``mpiexec -n N gpaw python SCRIPT``
   or a similar command to run
-  parallel computations, as documented :ref:`in GPAW 26.7.0 <mpichanges>`.
+  parallel computations, as documented in the
+  :ref:`GPAW 26.7.0 release notes <mpichanges>`.
 
 * **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
   :mr:`3552`/:issue:`1652`.  Hybrid functionals like HSE06 and PBE0
   were fine!
 
-* GPAW compiled extension now requires a C++17 compliant compiler. Support for
-  C99 compilation was dropped in the previous release.
+* GPAW's compiled extension now require a C++17 compliant compiler.
+  Support for C99 compilation was dropped in the previous release.
 
     * If you encounter issues during compilation or linking or while loading
       the ``_gpaw`` extension, please ensure your ``siteconfig.py`` is
@@ -96,7 +103,7 @@ Git master branch
     so constant inner potential (CIP) calculations still need the legacy
     ``gpaw.solvation.sjm.SJM`` calculator.
 
-* Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
+* Calculations with enough grid-points (`8^3` per core or `16^3` on a GPU)
   will now distribute the density to all cores for better parallelization of
   the calculation of the Kohn-Sham potential.  Use
   ``parallel={'distribute_density': False}`` to disable this optimization.
@@ -122,6 +129,9 @@ Git master branch
   Use ``_no_zora=True`` to get the old behavior.
 
 * Fixed bug preventing use of SG15-potentials with semi-core states.
+
+* The ``gpaw test`` command will now do a test-calculation in serial
+  and if possible also in parallel on 2 cores.
 
 
 Version 26.7.0
