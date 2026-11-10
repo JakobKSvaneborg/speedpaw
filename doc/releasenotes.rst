@@ -79,9 +79,9 @@ Git master branch
   for examples and options.
 
 * The solvated jellium method (``gpaw.extensions.electrochemistry.SJM``) has been ported
-  to the :ref:`newgpaw` architecture. Other than before it is now used as an
-  extension to the GPAW calculator, and not as a separate calculator, as
-  described in :ref:`sjm`.  It now also allows the use of PW-mode.
+  to :ref:`newgpaw`. Other than before it is now used as an
+  extension to the GPAW calculator, as described in :ref:`sjm`.
+  It now also allows the use of PW-mode.
   ``SJM(solvation=..., potentiostat={...})`` takes the implicit-solvent
   model and, in place of the ``sj`` dictionary, a ``potentiostat``
   dictionary; ``sjm.change(potentiostat={...})``, called on that ``SJM``
@@ -93,13 +93,40 @@ Git master branch
   * ``tol`` defaults to 0.005 V and ``mixer`` to 0.2, where the legacy
     calculator used 0.01 V and 0.5.
   * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
-    so constant inner potential (CIP) calculations still need the legacy
-    ``gpaw.solvation.sjm.SJM`` calculator.
+    so constant inner potential (CIP) and fluctuation-dissipation theorem
+    calculations still need the legacy ``gpaw.solvation.sjm.SJM`` calculator.
+  * The `plane` style for the ``H2O_layer`` keys has been made the default and
+    will be used if ``H2O_layer`` is set to ``True``. To return to the legacy
+    behavior set ``H2O_layer={'style': 'ghost_atoms'}``.
+  * We note that numerical values of potentials, energies and excess electrons
+    may differ slightly from the legacy SJM calculator, due to the new
+    implementation of the Poisson solver and changed defaults. Thus they
+    should not be compared directly.
 
 * Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
   will now distribute the density to all cores for better parallelization of
   the calculation of the Kohn-Sham potential.  Use
   ``parallel={'distribute_density': False}`` to disable this optimization.
+
+* Spin-orbit coupling can now be calculated with the zeroth order
+  regular approximation (ZORA) correction, which
+  is important for heavy elements (see :doi:`10.1063/1.466059`).
+  In order to preserve backwards
+  compatibility, the new ``zora`` keyword argument of the
+  :func:`~gpaw.spinorbit.soc_eigenstates` function, used for post-process
+  non-selfconsistent SOC corrections, is now mandatory.  At some point
+  in the future, ``zora=True`` will become the default.
+
+* The ``soc`` keyword has been deprecated.  It is now part of the "mode"
+  object: ``mode=PW(..., soc=True)``.
+
+* **Breaking change**: Self-consistent noncollinear calculations with
+  spin-orbit coupling turned on will now use the ZORA correction.
+  Use ``mode=PW(..., soc=True, _no_zora=True)`` to get the old behavior.
+
+* **Breaking change**: BSE (and BSE+) calculations with
+  ``add_soc=True`` (``bse_add_soc=True``) will now use the ZORA correction.
+  Use ``_no_zora=True`` to get the old behavior.
 
 * Fixed bug preventing use of SG15-potentials with semi-core states.
 

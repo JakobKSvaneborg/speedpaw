@@ -147,8 +147,7 @@ class GPWFiles(CachedFilesHandler):
         soc = True if calc_type == 'ncolsoc' else False
 
         Ni.calc = GPAW(
-            legacy_gpaw=False,
-            mode={'name': 'pw', 'ecut': 380},
+            mode={'name': 'pw', 'ecut': 380, 'soc': soc},
             xc='LDA',
             nbands='200%',
             kpts={'size': (4, 4, 4), 'gamma': True},
@@ -160,7 +159,6 @@ class GPWFiles(CachedFilesHandler):
                          'bands': 'CBM+10',
                          'eigenstates': 1e-12},
             magmoms=magmoms,
-            soc=soc,
             communicator=self.comm,
             txt=self.folder / f'fcc_Ni_{calc_type}.txt')
         Ni.get_potential_energy()
@@ -2074,15 +2072,13 @@ class GPWFiles(CachedFilesHandler):
                    pbc=False)
 
         Tl.calc = GPAW(
-            legacy_gpaw=False,
-            mode={'name': 'pw', 'ecut': 300},
+            mode={'name': 'pw', 'ecut': 300, 'soc': True},
             xc='LDA',
             occupations={'name': 'fermi-dirac', 'width': 0.01},
             symmetry='off',
             convergence={'density': 1e-6},
             parallel={'domain': 1, 'band': 1},
             magmoms=[[0, 0, 0.5]],
-            soc=True,
             communicator=self.comm,
             txt=self.folder / 'Tl_box_pw.txt')
         Tl.get_potential_energy()

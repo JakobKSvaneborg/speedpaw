@@ -47,6 +47,6 @@ def test_soc_eigenstates_more_ranks_than_ibz_kpoints(in_tmp_dir):
     assert atoms.calc.wfs.kd.nibzkpts == n
     assert world.size > n  # the triggering condition itself
 
-    soc = soc_eigenstates(atoms.calc, theta=0.0, phi=0.0)
+    soc = soc_eigenstates(atoms.calc, theta=0.0, phi=0.0, zora=True)
     eig_km = soc.eigenvalues()
     assert eig_km.shape == (n, 20)

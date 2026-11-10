@@ -46,7 +46,7 @@ class PotentialCalculator:
                  kpt_band_comm,  # complementary comm for wave functions
                  relpos_ac: Array2D,
                  extensions: list | None = None,
-                 soc: bool = False):
+                 soc: str = 'none'):
         self.poisson_solver = poisson_solver
         self.xc = xc
         self.setups = setups
@@ -194,7 +194,7 @@ def calculate_non_local_potential(setups,
                                   density,
                                   xc,
                                   V_aL,
-                                  soc: bool,
+                                  soc: str,
                                   extensions
                                   ) -> tuple[AtomArrays,
                                              dict[str, float]]:
@@ -233,7 +233,7 @@ def calculate_non_local_potential1(setup: Setup,
                                    xc: Functional,
                                    D_sii: Array3D,
                                    V_L: Array1D,
-                                   soc: bool,
+                                   soc: str,
                                    extensions,
                                    atom_index,
                                    xc_correction=None
@@ -257,9 +257,9 @@ def calculate_non_local_potential1(setup: Setup,
         dH_sp = np.zeros_like(
             D_sp, dtype=float if ncomponents < 4 else complex)
 
-        if soc:
-            dHsoc_sii = soc_terms(setup, xc.xc, D_sp)
-            e_soc += (D_sii[1:4] * dHsoc_sii).sum().real
+        if soc != 'none':
+            dHsoc_sii = soc_terms(setup, xc.xc, D_sp, zora=(soc == 'zora'))
+            e_soc = (D_sii[1:4] * dHsoc_sii).sum().real
             dH_sp[1:4] = pack_hermitian(dHsoc_sii)
 
         e_xc = xc.calculate_paw_correction(

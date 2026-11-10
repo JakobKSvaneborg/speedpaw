@@ -26,9 +26,10 @@ PARAMS = dict(
 # 4) time in seconds for second SCF-loop
 # 5) number of cores
 REFERENCES = {
+    'Au309-0': (-887.614304, -2.624100, 2974.199, 1465.183, 96),
     'C60-0': (-530.925349, -0.448654, 109.893, 123.068, 24),
     'H2-0': (-6.774772, 0.116978, 2.010, 1.754, 24),
-    'Mo60S120-1': (-1291.310448, 7.307662, 2507.594, 2312.544, 56),
+    'Mo60S120-1': (-1291.310448, 7.307662, 1190.626, 1094.077, 96),
     'Al96-2': (-350.063003, -0.011439, 471.479, 313.554, 56),
     'C72-2': (-663.738614, 3.402337, 196.032, 160.110, 24),
     'OPt24-2': (-153.251314, -1.615132, 387.286, 371.150, 56),
@@ -47,7 +48,7 @@ REFERENCES = {
     'Fe8O8-3M': (-126.756356, -0.000000, 274.414, 65.307, 56),
     'Mn2O2-3M': (-19.122740, -0.006832, 40.559, 23.674, 24)}
 
-RESCALE_FACTOR = 1.3537
+RESCALE_FACTOR = 1.3675
 
 NAMES = sorted(REFERENCES, key=lambda name: name.split('-')[::-1])
 
@@ -58,14 +59,12 @@ def score(data: dict[str, float]) -> tuple[float, int]:
     With `N` materials out of `N_{tot}` converging and
     times for completion of each
     material `t_i`, we get this index (normalized to 100
-    for the first run with reference times `t_i^0`)::
-
+    for the first run with reference times `t_i^0`):::
 
                 N
                ---  0       1/N
-       100 α ( | | t  / t  )    N / N_tot.
+       100 α ( | | t  / t  )    N / N_{tot}
                i=1  i    i
-
 
     The rescaling factor α (RESCALE_FACTOR) is used for rescaling the
     index when new materials are added or hardware is updated.
@@ -100,6 +99,9 @@ def workflow(skip: list[str] | None = None) -> list:
         elif cores == 56:
             nodename = 'xeon56el9'
             tmax = '7h'
+        elif cores == 96:
+            nodename = 'epyc96el9'
+            tmax = '2h'
 
         handle = run(function=work,
                      args=[name],
@@ -122,6 +124,9 @@ def work(name: str,
     extra = Path('params.json')
     if extra.is_file():
         params |= json.loads(extra.read_text())
+
+    if name == 'Au309-0':
+        params['occupations'] = dict(name='fermi-dirac', width=0.1)
 
     atoms = systems[name]()
 

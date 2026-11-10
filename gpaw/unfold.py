@@ -56,7 +56,7 @@ class Unfold:
             if self.world.rank == 0:
                 print('Calculating spinorbit Corrections')
             soc = soc_eigenstates(self.calc,
-                                  scale=scale, theta=theta, phi=phi)
+                                  scale=scale, theta=theta, phi=phi, zora=True)
             self.e_mK = soc.eigenvalues().T
             self.v_Kmn = soc.eigenvectors()
             if self.world.rank == 0:

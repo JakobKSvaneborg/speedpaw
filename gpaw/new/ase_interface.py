@@ -512,7 +512,7 @@ class ASECalculator:
                 'Calculator is in collinear mode. '
                 'Collinear calculations require spin–orbit '
                 'coupling for nonzero orbital magnetic moments.')
-        if not self.params.soc:
+        if not self.params.mode.soc:
             warnings.warn('Non-collinear calculation was performed '
                           'without spin–orbit coupling. Orbital '
                           'magnetic moments may not be accurate.')
