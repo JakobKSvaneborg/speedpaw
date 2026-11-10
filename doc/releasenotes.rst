@@ -86,9 +86,9 @@ November ??, 2026: :git:`26.11.0 <../26.11.0>`
   for examples and options.
 
 * The solvated jellium method (``gpaw.extensions.electrochemistry.SJM``) has been ported
-  to the :ref:`newgpaw` architecture. Other than before it is now used as an
-  extension to the GPAW calculator, and not as a separate calculator, as
-  described in :ref:`sjm`.  It now also allows the use of PW-mode.
+  to :ref:`newgpaw`. Other than before it is now used as an
+  extension to the GPAW calculator, as described in :ref:`sjm`.
+  It now also allows the use of PW-mode.
   ``SJM(solvation=..., potentiostat={...})`` takes the implicit-solvent
   model and, in place of the ``sj`` dictionary, a ``potentiostat``
   dictionary; ``sjm.change(potentiostat={...})``, called on that ``SJM``
@@ -100,8 +100,15 @@ November ??, 2026: :git:`26.11.0 <../26.11.0>`
   * ``tol`` defaults to 0.005 V and ``mixer`` to 0.2, where the legacy
     calculator used 0.01 V and 0.5.
   * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
-    so constant inner potential (CIP) calculations still need the legacy
-    ``gpaw.solvation.sjm.SJM`` calculator.
+    so constant inner potential (CIP) and fluctuation-dissipation theorem
+    calculations still need the legacy ``gpaw.solvation.sjm.SJM`` calculator.
+  * The `plane` style for the ``H2O_layer`` keys has been made the default and
+    will be used if ``H2O_layer`` is set to ``True``. To return to the legacy
+    behavior set ``H2O_layer={'style': 'ghost_atoms'}``.
+  * We note that numerical values of potentials, energies and excess electrons
+    may differ slightly from the legacy SJM calculator, due to the new
+    implementation of the Poisson solver and changed defaults. Thus they
+    should not be compared directly.
 
 * Calculations with enough grid-points (`8^3` per core or `16^3` on a GPU)
   will now distribute the density to all cores for better parallelization of
