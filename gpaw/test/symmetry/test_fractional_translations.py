@@ -5,7 +5,7 @@ from gpaw import GPAW, PW
 
 
 def test_symmetry_fractional_translations(in_tmp_dir):
-    'sishovite'
+    'stishovite'
     # no 136 - tetragonal
 
     a = 4.233944
