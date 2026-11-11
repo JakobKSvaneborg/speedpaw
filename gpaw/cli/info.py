@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import subprocess
 import sys
 from textwrap import fill
 from typing import Literal
@@ -54,6 +54,25 @@ def warn(text: str,
                      foreground=foreground,
                      background=background,
                      **kwargs) + pad
+
+
+def _has_dftd3() -> bool:
+    from ase.calculators.dftd3 import PureDFTD3
+    try:
+        subprocess.run(PureDFTD3().command, capture_output=True)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _get_dftd4_version() -> str | bool:
+    try:
+        from dftd4.ase import DFTD4  # noqa: F401
+    except ModuleNotFoundError:
+        return False
+
+    import dftd4
+    return f"yes; version: {dftd4.__version__}"
 
 
 def info(comm=None) -> None:
@@ -139,6 +158,9 @@ def info(comm=None) -> None:
     have_fftw = fftw.have_fftw()
     results.append(('FFTW', have_fftw))
     results.append(('libvdwxc', compiled_with_libvdwxc()))
+
+    results.append(('DFT-D3', _has_dftd3()))
+    results.append(('DFT-D4', _get_dftd4_version()))
 
     for i, path in enumerate(gpaw.setup_paths):
         results.append((f'PAW-datasets ({i + 1})', str(path)))
