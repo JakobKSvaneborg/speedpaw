@@ -59,14 +59,12 @@ def score(data: dict[str, float]) -> tuple[float, int]:
     With `N` materials out of `N_{tot}` converging and
     times for completion of each
     material `t_i`, we get this index (normalized to 100
-    for the first run with reference times `t_i^0`)::
-
+    for the first run with reference times `t_i^0`):::
 
                 N
                ---  0       1/N
-       100 α ( | | t  / t  )    N / N_tot.
+       100 α ( | | t  / t  )    N / N_{tot}
                i=1  i    i
-
 
     The rescaling factor α (RESCALE_FACTOR) is used for rescaling the
     index when new materials are added or hardware is updated.
@@ -103,7 +101,7 @@ def workflow(skip: list[str] | None = None) -> list:
             tmax = '7h'
         elif cores == 96:
             nodename = 'epyc96el9'
-            tmax = '3h'
+            tmax = '2h'
 
         handle = run(function=work,
                      args=[name],

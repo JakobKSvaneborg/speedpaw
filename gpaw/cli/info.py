@@ -160,7 +160,7 @@ def info(comm=None) -> None:
         if a in warnings:
             a, b = warn(a, width=n1), warn(b, width=n2)
         else:
-            a, b = f'{a:{n1}}', f'{b:{n2}}'
+            a, b = f'{a:{n1}}', f'{b}'
         print(f'{a} {b}')
     print(box_edge)
 
@@ -184,7 +184,7 @@ def info(comm=None) -> None:
 
 
 class CLICommand:
-    """Show versions of GPAW and its dependencies"""
+    """Show versions of `GPAW` and its dependencies"""
 
     @staticmethod
     def add_arguments(parser):

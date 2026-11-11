@@ -7,16 +7,16 @@ Python wrapper for FFTW3 library
 """
 from __future__ import annotations
 
+import threading
 import weakref
 from types import ModuleType
 
-import numpy as np
-from scipy.fft import fftn, ifftn, irfftn, rfftn
-
 import gpaw.cgpaw as cgpaw
+import numpy as np
 from gpaw.gpu import is_hip
 from gpaw.typing import DTypeLike, IntVector
 from gpaw.utilities import as_complex_dtype, as_real_dtype, get_dtype_precision
+from scipy.fft import fftn, ifftn, irfftn, rfftn
 
 ESTIMATE = 64
 MEASURE = 0
@@ -84,7 +84,8 @@ def create_plans(size_c: IntVector,
                  xp: ModuleType = np,
                  blocksize: int | None = None) -> FFTPlans:
     """Create plan-objects for FFT and inverse FFT."""
-    key = (tuple(size_c), dtype, flags, xp, blocksize)
+    key = (tuple(size_c), dtype, flags, xp, threading.get_ident(),
+           blocksize)
     # Look up weakref to plan:
     if key in _plan_cache:
         plan = _plan_cache[key]()
@@ -249,7 +250,6 @@ def rfftn_patch(tmp_R):
 
 def irfftn_patch(B, shape):
     import cupy as xp
-
     from gpaw.gpu import cupyx
     A = xp.empty(shape, dtype=as_complex_dtype(B.dtype))
     A[..., :B.shape[-1]] = B
