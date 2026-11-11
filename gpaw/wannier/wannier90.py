@@ -46,7 +46,7 @@ class Wannier90:
             # transformation of wavefunctions, only projections.
             # XXX: should be updated in the future
             assert calc.wfs.kd.nbzkpts == calc.wfs.kd.nibzkpts
-            self.soc = soc_eigenstates(calc)
+            self.soc = soc_eigenstates(calc, zora=True)
         else:
             self.soc = None
 

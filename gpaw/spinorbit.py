@@ -40,7 +40,9 @@ def calculate_soc(dft: DFT,
                   phi: float = 0.0,  # degrees
                   ignore_xc_potential: bool = False,
                   occ_calc_params: dict | None = None,
+                  eigenvalues: np.ndarray | None = None,  # eV
                   projected=False,
+                  zora=True,
                   log: str | Path | Logger | None = '-'
                   ) -> tuple[IBZWaveFunctions,
                              float,
@@ -60,6 +62,8 @@ def calculate_soc(dft: DFT,
             Angle in degrees.
         phi: float
             Angle in degrees.
+        zora:
+            Use zeroth-order regular approximation.
         occ_calc_params: dict
             By default, the one from *calc* will be used.
         ignore_xc_potential:
@@ -93,7 +97,10 @@ def calculate_soc(dft: DFT,
 
     C_ss, s_vss = basis_change(theta=theta, phi=phi)
 
-    eig_skn = ibzwfs.get_all_eigs(broadcast=True)
+    eig_skn = ibzwfs.get_all_eigs(broadcast=True)[:, :, n1:n2]
+    if eigenvalues is not None:
+        assert eigenvalues.shape == eig_skn.shape
+        eig_skn = eigenvalues * Ha
 
     # <phi_i|dV_adr / r * L_v|phi_j>
     D_asii = dft.density.D_asii
@@ -107,7 +114,8 @@ def calculate_soc(dft: DFT,
     dVL_avii = {a: soc(dft.setups[a],
                        dft.pot_calc.xc.xc,
                        np.array([pack_density(D_ii) for D_ii in D_sii.real]),
-                       ignore_xc_potential) * scale
+                       ignore_xc_potential,
+                       zora=zora) * scale
                 for a, D_sii in D_asii.items()}
 
     if projected:
@@ -121,7 +129,7 @@ def calculate_soc(dft: DFT,
     spin_projections_Kmv: dict[int, np.ndarray] = {}
     for K, P_sani in P_Ksani.items():
         k = ibz.bz2ibz_K[K]
-        eig_sn = eig_skn[:, k, n1:n2]
+        eig_sn = eig_skn[:, k]
         P_amsi, eig_m = to_spinors(P_sani, eig_sn)
         P_amsi, eig_m, v_mn, spin_projection_mv = diagonalize(
             P_amsi, eig_m, dVL_avii, s_vss, C_ss, log=log)
@@ -542,7 +550,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                     eigenvalues: np.ndarray = None,  # eV
                     occcalc: OccupationNumberCalculator = None,
                     projected: bool = False,
-                    ignore_xc_potential: bool = False
+                    ignore_xc_potential: bool = False,
+                    zora: bool | None = None
                     ) -> SOCResult:
     """Calculate SOC eigenstates.
 
@@ -567,6 +576,9 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
         ignore_xc_potential:
             Ignore XC-contribution to dU/dr for the effective potential
             (dU/dr is dominated by the Hartree part).
+        zora:
+            Use zeroth-order regular approximation:
+            :doi:`10.1063/1.466059`.
 
     Returns a SOCResult object covering the whole BZ.
     """
@@ -575,7 +587,9 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
     if isinstance(calc, (str, Path)):
         calc = GPAW(calc)
 
-    assert eigenvalues is None
+    if zora is None:
+        raise ValueError('Please specify zora=...')
+
     ibzwfs, e_band, v_Kmn, spin_projections_Kmv = calculate_soc(
         calc.dft,
         n1=n1,
@@ -586,6 +600,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
         occ_calc_params=(occcalc.todict()
                          if occcalc is not None else None),
         ignore_xc_potential=ignore_xc_potential,
+        zora=zora,
+        eigenvalues=eigenvalues,
         projected=projected,
         log=None)
     return SOCResult(ibzwfs, e_band, v_Kmn, spin_projections_Kmv)
@@ -594,9 +610,11 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
 def soc(a: Setup,
         xc,
         D_sp: np.ndarray,
-        ignore_xc_potential=False) -> np.ndarray:
+        ignore_xc_potential=False,
+        zora=False) -> np.ndarray:
     """<phi_i|dU^a/dr / r * L_v|phi_j>"""
-    v_g = get_radial_potential_derivative(a, xc, D_sp, ignore_xc_potential)
+    v_g = get_radial_potential_derivative(
+        a, xc, D_sp, ignore_xc_potential, zora)
     Ng = len(v_g)
     phi_jg = a.data.phi_jg
 
@@ -641,7 +659,8 @@ def projected_soc(dVL_vii: np.ndarray,
 def get_radial_potential_derivative(a: Setup,
                                     xc,
                                     D_sp: np.ndarray,
-                                    ignore_xc_potential=False) -> np.ndarray:
+                                    ignore_xc_potential=False,
+                                    zora: bool = False) -> np.ndarray:
     """Calculates (dU/dr) for the effective potential.
     Below, f_g denotes dU/dr which is also the negative of the radial force"""
 
@@ -654,27 +673,35 @@ def get_radial_potential_derivative(a: Setup,
     n_qg = a.xc_correction.n_qg
     D_sq = np.dot(D_sp, B_pq)
     n_sg = np.dot(D_sq, n_qg) / (4 * np.pi)**0.5
-    Ns = len(D_sp)
-    if Ns == 4:
-        Ns = 1
+    Ns = len(D_sp) % 3
+
     n_sg[:Ns] += a.xc_correction.nc_g / Ns
+    n_g = n_sg[:Ns].sum(axis=0)
 
     # Coulomb force from nucleus
-    fc_g = a.Z / r_g**2
+    f_g = rgd.empty()
+    f_g[:] = a.Z
 
     # Hartree force
-    rho_g = 4 * np.pi * r_g**2 * dr_g * np.sum(n_sg[:Ns], axis=0)
-    fh_g = -np.array([np.sum(rho_g[:ig]) for ig in range(len(r_g))]) / r_g**2
+    x_g = 4 * np.pi * r_g**2 * dr_g * n_g
+    f_g[1:] -= np.add.accumulate(x_g[:-1])
+    f_g *= r_g**-2
 
-    f_g = fc_g + fh_g
+    if zora:
+        v_g = (rgd.poisson(n_g) - a.Z) / r_g
 
     # xc force
     if not ignore_xc_potential:
-        v_sg = np.zeros_like(n_sg)
-        xc.calculate_spherical(rgd, n_sg, v_sg)
-        fxc_g = np.mean([rgd.derivative(v_g) for v_g in v_sg[:Ns]],
+        vxc_sg = np.zeros_like(n_sg)
+        xc.calculate_spherical(rgd, n_sg, vxc_sg)
+        if zora:
+            v_g += vxc_sg[:Ns].mean(axis=0)
+        fxc_g = np.mean([rgd.derivative(vxc_g) for vxc_g in vxc_sg[:Ns]],
                         axis=0)
         f_g += fxc_g
+
+    if zora:
+        f_g *= (1.0 - v_g * alpha**2 / 2)**-2
 
     return f_g
 

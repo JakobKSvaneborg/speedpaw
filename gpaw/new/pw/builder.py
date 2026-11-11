@@ -165,7 +165,8 @@ class PWDFTComponentsBuilder(PWFDDFTComponentsBuilder):
             wf_grid=self.wf_grid,
             wf_atomdist=self.wf_atomdist,
             kpt_band_comm=self.communicators['D'],
-            soc=self.soc,
+            soc='none' if not self.soc else (
+                'legacy' if self.params.mode._no_zora else 'zora'),
             xp=self.xp,
             extensions=extensions)
 

@@ -1,8 +1,6 @@
 """Check that our tab-completion script has been updated."""
 import pytest
-from ase.cli.completion import update
-
-from gpaw.cli.completion import path
+from gpaw.cli.completion import update, path
 from gpaw.cli.main import commands
 
 

@@ -61,7 +61,7 @@ Once the session begins, try the commands::
   export OMP_NUM_THREADS=1
   gpaw install-data test-datasets
   <when prompted to register the directory with `.../.gpaw/rc.py` select yes>
-  srun -n 8 -c 2 gpaw test
+  gpaw test
   cat test.txt
 
 
