@@ -10,6 +10,8 @@ Git master branch
 
 :git:`master <>`.
 
+* Fixed crashes when using functionals from a GPU-aware Libxc installation.
+
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
 
 * **Breaking change**:
