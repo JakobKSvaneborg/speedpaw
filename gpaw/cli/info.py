@@ -95,8 +95,7 @@ def info(comm=None) -> None:
     else:
         githash = ''
 
-    results.append(('_gpaw' + githash,
-                    os.path.normpath(cgpaw.get_extension_module_path())))
+    results.append(('_gpaw' + githash, cgpaw.get_extension_module_path()))
 
     results.append(('MPI enabled', cgpaw.have_mpi))
     results.append(('OpenMP enabled', cgpaw.have_openmp))
