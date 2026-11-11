@@ -35,7 +35,7 @@ def optimal_monkhorst_pack_grid(
         force_gamma: bool = False,
         contains_ibz_vertices: bool = False,
         is_symmetric_mp_grid: bool = False,
-        allow_nonsymmorphic: bool = False,
+        use_translations: bool = False,
         tolerance: float = 1e-5,
         nmaxperdim: int = 8,
         log=lambda x: None,
@@ -69,9 +69,9 @@ def optimal_monkhorst_pack_grid(
     is_symmetric_mp_grid:
         Should the function only accept k-point samplings which are as
         symmetric as the crystal?
-    allow_nonsymmorphic:
-        While generating symmetries from the atoms, should nonsymmorphic
-        symmetries be accepted?
+    use_translations:
+        When generating symmetries from the input atoms, should nonsymmorphic
+        symmetries, which have a fractional translation part, be included?
     tolerance:
         While generating symmetries from the atoms, what should the
         tolerance be?
@@ -135,7 +135,7 @@ def optimal_monkhorst_pack_grid(
     for predicate_function in predicate_functions:
         mask = _map_parallel_array(
             predicate_function, mp_grids, comm, atoms,
-            gamma=force_gamma, symmorphic=not allow_nonsymmorphic,
+            gamma=force_gamma, use_translations=use_translations,
             tolerance=tolerance)
         mp_grids = mp_grids[mask]
         if len(mp_grids) == 0:
@@ -148,7 +148,7 @@ def optimal_monkhorst_pack_grid(
         if minimize_ibz_points:
             nk_ibz = _map_parallel_array(
                 get_nk_ibz, mp_grids, comm, atoms,
-                gamma=force_gamma, symmorphic=not allow_nonsymmorphic,
+                gamma=force_gamma, use_translations=use_translations,
                 tolerance=tolerance)
             return {'size': mp_grids[np.argmin(nk_ibz)],
                     'gamma': force_gamma}
@@ -250,7 +250,7 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
                                     atoms: Atoms,
                                     *,
                                     gamma: bool,
-                                    symmorphic: bool,
+                                    use_translations: bool,
                                     tolerance: float):
     """For a list of Monkhorst-Pack grid sizes, this function checks whether
     each k-point sampling contains the vertices of the irreducible
@@ -293,7 +293,8 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
     # Expand IBZ vertices from lattice group to crystal group.
     cU_scc, _, _ = prune_symmetries(
         lU_scc, cell_cv, relpos_ac=atoms.get_scaled_positions(),
-        id_a=atoms.numbers, symmorphic=symmorphic, tolerance=tolerance)
+        id_a=atoms.numbers, symmorphic=not use_translations,
+        tolerance=tolerance)
     ibzk_kc = expand_ibz(lU_scc, cU_scc, latibz_vert_kc, pbc_c,
                          comm=SerialCommunicator())
 
@@ -321,7 +322,7 @@ def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
                                    atoms: Atoms,
                                    *,
                                    gamma: bool,
-                                   symmorphic: bool,
+                                   use_translations: bool,
                                    tolerance: float):
     """For a list of Monkhorst-Pack grid sizes, this function checks whether
     each k-point sampling is as symmetric as the crystal.
@@ -344,8 +345,8 @@ def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
     """
 
     pbc_c = atoms.pbc
-    symmetries = create_symmetries_object(atoms, symmorphic=symmorphic,
-                                          tolerance=tolerance)
+    symmetries = create_symmetries_object(
+        atoms, symmorphic=not use_translations, tolerance=tolerance)
 
     bools = np.zeros(len(mp_grids), dtype=bool)
     for count, size in enumerate(np.array(mp_grids)):
@@ -368,12 +369,12 @@ def get_nk_ibz(mp_grids: NDArray,
                atoms: Atoms,
                *,
                gamma: bool,
-               symmorphic: bool,
+               use_translations: bool,
                tolerance: float):
 
     pbc_c = atoms.pbc
-    symmetries = create_symmetries_object(atoms, symmorphic=symmorphic,
-                                          tolerance=tolerance)
+    symmetries = create_symmetries_object(
+        atoms, symmorphic=not use_translations, tolerance=tolerance)
 
     nibz = np.zeros(len(mp_grids), dtype=int)
     for count, size in enumerate(np.array(mp_grids)):

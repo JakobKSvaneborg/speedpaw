@@ -8,7 +8,6 @@ import numpy as np
 
 
 def test_optimal_monkhorst_pack_grid(gpw_files):
-
     atoms = Atoms("H", cell=[6, 3, 8], pbc=True)
 
     kpts_dict = optimal_monkhorst_pack_grid(atoms, kptdensity=3.0)
@@ -78,10 +77,10 @@ def test_optimal_monkhorst_pack_grid_nonsymmorphic():
               'nmaxperdim': 4}
 
     kpts_dict = optimal_monkhorst_pack_grid(
-        atoms, **kwargs, allow_nonsymmorphic=False)
+        atoms, **kwargs, use_translations=False)
     assert (kpts_dict['size'] == [8, 4, 4]).all()
     kpts_dict = optimal_monkhorst_pack_grid(
-        atoms, **kwargs, allow_nonsymmorphic=True)
+        atoms, **kwargs, use_translations=True)
     assert (kpts_dict['size'] == [8, 4, 8]).all()
 
 
