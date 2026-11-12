@@ -21,7 +21,7 @@ for e_k in e_nk:
     plt.plot(x, e_k, '--', c='0.5')
 
 # Spin-orbit calculation
-soc = soc_eigenstates(calc, scale=1.0)
+soc = soc_eigenstates(calc, scale=1.0, zora=True)
 e_nk = soc.eigenvalues().T - soc.fermi_level
 
 plt.xticks(X, [r'$\Gamma$' if label == 'G' else label for label in labels],

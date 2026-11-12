@@ -5,7 +5,6 @@ from gpaw.occupations import FermiDirac
 from gpaw.spinorbit import soc_eigenstates
 from gpaw.occupations import create_occ_calc
 
-
 def check_ani(Ez, Ex, target):
     print(Ez - Ex)
     assert abs(Ez - Ex - target) < 0.000020
@@ -52,9 +51,9 @@ a.calc = GPAW(magmoms=magmoms,
               **params)
 a.get_potential_energy()
 
-bzwfs = soc_eigenstates(a.calc, n2=38, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=38, occcalc=occcalc, zora=True)
 Ez = bzwfs.calculate_band_energy()
-bzwfs = soc_eigenstates(a.calc, n2=38, theta=90, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=38, theta=90, occcalc=occcalc, zora=True)
 Ex = bzwfs.calculate_band_energy()
 check_ani(Ez, Ex, 0.000270)
 
@@ -65,9 +64,9 @@ a.calc = GPAW(convergence={'bands': 19},
               **params)
 a.get_potential_energy()
 
-bzwfs = soc_eigenstates(a.calc, n2=19, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=19, occcalc=occcalc, zora=True)
 Ez = bzwfs.calculate_band_energy()
-bzwfs = soc_eigenstates(a.calc, n2=19, theta=90, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=19, theta=90, occcalc=occcalc, zora=True)
 Ex = bzwfs.calculate_band_energy()
 check_ani(Ez, Ex, 0.000247)
 

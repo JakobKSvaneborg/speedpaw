@@ -17,7 +17,7 @@ e_nk -= ef
 for e_k in e_nk:
     plt.plot(x, e_k, '--', c='0.5')
 
-soc = soc_eigenstates(calc)
+soc = soc_eigenstates(calc, zora=True)
 e_kn = soc.eigenvalues()
 s_knv = soc.spin_projections()
 e_kn -= ef
