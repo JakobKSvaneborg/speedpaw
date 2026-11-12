@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import subprocess
+import shutil
 import sys
 from textwrap import fill
 from typing import Literal
@@ -58,11 +58,7 @@ def warn(text: str,
 
 def _has_dftd3() -> bool:
     from ase.calculators.dftd3 import PureDFTD3
-    try:
-        subprocess.run(PureDFTD3().command, capture_output=True)
-        return True
-    except FileNotFoundError:
-        return False
+    return shutil.which(PureDFTD3().command) is not None
 
 
 def _get_dftd4_version() -> str | bool:
