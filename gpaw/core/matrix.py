@@ -559,6 +559,12 @@ class Matrix(XP):
                 self.data.T[lower] = self.data[lower].conj()
             return
 
+        if self.xp is cp:
+            a = self.to_cpu()
+            a.tril2full()
+            self.data[:] = a.to_xp(cp).data
+            return
+
         desc = dist.desc
         cgpaw.scalapack_set(self.data, desc, 0.0, 0.0, 'L', M - 1, M - 1, 2, 1)
         buf = self.data.copy()
