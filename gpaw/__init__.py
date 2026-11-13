@@ -188,7 +188,7 @@ all_lazy_imports = dict(
     MarzariVanderbilt='gpaw.occupations.MarzariVanderbilt',
     FD='gpaw.old.wavefunctions.fd.FD',
     LCAO='gpaw.old.wavefunctions.lcao.LCAO',
-    PW='gpaw.old.wavefunctions.pw.PW')
+    PW='gpaw.dft.PW')
 
 
 if os.uname().machine == 'wasm32':
