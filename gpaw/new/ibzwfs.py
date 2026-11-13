@@ -406,6 +406,8 @@ class IBZWaveFunctions(Generic[WFT]):
         for wfs in self:
             wfs.force_contribution(potential, F_av)
         hamiltonian.update_wave_functions(self, forces=True)
+        Fhyb_av = hamiltonian.force_contribution(D_asii)
+        print(Fhyb_av)
         for wfs in self.zero_padded_iter():
             if isinstance(wfs, PWFDWaveFunctions):
                 hamiltonian.apply_orbital_dependent(

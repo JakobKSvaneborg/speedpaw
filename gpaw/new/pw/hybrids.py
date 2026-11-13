@@ -333,21 +333,6 @@ class PWHybridHamiltonian(PWHamiltonian):
             self.devv -= ev * ibzwfs.spin_degeneracy
             self.devc -= ec * ibzwfs.spin_degeneracy
 
-        # distribute V_aii
-        V2_aii = V_aii.gather(broadcast=True)
-
-        if F1_av is not None and u == 0 and wfs.weight != 0.0:
-            for a, V_ii in V2_aii.items():
-                for psit in self.mypsits:
-                    dP_anvi = psit.dP_anvi
-                    assert dP_anvi is not None
-                    force_v = np.einsum('ni, nvi, n -> v',
-                                        psit.P_ani[a] @ V_ii,
-                                        dP_anvi[a].conj(),
-                                        psit.f_n).real
-                    force_v = 2 / self.nbzk * force_v
-                    F1_av[a] += force_v
-
         evv = self._apply1(spin, D_aii, pt_aiG,
                            psit2_nG, Htpsit2_nG,
                            kweight, wfs.myocc_n, V_aii,
@@ -361,6 +346,35 @@ class PWHybridHamiltonian(PWHamiltonian):
         if F1_av is not None:
             assert F_av is not None
             F_av += ibzwfs.spin_degeneracy * F1_av
+
+    def force_contribution(self,
+                           D_asii: AtomArrays) -> None:
+        from gpaw.hybrids.paw import pawexxvv
+        F_av = np.zeros((len(D_asii), 3))
+        spin_degeneracy = D_asii.dims[0] // 2
+
+        V_asii = D_asii.new()
+        for a, D_sii in D_asii.items():
+            for spin, D_ii in enumerate(D_sii):
+                if spin_degeneracy == 2:
+                    D_ii = 0.5 * D_ii
+                VV_ii = pawexxvv(self.VV_app[a], D_ii)
+                VC_ii = self.VC_aii[a]
+                V_ii = -VC_ii - 2 * VV_ii
+                V_asii[a][spin] = V_ii
+
+        V_asii = V_asii.gather(broadcast=True)
+        for a, V_sii in V_asii.items():
+            for psit in self.mypsits:
+                dP_anvi = psit.dP_anvi
+                # assert dP_anvi is not None
+                force_v = np.einsum('ni, nvi, n -> v',
+                                    psit.P_ani[a] @ V_sii[psit.spin],
+                                    dP_anvi[a].conj(),
+                                    psit.f_n).real
+                F_av[a] += 2 / self.nbzk * force_v
+
+        return spin_degeneracy * F_av
 
     def _apply1(self,
                 spin: int,
