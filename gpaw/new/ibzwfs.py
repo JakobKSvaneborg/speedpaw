@@ -405,15 +405,8 @@ class IBZWaveFunctions(Generic[WFT]):
         F_av = self.xp.zeros((len(potential.dH_asii), 3))
         for wfs in self:
             wfs.force_contribution(potential, F_av)
-        hamiltonian.update_wave_functions(self, forces=True)
-        Fhyb_av = hamiltonian.force_contribution(D_asii)
-        print(Fhyb_av)
-        for wfs in self.zero_padded_iter():
-            if isinstance(wfs, PWFDWaveFunctions):
-                hamiltonian.apply_orbital_dependent(
-                    self, D_asii, wfs.psit_nX, wfs.spin,
-                    calculate_energy=False, F_av=F_av)
         self.kpt_band_comm.sum(F_av)
+        F_av += hamiltonian.force_contribution(self, D_asii)
         return F_av
 
     def write(self, writer: Writer, flags) -> None:

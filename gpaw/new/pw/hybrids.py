@@ -348,8 +348,12 @@ class PWHybridHamiltonian(PWHamiltonian):
             F_av += ibzwfs.spin_degeneracy * F1_av
 
     def force_contribution(self,
+                           ibzwfs: IBZWaveFunctions,
                            D_asii: AtomArrays) -> None:
         from gpaw.hybrids.paw import pawexxvv
+
+        self.update_wave_functions(ibzwfs, forces=True)
+
         F_av = np.zeros((len(D_asii), 3))
         spin_degeneracy = D_asii.dims[0] // 2
 
@@ -372,9 +376,14 @@ class PWHybridHamiltonian(PWHamiltonian):
                                     psit.P_ani[a] @ V_sii[psit.spin],
                                     dP_anvi[a].conj(),
                                     psit.f_n).real
-                F_av[a] += 2 / self.nbzk * force_v
+                F_av[a] += 2 * spin_degeneracy / self.nbzk * force_v
 
-        return spin_degeneracy * F_av
+        for wfs in ibzwfs.zero_padded_iter():
+            self.apply_orbital_dependent(
+                ibzwfs, D_asii, wfs.psit_nX, wfs.spin,
+                calculate_energy=False, F_av=F_av)
+
+        return F_av
 
     def _apply1(self,
                 spin: int,
