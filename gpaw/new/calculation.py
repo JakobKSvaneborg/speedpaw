@@ -363,12 +363,11 @@ class DFT:
         assert not hasattr(xc.xc, 'setup_force_corrections')
 
         domain_comm = self.density.comm
-        wf_domain_comm = self.potential.vt_sR.desc.comm
 
         # Force from projector functions (and basis set, hybrids):
         F_av = self.ibzwfs.forces(self.potential, self.scf_loop.hamiltonian,
                                   self.density.D_asii)
-        F_av *= wf_domain_comm.size / domain_comm.size
+        F_av *= 1.0 / domain_comm.size
 
         if xc.name == 'QNA':
             getattr(xc.xc, 'add_forces', lambda F_av: None)(F_av)  # QNA

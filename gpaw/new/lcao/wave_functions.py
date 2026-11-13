@@ -273,9 +273,11 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         else:
             raise NotImplementedError
 
-    def force_contribution(self, potential: Potential, F_av: Array2D):
+    def force_contribution(self, potential: Potential) -> Array2D:
         from gpaw.new.lcao.forces import add_force_contributions
+        F_av = np.zeros_like(self.relpos_ac)
         add_force_contributions(self, potential, F_av)
+        self.domain_band_comm.sum(F_av)
         return F_av
 
     def copy(self) -> LCAOWaveFunctions:

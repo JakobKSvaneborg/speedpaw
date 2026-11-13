@@ -404,8 +404,8 @@ class IBZWaveFunctions(Generic[WFT]):
         self.make_sure_wfs_are_read_from_gpw_file()
         F_av = self.xp.zeros((len(potential.dH_asii), 3))
         for wfs in self:
-            wfs.force_contribution(potential, F_av)
-        self.kpt_band_comm.sum(F_av)
+            F_av += wfs.force_contribution(potential)
+        self.kpt_comm.sum(F_av)
         F_av += hamiltonian.force_contribution(self, D_asii)
         return F_av
 

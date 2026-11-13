@@ -348,8 +348,8 @@ class PWHybridHamiltonian(PWHamiltonian):
             F_av += ibzwfs.spin_degeneracy * F1_av
 
     def force_contribution(self,
-                           ibzwfs: IBZWaveFunctions,
-                           D_asii: AtomArrays) -> None:
+                           ibzwfs: PWFDIBZWaveFunctions,
+                           D_asii: AtomArrays) -> np.ndarray:
         from gpaw.hybrids.paw import pawexxvv
 
         self.update_wave_functions(ibzwfs, forces=True)
@@ -371,7 +371,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         for a, V_sii in V_asii.items():
             for psit in self.mypsits:
                 dP_anvi = psit.dP_anvi
-                # assert dP_anvi is not None
+                assert dP_anvi is not None
                 force_v = np.einsum('ni, nvi, n -> v',
                                     psit.P_ani[a] @ V_sii[psit.spin],
                                     dP_anvi[a].conj(),
@@ -383,6 +383,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                 ibzwfs, D_asii, wfs.psit_nX, wfs.spin,
                 calculate_energy=False, F_av=F_av)
 
+        self.comm.sum(F_av)
         return F_av
 
     def _apply1(self,
