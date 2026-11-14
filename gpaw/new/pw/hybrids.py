@@ -355,7 +355,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         self.update_wave_functions(ibzwfs, forces=True)
 
         F_av = np.zeros((len(D_asii), 3))
-        spin_degeneracy = D_asii.dims[0] // 2
+        spin_degeneracy = 2 // D_asii.dims[0]
 
         V_asii = D_asii.new()
         for a, D_sii in D_asii.items():
