@@ -542,7 +542,7 @@ test-cuda-mpi-makefile-build:
     - nvidia-smi
     # just a very lightweight test as we mainly want to ensure that
     # runtime linking is OK
-    - GPAW_USE_GPUS=1 $MPIEXEC -n 2 gpaw test
+    - GPAW_USE_GPUS=1 gpaw test
 
 
 test-rocm:

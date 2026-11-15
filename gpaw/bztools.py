@@ -35,6 +35,7 @@ def optimal_monkhorst_pack_grid(
         force_gamma: bool = False,
         contains_ibz_vertices: bool = False,
         is_symmetric_mp_grid: bool = False,
+        use_translations: bool = False,
         tolerance: float = 1e-5,
         nmaxperdim: int = 8,
         log=lambda x: None,
@@ -68,6 +69,12 @@ def optimal_monkhorst_pack_grid(
     is_symmetric_mp_grid:
         Should the function only accept k-point samplings which are as
         symmetric as the crystal?
+    use_translations:
+        When generating symmetries from the input atoms, should nonsymmorphic
+        symmetries, which have a fractional translation part, be included?
+    tolerance:
+        While generating symmetries from the atoms, what should the
+        tolerance be?
     nmaxperdim:
         When searching for compliant k-point samplings, how large should the
         maximum sampling size be (along each crystal axes) compared to the
@@ -86,7 +93,7 @@ def optimal_monkhorst_pack_grid(
     if comm is None:
         comm = SerialCommunicator()
 
-    msg = ('Searching for a Monkhorst-Pack grid which is '
+    msg = ('\nSearching for a Monkhorst-Pack grid which is '
            'compliant with the following predicates:')
 
     msg += ('\n\nThe grid should effectively yield a Born-von Kármán supercell'
@@ -128,7 +135,8 @@ def optimal_monkhorst_pack_grid(
     for predicate_function in predicate_functions:
         mask = _map_parallel_array(
             predicate_function, mp_grids, comm, atoms,
-            gamma=force_gamma, tolerance=tolerance)
+            gamma=force_gamma, use_translations=use_translations,
+            tolerance=tolerance)
         mp_grids = mp_grids[mask]
         if len(mp_grids) == 0:
             raise RuntimeError('Could not find grid which satisfies the'
@@ -139,7 +147,9 @@ def optimal_monkhorst_pack_grid(
     else:
         if minimize_ibz_points:
             nk_ibz = _map_parallel_array(
-                get_nk_ibz, mp_grids, comm, atoms, force_gamma, tolerance)
+                get_nk_ibz, mp_grids, comm, atoms,
+                gamma=force_gamma, use_translations=use_translations,
+                tolerance=tolerance)
             return {'size': mp_grids[np.argmin(nk_ibz)],
                     'gamma': force_gamma}
         else:
@@ -148,7 +158,7 @@ def optimal_monkhorst_pack_grid(
                     'gamma': force_gamma}
 
 
-def _map_parallel_array(function, mp_grids, comm, *args, **kwargs):
+def _map_parallel_array(function, mp_grids, comm, atoms, **kwargs):
     """Evaluate a grid function collectively while retaining input order.
 
        The mpgrids needs to be the same on all cores. It's first dimension
@@ -164,7 +174,7 @@ def _map_parallel_array(function, mp_grids, comm, *args, **kwargs):
     indices = np.arange(comm.rank, len(mp_grids), comm.size)
     with broadcast_exception(comm):
         local_values = np.asarray(
-            function(mp_grids[indices], *args, **kwargs))
+            function(mp_grids[indices], atoms, **kwargs))
 
     # Each candidate has exactly one owner. Use integers for boolean masks
     # because MPI_SUM does not support boolean arrays.
@@ -238,7 +248,9 @@ def get_mp_grid_from_min_distance_criteria(atoms: Atoms,
 
 def contains_ibz_vertices_predicate(mp_grids: NDArray,
                                     atoms: Atoms,
+                                    *,
                                     gamma: bool,
+                                    use_translations: bool,
                                     tolerance: float):
     """For a list of Monkhorst-Pack grid sizes, this function checks whether
     each k-point sampling contains the vertices of the irreducible
@@ -279,11 +291,10 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
     latibz_vert_kc = get_ibz_vertices(cell_cv, U_scc=lU_scc)
 
     # Expand IBZ vertices from lattice group to crystal group.
-
     cU_scc, _, _ = prune_symmetries(
-        lU_scc, cell_cv, relpos_ac=np.asarray(atoms.get_scaled_positions()),
-        id_a=atoms.numbers, symmorphic=True, tolerance=tolerance)
-
+        lU_scc, cell_cv, relpos_ac=atoms.get_scaled_positions(),
+        id_a=atoms.numbers, symmorphic=not use_translations,
+        tolerance=tolerance)
     ibzk_kc = expand_ibz(lU_scc, cU_scc, latibz_vert_kc, pbc_c,
                          comm=SerialCommunicator())
 
@@ -309,7 +320,9 @@ def contains_ibz_vertices_predicate(mp_grids: NDArray,
 
 def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
                                    atoms: Atoms,
+                                   *,
                                    gamma: bool,
+                                   use_translations: bool,
                                    tolerance: float):
     """For a list of Monkhorst-Pack grid sizes, this function checks whether
     each k-point sampling is as symmetric as the crystal.
@@ -332,8 +345,8 @@ def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
     """
 
     pbc_c = atoms.pbc
-    symmetries = create_symmetries_object(atoms, symmorphic=False,
-                                          tolerance=tolerance)
+    symmetries = create_symmetries_object(
+        atoms, symmorphic=not use_translations, tolerance=tolerance)
 
     bools = np.zeros(len(mp_grids), dtype=bool)
     for count, size in enumerate(np.array(mp_grids)):
@@ -354,12 +367,14 @@ def is_symmetric_mp_grid_predicate(mp_grids: NDArray,
 
 def get_nk_ibz(mp_grids: NDArray,
                atoms: Atoms,
+               *,
                gamma: bool,
+               use_translations: bool,
                tolerance: float):
 
     pbc_c = atoms.pbc
-    symmetries = create_symmetries_object(atoms, symmorphic=False,
-                                          tolerance=tolerance)
+    symmetries = create_symmetries_object(
+        atoms, symmorphic=not use_translations, tolerance=tolerance)
 
     nibz = np.zeros(len(mp_grids), dtype=int)
     for count, size in enumerate(np.array(mp_grids)):

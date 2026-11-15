@@ -21,4 +21,4 @@ def get_extension_module_path() -> str:
         import gpaw.purepython as mod  # type:ignore
     else:
         import _gpaw as mod  # type:ignore
-    return str(Path(mod.__file__).resolve())
+    return str(Path(mod.__file__).absolute())

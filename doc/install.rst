@@ -120,13 +120,9 @@ tests as described below.
 Run a simple test calculation
 =============================
 
-Make sure that everything works by running a simple test::
+Make sure that everything works by running this command::
 
     $ gpaw test
-
-If this worked then try also a parallel calculation::
-
-    $ mpiexec -n 3 gpaw test
 
 Please report errors to the ``gpaw-users`` mailing list so that we
 can fix them (see :ref:`mail list`).

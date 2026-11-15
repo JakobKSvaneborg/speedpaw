@@ -71,7 +71,7 @@ def update(root: Path):
         s, n = score({name: t for name, (t, i) in dct.items()})
         s = round(s, 2)
         print(mode, s, n)
-        assert n == 20 if mode == 'pw' else 19, (n, mode)
+        assert n == {'pw': 21, 'lcao': 20, 'fd': 19}[mode]
         data['scores'][mode.upper()].append([date, s])
     file.write_text(json.dumps(data, indent=2))
     for path in root.glob('*/*.out'):

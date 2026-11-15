@@ -6,12 +6,18 @@ the quick ones.  agts.py runs each function here as a separate task.
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.units import Bohr, Ha
+from ase.build import fcc111, molecule
+from ase.calculators.fd import calculate_numerical_forces
+from ase.units import Bohr, Ha, Pascal, kB, m
 
-from gpaw import GPAW, FermiDirac
+from gpaw import GPAW, PW, FermiDirac
 from gpaw.extensions.electrochemistry import (SJM, PotentialOptimizer,
                                               Potentiostat, WorkFunctionProbe)
-from gpaw.solvation import GaussianDerivativeDipole
+from gpaw.solvation import (EffectivePotentialCavity, GaussianDerivativeDipole,
+                            GradientSurface, LinearDielectric,
+                            SurfaceInteraction)
+from gpaw.old.grid_descriptor import GridDescriptor
+from gpaw.solvation.sjm import SJMPower12Potential
 from gpaw.test.big.solvation.forces_new import make_atoms as nacl_atoms
 from gpaw.test.big.solvation.forces_new import make_calc
 from gpaw.test.solvation.test_sjm_keywords import NoCavity, Vacuum
@@ -23,15 +29,16 @@ ADJUST_TOL = 0.05  # V - loose on purpose; that is what always_adjust is for
 
 def h_atoms(convergence=None, maxiter=None,
             **potentiostat) -> tuple[Atoms, SJM]:
-    """One H atom in a 12 Å cell, with a vacuum SJM extension.
+    """One H atom in a 12 Å cell, with a vacuum SJM extension.  At 5 Å
+    its density stays out of the dipole layer (bottom 2.5 Å).
 
     Without keywords it is H at 7.5 V, the starting point of the change()
     tests: the charge it converges to and its slope are given, which takes
     the equilibration from six SCF loops to two.
     """
     if not potentiostat:
-        potentiostat = dict(target_potential=7.5, excess_electrons=-0.00316,
-                            slope=-384.0, tol=TOL)
+        potentiostat = dict(target_potential=7.5, excess_electrons=-0.00385,
+                            slope=-426.0, tol=TOL)
         # After the mixer is reset for a new charge, the eigensolver of this
         # one-electron system plateaus at a few times 1e-6, short of the
         # default 4e-8; the potential is accurate to well within TOL.
@@ -40,7 +47,7 @@ def h_atoms(convergence=None, maxiter=None,
                              interactions=[]),
               potentiostat=potentiostat)
     atoms = Atoms('H', cell=[1.4, 1.4, 12.0], pbc=(1, 1, 0))
-    atoms.positions[0, 2] = 4.0
+    atoms.positions[0, 2] = 5.0
     atoms.calc = GPAW(
         mode='fd', kpts=(2, 2, 1), occupations=FermiDirac(0.2), txt=None,
         convergence=convergence, maxiter=maxiter, extensions=[sjm])
@@ -88,7 +95,7 @@ def test_change_target_potential():
     pot = sjm.potentiostat
     assert pot is calc.dft.potentiostat
     assert pot.excess_electrons == calc.results['excess_electrons']
-    assert pot.excess_electrons != pytest.approx(-0.00316)
+    assert pot.excess_electrons != pytest.approx(-0.00385)
     assert (sjm.todict()['potentiostat']['charging']['excess_electrons'] ==
             pot.excess_electrons)
     # Same wave functions - nothing was rebuilt from scratch:
@@ -203,7 +210,7 @@ def test_region_follows_atoms(fix_bottom: bool):
         jelliumregion={'bottom': -3.0, 'fix_bottom': fix_bottom})
     atoms.get_potential_energy()
     bottom, top = _extent(atoms.calc.dft.potentiostat)
-    assert bottom == pytest.approx(7.0, abs=0.2)  # 3 Å above the atom
+    assert bottom == pytest.approx(8.0, abs=0.2)  # 3 Å above the atom
 
     atoms.positions[0, 2] += 1.0
     atoms.get_potential_energy()
@@ -242,6 +249,79 @@ def test_sjm_zero_charge_forces_match_solvation():
     assert atoms.get_forces() == pytest.approx(F_solvation, abs=1e-6)
 
 
+def test_water_layer_forces(style: str):
+    """H2O_layer clears the solvent below the water with a plane or a
+    grid of ghost atoms that follows the lowest water oxygen, so it also
+    pushes on that oxygen.  Without that push, its force was off by
+    0.045 eV/Å here; with it, by 0.007 eV/Å.  (At 300 eV, a basis-set
+    error of 0.06 eV/Å would hide the difference.)
+    """
+    atoms = fcc111('Au', size=(2, 2, 1), vacuum=8.0)
+    atoms.cell[2, 2] += 2.0  # room for the jellium above the water
+    water = molecule('H2O')
+    water.rotate('y', 90)
+    water.translate(atoms[-1].position + (0, 0, 4.4) - water[0].position)
+    atoms.extend(water)
+    cavity = EffectivePotentialCavity(
+        effective_potential=SJMPower12Potential(H2O_layer={'style': style}),
+        temperature=298.15, surface_calculator=GradientSurface())
+    sjm = SJM(solvation=dict(cavity=cavity,
+                             dielectric=LinearDielectric(epsinf=78.36),
+                             interactions=[SurfaceInteraction(
+                                 surface_tension=18.4e-3 * Pascal * m)]),
+              potentiostat={'excess_electrons': 0.0})
+    atoms.calc = GPAW(mode=PW(350), xc='PBE', occupations=FermiDirac(0.1),
+                      convergence={'energy': 1e-6, 'density': 1e-5},
+                      txt=f'water_layer_{style}.txt', extensions=[sjm])
+    o = len(atoms) - 3
+    force = atoms.get_forces()[o, 2]
+    fd = calculate_numerical_forces(atoms, eps=0.01, iatoms=[o], icarts=[2],
+                                    force_consistent=True)[0, 0]
+    assert force == pytest.approx(fd, abs=0.01)
+
+
+def test_water_layer_derivatives(style: str, softness: float):
+    """The water-layer plane or ghost atoms follow the smooth minimum of the
+    water oxygen heights (the ghost grid also the lowest atom), so their
+    position derivative must be part of those atoms' get_del_r_vg.  The
+    second oxygen is 0.1 Å higher, so with softness both share it."""
+    atoms = fcc111('Au', size=(2, 1, 2), vacuum=4.0)
+    for a, dz in [(2, 0.0), (3, 0.1)]:
+        water = molecule('H2O')
+        water.rotate('y', 90)
+        water.translate(atoms[a].position + (0, 0, 4.4 + dz) -
+                        water[0].position)
+        atoms.extend(water)
+    atoms.cell[2, 2] += 4.0
+    atoms.pbc = (True, True, False)
+
+    gd = GridDescriptor(np.round(atoms.cell.lengths() / 0.18).astype(int),
+                        atoms.cell / Bohr, atoms.pbc)
+    pot = SJMPower12Potential(H2O_layer={'style': style, 'softness': softness,
+                                         'ghost_spacing': 1.5})
+    pot.set_grid_descriptor(gd)
+    pot.allocate()
+    pot.update_atoms(atoms, log=lambda *args: None)
+    beta = Ha / (kB * 298.15)
+
+    def volume(a=0, dz=0.0):
+        """Cavity volume, integral of exp(-beta u)."""
+        moved = atoms.copy()
+        moved.positions[a, 2] += dz
+        pot.update(moved, None)
+        return gd.integrate(np.exp(-beta * pot.u_g))
+
+    volume()
+    g_g = np.exp(-beta * pot.u_g)
+    a_i = [0, 4, 7]  # the lowest Au atom and the water oxygens
+    dvdz_i = [-beta / Bohr * gd.integrate(g_g * pot.get_del_r_vg(a, None)[2])
+              for a in a_i]
+    d = 1e-4
+    for a, dvdz in zip(a_i, dvdz_i):
+        fd = (volume(a, d) - volume(a, -d)) / (2 * d)
+        assert dvdz == pytest.approx(fd, rel=1e-6, abs=1e-6)
+
+
 def test_zero_vacuum_does_not_matter():
     """Make sure the potential and energy are the same with and without
     zero_vacuum.
@@ -249,9 +329,6 @@ def test_zero_vacuum_does_not_matter():
     results = []
     for zero_vacuum in [True, False]:
         atoms, sjm = h_atoms(excess_electrons=-0.01)
-        # Keep the H density out of the dipole layer (bottom 2.7 Å), which
-        # at 4 Å makes the SCF path-dependent at the mV level:
-        atoms.positions[0, 2] = 5.0
         sjm.solvation.dipolelayer = GaussianDerivativeDipole(
             zero_vacuum=zero_vacuum)
         energy = atoms.get_potential_energy()

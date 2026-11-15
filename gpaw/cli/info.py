@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import shutil
 import sys
 from textwrap import fill
 from typing import Literal
@@ -56,6 +56,21 @@ def warn(text: str,
                      **kwargs) + pad
 
 
+def _has_dftd3() -> bool:
+    from ase.calculators.dftd3 import PureDFTD3
+    return shutil.which(PureDFTD3().command) is not None
+
+
+def _get_dftd4_version() -> str | bool:
+    try:
+        from dftd4.ase import DFTD4  # noqa: F401
+    except ModuleNotFoundError:
+        return False
+
+    import dftd4
+    return f"yes; version: {dftd4.__version__}"
+
+
 def info(comm=None) -> None:
     """Show versions of GPAW and its dependencies."""
     comm = normalize_communicator(comm)
@@ -95,8 +110,7 @@ def info(comm=None) -> None:
     else:
         githash = ''
 
-    results.append(('_gpaw' + githash,
-                    os.path.normpath(cgpaw.get_extension_module_path())))
+    results.append(('_gpaw' + githash, cgpaw.get_extension_module_path()))
 
     results.append(('MPI enabled', cgpaw.have_mpi))
     results.append(('OpenMP enabled', cgpaw.have_openmp))
@@ -141,6 +155,9 @@ def info(comm=None) -> None:
     results.append(('FFTW', have_fftw))
     results.append(('libvdwxc', compiled_with_libvdwxc()))
 
+    results.append(('DFT-D3', _has_dftd3()))
+    results.append(('DFT-D4', _get_dftd4_version()))
+
     for i, path in enumerate(gpaw.setup_paths):
         results.append((f'PAW-datasets ({i + 1})', str(path)))
 
@@ -160,7 +177,7 @@ def info(comm=None) -> None:
         if a in warnings:
             a, b = warn(a, width=n1), warn(b, width=n2)
         else:
-            a, b = f'{a:{n1}}', f'{b:{n2}}'
+            a, b = f'{a:{n1}}', f'{b}'
         print(f'{a} {b}')
     print(box_edge)
 
@@ -184,7 +201,7 @@ def info(comm=None) -> None:
 
 
 class CLICommand:
-    """Show versions of GPAW and its dependencies"""
+    """Show versions of `GPAW` and its dependencies"""
 
     @staticmethod
     def add_arguments(parser):
