@@ -270,6 +270,29 @@ def test_excited(in_tmp_dir, gpw_files, xc, eigensolver):
 
     etot_hse_t = -1.0482493853020138
 
+    forces_hse_t = np.array([[-3.4906693291350, -4.948806118881, 0],
+                             [4.86012086, -8.73646523e-02, 0],
+                             [-1.34597662, 4.70391796, 0]])
+
+    eps_hse_t = np.array([[-33.71841736, -18.94684907, -15.50821912,
+                           -9.07793969, -3.15340337, -0.58466522,
+                           -0.1950216, 0.42453821, 0.60167435],
+                          [-35.55109836, -19.30099, -16.05288483,
+                           -16.04693733, -1.31718473, 0.58846755,
+                           1.00429329, 1.45746429, 1.6155918]])
+
+    etot_t = {'LDA': etot_lda_t, 'HSE06': etot_hse_t}
+    forces_t = {'LDA': forces_lda_t, 'HSE06': forces_hse_t}
+    eps_t = {'LDA': eps_lda_t, 'HSE06': eps_hse_t}
+
+    print('etot=', etot)
+    print('forces=', forces)
+    print('eps_sn=', eps_sn)
+
+    assert etot == pytest.approx(etot_t[xc], abs=1e-5)
+    assert eps_sn[:, :8] == pytest.approx(eps_t[xc][:, :8], abs=1e-3)
+    assert forces == pytest.approx(forces_t[xc], abs=1e-3)
+
 
 if __name__ == '__main__':
     test_li2('ppcg', 1)
