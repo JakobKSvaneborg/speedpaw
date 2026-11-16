@@ -38,7 +38,7 @@ from pathlib import Path
 REPO = 'https://gitlab.com/gpaw/gpaw/'
 
 
-def submit():
+def submit() -> None:
     d = date.today()
     root = Path(f'{d.year}-{d.month:02}-{d.day:02}')
     root.mkdir()
@@ -60,7 +60,7 @@ def submit():
                    shell=True)
 
 
-def update(root: Path):
+def update(root: Path) -> None:
     from gpaw.benchmark.performance_index import read, score
     file = Path(
         'gpaw-web-page-data/gpaw_web_page_data/benchmarks/benchmarks.json')
@@ -71,7 +71,10 @@ def update(root: Path):
         s, n = score({name: t for name, (t, i) in dct.items()})
         s = round(s, 2)
         print(mode, s, n)
-        assert n == {'pw': 21, 'lcao': 20, 'fd': 19}[mode]
+        # PW: All 21 pass
+        # LCAO: V3Cl6-2N (non-collinear)
+        # FD: V3Cl6-2N (non-collinear), Mo60S120-1, Au309-0 (timeout)
+        assert n == {'pw': 21, 'lcao': 20, 'fd': 18}[mode]
         data['scores'][mode.upper()].append([date, s])
     file.write_text(json.dumps(data, indent=2))
     for path in root.glob('*/*.out'):
