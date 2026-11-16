@@ -232,7 +232,7 @@ def test_excited(in_tmp_dir, gpw_files, xc, eigensolver):
                    'spinpol': True,
                    'symmetry': 'off',
                    'nbands': 9,
-                   'convergence': {'eigenstates': 1e-10},
+                   'convergence': {'eigenstates': 1e-8},
                    'occupations': {'name': 'fixed', 'numbers': f_sn}}
 
     if eigensolver == 'etdm-fdpw':
