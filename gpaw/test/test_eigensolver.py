@@ -285,9 +285,9 @@ def test_excited(in_tmp_dir, gpw_files, xc, eigensolver):
     forces_t = {'LDA': forces_lda_t, 'HSE06': forces_hse_t}
     eps_t = {'LDA': eps_lda_t, 'HSE06': eps_hse_t}
 
-    print('etot=', etot)
-    print('forces=', forces)
-    print('eps_sn=', eps_sn)
+    # print('etot=', etot)
+    # print('forces=', forces)
+    # print('eps_sn=', eps_sn)
 
     assert etot == pytest.approx(etot_t[xc], abs=1e-5)
     assert eps_sn[:, :8] == pytest.approx(eps_t[xc][:, :8], abs=1e-3)
@@ -295,4 +295,4 @@ def test_excited(in_tmp_dir, gpw_files, xc, eigensolver):
 
 
 if __name__ == '__main__':
-    test_li2('ppcg', 1)
+    test_li2('ppcg')
