@@ -120,6 +120,7 @@ class DirOptPWFD(PWFDEigensolver):
             # precondition gradient
             self.grad_unX = precondition(psit_unX, self.grad_unX,
                                          self.preconditioner, nspins)
+            weight_gradients(self.grad_unX, ibzwfs)
 
         if self.search_dir is None:
             self.search_dir = LBFGS()
@@ -163,23 +164,18 @@ class DirOptPWFD(PWFDEigensolver):
         for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
             project_wfs(grad_nX, wfs, dS_aii=self.dS_aii)
 
+        # Calculate residual
+        error = 0.0
+        for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
+            weight_n = (wfs.weight * wfs.spin_degeneracy *
+                        wfs.myocc_n[:len(grad_nX)])
+            error += (grad_nX.norm2() * weight_n).sum()
+        error = ibzwfs.kpt_comm.sum_scalar(error)
+
         # precondition gradient
         self.grad_unX = precondition(psit_unX, self.grad_unX,
                                      self.preconditioner, nspins)
-
-        error = 0.0
-        # calculate residual
-        for grad_nX, wfs in zip(self.grad_unX, ibzwfs):
-            nbands = len(grad_nX)
-            # weights according to kpt, spin and occupation f_n
-            weight_n = (wfs.weight * wfs.spin_degeneracy *
-                        wfs.myocc_n[:nbands])
-            # update gradient with weights
-            shape = (-1,) + (1,) * (grad_nX.data.ndim - 1)
-            grad_nX.data *= weight_n.reshape(shape)
-            # sum weigthed residual
-            error += grad_nX.norm2().sum()
-        error = ibzwfs.kpt_comm.sum_scalar(error)
+        weight_gradients(self.grad_unX, ibzwfs)
 
         return 0.0, error, energies
 
@@ -252,18 +248,16 @@ class DirOptPWFD(PWFDEigensolver):
             for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
                 project_wfs(grad_nX, wfs, dS_aii=self.dS_aii)
 
-            # precondition gradient
-            self.grad_unX = precondition(psit_unX, self.grad_unX,
-                                         self.preconditioner, nspins)
-
+            # Calculate gradient
             error = 0.0
-            # calculate residual
-            for grad_nX, wfs in zip(self.grad_unX, ibzwfs):
-                # weights according to kpt, spin
-                # sum weigthed residual
+            for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
                 weights = wfs.weight * wfs.spin_degeneracy
                 error += grad_nX.norm2().sum() * weights
             error = ibzwfs.kpt_comm.sum_scalar(error)
+
+            # precondition gradient
+            self.grad_unX = precondition(psit_unX, self.grad_unX,
+                                         self.preconditioner, nspins)
 
             # iterations and time.
             now = time.localtime()
@@ -360,6 +354,15 @@ def project_wfs(grad_nX: XArray, wfs,
         for a, P_mi in wfs.P_ani.items():
             c_ani[a] = M_nm @ P_mi[bslice] @ -dS_aii[a]
         wfs.pt_aiX.add_to(grad_nX, c_ani)
+
+
+def weight_gradients(grad_unX, ibzwfs):
+    """Apply k-point, spin, and occupation weights to gradient"""
+    for grad_nX, wfs in zips(grad_unX, ibzwfs):
+        weight_n = (wfs.weight * wfs.spin_degeneracy *
+                    wfs.myocc_n[:len(grad_nX)])
+        shape = (-1,) + (1,) * (grad_nX.data.ndim - 1)
+        grad_nX.data *= weight_n.reshape(shape)
 
 
 def precondition(psit_unX, grad_unX, preconditioner, nspins):
