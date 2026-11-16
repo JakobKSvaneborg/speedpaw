@@ -40,7 +40,7 @@ class LBFGS:
         self.a_old = None
 
         # Arrays to store last 'memory' differences in variables and gradients
-        # ds[m] ~ change in parameters (search direction)
+        # ds[m] ~ change in parameters
         # dy[m] ~ change in gradients
         self.ds = ['None'] * self.memory
         self.dy = ['None'] * self.memory
@@ -88,8 +88,7 @@ class LBFGS:
             m = self.local_iter % self.memory
 
             # Store changes in variables (ds) and gradients (dy)
-            # For first few iterations, ds = previous search direction
-            self.ds[m] = self.search_dir.copy()
+            self.ds[m] = a_cur - self.a_old
             self.dy[m] = g_cur - self.g_old
 
             # Compute curvature y^T * s
