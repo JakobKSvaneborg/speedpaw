@@ -29,15 +29,16 @@ ADJUST_TOL = 0.05  # V - loose on purpose; that is what always_adjust is for
 
 def h_atoms(convergence=None, maxiter=None,
             **potentiostat) -> tuple[Atoms, SJM]:
-    """One H atom in a 12 Å cell, with a vacuum SJM extension.
+    """One H atom in a 12 Å cell, with a vacuum SJM extension.  At 5 Å
+    its density stays out of the dipole layer (bottom 2.5 Å).
 
     Without keywords it is H at 7.5 V, the starting point of the change()
     tests: the charge it converges to and its slope are given, which takes
     the equilibration from six SCF loops to two.
     """
     if not potentiostat:
-        potentiostat = dict(target_potential=7.5, excess_electrons=-0.00316,
-                            slope=-384.0, tol=TOL)
+        potentiostat = dict(target_potential=7.5, excess_electrons=-0.00385,
+                            slope=-426.0, tol=TOL)
         # After the mixer is reset for a new charge, the eigensolver of this
         # one-electron system plateaus at a few times 1e-6, short of the
         # default 4e-8; the potential is accurate to well within TOL.
@@ -46,7 +47,7 @@ def h_atoms(convergence=None, maxiter=None,
                              interactions=[]),
               potentiostat=potentiostat)
     atoms = Atoms('H', cell=[1.4, 1.4, 12.0], pbc=(1, 1, 0))
-    atoms.positions[0, 2] = 4.0
+    atoms.positions[0, 2] = 5.0
     atoms.calc = GPAW(
         mode='fd', kpts=(2, 2, 1), occupations=FermiDirac(0.2), txt=None,
         convergence=convergence, maxiter=maxiter, extensions=[sjm])
@@ -94,7 +95,7 @@ def test_change_target_potential():
     pot = sjm.potentiostat
     assert pot is calc.dft.potentiostat
     assert pot.excess_electrons == calc.results['excess_electrons']
-    assert pot.excess_electrons != pytest.approx(-0.00316)
+    assert pot.excess_electrons != pytest.approx(-0.00385)
     assert (sjm.todict()['potentiostat']['charging']['excess_electrons'] ==
             pot.excess_electrons)
     # Same wave functions - nothing was rebuilt from scratch:
@@ -209,7 +210,7 @@ def test_region_follows_atoms(fix_bottom: bool):
         jelliumregion={'bottom': -3.0, 'fix_bottom': fix_bottom})
     atoms.get_potential_energy()
     bottom, top = _extent(atoms.calc.dft.potentiostat)
-    assert bottom == pytest.approx(7.0, abs=0.2)  # 3 Å above the atom
+    assert bottom == pytest.approx(8.0, abs=0.2)  # 3 Å above the atom
 
     atoms.positions[0, 2] += 1.0
     atoms.get_potential_energy()
@@ -252,11 +253,11 @@ def test_water_layer_forces(style: str):
     """H2O_layer clears the solvent below the water with a plane or a
     grid of ghost atoms that follows the lowest water oxygen, so it also
     pushes on that oxygen.  Without that push, its force was off by
-    0.045 eV/Å here; with it, by 0.005 eV/Å.  (At 300 eV, a basis-set
+    0.045 eV/Å here; with it, by 0.007 eV/Å.  (At 300 eV, a basis-set
     error of 0.06 eV/Å would hide the difference.)
     """
     atoms = fcc111('Au', size=(2, 2, 1), vacuum=8.0)
-    atoms.translate([0, 0, -2.0])
+    atoms.cell[2, 2] += 2.0  # room for the jellium above the water
     water = molecule('H2O')
     water.rotate('y', 90)
     water.translate(atoms[-1].position + (0, 0, 4.4) - water[0].position)
@@ -328,9 +329,6 @@ def test_zero_vacuum_does_not_matter():
     results = []
     for zero_vacuum in [True, False]:
         atoms, sjm = h_atoms(excess_electrons=-0.01)
-        # Keep the H density out of the dipole layer (bottom 2.7 Å), which
-        # at 4 Å makes the SCF path-dependent at the mV level:
-        atoms.positions[0, 2] = 5.0
         sjm.solvation.dipolelayer = GaussianDerivativeDipole(
             zero_vacuum=zero_vacuum)
         energy = atoms.get_potential_energy()
