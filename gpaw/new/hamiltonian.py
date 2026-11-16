@@ -4,6 +4,7 @@ import numpy as np
 
 from gpaw.core import UGArray
 from gpaw.core.arrays import XArray
+from gpaw.core.atom_arrays import AtomArrays
 
 
 class Hamiltonian:
@@ -57,3 +58,8 @@ class Hamiltonian:
 
     def move(self, relpos_av: np.ndarray) -> None:
         pass
+
+    def force_contribution(self,
+                           ibzwfs,
+                           D_asii: AtomArrays) -> np.ndarray:
+        return D_asii.layout.xp.zeros((len(D_asii), 3))
