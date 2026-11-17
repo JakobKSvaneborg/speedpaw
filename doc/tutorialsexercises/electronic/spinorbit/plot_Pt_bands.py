@@ -19,7 +19,7 @@ e_nk -= ef
 for e_k in e_nk:
     plt.plot(x, e_k, '--', c='0.5')
 
-soc = soc_eigenstates(calc)
+soc = soc_eigenstates(calc, zora=True)
 e_mk = soc.eigenvalues().T
 e_mk -= soc.fermi_level
 

@@ -53,8 +53,13 @@ calc = GPAW(f'gsq-{minimum:02}.gpw')
 occcalc = create_occ_calc({'name': 'fermi-dirac', 'width': 0.001})
 soc_tp = np.array([])
 for theta, phi in zip(theta_tp, phi_tp):
-    en_soc = soc_eigenstates(calc=calc, projected=True, theta=theta, phi=phi,
-                             occcalc=occcalc).calculate_band_energy()
+    en_soc = soc_eigenstates(
+        calc=calc,
+        projected=True,
+        theta=theta,
+        phi=phi,
+        occcalc=occcalc,
+        zora=True).calculate_band_energy()
     soc_tp = np.append(soc_tp, en_soc)
 
 np.savez('soc_data.npz', soc=soc_tp, theta=theta_tp, phi=phi_tp)

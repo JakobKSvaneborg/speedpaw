@@ -959,7 +959,7 @@ class Parameters:
                 f'mode=PW(..., soc={soc}, _no_zora=True).  Please use '
                 'this new syntax in the future.  Most likely, you will '
                 f'want to use mode=PW(..., soc={soc}) in order to include '
-                'the zeroth-order regular approximtion (ZORA) correction.',
+                'the zeroth-order regular approximation (ZORA) correction.',
                 category=DeprecationWarning)
             assert not self.mode.soc
             self.mode.soc = soc

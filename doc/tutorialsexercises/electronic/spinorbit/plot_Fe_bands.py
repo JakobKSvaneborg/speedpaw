@@ -20,7 +20,7 @@ for e_k in e_snk[0]:
 for e_k in e_snk[1]:
     plt.plot(x, e_k, '--', c='0.5')
 
-soc = soc_eigenstates(calc)
+soc = soc_eigenstates(calc, zora=True)
 e_nk = soc.eigenvalues().T
 s_knv = soc.spin_projections()
 

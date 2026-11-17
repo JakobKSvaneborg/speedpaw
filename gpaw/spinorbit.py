@@ -709,7 +709,8 @@ def get_radial_potential_derivative(a: Setup,
 
 def get_parity_eigenvalues(calc, ik=0, spin_orbit=False, bands=None, Nv=None,
                            inversion_center=[0, 0, 0], deg_tol=1.0e-6,
-                           tol=1.0e-6):
+                           tol=1.0e-6,
+                           zora=None):
     """Calculates parity eigenvalues at time-reversal invariant k-points.
     Only works in plane wave mode.
     """
@@ -750,7 +751,7 @@ def get_parity_eigenvalues(calc, ik=0, spin_orbit=False, bands=None, Nv=None,
         n1 = bands[0]
         n2 = bands[-1] + 1
         assert (bands == np.arange(n1, n2)).all()
-        soc = soc_eigenstates(calc, n1=n1, n2=n2)
+        soc = soc_eigenstates(calc, n1=n1, n2=n2, zora=zora)
         v_kmn = soc.eigenvectors()
         psit0_mG = np.dot(v_kmn[ik, :, ::2], psit_nG)
         psit1_mG = np.dot(v_kmn[ik, :, 1::2], psit_nG)
