@@ -542,7 +542,7 @@ class KPointData:
             for a, P_msi in self.P_amsi.items()}
 
 
-def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
+def soc_eigenstates(dft: DFT | ASECalculator | OldGPAW | str | Path,
                     n1: int = 0,
                     n2: int = None,
                     scale: float = 1.0,
@@ -552,8 +552,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                     occcalc: OccupationNumberCalculator = None,
                     projected: bool = False,
                     ignore_xc_potential: bool = False,
-                    zora: bool | None = None
-                    ) -> SOCResult:
+                    zora: bool | None = None,
+                    log=None) -> SOCResult:
     """Calculate SOC eigenstates.
 
     Parameters:
@@ -583,16 +583,18 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
 
     Returns a SOCResult object covering the whole BZ.
     """
-    from gpaw import GPAW
+    from gpaw.dft import DFT
 
-    if isinstance(calc, (str, Path)):
-        calc = GPAW(calc)
+    if isinstance(dft, (str, Path)):
+        dft = DFT.from_gpw_file(dft)
+    elif not isinstance(dft, DFT):
+        dft = dft.dft
 
     if zora is None:
         raise ValueError('Please specify zora=...')
 
     ibzwfs, e_band, v_Kmn, spin_projections_Kmv = calculate_soc(
-        calc.dft,
+        dft,
         n1=n1,
         n2=n2,
         scale=scale,
@@ -604,7 +606,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
         zora=zora,
         eigenvalues=eigenvalues,
         projected=projected,
-        log=None)
+        log=log)
     return SOCResult(ibzwfs, e_band, v_Kmn, spin_projections_Kmv)
 
 
