@@ -368,7 +368,8 @@ def diagonalize(P_amsi: AtomArrays,
 
     v_nsm = v_nm.reshape((M // 2, 2, M))
     spin_projection_mv = np.einsum(
-        'nsm, vsz, nzm -> mv', v_nsm.conj(), s_vss, v_nsm, optimize=True)
+        'nsm, vsz, nzm -> mv',
+        v_nsm.conj(), s_vss, v_nsm, optimize=True).real
 
     return Pout_amsi, eig_m, v_nm.T, spin_projection_mv
 
