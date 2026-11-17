@@ -40,7 +40,7 @@ class LBFGS:
         self.a_old = None
 
         # Arrays to store last 'memory' differences in variables and gradients
-        # ds[m] ~ change in parameters (search direction)
+        # ds[m] ~ change in parameters
         # dy[m] ~ change in gradients
         self.ds = ['None'] * self.memory
         self.dy = ['None'] * self.memory
@@ -48,7 +48,7 @@ class LBFGS:
         # Scaling factors for L-BFGS (1 / (y^T * s))
         self.rho = np.zeros(self.memory)
 
-    def update(self, a_cur, g_cur):
+    def update(self, a_cur, g_cur, *, displacement=None):
         """
         Compute the next search direction using L-BFGS two-loop recursion.
 
@@ -58,6 +58,10 @@ class LBFGS:
             Current variables (parameters).
         g_cur : ndarray
             Current gradient of objective function.
+        displacement : ndarray, optional
+            Previous accepted step for reference is updated at each step.
+            If not supplied, use the difference between current and previous
+            variables.
 
         Returns
         -------
@@ -88,8 +92,8 @@ class LBFGS:
             m = self.local_iter % self.memory
 
             # Store changes in variables (ds) and gradients (dy)
-            # For first few iterations, ds = previous search direction
-            self.ds[m] = self.search_dir.copy()
+            self.ds[m] = (a_cur - self.a_old if displacement is None
+                          else displacement.copy())
             self.dy[m] = g_cur - self.g_old
 
             # Compute curvature y^T * s

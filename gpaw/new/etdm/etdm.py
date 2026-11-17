@@ -72,10 +72,14 @@ class ETDM:
         the gradient norm is below tolerance or maximum iterations are reached.
         """
         while (not self.is_converged) and self.iter < self._max_iter:
+            a_u = KArray(self.a_u, comm=self.objfunc.kpt_comm)
+            # With a moving reference, a_u holds the previous accepted,
+            # scaled rotation increment
             # Update the search direction using LBFGS
             self.searchdir_algo.update(
-                KArray(self.a_u, comm=self.objfunc.kpt_comm),
-                KArray(self.gradient, comm=self.objfunc.kpt_comm))
+                a_u,
+                KArray(self.gradient, comm=self.objfunc.kpt_comm),
+                displacement=a_u if self._update_ref else None)
 
             # Move parameters along the search direction
             self.move()
