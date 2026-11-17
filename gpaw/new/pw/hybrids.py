@@ -91,7 +91,8 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
            forces: bool = False) -> tuple[list[Psit], int]:
     """Compute BZ from IBZ and distribute."""
     log = log or Logger(None, None)
-    nocc = ibzwfs.number_of_occupied_bands()
+    nocc_s = ibzwfs.highest_occupied_bands()
+    nocc = int(np.max(nocc_s))
 
     nspins = ibzwfs.nspins
     ibz = ibzwfs.ibz
@@ -333,21 +334,6 @@ class PWHybridHamiltonian(PWHamiltonian):
             self.devv -= ev * ibzwfs.spin_degeneracy
             self.devc -= ec * ibzwfs.spin_degeneracy
 
-        # distribute V_aii
-        V2_aii = V_aii.gather(broadcast=True)
-
-        if F1_av is not None and u == 0 and wfs.weight != 0.0:
-            for a, V_ii in V2_aii.items():
-                for psit in self.mypsits:
-                    dP_anvi = psit.dP_anvi
-                    assert dP_anvi is not None
-                    force_v = np.einsum('ni, nvi, n -> v',
-                                        psit.P_ani[a] @ V_ii,
-                                        dP_anvi[a].conj(),
-                                        psit.f_n).real
-                    force_v = 2 / self.nbzk * force_v
-                    F1_av[a] += force_v
-
         evv = self._apply1(spin, D_aii, pt_aiG,
                            psit2_nG, Htpsit2_nG,
                            kweight, wfs.myocc_n, V_aii,
@@ -361,6 +347,45 @@ class PWHybridHamiltonian(PWHamiltonian):
         if F1_av is not None:
             assert F_av is not None
             F_av += ibzwfs.spin_degeneracy * F1_av
+
+    def force_contribution(self,
+                           ibzwfs: PWFDIBZWaveFunctions,
+                           D_asii: AtomArrays) -> np.ndarray:
+        from gpaw.hybrids.paw import pawexxvv
+
+        self.update_wave_functions(ibzwfs, forces=True)
+
+        F_av = np.zeros((len(D_asii), 3))
+        spin_degeneracy = 2 // D_asii.dims[0]
+
+        V_asii = D_asii.new()
+        for a, D_sii in D_asii.items():
+            for spin, D_ii in enumerate(D_sii):
+                if spin_degeneracy == 2:
+                    D_ii = 0.5 * D_ii
+                VV_ii = pawexxvv(self.VV_app[a], D_ii)
+                VC_ii = self.VC_aii[a]
+                V_ii = -VC_ii - 2 * VV_ii
+                V_asii[a][spin] = V_ii
+
+        V_asii = V_asii.gather(broadcast=True)
+        for a, V_sii in V_asii.items():
+            for psit in self.mypsits:
+                dP_anvi = psit.dP_anvi
+                assert dP_anvi is not None
+                force_v = np.einsum('ni, nvi, n -> v',
+                                    psit.P_ani[a] @ V_sii[psit.spin],
+                                    dP_anvi[a].conj(),
+                                    psit.f_n).real
+                F_av[a] += 2 * spin_degeneracy / self.nbzk * force_v
+
+        for wfs in ibzwfs.zero_padded_iter():
+            self.apply_orbital_dependent(
+                ibzwfs, D_asii, wfs.psit_nX, wfs.spin,
+                calculate_energy=False, F_av=F_av)
+
+        self.comm.sum(F_av)
+        return F_av
 
     def _apply1(self,
                 spin: int,

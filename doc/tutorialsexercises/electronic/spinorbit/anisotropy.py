@@ -4,7 +4,8 @@ from gpaw.spinorbit import soc_eigenstates
 
 theta = np.linspace(0, 180, 21)
 calc = GPAW('gs_Co.gpw', txt=None)
-E_so = [soc_eigenstates(calc, theta=t, phi=0.0).calculate_band_energy()
+E_so = [soc_eigenstates(calc,
+                        theta=t, phi=0.0, zora=True).calculate_band_energy()
         for t in theta]
 dE = E_so[11] - E_so[0]
 print(dE, E_so)

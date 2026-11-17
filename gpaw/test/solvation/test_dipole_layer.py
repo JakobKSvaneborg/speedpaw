@@ -33,7 +33,8 @@ def test_dipole_layer(mode):
         vHt_r = grid.zeros()
         rhot = rhot_r
     else:
-        dielectric = type('MockDielectric', (), {'eps_gradeps': [eps_R]})
+        dielectric = type('MockDielectric', (),
+                          {'eps_gradeps': [eps_R], 'eps_version': 0})
         # Below the grid's Nyquist wave, which CG cannot converge on:
         pw = PWDesc(ecut=0.99 * grid.ekin_max(), cell=grid.cell)
         ps = SolvationPoissonSolver(pw, grid, dielectric, rtol=1e-8,

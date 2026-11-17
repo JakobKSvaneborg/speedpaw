@@ -257,11 +257,17 @@ class Profiler(Timer):
             out.write("""{
     "traceEvents":
     [ """)
+            lines = []
             for i in range(self.comm.size):
                 fname = f'{self.prefix}.{ranktxt(self.comm, rank=i)}.json'
                 print('Processing', fname)
                 with open(fname) as f:
-                    out.writelines(f.readlines())
+                    lines.extend(f.readlines())
+            if lines:
+                # Each event line ends with a comma, also the last one, which
+                # would make the merged file invalid JSON:
+                lines[-1] = lines[-1].rstrip().rstrip(',') + '\n'
+            out.writelines(lines)
             out.write("] }\n")
             out.close()
         self.comm.barrier()

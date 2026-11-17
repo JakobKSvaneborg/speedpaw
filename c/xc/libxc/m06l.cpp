@@ -727,10 +727,10 @@ static void m06l_init(void *p)
 {
   m06l_params *par = (m06l_params*)p;
   par->c_aux = (XC(func_type) *) malloc(sizeof(XC(func_type)));
-  XC(func_init)(par->c_aux, XC_LDA_C_PW, XC_POLARIZED);
+  init_mgga_aux_functional(par->c_aux, XC_LDA_C_PW, XC_POLARIZED);
 
   par->x_aux = (XC(func_type) *) malloc(sizeof(XC(func_type)));
-  XC(func_init)(par->x_aux, XC_GGA_X_PBE, XC_POLARIZED);
+  init_mgga_aux_functional(par->x_aux, XC_GGA_X_PBE, XC_POLARIZED);
 }
 
 static void m06l_end(void *p)

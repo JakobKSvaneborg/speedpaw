@@ -21,10 +21,9 @@ class DirOptPWFD(PWFDEigensolver):
                  hamiltonian,
                  nbands,
                  domain_band_comm,
-                 excited_state: bool = False,
                  converge_unocc: bool = False,
                  convergence: dict,
-                 alpha: float = 0.2,
+                 max_step: float = 0.2,
                  scalapack_params=(None, 1, 1, None)):
 
         # Lazy initialization of search_dir, done later in iterate()
@@ -33,7 +32,7 @@ class DirOptPWFD(PWFDEigensolver):
         self.dS_aii: AtomArrays
         self.nocc_s: list[int] = []
         self.scalapack = scalapack_params
-        self.alpha = alpha
+        self.max_step = max_step
         self.converge_unocc = converge_unocc
         super().__init__(
             hamiltonian=hamiltonian,
@@ -67,13 +66,15 @@ class DirOptPWFD(PWFDEigensolver):
             # cp -> cupy
             xp = ibzwfs.xp
 
-            # self.nocc_s = find_number_of_occupied_bands(ibzwfs)
-            self.nocc_s = find_highest_occupied_bands(ibzwfs)
+            self.nocc_s = ibzwfs.highest_occupied_bands()
 
-            if self.converge_bands == 'occupied':
-                self.nband_s = self.nocc_s.copy()
-            elif self.converge_bands == 'all':
+            if self.converge_unocc or self.converge_bands == 'all':
+                # converge all bands for converge_unocc as well
+                # otherwise highest occupied bands will be incorrect
+                # for excited states
                 self.nband_s = [ibzwfs.nbands for _ in self.nocc_s]
+            elif self.converge_bands == 'occupied':
+                self.nband_s = self.nocc_s.copy()
             else:
                 assert isinstance(self.converge_bands, int)
                 self.nband_s = [self.converge_bands for _ in self.nocc_s]
@@ -119,6 +120,7 @@ class DirOptPWFD(PWFDEigensolver):
             # precondition gradient
             self.grad_unX = precondition(psit_unX, self.grad_unX,
                                          self.preconditioner, nspins)
+            weight_gradients(self.grad_unX, ibzwfs)
 
         if self.search_dir is None:
             self.search_dir = LBFGS()
@@ -129,21 +131,18 @@ class DirOptPWFD(PWFDEigensolver):
             MultiXArray(psit_unX, ibzwfs.kpt_comm, weights),
             MultiXArray(self.grad_unX, ibzwfs.kpt_comm, weights)).a_unX
 
+        # Project the search direction without the gradient PAW correction.
         # for wfs, p_nX in zips(ibzwfs, p_unX):
-        #     # projecting search direction on tangent space at psi
-        #     # is slightly different from project gradient
-        #     # as it doesn't apply overlap matrix because of S^{-1}
         #     project_wfs(p_nX, wfs)
 
-        # # total projected search_direction length
-        # slength = ibzwfs.kpt_comm.sum_scalar(
-        #     sum(p_nX.norm2().sum() for p_nX in p_unX))**0.5
-        # max_step = 0.2
-        # alpha = max_step / slength if slength > max_step else 1.0
+        # Total search direction length over bands, spins, and k-points.
+        slength = ibzwfs.kpt_comm.sum_scalar(
+            sum(p_nX.norm2().sum() for p_nX in p_unX))**0.5
+        alpha = self.max_step / slength if slength > self.max_step else 1.0
 
         # update wavefunctions coefficents
         for psit_nX, p_nX in zips(psit_unX, p_unX):
-            psit_nX.data += self.alpha * p_nX.data
+            psit_nX.data += alpha * p_nX.data
 
         # orthongonalize wavefunctions
         orthogonalize(ibzwfs)
@@ -165,23 +164,18 @@ class DirOptPWFD(PWFDEigensolver):
         for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
             project_wfs(grad_nX, wfs, dS_aii=self.dS_aii)
 
+        # Calculate residual
+        error = 0.0
+        for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
+            weight_n = (wfs.weight * wfs.spin_degeneracy *
+                        wfs.myocc_n[:len(grad_nX)])
+            error += (grad_nX.norm2() * weight_n).sum()
+        error = ibzwfs.kpt_comm.sum_scalar(error)
+
         # precondition gradient
         self.grad_unX = precondition(psit_unX, self.grad_unX,
                                      self.preconditioner, nspins)
-
-        error = 0.0
-        # calculate residual
-        for grad_nX, wfs in zip(self.grad_unX, ibzwfs):
-            nbands = len(grad_nX)
-            # weights according to kpt, spin and occupation f_n
-            weight_n = (wfs.weight * wfs.spin_degeneracy *
-                        wfs.myocc_n[:nbands])
-            # update gradient with weights
-            shape = (-1,) + (1,) * (grad_nX.data.ndim - 1)
-            grad_nX.data *= weight_n.reshape(shape)
-            # sum weigthed residual
-            error += grad_nX.norm2().sum()
-        error = ibzwfs.kpt_comm.sum_scalar(error)
+        weight_gradients(self.grad_unX, ibzwfs)
 
         return 0.0, error, energies
 
@@ -234,9 +228,17 @@ class DirOptPWFD(PWFDEigensolver):
                 MultiXArray(psit_unX, ibzwfs.kpt_comm, weights_u),
                 MultiXArray(self.grad_unX, ibzwfs.kpt_comm, weights_u)).a_unX
 
+            # Project before measuring and limiting the step length.
+            # for wfs, p_nX in zips(ibzwfs, p_unX):
+            #     project_wfs(p_nX, wfs)
+
+            slength = ibzwfs.kpt_comm.sum_scalar(
+                sum(p_nX.norm2().sum() for p_nX in p_unX))**0.5
+            alpha = self.max_step / slength if slength > self.max_step else 1.0
+
             # update wavefunctions coefficents
             for psit_nX, p_nX in zips(psit_unX, p_unX):
-                psit_nX.data += self.alpha * p_nX.data
+                psit_nX.data += alpha * p_nX.data
 
             orthogonalize(ibzwfs)
             # update gradient
@@ -246,18 +248,16 @@ class DirOptPWFD(PWFDEigensolver):
             for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
                 project_wfs(grad_nX, wfs, dS_aii=self.dS_aii)
 
-            # precondition gradient
-            self.grad_unX = precondition(psit_unX, self.grad_unX,
-                                         self.preconditioner, nspins)
-
+            # Calculate gradient
             error = 0.0
-            # calculate residual
-            for grad_nX, wfs in zip(self.grad_unX, ibzwfs):
-                # weights according to kpt, spin
-                # sum weigthed residual
+            for grad_nX, wfs in zips(self.grad_unX, ibzwfs):
                 weights = wfs.weight * wfs.spin_degeneracy
                 error += grad_nX.norm2().sum() * weights
             error = ibzwfs.kpt_comm.sum_scalar(error)
+
+            # precondition gradient
+            self.grad_unX = precondition(psit_unX, self.grad_unX,
+                                         self.preconditioner, nspins)
 
             # iterations and time.
             now = time.localtime()
@@ -356,6 +356,15 @@ def project_wfs(grad_nX: XArray, wfs,
         wfs.pt_aiX.add_to(grad_nX, c_ani)
 
 
+def weight_gradients(grad_unX, ibzwfs):
+    """Apply k-point, spin, and occupation weights to gradient"""
+    for grad_nX, wfs in zips(grad_unX, ibzwfs):
+        weight_n = (wfs.weight * wfs.spin_degeneracy *
+                    wfs.myocc_n[:len(grad_nX)])
+        shape = (-1,) + (1,) * (grad_nX.data.ndim - 1)
+        grad_nX.data *= weight_n.reshape(shape)
+
+
 def precondition(psit_unX, grad_unX, preconditioner, nspins):
     pg_unX = []
     for psit_nX, grad_nX in zips(psit_unX, grad_unX):
@@ -393,28 +402,3 @@ def update_density_and_potential(density,
     energies.set(kinetic=ibzwfs.calculate_kinetic_energy(hamiltonian, density),
                  band=0.0)
     return energies, potential
-
-
-def find_number_of_occupied_bands(ibzwfs: IBZWaveFunctions) -> list[int]:
-    nocc_s = [-1] * ibzwfs.nspins
-    for wfs in ibzwfs:
-        nocc = (wfs.occ_n > 0.4).sum()
-        n = nocc_s[wfs.spin]
-        if n != -1:
-            assert nocc == n
-        else:
-            nocc_s[wfs.spin] = nocc
-    return nocc_s
-
-
-def find_highest_occupied_bands(ibzwfs: IBZWaveFunctions) -> list[int]:
-    nocc_s = [-1] * ibzwfs.nspins
-    for wfs in ibzwfs:
-        nocc = max(oo for oo, occ in enumerate(wfs.occ_n)
-                   if occ > 0.4) + 1
-        n = nocc_s[wfs.spin]
-        if n != -1:
-            assert nocc == n
-        else:
-            nocc_s[wfs.spin] = nocc
-    return nocc_s
