@@ -105,3 +105,16 @@ def test_soc_non_self_consistent():
     bzwfs = soc_eigenstates(a.calc, n2=14, ignore_xc_potential=True, zora=True)
     eigs = bzwfs.eigenvalues()[8]
     check(eigs, 0.15, 0.007)
+
+
+def test_mode():
+    from gpaw import PW
+    from gpaw.dft import Mode
+    m1 = PW(ecut=100, soc=True)
+    m2 = Mode.from_param(m1)
+    assert m2.soc
+
+
+if __name__ == '__main__':
+    test_mode()
+
