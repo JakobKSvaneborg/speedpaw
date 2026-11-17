@@ -482,7 +482,8 @@ class Matrix(XP):
 
     def eighl(self,
               L: Matrix,
-              comm2: MPIComm = serial_comm) -> Array1D:
+              comm2: MPIComm = serial_comm,
+              parallel_size_limit=500) -> Array1D:
         """Solve generalized eigenvalue problem.
 
         With `H` being self, we solve for the eigenvectors `C` and the
@@ -511,8 +512,11 @@ class Matrix(XP):
         if comm2.rank == 0:
             LH = L.multiply(H)
             LH.multiply(L, opb='C', out=H)
-            r, c, b = suggest_blocking(M, comm.size)
-            eig_n = H.eigh(scalapack=(comm, r, c, b))
+            if M > parallel_size_limit:
+                r, c, b = suggest_blocking(M, comm.size)
+                eig_n = H.eigh(scalapack=(comm, r, c, b))
+            else:
+                eig_n = H.eigh()
             L.multiply(H, opa='C', opb='T', out=LH)
             H.data[:] = LH.data
         else:
