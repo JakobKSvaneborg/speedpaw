@@ -69,7 +69,11 @@ Git master branch
   ``PolarizationPoissonSolver`` have not been ported from the legacy code.
 
 * Implicit solvation calculations are now supported in plane-wave mode, using
-  an updated conjugate-gradient Poisson solver.
+  a conjugate-gradient Poisson solver that runs in parallel on all cores.
+  The extra cost of the solvent over the same calculation in vacuum is about
+  1.05–1.12× per geometry step (24–96 cores). Plane-wave mode gives a significant
+  performance boost relative to finite-difference calculations, and also
+  accelerates Solvated Jellium Method (SJM) calculations.
 
 * The solvation extension now has a dipole correction, in both plane-wave
   and finite-difference modes. A Gaussian-derivative dipole layer is added
