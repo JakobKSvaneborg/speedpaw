@@ -1006,7 +1006,7 @@ def broadcast_bytes(b=None, root=0, *, comm):
     """Broadcast a bytes across an MPI communicator and return it."""
     if comm.rank == root:
         assert isinstance(b, bytes)
-        n = np.array(len(b), int)
+        n = np.array([len(b)], int)
     else:
         assert b is None
         n = np.zeros(1, int)
