@@ -32,7 +32,8 @@ from ase.phonons import Phonons
 from ase.utils.filecache import MultiFileJSONCache
 from ase.utils.timing import Timer, timer
 
-from gpaw.elph.supercell import Supercell
+from gpaw.elph.displacements import check_wrapped_positions
+from gpaw.elph.supercell import Supercell, check_supercell_cache_version
 from gpaw.mpi import normalize_communicator
 from gpaw.old.calculator import GPAW
 from gpaw.typing import ArrayND
@@ -81,6 +82,7 @@ class ElectronPhononMatrix:
 
         self.timer = Timer()
 
+        check_wrapped_positions(atoms)
         self.atoms = atoms
         if indices is None:
             indices = list(range(len(atoms)))
@@ -131,6 +133,7 @@ class ElectronPhononMatrix:
             supercell_cache, comm=self.comm)
 
         if load_sc_as_needed:
+            check_supercell_cache_version(self.supercell_cache['info'])
             self._yield_g_NNMM = self._yield_g_NNMM_as_needed
             self.g_xNNMM = None
         else:
