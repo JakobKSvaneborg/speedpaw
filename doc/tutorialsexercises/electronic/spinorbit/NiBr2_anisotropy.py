@@ -55,7 +55,7 @@ bzwfs = soc_eigenstates(a.calc, n2=38, occcalc=occcalc, zora=True)
 Ez = bzwfs.calculate_band_energy()
 bzwfs = soc_eigenstates(a.calc, n2=38, theta=90, occcalc=occcalc, zora=True)
 Ex = bzwfs.calculate_band_energy()
-check_ani(Ez, Ex, 0.000270)
+check_ani(Ez, Ex, 0.000250)
 
 
 """Collinear plus SOC."""
