@@ -46,6 +46,39 @@ def test_dH_aii_times_P_ani(dtype):
 @pytest.mark.skipif(cupy_is_fake, reason='No cupy')
 @pytest.mark.parametrize("dtype", [np.float32, np.float64,
                                    np.complex64, np.complex128])
+def test_add_to_atomic_density_matrices(dtype):
+    if GPAW_NO_C_EXTENSION:
+        pytest.skip('GPAW_NO_C_EXTENSION')
+    from _gpaw import add_to_atomic_density_matrices_gpu as kernel_call
+
+    from gpaw.purepython import (
+        add_to_atomic_density_matrices_gpu as cupy_call)
+    assert cupy_call is not kernel_call
+
+    rng = cp.random.RandomState(seed)
+    ni_a = cp.array([18, 13, 13], dtype=np.int32)
+    nN = 7
+    IN = int(cp.sum(ni_a).get())
+    DN = int(cp.sum(ni_a**2).get())
+
+    rdtype = as_real_dtype(dtype)
+    occ_n = rng.randn(nN, dtype=np.float64)
+    P_nI = rng.randn(nN, IN, dtype=rdtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        P_nI = P_nI + 1j * rng.randn(nN, IN, dtype=rdtype)
+    D_init_aii = rng.randn(DN, dtype=np.float64)
+    D_kernel_aii = D_init_aii.copy()
+    D_cupy_aii = D_init_aii.copy()
+
+    kernel_call(occ_n, P_nI, D_kernel_aii, ni_a, 0)
+    cupy_call(occ_n, P_nI, D_cupy_aii, ni_a)
+    assert D_kernel_aii.get() == pytest.approx(D_cupy_aii.get(), abs=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(cupy_is_fake, reason='No cupy')
+@pytest.mark.parametrize("dtype", [np.float32, np.float64,
+                                   np.complex64, np.complex128])
 @pytest.mark.parametrize("cc", [True, False])
 def test_pwlfc_expand(dtype, cc):
     if GPAW_NO_C_EXTENSION:

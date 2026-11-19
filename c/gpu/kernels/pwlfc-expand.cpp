@@ -935,6 +935,49 @@ __global__ void dH_aii_times_P_ani(Tindex nA, Tindex nn, Tindex nI,
     }
 }
 
+template <typename Tcomplex, typename Treal, typename Tindex>
+__global__ void add_to_atomic_density_matrices(Tindex nA, Tindex nn, Tindex nI,
+                                               npy_int32* ni_a,
+                                               double* occ_n,
+                                               Tcomplex* P_ani_dev,
+                                               double* D_aii_dev)
+{
+    constexpr bool realtype = std::is_same<Tcomplex, Treal>::value;
+    Tindex ij = (Tindex) threadIdx.x + (Tindex) blockIdx.x * (Tindex) blockDim.x;
+
+    Tindex Dstart = 0;
+    Tindex Istart = 0;
+    for (Tindex a = 0; a < nA; a++)
+    {
+        Tindex ni = ni_a[a];
+        Tindex ni2 = ni * ni;
+        if (ij < Dstart + ni2)
+        {
+            Tindex local_ij = ij - Dstart;
+            Tindex i = local_ij / ni;
+            Tindex j = local_ij % ni;
+            Tindex Ii = Istart + i;
+            Tindex Ij = Istart + j;
+            double sum = 0.0;
+            for (Tindex n = 0; n < nn; n++)
+            {
+                Tcomplex Pi = P_ani_dev[n * nI + Ii];
+                Tcomplex Pj = P_ani_dev[n * nI + Ij];
+                if constexpr (realtype) {
+                    sum += occ_n[n] * double(Pi) * double(Pj);
+                } else {
+                    sum += occ_n[n] * (double(Pi.x) * double(Pj.x) +
+                                       double(Pi.y) * double(Pj.y));
+                }
+            }
+            D_aii_dev[ij] += sum;
+            return;
+        }
+        Dstart += ni2;
+        Istart += ni;
+    }
+}
+
 template <unsigned int blockSize, typename Treal>
 __device__ void warpReduce(volatile Treal *sdata, unsigned int tid) {
 if (blockSize >= 64) sdata[tid] += sdata[tid + 32];
@@ -1076,6 +1119,76 @@ void dH_aii_times_P_ani_launch_kernel(int dtypenum,
 		);
 	}
 	else assert(false);
+}
+
+void add_to_atomic_density_matrices_launch_kernel(int dtypenum,
+                                                  int nA, int nn,
+                                                  int nI, int nD,
+                                                  npy_int32* ni_a,
+                                                  double* occ_n,
+                                                  void* P_ani_dev,
+                                                  double* D_aii_dev,
+                                                  gpuStream_t stream)
+{
+    if (!nn || !nD) return;
+
+    const dim3 blocks((nD + 255) / 256);
+    const dim3 threads(256);
+    const int shmem = 0;
+
+    if (dtypenum == NP_DOUBLE_COMPLEX)
+    {
+        gpaw::launch_kernel(
+            add_to_atomic_density_matrices<gpuDoubleComplex, double, gpaw_index_t>,
+            blocks,
+            threads,
+            shmem,
+            stream,
+            nA, nn, nI, ni_a, occ_n,
+            static_cast<gpuDoubleComplex*>(P_ani_dev),
+            D_aii_dev
+        );
+    }
+    else if (dtypenum == NP_FLOAT_COMPLEX)
+    {
+        gpaw::launch_kernel(
+            add_to_atomic_density_matrices<gpuFloatComplex, float, gpaw_index_t>,
+            blocks,
+            threads,
+            shmem,
+            stream,
+            nA, nn, nI, ni_a, occ_n,
+            static_cast<gpuFloatComplex*>(P_ani_dev),
+            D_aii_dev
+        );
+    }
+    else if (dtypenum == NP_DOUBLE)
+    {
+        gpaw::launch_kernel(
+            add_to_atomic_density_matrices<double, double, gpaw_index_t>,
+            blocks,
+            threads,
+            shmem,
+            stream,
+            nA, nn, nI, ni_a, occ_n,
+            static_cast<double*>(P_ani_dev),
+            D_aii_dev
+        );
+    }
+    else if (dtypenum == NP_FLOAT)
+    {
+        gpaw::launch_kernel(
+            add_to_atomic_density_matrices<float, float, gpaw_index_t>,
+            blocks,
+            threads,
+            shmem,
+            stream,
+            nA, nn, nI, ni_a, occ_n,
+            static_cast<float*>(P_ani_dev),
+            D_aii_dev
+        );
+    }
+    else assert(false);
 }
 
 void pw_norm_gpu_launch_kernel(int dtypenum,

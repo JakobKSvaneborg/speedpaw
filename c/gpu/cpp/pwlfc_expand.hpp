@@ -83,6 +83,15 @@ void dH_aii_times_P_ani_launch_kernel(int dtypenum,
                                       void* outP_ani_dev,
                                       gpuStream_t stream);
 
+void add_to_atomic_density_matrices_launch_kernel(int dtypenum,
+                                                  int nA, int nn,
+                                                  int nI, int nD,
+                                                  int32_t* ni_a,
+                                                  double* occ_n,
+                                                  void* P_ani_dev,
+                                                  double* D_aii_dev,
+                                                  gpuStream_t stream);
+
 void evaluate_pbe_launch_kernel(int nspin, int ng,
                                 double* n,
                                 double* v,
@@ -96,4 +105,3 @@ void evaluate_lda_launch_kernel(int nspin, int ng,
                                 double* v,
                                 double* e,
                                 gpuStream_t stream);
-

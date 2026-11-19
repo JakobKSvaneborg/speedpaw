@@ -18,7 +18,8 @@ if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
     if GPU_ENABLED:
         import functools
 
-        from gpaw.cgpaw import (add_to_density_gpu, calculate_residuals_gpu,
+        from gpaw.cgpaw import (add_to_atomic_density_matrices_gpu,
+                                add_to_density_gpu, calculate_residuals_gpu,
                                 dH_aii_times_P_ani_gpu, evaluate_lda_gpu,
                                 evaluate_pbe_gpu, pw_amend_insert_realwf_gpu,
                                 pw_insert_gpu, pw_norm_gpu,
@@ -31,6 +32,8 @@ if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
                 return fun(*args, get_current_stream().ptr)
             return wrapper
 
+        add_to_atomic_density_matrices_gpu = s(
+            add_to_atomic_density_matrices_gpu)
         add_to_density_gpu = s(add_to_density_gpu)
         calculate_residuals_gpu = s(calculate_residuals_gpu)
         dH_aii_times_P_ani_gpu = s(dH_aii_times_P_ani_gpu)
@@ -43,6 +46,8 @@ if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
         pw_norm_gpu = s(pw_norm_gpu)
 
         w = trace(gpu=True)
+        add_to_atomic_density_matrices_gpu = w(
+            add_to_atomic_density_matrices_gpu)
         add_to_density_gpu = w(add_to_density_gpu)
         calculate_residuals_gpu = w(calculate_residuals_gpu)
         dH_aii_times_P_ani_gpu = w(dH_aii_times_P_ani_gpu)
@@ -54,7 +59,8 @@ if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
         pw_norm_kinetic_gpu = w(pw_norm_kinetic_gpu)
         pw_norm_gpu = w(pw_norm_gpu)
     else:
-        from gpaw.purepython import (add_to_density_gpu,
+        from gpaw.purepython import (add_to_atomic_density_matrices_gpu,
+                                     add_to_density_gpu,
                                      calculate_residuals_gpu,
                                      dH_aii_times_P_ani_gpu, evaluate_lda_gpu,
                                      evaluate_pbe_gpu,
@@ -63,7 +69,8 @@ if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
                                      pwlfc_expand_gpu)
 else:
     from gpaw.purepython import (  # noqa: F401, isort:skip
-        add_to_density, add_to_density_gpu, calculate_residuals_gpu,
+        add_to_atomic_density_matrices_gpu, add_to_density,
+        add_to_density_gpu, calculate_residuals_gpu,
         dH_aii_times_P_ani_gpu, evaluate_lda_gpu, evaluate_pbe_gpu,
         pw_amend_insert_realwf_gpu, pw_insert, pw_insert_gpu, pw_norm_gpu,
         pw_norm_kinetic_gpu, pw_precond, pwlfc_expand, pwlfc_expand_gpu,

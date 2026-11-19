@@ -8,6 +8,7 @@ from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
 from gpaw.core.uniform_grid import UGArray
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import trace, zips
+from gpaw.new.c import add_to_atomic_density_matrices_gpu
 from gpaw.new.potential import Potential
 from gpaw.setup import Setups
 from gpaw.typing import Array1D, Array2D, ArrayND
@@ -175,9 +176,16 @@ class WaveFunctions:
         occ_n = xp.asarray(occ_n)
         if self.ncomponents < 4:
             P_ani = self.P_ani
-            for D_sii, P_ni in zips(D_asii.values(), P_ani.values()):
-                D_sii[self.spin] += xp.einsum('ni, n, nj -> ij',
-                                              P_ni.conj(), occ_n, P_ni).real
+            if xp is np:
+                for D_sii, P_ni in zips(D_asii.values(), P_ani.values()):
+                    D_sii[self.spin] += xp.einsum('ni, n, nj -> ij',
+                                                  P_ni.conj(), occ_n, P_ni).real
+            elif P_ani.data.size > 0:
+                ni_a = xp.array(
+                    [I2 - I1 for a, I1, I2 in P_ani.layout.myindices],
+                    dtype=np.int32)
+                add_to_atomic_density_matrices_gpu(
+                    occ_n, P_ani.data, D_asii.data[self.spin], ni_a)
         else:
             for D_xii, P_nsi in zips(D_asii.values(), self.P_ani.values()):
                 add_to_4component_density_matrix(D_xii, P_nsi, occ_n, xp)

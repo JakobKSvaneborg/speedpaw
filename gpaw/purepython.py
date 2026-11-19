@@ -180,6 +180,20 @@ def dH_aii_times_P_ani_gpu(dH_aii, ni_a,
         J1 = J2
 
 
+def add_to_atomic_density_matrices_gpu(occ_n, P_nI, D_aii, ni_a):
+    from gpaw.gpu import cupy as cp
+    I1 = 0
+    J1 = 0
+    for ni in ni_a.get():
+        I2 = I1 + ni
+        J2 = J1 + ni**2
+        P_ni = P_nI[:, I1:I2]
+        D_ii = D_aii[J1:J2].reshape((ni, ni))
+        D_ii += cp.einsum('ni, n, nj -> ij', P_ni.conj(), occ_n, P_ni).real
+        I1 = I2
+        J1 = J2
+
+
 def pw_amend_insert_realwf_gpu(array_nQ, n, m):
     for array_Q in array_nQ:
         t = array_Q[:, :, 0]
