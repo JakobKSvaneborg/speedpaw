@@ -564,9 +564,10 @@ class Matrix(XP):
             return
 
         if self.xp is cp:
-            a = self.to_cpu()
-            a.tril2full()
-            self.data[:] = a.to_xp(cp).data
+            a = self.gather()
+            if a is not None:
+                a.tril2full()
+            self.scatter_from(a)
             return
 
         desc = dist.desc
