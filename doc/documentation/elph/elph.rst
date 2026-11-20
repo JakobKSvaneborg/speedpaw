@@ -11,15 +11,20 @@ The first order electron-phonon coupling matrix `g_{mn}^\nu(\mathbf{k}, \mathbf{
 
 .. math::
 
-    g_{mn}^\nu(\mathbf{k}, \mathbf{q}) = \sqrt{  \frac{\hbar}{2 m_0 \omega_\nu}} M_{mn}^\nu(\mathbf{k}, \mathbf{q}) .
+    g_{mn}^\nu(\mathbf{k}, \mathbf{q}) = \sqrt{  \frac{\hbar}{2 m_0 \omega_\nu}} M_{mn}^\nu(\mathbf{k}, \mathbf{q}) ,
 
 with
 
 .. math::
 
-    M_{mn}^\nu(\mathbf{k}, \mathbf{q}) = \langle \psi_{m \mathbf{k}+ \mathbf{q}}  \vert \nabla_u V^{KS} \cdot \mathbf{e}_\nu \vert \psi_{n\mathbf{k}} \rangle.
+    M_{mn}^\nu(\mathbf{k}, \mathbf{q}) = \sum_{a\alpha} \sqrt{\frac{m_0}{m_a}}\, e_{a\alpha}^\nu(\mathbf{q})\,
+    \langle \psi_{m \mathbf{k}+ \mathbf{q}}  \vert \partial_{\mathbf{q}, a\alpha} V^{KS} \vert \psi_{n\mathbf{k}} \rangle ,
+    \qquad
+    \partial_{\mathbf{q}, a\alpha} V^{KS} = \sum_L e^{i \mathbf{q} \cdot \mathbf{R}_L} \frac{\partial V^{KS}}{\partial u_{La\alpha}} .
 
-Here `m_0` is the sum of the masses of all the atoms in the unit cell and `\nabla_u` denotes the gradient with respect to atomic displacements. For the three translational modes at `\vert \mathbf{q} \vert = 0` the matrix elements `g_{mn}^\nu = 0`, as a consequence of the acoustic sum rule.
+Here `e^\nu_{a\alpha}(\mathbf{q})` are the normalised eigenvectors of the dynamical matrix, `m_a` the mass of atom `a`, `u_{La\alpha}` the displacement of atom `a` in cell `L` in direction `\alpha`, and the Bloch states are normalised in the unit cell. `m_0` is an arbitrary reference mass: `g` does not depend on it, but the bare matrix `M` does. GPAW uses `m_0` = 1 amu, consistent with the mass-scaled eigenvectors `e / \sqrt{m_a}` of ASE, so that the bare matrix (``prefactor=False``) is in units of eV/(Å `\sqrt{\text{amu}}`). Other choices in the literature, e.g. the total mass of the unit cell, follow by multiplying with `\sqrt{m_0 / \text{amu}}`.
+
+By the acoustic sum rule, `g` vanishes for the three translational modes at `\mathbf{q}` equivalent to `\Gamma`. With ``accoustic=True`` (default) these modes are identified by their overlap with rigid translations and set to zero; this is not possible if only a subset of atoms is displaced. Modes with imaginary frequencies give nan when the prefactor is applied.
 
 --------------
 Implementation

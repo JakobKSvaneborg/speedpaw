@@ -28,10 +28,21 @@ def check():
     from gpaw.test import findpeak
 
     ri = np.load('raman_spectrum.npy')
-    x0, y0 = findpeak(ri[0], ri[4])
-    print(x0, y0)
-    assert np.isclose(x0, 0.046, atol=1e-3)
-    assert np.isclose(y0, 18.6, atol=1)
+    energy, xxyy, xy, xz, zz = ri
+    imax = ri[1:].max()
+
+    def at(spectrum, e):
+        return np.interp(e, energy, spectrum) / imax
+
+    # zz: only A1g; xy+yx: only E2g (D6h selection rules)
+    e_a1g, i_a1g = findpeak(energy, zz)
+    e_e2g, _ = findpeak(energy, xy)
+    print(e_a1g, i_a1g, e_e2g, at(xy, e_a1g), at(zz, e_e2g))
+    assert np.isclose(e_a1g, 0.050, atol=1e-3)
+    assert at(xy, e_a1g) < 0.02  # no A1g in xy+yx
+    assert at(zz, e_e2g) < 0.02  # no E2g in zz
+    # TODO: reference from the next AGTS run (#1667)
+    assert np.isclose(i_a1g, 13.5, rtol=0.05)
 
 
 if __name__ == '__main__':

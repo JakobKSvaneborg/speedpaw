@@ -44,16 +44,56 @@ should be done separately from the rest.
 Exercise
 ----------
 
-The electron-phonon matrix can be used to calculate acoustic and optical deformation potentials without much effort. The optical deformation potential is identical to the bare electron-phonon coupling matrix Ref. [#Li2017]_:
+The electron-phonon matrix can be used to extract deformation potentials.
+As described in :ref:`elphtheory`, the coupling can be written as
 
 .. math::
 
-    D_{ODP} =  \langle m \vert \nabla_u V_{eff} \cdot \mathbf e_l \vert n \rangle .
+    g^\nu_{mn} = \sqrt{\frac{\hbar}{2 m_0 \omega_\nu}} M^\nu_{mn}
 
+with a reference mass `m_0`. The coupling `g^\nu_{mn}` (in eV) does not
+depend on `m_0`, but `M^\nu_{mn}` does:
 
-For the silicon VBM at Gamma, for the LO phonons at Gamma, we expect a deformation potential of about `\vert M \vert \approx 3.6` eV/Angstrom. As the optical phonons are degenerate, as well as the three highest valence bands, we need to sum over all 27 contributions here.
+* ``bloch_matrix(..., prefactor=True)`` returns `g^\nu_{mn}` in eV.
+* ``bloch_matrix(..., prefactor=False)`` returns `M^\nu_{mn}` for
+  `m_0` = 1 amu, in eV/(Å `\sqrt{\text{amu}}`).
 
-Converge the deformation potential of Si with respect to the supercell size, k-points, grid spacing and SCF convergence parameters.
+Ref. [#Li2017]_ defines the optical deformation potential as `M^\nu_{mn}`
+with the total mass of the unit cell `m_\text{cell}` as reference mass, in
+eV/Å. It follows from the output of ``prefactor=False`` as
+
+.. math::
+
+    M^\nu_{mn}(m_\text{cell}) = \sqrt{m_\text{cell} / \text{amu}}\;
+    M^\nu_{mn}(1\,\text{amu}) .
+
+In the following, `M^\nu_{mn}` denotes this deformation potential.
+
+At the valence band maximum of Si at `\Gamma`, both the three valence bands
+and the three optical phonon modes at `\Gamma` are degenerate. The
+individual matrix elements depend on the arbitrary choice of basis within
+these degenerate subspaces and have no meaning on their own; only
+combinations that are invariant under such rotations do. A suitable
+measure is
+
+.. math::
+
+    D = \sqrt{\sum_{\nu m n} \vert M^\nu_{mn} \vert^2} ,
+
+summed over the three optical modes and the three valence bands. By
+symmetry, the matrix
+`A_{mm'} = \sum_{\nu n} (M^\nu_{nm})^* M^\nu_{nm'}` must be proportional
+to the identity, which is a useful check of the calculation.
+
+`D` contains all three optical modes and should therefore be larger than
+the LO-only value `D_\text{tot} = 10.65` eV/Å of Ref. [#Li2017]_, which was
+obtained close to, but not at, `\Gamma` and with a different lattice
+constant. The individual matrix elements of about 3.6 eV/Å for the LO
+mode next to `\Gamma` shown in Ref. [#Li2017]_ depend on the choice of
+mode and band basis and cannot be compared to `D` directly.
+
+Converge `D` with respect to the supercell size, **k**-points, grid spacing
+and SCF convergence parameters.
 
 ----------
 References
