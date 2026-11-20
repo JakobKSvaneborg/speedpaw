@@ -58,8 +58,7 @@ class ObjectiveFunctionETDM(ABC):
         # each initialized with `ndim`, `dtype`, `f_n`, `representation`.
         # These hold the independent parameters that will be optimized.
         self._a_vec_u = self._create_skew_hermitian_objects(
-            ndim, f_n, dtype, representation
-        )
+            ndim, f_n, dtype, representation)
 
         # Initialize cached values for energy and gradient as None.
         # These will be computed lazily when requested.
@@ -79,11 +78,9 @@ class ObjectiveFunctionETDM(ABC):
                 ndim,
                 get_n_occ(f_n[spin, kpt, :]),
                 dtype,
-                representation,
-            )
+                representation)
             for kpt in range(nkpts)
-            for spin in range(nspins)
-        ]
+            for spin in range(nspins)]
 
     @property
     def a_vec_u(self):
@@ -179,11 +176,8 @@ class ObjectiveFunctionETDM(ABC):
         # h_unn - h_unn.T.conj() ensures a skew-Hermitian
         # matrix for derivative
         gradient = np.array(
-            [
-                a.calc_gradient(h_nn - h_nn.T.conj())
-                for (a, h_nn) in zip(self.a_vec_u, h_unn)
-            ]
-        )
+            [a.calc_gradient(h_nn - h_nn.T.conj())
+             for (a, h_nn) in zip(self.a_vec_u, h_unn)])
 
         return energy, gradient
 

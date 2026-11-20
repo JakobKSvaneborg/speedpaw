@@ -71,8 +71,7 @@ class PrecalcBlock:
         indices_Rc = np.indices(tuple(self.shape)).transpose((1, 2, 3, 0))
         indices_Rc += self.start_c
         return indices_Rc @ (
-            (self.grid.cell_cv.T / self.grid.size_c).T
-        )
+            (self.grid.cell_cv.T / self.grid.size_c).T)
 
     def get_local_start_end_c(self) -> tuple[np.ndarray, np.ndarray]:
         """start_c and end_c for looping over block-local XYZ arrays."""
@@ -155,8 +154,7 @@ class BasisFunctionCollectionPurePython(BasisFunctionCollectionBase):
         on_gpu = self.uses_gpu()
 
         self.spline_pool = (
-            SplinePoolGPUPurePython() if on_gpu else SplinePoolPurePython()
-        )
+            SplinePoolGPUPurePython() if on_gpu else SplinePoolPurePython())
 
         for phi_desc in phi_i:
             self.spline_pool.add_spline(phi_desc)
@@ -211,8 +209,7 @@ class BasisFunctionCollectionPurePython(BasisFunctionCollectionBase):
                 for m in range(0, phi.get_num_mu()):
                     block.evaluated_phi_mg[mu_local + m] = (
                         f_r * Y(l**2 + m,
-                                d_Gv[..., 0], d_Gv[..., 1], d_Gv[..., 2])
-                    )
+                                d_Gv[..., 0], d_Gv[..., 1], d_Gv[..., 2]))
                 mu_local += phi.get_num_mu()
 
             assert np.all(np.isfinite(block.evaluated_phi_mg))
@@ -267,8 +264,7 @@ class BasisFunctionCollectionPurePython(BasisFunctionCollectionBase):
             for atom_idx in range(self.num_atoms):
                 atom_mu_range = self.get_mu_range_a(atom_idx)
                 f_sM[:, atom_mu_range.start:atom_mu_range.stop] = (
-                    f_asi[atom_idx]
-                )
+                    f_asi[atom_idx])
 
             for block in self.get_relevant_blocks():
                 assert block.evaluated_phi_mg is not None
@@ -290,8 +286,7 @@ class BasisFunctionCollectionPurePython(BasisFunctionCollectionBase):
 
                     for s in range(num_spins):
                         nt_sG[s, sx:ex, sy:ey, sz:ez] += (
-                            f_sM[s, mu] * phi2_mg[local_m]
-                        )
+                            f_sM[s, mu] * phi2_mg[local_m])
 
         else:
             raise NotImplementedError(

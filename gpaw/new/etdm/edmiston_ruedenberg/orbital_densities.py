@@ -165,7 +165,7 @@ def orbital_compensation_charges(setups: Setups, wfs: WaveFunctions):
     Q_anL = AtomArraysLayout(
         [(n, setup.Delta_iiL.shape[2]) for setup in setups],
         atomdist=P_ani.layout.atomdist,
-        xp=wfs.xp,
+        xp=wfs.xp
     ).empty()
 
     for a, P_ni in P_ani.items():
@@ -174,8 +174,7 @@ def orbital_compensation_charges(setups: Setups, wfs: WaveFunctions):
             P_ni.conj(),
             P_ni,
             setups[a].Delta_iiL,
-            optimize=True,
-        )
+            optimize=True)
 
     return Q_anL
 
@@ -185,7 +184,7 @@ def self_hartree_paw(
     setups: Setups,
     ghat_aLG,
     vHt_nG,
-    domian_sum: bool = True,
+    domian_sum: bool = True
 ):
     r"""Calculate
 
@@ -212,7 +211,7 @@ def self_hartree_paw(
         [(n, setup.M_pp.shape[0]) for setup in setups],
         atomdist=P_ani.layout.atomdist,
         xp=wfs.xp,
-        dtype=wfs.dtype,
+        dtype=wfs.dtype
     ).zeros()
 
     # W_anL = AtomArraysLayout(
@@ -239,8 +238,7 @@ def self_hartree_paw(
             P_ni.conj(),
             dH_nii,
             P_ni,
-            optimize=True,
-        )
+            optimize=True)
 
     if domian_sum:
         wfs.domain_comm.sum(dG_nm)

@@ -36,7 +36,7 @@ class NonSelfConsistentHybridXCCalculator:
                              dft: DFT,
                              xc: str,
                              *,
-                             log: str | Path | IO[str] | None = '-',
+                             log: str | Path | IO[str] | None = '-'
                              ) -> NonSelfConsistentHybridXCCalculator:
         """Create HSE06-eigenvalue calculator from DFT calculation."""
         return cls(dft.ibzwfs,  # type: ignore [arg-type]

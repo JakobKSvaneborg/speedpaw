@@ -23,8 +23,7 @@ class FDHamiltonian(Hamiltonian):
     def apply_local_potential(self,
                               vt_R: UGArray,
                               psit_nR: XArray,
-                              out: XArray,
-                              ) -> None:
+                              out: XArray) -> None:
         assert isinstance(psit_nR, UGArray)
         assert isinstance(out, UGArray)
         self.kin(psit_nR, out)
@@ -141,8 +140,7 @@ class FDKickHamiltonian(FDHamiltonian):
     def apply_local_potential(self,
                               vt_R: UGArray,
                               psit_nR: XArray,
-                              out: XArray,
-                              ) -> None:
+                              out: XArray) -> None:
         assert isinstance(psit_nR, UGArray)
         assert isinstance(out, UGArray)
         # The supplied potential is ignored.

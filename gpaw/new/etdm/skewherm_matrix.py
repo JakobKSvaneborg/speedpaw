@@ -228,8 +228,7 @@ class SkewHermitian:
             New SkewHermitian object with data = self.data + other.data
         """
         new = SkewHermitian(
-            self.ibzwfs, self.dtype, representation=self._representation
-        )
+            self.ibzwfs, self.dtype, representation=self._representation)
 
         if isinstance(other, np.ndarray):
             new.data = self.data + other
@@ -253,8 +252,7 @@ class SkewHermitian:
             New SkewHermitian object with data = self.data - other.data
         """
         new = SkewHermitian(
-            self.ibzwfs, self.dtype, representation=self._representation
-        )
+            self.ibzwfs, self.dtype, representation=self._representation)
 
         if isinstance(other, np.ndarray):
             new.data = self.data - other

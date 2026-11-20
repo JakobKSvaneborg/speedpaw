@@ -28,7 +28,7 @@ def build_wf_propagator(name: str,
 
 
 def determine_wf_propagator_class(name: str,
-                                  hamiltonian: Hamiltonian,
+                                  hamiltonian: Hamiltonian
                                   ) -> type[WaveFunctionPropagator]:
     # Determine mode from the type of the hamiltonian
     if isinstance(hamiltonian, LCAOHamiltonian):

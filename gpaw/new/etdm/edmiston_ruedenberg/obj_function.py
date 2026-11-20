@@ -11,10 +11,8 @@ class EdmistonRuedenberg(ObjectiveFunctionETDM):
     def __init__(self, ibzwfs, loctype='pseudo-paw', indices='all',
                  representation='full'):
 
-        dtype, nkps = (
-            ibzwfs.dtype,
-            ibzwfs.nspins * len(ibzwfs.ibz),
-        )
+        dtype = ibzwfs.dtype
+        nkps = ibzwfs.nspins * len(ibzwfs.ibz)
 
         # Edmiston-Ruedenberg localization currently supports only
         # one spin/k-point
@@ -50,8 +48,7 @@ class EdmistonRuedenberg(ObjectiveFunctionETDM):
         self._dtype = ibzwfs.dtype
         self._loc_type = loctype
         assert (
-            loctype == 'pseudo' or loctype == 'paw' or loctype == 'pseudo-paw'
-        )
+            loctype == 'pseudo' or loctype == 'paw' or loctype == 'pseudo-paw')
 
         for wfs in ibzwfs:
             self._rpsi_unX.append(wfs.psit_nX.copy())
@@ -89,14 +86,11 @@ class EdmistonRuedenberg(ObjectiveFunctionETDM):
             h_nn = np.zeros(shape=(self._ndim, self._ndim), dtype=wfs.dtype)
             if 'pseudo' in self._loc_type:
                 grid_spacing = (
-                    cutoff2gridspacing(3 * psit_nX.desc.ecut * Ha) / Bohr
-                )
+                    cutoff2gridspacing(3 * psit_nX.desc.ecut * Ha) / Bohr)
                 derivative_nG = calc_self_hartree_derivative(
-                    psit_nX, grid_spacing
-                )
+                    psit_nX, grid_spacing)
                 h_nn += derivative_nG.integrate(psit_nX).T[
-                    np.ix_(self._indices, self._indices)
-                ]
+                    np.ix_(self._indices, self._indices)]
                 energy += np.diag(h_nn).sum() * 0.5
             if 'paw' in self._loc_type:
                 h_paw_nn = self_hartree_paw(wfs, wfs.setups, None, None)
@@ -109,19 +103,15 @@ class EdmistonRuedenberg(ObjectiveFunctionETDM):
         return energy.real, np.array(h_unn)
 
     def rotate_wfs(self):
-
-        for a, wfs, rpsit_nX, rP_ani in zip(
-            self._a_vec_u,
-            self._ibzwfs,
-            self._rpsi_unX,
-            self._rP_uani,
-        ):
+        for a, wfs, rpsit_nX, rP_ani in zip(self._a_vec_u,
+                                            self._ibzwfs,
+                                            self._rpsi_unX,
+                                            self._rP_uani):
             u_nn = a.rotation_mat
 
             # rotate wave functions; it can be a separate function
             wfs.psit_nX.data[self._indices] = np.tensordot(
-                u_nn.T, rpsit_nX.data[self._indices], axes=1
-            )
+                u_nn.T, rpsit_nX.data[self._indices], axes=1)
             for a, P_ni in wfs.P_ani.items():
                 P_ni[self._indices] = u_nn.T @ rP_ani[a][self._indices]
 
@@ -138,8 +128,7 @@ class EdmistonRuedenbergUpdateRef(EdmistonRuedenberg):
 
             # rotate wave functions; it can be a separate function
             wfs.psit_nX.data[self._indices] = np.tensordot(
-                u_nn.T, wfs.psit_nX.data[self._indices], axes=1
-            )
+                u_nn.T, wfs.psit_nX.data[self._indices], axes=1)
             for a, P_ni in wfs.P_ani.items():
                 P_ni[self._indices] = u_nn.T @ P_ni[self._indices]
 
@@ -160,9 +149,6 @@ class EdmistonRuedenbergUpdateRef(EdmistonRuedenberg):
 
         energy, h_unn = self._calc_obf_value_and_matrix_elements()
         gradient = np.array(
-            [
-                2 * (h_nn - h_nn.T.conj())[a.ind_up]
-                for (a, h_nn) in zip(self.a_vec_u, h_unn)
-            ]
-        )
+            [2 * (h_nn - h_nn.T.conj())[a.ind_up]
+             for (a, h_nn) in zip(self.a_vec_u, h_unn)])
         return energy, gradient
