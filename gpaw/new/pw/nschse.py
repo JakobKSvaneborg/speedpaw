@@ -380,7 +380,7 @@ class NonSelfConsistentHSE06(NonSelfConsistentHybridXCCalculator):
                              dft: DFT,
                              xc: str = 'HSE06',
                              *,
-                             log: str | Path | IO[str] | None = '-',
+                             log: str | Path | IO[str] | None = '-'
                              ) -> NonSelfConsistentHybridXCCalculator:
         assert xc == 'HSE06'
         warnings.warn(

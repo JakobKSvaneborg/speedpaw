@@ -269,8 +269,7 @@ class GGAFunctional(LDAFunctional):
 
     def _stress(self,  # type: ignore
                 e_r, nt_sr, vt_sr, sigma_xr, dedsigma_xr,
-                gradn_svr,
-                ) -> Array2D:
+                gradn_svr) -> Array2D:
         stress_vv = super()._stress(e_r, nt_sr, vt_sr)
         P = 0.0
         for sigma_r, dedsigma_r in zip(sigma_xr, dedsigma_xr):
