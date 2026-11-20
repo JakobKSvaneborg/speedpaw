@@ -654,7 +654,7 @@ lint:
       --doctests
       --extend-ignore E402,E501
       doc/platforms/Linux/Niflheim
-    - (cd gpaw/new && python -m gpaw.utilities.jj_check)
+    - (cd gpaw/new && python ../utilities/jj_check.py)
 
 typecheck:
   image: $IMAGE_MAIN_LATEST
