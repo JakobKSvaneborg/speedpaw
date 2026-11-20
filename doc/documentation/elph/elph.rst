@@ -56,9 +56,9 @@ Finally, the electron-phonon coupling matrix is obtained by projecting the super
 
 .. math::
 
-    M_{mn}^\nu(\mathbf{k}, \mathbf{q}) = \sum_{\substack{N M\\ N^\prime M^\prime}} C_{mM}^{\star} C_{nM^\prime} \mathbf{g}_{\mu}^{sc} \cdot \mathbf{u}_{q \nu} e^{2\pi i [(\mathbf{k}+\mathbf{q})\cdot \mathbf{R_N} - \mathbf{k}\cdot \mathbf{R_N^\prime}]},
+    M_{mn}^\nu(\mathbf{k}, \mathbf{q}) = \sum_{\substack{N M\\ N^\prime M^\prime}} C_{mM}^{\star}(\mathbf{k}+\mathbf{q}) \, C_{nM^\prime}(\mathbf{k}) \, e^{-2\pi i (\mathbf{k}+\mathbf{q})\cdot \mathbf{R}_N} e^{2\pi i \mathbf{k}\cdot \mathbf{R}_{N^\prime}} \, \mathbf{g}_{\substack{N M\\ N^\prime M^\prime}}^{sc} \cdot \mathbf{u}_{\mathbf{q} \nu},
 
-where `C_{nM}` are the LCAO coefficients and `\mathbf{u}_{q \nu}` are the mass-scaled phonon displacement vectors.
+where `C_{nM}(\mathbf{k})` are the LCAO coefficients of the Bloch states `\psi_{n\mathbf{k}} = \sum_{\mathbf{R}, M} e^{2\pi i \mathbf{k}\cdot\mathbf{R}} C_{nM}(\mathbf{k}) \Phi_M(\mathbf{r}-\mathbf{R})`, the lattice vectors `\mathbf{R}_N` are counted from the cell of the displaced atom, and `\mathbf{u}_{\mathbf{q} \nu}` are the mass-scaled phonon displacement vectors in the unit-cell convention: atom `a` in cell `L` is displaced along `\mathbf{u}_{\mathbf{q} \nu, a} e^{2\pi i \mathbf{q}\cdot\mathbf{R}_L}`. ASE versions newer than 3.29, which GPAW requires for this, return the eigenvectors with the phase `e^{2\pi i \mathbf{q}\cdot(\mathbf{R}_L + \boldsymbol{\tau}_a)}`, so they are multiplied by `e^{2\pi i \mathbf{q}\cdot\boldsymbol{\tau}_a}`, where `\boldsymbol{\tau}_a` is the scaled position of atom `a`.
 
 
 Checkout :ref:`elph` for an example and exercise and :ref:`raman` and :ref:`elphraman` for an application.
