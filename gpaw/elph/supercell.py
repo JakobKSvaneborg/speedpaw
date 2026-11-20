@@ -287,7 +287,7 @@ class Supercell:
             print("WARNING: Gamma-point calculation. \
                    Overlap with neighboring cell cannot be removed")
         else:
-            # IBZ weights of the local k-points
+            # Weights of the local (time-reversal-reduced) k-points
             weight_q = np.zeros(len(wfs.kpt_u) // nspins)
             for kpt in wfs.kpt_u:
                 weight_q[kpt.q] = kd.weight_k[kpt.k]
@@ -319,7 +319,8 @@ class Supercell:
                     # Extract R_c=(0, 0, 0) block: BZ average of g(k).
                     # g_R is real (real orbitals, collinear real potential),
                     # so g(-k) = g(k)^* and the average is the real part of
-                    # the weighted IBZ sum, with or without k-point folding.
+                    # the weighted sum over the time-reversal-reduced
+                    # k-points, with or without folding.
                     if kd.gamma or kd.N_c is None:
                         g_sMM = g_sqMM[:, 0]
                     else:

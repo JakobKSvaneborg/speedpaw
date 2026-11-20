@@ -143,7 +143,7 @@ def test_refcell_offset(supercell):
     offset = _refcell_offset(supercell)
     assert offset == ph.refcell_offset
     # gmatrix assumes the displaced atoms sit at R = 0
-    assert not ph.lattice_vectors_array[offset].any()
+    assert (ph.lattice_vectors_array[offset] == 0).all()
 
 
 @pytest.mark.elph

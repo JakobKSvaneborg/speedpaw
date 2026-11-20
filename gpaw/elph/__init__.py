@@ -42,20 +42,21 @@ given by the sum of the following contributions::
                               a,ij
 
                                _
-                              \        d  ~a     .        ~a
+                              \        d  ~b     .        ~b
                             +  ) < i | -- p  >  /_\H    < p | j >
                               /_       du  i        ij     j
-                              a,ij
+                               ij
 
                                _
-                              \        ~a     .        d  ~a
+                              \        ~b     .        d  ~b
                             +  ) < i | p  >  /_\H    < -- p  | j >
                               /_        i        ij    du  j
-                              a,ij
+                               ij
 
 where the first term is the derivative of the potential (Hartree + XC) and the
 last three terms originate from the PAW (pseudopotential) part of the effective
-DFT Hamiltonian.
+DFT Hamiltonian.  The second term has contributions from all atoms a; in the
+last two terms b is the displaced atom, the only one whose projectors move.
 
 """
 from .displacements import DisplacementRunner

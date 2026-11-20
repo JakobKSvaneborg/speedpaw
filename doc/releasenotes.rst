@@ -22,6 +22,18 @@ Git master branch
   :mr:`3552`/:issue:`1652`.  Hybrid functionals like HSE06 and PBE0
   were fine!
 
+* **Wrong electron-phonon supercell matrix** (``gpaw.elph``):
+
+  * The projector-derivative term was applied to the wrong copy of the
+    displaced atom for all supercells other than ``(1, 1, 1)``.  This bug
+    was present since the first version of the module and can change the
+    coupling matrix significantly.
+  * `\Gamma`-only supercell calculations missed part of the local
+    potential term.
+
+  The displacement calculations and phonons are clean, the bug was in the
+  post-processing part. Fixed in :mr:`3601`/:issue:`1667`.
+
 * GPAW compiled extension now requires a C++17 compliant compiler. Support for
   C99 compilation was dropped in the previous release.
 

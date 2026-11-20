@@ -31,22 +31,26 @@ Within the PAW framework to Kohn-Sham potential can be split into a local part `
 
     V^{KS} = V + \Delta H^a_{i_1 i_2}.
 
-In GPAW `\nabla_u V^{KS}(\mathbf{r})` is determined using the finite difference method in a supercell. The potential at the displaced coordinates is computed by the :meth:`~gpaw.elph.DisplacementRunner` class, which is based on ASEs ``ase.phonon.Displacement`` class. The central difference derivative, as evaluated in the :meth:`~gpaw.elph.Supercell` class, consists of four contributions:
+In GPAW `\nabla_u V^{KS}(\mathbf{r})` is determined using the finite difference method in a supercell. The potential at the displaced coordinates is computed by the :meth:`~gpaw.elph.DisplacementRunner` class, which is based on ASEs ``ase.phonon.Displacement`` class. The central difference derivative with respect to the displacement of atom `b`, as evaluated in the :meth:`~gpaw.elph.Supercell` class, consists of four contributions:
 
 .. math::
 
     \langle \psi_{i}  \vert \nabla_u V^{KS} \vert \psi_{j} \rangle =
     \langle \tilde \psi_{i}  \vert \nabla_u V(\mathbf{r}) \vert \tilde \psi_{j} \rangle +
-    \sum_{a, ij} \langle  \tilde \psi_{i} \vert \tilde p^a_i \rangle (\nabla_u \Delta H^a_{i_1 i_2}) \langle \tilde p^a_j \vert \tilde \psi_{j} \rangle +
-    \sum_{a, ij} \langle  \tilde \psi_{i} \vert \nabla_u  \tilde p^a_i \rangle \Delta H^a_{i_1 i_2} \langle \tilde p^a_j \vert \tilde \psi_{j} \rangle +
-    \sum_{a, ij} \langle  \tilde \psi_{i} \vert \tilde p^a_i \rangle \Delta H^a_{i_1 i_2} \langle \sum_{a, ij} \langle  \tilde \psi_{i} \vert \nabla_u  \tilde p^a_i \rangle \Delta H^a_{i_1 i_2} \langle \tilde p^a_j \vert \tilde \psi_{j} \rangle \tilde p^a_j \vert \tilde \psi_{j} \rangle
+    \sum_{a, i_1 i_2} \langle  \tilde \psi_{i} \vert \tilde p^a_{i_1} \rangle (\nabla_u \Delta H^a_{i_1 i_2}) \langle \tilde p^a_{i_2} \vert \tilde \psi_{j} \rangle +
+    \sum_{i_1 i_2} \langle  \tilde \psi_{i} \vert \nabla_u  \tilde p^b_{i_1} \rangle \Delta H^b_{i_1 i_2} \langle \tilde p^b_{i_2} \vert \tilde \psi_{j} \rangle +
+    \sum_{i_1 i_2} \langle  \tilde \psi_{i} \vert \tilde p^b_{i_1} \rangle \Delta H^b_{i_1 i_2} \langle \nabla_u \tilde p^b_{i_2} \vert \tilde \psi_{j} \rangle .
 
+The change of the atomic Hamiltonians `\Delta H^a` has contributions from all atoms `a`, while only the projectors of the displaced atom `b` move, so the last two terms involve atom `b` only.
 
-Here we do not project the derivatives onto electronics states actually, not rather onto LCAO orbitals `\Psi_{NM}`, where `N` denotes the cell index and `M` the orbital index. We use a The Fourier transform from the `\mathbf{k}`-space Bloch  to the real space representation so that we can later to compute `M_{mn}^\nu` for arbitrary `\mathbf{q}`:
+Here we do not project the derivatives onto electronic states, but onto LCAO orbitals `\Psi_{NM}`, where `N` denotes the cell index and `M` the orbital index. The supercell matrix is the real-space block in which both orbitals belong to the same copy of the supercell. It is obtained from the Bloch matrices of the supercell calculation as the average over its `\mathbf{k}`-points, i.e. the `\mathbf{R} = 0` term of the inverse Fourier transform:
 
 .. math::
 
-    \mathbf{g}_{\substack{N M\\ N^\prime M^\prime}}^{sc} =  FFT\left[ \langle \Psi_{NM}(\mathbf{k}) \vert \nabla_u V^{KS} \vert \Psi_{N^\prime M^\prime}(\mathbf{k}) \rangle \right].
+    \mathbf{g}_{\substack{N M\\ N^\prime M^\prime}}^{sc} = \frac{1}{N_\mathbf{k}} \sum_\mathbf{k} \langle \Psi_{NM}(\mathbf{k}) \vert \nabla_u V^{KS} \vert \Psi_{N^\prime M^\prime}(\mathbf{k}) \rangle
+    = \mathrm{Re} \sum_{\mathbf{k}}{}^{'} \, w_\mathbf{k} \langle \Psi_{NM}(\mathbf{k}) \vert \nabla_u V^{KS} \vert \Psi_{N^\prime M^\prime}(\mathbf{k}) \rangle .
+
+In the second form, `\sum'` runs over the k-points of the calculation, where only time-reversal symmetry may be used to keep one of each pair `\pm\mathbf{k}` (point-group symmetry is not allowed), and `w_\mathbf{k}` are their weights. It holds because the real-space matrix is real (non-collinear spins are not supported by the electron-phonon code), so the matrices at `\mathbf{k}` and `-\mathbf{k}` are complex conjugates. With a `\Gamma`-only supercell calculation the matrix elements between an orbital and the periodic images of another orbital are included as well.
 
 Finally, the electron-phonon coupling matrix is obtained by projecting the supercell matrix into the primitive unit cell bands `m, n` and phonon modes `\nu` in :meth:`~gpaw.elph.ElectronPhononMatrix`:
 
