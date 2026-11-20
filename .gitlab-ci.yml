@@ -351,7 +351,7 @@ gpwfiles:
       - coverage-$CI_JOB_NAME
     expire_in: 30 mins
   rules:
-    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
       when: on_success
       allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "schedule"
@@ -588,7 +588,7 @@ docs:
 # too spammy on the URLs)
 #     - python -c "from gpaw.utilities.urlcheck import test; test()"
   rules:
-    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
       when: manual
       allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "schedule"
@@ -604,7 +604,7 @@ nightly-all:
   script:
     - echo This is only a dummy job used to trigger other jobs
   rules:
-    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
       when: manual
       allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "schedule"
@@ -662,11 +662,10 @@ nightly-all:
     - coverage combine gpaw-coverage-*
     - mv .coverage coverage-$CI_JOB_NAME
   rules:
-    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
       when: on_success
       allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "schedule"
-  #  - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   artifacts:
     paths:
       - coverage-$CI_JOB_NAME
@@ -775,7 +774,7 @@ coverage-combine:
       - htmlcov
     expire_in: 1 week
   rules:
-    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
       when: on_success
       allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "schedule"
