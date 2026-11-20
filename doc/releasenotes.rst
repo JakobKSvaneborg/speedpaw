@@ -34,6 +34,20 @@ Git master branch
   The displacement calculations and phonons are clean, the bug was in the
   post-processing part. Fixed in :mr:`3601`/:issue:`1667`.
 
+* **Wrong electron-phonon coupling matrix** (``gpaw.elph``):
+
+  * The Bloch phase factors had the wrong sign relative to GPAW's LCAO
+    convention.  This affects all k-points except `\Gamma` and the
+    zone-boundary points and was present since the first version of the
+    module.
+  * The phonon eigenvectors are converted to the convention of ASE
+    versions newer than 3.29 (relevant for `q \neq 0` with more than one
+    atom per cell); older ASE versions are refused.
+
+  The supercell matrix is not affected, only
+  :class:`~gpaw.elph.ElectronPhononMatrix`.  Fixed in
+  :mr:`3602`/:issue:`1667`.
+
 * GPAW compiled extension now requires a C++17 compliant compiler. Support for
   C99 compilation was dropped in the previous release.
 
