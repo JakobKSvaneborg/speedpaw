@@ -154,7 +154,9 @@ class Matrix(XP):
         if data is None:
             self.data = self.xp.empty(dist.shape, self.dtype)
         else:
-            assert data.shape == dist.shape, (data.shape, dist.shape)
+            assert (data.shape == dist.shape or
+                    data.shape[0] == dist.shape[0] == 0), (data.shape,
+                                                           dist.shape)
             self.data = data
 
     def __repr__(self):
@@ -564,9 +566,10 @@ class Matrix(XP):
             return
 
         if self.xp is cp:
-            a = self.to_cpu()
-            a.tril2full()
-            self.data[:] = a.to_xp(cp).data
+            a = self.gather()
+            if a is not None:
+                a.tril2full()
+            self.scatter_from(a)
             return
 
         desc = dist.desc
