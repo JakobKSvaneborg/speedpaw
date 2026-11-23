@@ -315,9 +315,9 @@ class MSR1Mixer(BaseMixer):
                            s_hsX: XArray,
                            A_hh: ArrayND,
                            BR_h: ArrayND):
-        s_hh = s_hsX.matrix_elements(s_hsX)
-        s_hh.tril2full()
-        s_hh = s_hh.data
+        S_hh = s_hsX.matrix_elements(s_hsX)
+        S_hh.tril2full()
+        s_hh = S_hh.data
         s_hh *= B**2
 
         A_hh = self.xp.linalg.inv(A_hh)

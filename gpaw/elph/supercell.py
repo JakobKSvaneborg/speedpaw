@@ -1,5 +1,7 @@
 """Module for electron-phonon supercell properties."""
 
+import warnings
+
 import numpy as np
 from ase import Atoms
 from ase.parallel import parprint
@@ -7,20 +9,44 @@ from ase.units import Bohr
 from ase.utils.filecache import MultiFileJSONCache
 
 from gpaw.dft import GPAW
-from gpaw.lcao.tightbinding import TightBinding
 from gpaw.new.ase_interface import ASECalculator
 from gpaw.typing import ArrayND
 from gpaw.utilities import unpack_hermitian
 
+from .displacements import check_wrapped_positions
 from .filter import fourier_filter
 
-sc_version = 1
+sc_version = 2
 # v1: saves natom, supercell, g_sNNMM.shape and dtype
+# v2: projector-derivative term on the displaced (centre-cell) atom;
+#     correct k-point weights in the real-space transform
 
 
 class VersionError(Exception):
     """Error raised for wrong cache versions."""
     pass
+
+
+def check_supercell_cache_version(info: dict) -> None:
+    """Raise for unversioned caches; warn for v1 caches with a supercell
+    other than 1x1x1 (projector-derivative term on the wrong atom)."""
+    if 'sc_version' not in info:
+        raise VersionError('Supercell cache created with an outdated '
+                           'version, please recalculate!')
+    if info['sc_version'] < 2 and tuple(info['supercell']) != (1, 1, 1):
+        warnings.warn('Supercell cache version 1 has the projector-'
+                      'derivative term on the wrong atom; '
+                      'please recalculate.')
+
+
+def _refcell_offset(supercell) -> int:
+    """Index of the centre cell holding the displaced atoms.
+
+    Same as ``refcell_offset`` of ASE's ``Displacement`` with
+    ``center_refcell=True`` (used by ``DisplacementRunner``).
+    """
+    N0, N1, N2 = supercell
+    return N0 // 2 * (N1 * N2) + N1 // 2 * N2 + N2 // 2
 
 
 class Supercell:
@@ -41,6 +67,7 @@ class Supercell:
             Size of supercell given by the number of repetitions (l, m, n) of
             the small unit cell in each direction.
         """
+        check_wrapped_positions(atoms)
         self.atoms = atoms
         self.supercell_name = supercell_name
         self.supercell = supercell
@@ -94,6 +121,7 @@ class Supercell:
 
     def _calculate_supercell_entry(self, a, v, V1t_sG, dH1_asp, wfs,
                                    dH_asp, timer) -> ArrayND:
+        """``a`` is the supercell index of the displaced atom."""
 
         kpt_u = wfs.kpt_u
         setups = wfs.setups
@@ -251,14 +279,23 @@ class Supercell:
                 fourier_filter(self.atoms, self.supercell, V1t_xsG[:, s],
                                components=filter)
 
+        if kd.symmetry.point_group:
+            raise NotImplementedError('Point-group symmetry not supported; '
+                                      'only time-reversal symmetry.')
+
         if kd.gamma:
             print("WARNING: Gamma-point calculation. \
                    Overlap with neighboring cell cannot be removed")
         else:
-            # Bloch to real-space converter
-            tb = TightBinding(atoms_N, calc)
+            # Weights of the local (time-reversal-reduced) k-points
+            weight_q = np.zeros(len(wfs.kpt_u) // nspins)
+            for kpt in wfs.kpt_u:
+                weight_q[kpt.q] = kd.weight_k[kpt.k]
 
         # Calculate < i k | grad H | j k >, i.e. matrix elements in LCAO basis
+
+        # Supercell index offset of the displaced (centre-cell) atoms
+        offset = len(self.atoms) * _refcell_offset(self.supercell)
 
         # Do each cartesian component separately
         for i, a in enumerate(self.indices):
@@ -277,22 +314,25 @@ class Supercell:
 
                     with timer('Supercell entry'):
                         g_sqMM = self._calculate_supercell_entry(
-                            a, v, V1t_xsG[xinput], dH1_xasp[xinput],
+                            offset + a, v, V1t_xsG[xinput], dH1_xasp[xinput],
                             wfs, dH_asp, timer)
-                    # Extract R_c=(0, 0, 0) block by Fourier transforming
+                    # Extract R_c=(0, 0, 0) block: BZ average of g(k).
+                    # g_R is real (real orbitals, collinear real potential),
+                    # so g(-k) = g(k)^* and the average is the real part of
+                    # the weighted sum over the time-reversal-reduced
+                    # k-points, with or without folding.
                     if kd.gamma or kd.N_c is None:
                         g_sMM = g_sqMM[:, 0]
                     else:
-                        # Convert to array
-                        g_sMM_tmp = []
-                        for s in range(nspins):
-                            # bloch_to_real_space takes care of kd
-                            # parallel sum as well
-                            g_MM = tb.bloch_to_real_space(g_sqMM[s],
-                                                          R_c=(0, 0, 0))
-                            g_sMM_tmp.append(g_MM[0])  # [0] because of above
-                        g_sMM = np.array(g_sMM_tmp)
-                        del g_sMM_tmp
+                        g_sMM = np.einsum('q,sqMN->sMN', weight_q, g_sqMM)
+                        kd.comm.sum(g_sMM)
+                        g_sMM = g_sMM.real
+
+                    # The same-cell potential matrix V_xMM[0] holds only the
+                    # lower triangle; restore the symmetric matrix.
+                    lower_mask = np.tri(nao, k=-1, dtype=bool)
+                    for g_MM in g_sMM:
+                        g_MM.T[lower_mask] = g_MM[lower_mask]
 
                     # Reshape to global unit cell indices
                     N = np.prod(self.supercell)
@@ -400,9 +440,7 @@ class Supercell:
         """
         # TODO: load by indices?
         supercell_cache = MultiFileJSONCache(name)
-        if "sc_version" not in supercell_cache["info"]:
-            print("Cache created with old version. Use electronphonon.py")
-            raise VersionError
+        check_supercell_cache_version(supercell_cache["info"])
         shape = supercell_cache["info"]["gshape"]
         dtype = supercell_cache["info"]["gtype"]
         natom = supercell_cache["info"]["natom"]

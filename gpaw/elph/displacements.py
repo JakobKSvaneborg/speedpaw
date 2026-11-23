@@ -56,6 +56,23 @@ dr_version = 2
 # v2: also saves indices
 
 
+def check_wrapped_positions(atoms: Atoms) -> None:
+    """Raise if GPAW would wrap an atom into a neighbouring unit cell.
+
+    GPAW wraps scaled positions like
+    ``get_scaled_positions(wrap=True)``, while the supercell orbitals are
+    labelled by the positions as given; both must agree along periodic
+    directions for the Bloch phases to be consistent.
+    """
+    shift_ac = (atoms.get_scaled_positions(wrap=False) -
+                atoms.get_scaled_positions(wrap=True))
+    if np.abs(shift_ac).max(initial=0.0) > 1e-8:
+        raise ValueError(
+            'Atoms must lie inside the unit cell along periodic directions '
+            '(0 <= scaled position < 1).  Use e.g. atoms.set_scaled_'
+            'positions(atoms.get_scaled_positions(wrap=True)).')
+
+
 class DisplacementRunner(Displacement):
     """Class for calculating the changes in effective potential.
 
@@ -94,6 +111,7 @@ class DisplacementRunner(Displacement):
             If true, also calculate and store the forces.
         """
 
+        check_wrapped_positions(atoms)
         # Init base class and make the center cell in the supercell the
         # reference cell
         super().__init__(atoms, calc=calc, supercell=supercell,
