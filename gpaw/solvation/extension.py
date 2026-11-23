@@ -22,6 +22,9 @@ __all__ = ['Solvation', 'GaussianDerivativeDipole']
 
 class Solvation(ExtensionInput):
     name = 'solvation'
+    # Normalized PW compensation charges, else the dipole layer's
+    # vacuum shift times their stray charge enters the energy:
+    backwards_compatible = False
 
     def __init__(self, cavity, dielectric, interactions=None,
                  dipolelayer=False):

@@ -94,7 +94,9 @@ class DFTComponentsBuilder:
                              'SC Non-collinear calculations')
 
         self._backwards_comatible = params.experimental.get(
-            'backwards_compatible', True)
+            'backwards_compatible',
+            all(getattr(ext, 'backwards_compatible', True)
+                for ext in params.extensions))
 
         ffilter: Callable | None
         if self.mode != 'pw':
