@@ -178,8 +178,9 @@ class WaveFunctions:
             P_ani = self.P_ani
             if xp is np:
                 for D_sii, P_ni in zips(D_asii.values(), P_ani.values()):
-                    D_sii[self.spin] += xp.einsum('ni, n, nj -> ij',
-                                                  P_ni.conj(), occ_n, P_ni).real
+                    D_sii[self.spin] += xp.einsum(
+                        'ni, n, nj -> ij',
+                        P_ni.conj(), occ_n, P_ni).real
             elif P_ani.data.size > 0:
                 ni_a = xp.array(
                     [I2 - I1 for a, I1, I2 in P_ani.layout.myindices],
