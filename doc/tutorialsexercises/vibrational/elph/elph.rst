@@ -49,25 +49,25 @@ As described in :ref:`elphtheory`, the coupling can be written as
 
 .. math::
 
-    g^\nu_{mn} = \sqrt{\frac{\hbar}{2 m_0 \omega_\nu}} M^\nu_{mn}
+    g^l_{n_1n_2} = \sqrt{\frac{\hbar}{2 m_0 \omega_l}} M^l_{n_1n_2}
 
-with a reference mass `m_0`. The coupling `g^\nu_{mn}` (in eV) does not
-depend on `m_0`, but `M^\nu_{mn}` does:
+with a reference mass `m_0`. The coupling `g^l_{n_1n_2}` (in eV) does not
+depend on `m_0`, but `M^l_{n_1n_2}` does:
 
-* ``bloch_matrix(..., prefactor=True)`` returns `g^\nu_{mn}` in eV.
-* ``bloch_matrix(..., prefactor=False)`` returns `M^\nu_{mn}` for
+* ``bloch_matrix(..., prefactor=True)`` returns `g^l_{n_1n_2}` in eV.
+* ``bloch_matrix(..., prefactor=False)`` returns `M^l_{n_1n_2}` for
   `m_0` = 1 amu, in eV/(Å `\sqrt{\text{amu}}`).
 
-Ref. [#Li2017]_ defines the optical deformation potential as `M^\nu_{mn}`
+Ref. [#Li2017]_ defines the optical deformation potential as `M^l_{n_1n_2}`
 with the total mass of the unit cell `m_\text{cell}` as reference mass, in
 eV/Å. It follows from the output of ``prefactor=False`` as
 
 .. math::
 
-    M^\nu_{mn}(m_\text{cell}) = \sqrt{m_\text{cell} / \text{amu}}\;
-    M^\nu_{mn}(1\,\text{amu}) .
+    M^l_{n_1n_2}(m_\text{cell}) = \sqrt{m_\text{cell} / \text{amu}}\;
+    M^l_{n_1n_2}(1\,\text{amu}) .
 
-In the following, `M^\nu_{mn}` denotes this deformation potential.
+In the following, `M^l_{n_1n_2}` denotes this deformation potential.
 
 At the valence band maximum of Si at `\Gamma`, both the three valence bands
 and the three optical phonon modes at `\Gamma` are degenerate. The
@@ -78,11 +78,11 @@ measure is
 
 .. math::
 
-    D = \sqrt{\sum_{\nu m n} \vert M^\nu_{mn} \vert^2} ,
+    D = \sqrt{\sum_{l n_1 n_2} \vert M^l_{n_1n_2} \vert^2} ,
 
 summed over the three optical modes and the three valence bands. By
 symmetry, the matrix
-`A_{mm'} = \sum_{\nu n} (M^\nu_{nm})^* M^\nu_{nm'}` must be proportional
+`A_{n_2n_2'} = \sum_{l n_1} (M^l_{n_1n_2})^* M^l_{n_1n_2'}` must be proportional
 to the identity, which is a useful check of the calculation.
 
 `D` contains all three optical modes and should therefore be larger than

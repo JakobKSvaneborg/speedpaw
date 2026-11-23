@@ -72,7 +72,9 @@ class ElectronPhononMatrix:
             Greatly reduces memory requirement for large systems,
             but introduces huge filesystem overhead
         indices: list
-            List of atoms (indices) to use. Default: Use all.
+            List of atoms (indices) to use. Must be the atoms displaced
+            in the phonon calculation, which are used in its order.
+            Default: the atoms of the phonon calculation.
         """
         # XXX Since no parallelization has been implemented for this class,
         #     should the communicator input be removed?
@@ -86,9 +88,6 @@ class ElectronPhononMatrix:
 
         check_wrapped_positions(atoms)
         self.atoms = atoms
-        if indices is None:
-            indices = list(range(len(atoms)))
-        self.indices = indices
 
         self.timer.start('Reading caches')
 
@@ -98,11 +97,11 @@ class ElectronPhononMatrix:
             raise RuntimeError('ElectronPhononMatrix requires ASE > 3.29 '
                                '(atom-gauge phonon modes).')
         self.lattice_vectors_array = self.phonon.lattice_vectors_array
-        if set(self.phonon.indices) != set(self.indices):
-            raise ValueError('Atom indices for ElectronPhononMatrix do not '
-                             'match atom indices for the Phonons class.\n')
         # Mode vectors from Phonons follow its atom order
         self.indices = [int(a) for a in self.phonon.indices]
+        if indices is not None and set(indices) != set(self.indices):
+            raise ValueError('Atom indices for ElectronPhononMatrix do not '
+                             'match atom indices for the Phonons class.\n')
         self._read_phonon_cache()
 
         self._set_supercell_cache(supercell_cache, load_sc_as_needed)
@@ -175,43 +174,44 @@ class ElectronPhononMatrix:
         return c_knM
 
     @timer("Bloch matrix q k")
-    def _bloch_matrix(self, var1: ArrayND, C2_nM: ArrayND,
+    def _bloch_matrix(self, var1: ArrayND, C_bra_nM: ArrayND,
                       k_c: ArrayND, q_c: ArrayND,
                       prefactor: bool, s: int | None = None) -> ArrayND:
         """Calculates elph matrix entry for a given k and q.
 
         The first argument must either be
-        C1_nM, the ket wavefunction at k_c
+        C_ket_nM, the ket wavefunction at k_c
         OR
         or a preprocessed g_xNMn, where the ket side was taken care of.
+        C_bra_nM is the bra wavefunction at k_c + q_c.
         """
 
         R_Nc = self.lattice_vectors_array
 
         if var1.ndim == 2:
-            C1_nM = var1
+            C_ket_nM = var1
             precalc = False
             assert s is not None
         elif var1.ndim == 4:
             g_xNMn = var1
             precalc = True
         else:
-            raise ValueError("var1 must be C1_nM or g_xNMn")
+            raise ValueError("var1 must be C_ket_nM or g_xNMn")
         omega_l, u_lx = self._phonon_modes(q_c)
 
         # Defining system sizes
         nmodes = u_lx.shape[0]
-        nbands = C2_nM.shape[0]
-        nao = C2_nM.shape[1]
+        nbands = C_bra_nM.shape[0]
+        nao = C_bra_nM.shape[1]
 
         # Allocate array for couplings
         g_lnn = np.zeros((nmodes, nbands, nbands), dtype=complex)
 
-        # Bloch phases: bra at k+q in cell m, ket at k in cell n
-        phase_m = np.exp(-2.0j * np.pi * R_Nc @ (k_c + q_c))
+        # Bloch phases: bra at k+q in cell N, ket at k in cell N'
+        phase_bra_N = np.exp(-2.0j * np.pi * R_Nc @ (k_c + q_c))
 
         if not precalc:
-            phase_n = np.exp(2.0j * np.pi * R_Nc @ k_c)
+            phase_ket_N = np.exp(2.0j * np.pi * R_Nc @ k_c)
 
         # Do each cartesian component separately
         for i, a in enumerate(self.indices):
@@ -223,18 +223,21 @@ class ElectronPhononMatrix:
                     assert nao == g_NNMM.shape[-1]
                     # some of these things take a long time. make it fast
                     with self.timer("g_MM"):
-                        g_MM = np.einsum("mnop,m,n->op", g_NNMM, phase_m,
-                                         phase_n, optimize=OPTIMIZE)
+                        g_MM = np.einsum('mnop,m,n->op',
+                                         g_NNMM, phase_bra_N, phase_ket_N,
+                                         optimize=OPTIMIZE)
                         assert g_MM.shape[0] == g_MM.shape[1]
                     with self.timer("g_nn"):
-                        g_nn = np.dot(C2_nM.conj(), np.dot(g_MM, C1_nM.T))
-                        # g_nn = np.einsum('no,op,mp->nm', C2_nM.conj(),
-                        #                   g_MM, C1_nM)
+                        g_nn = np.dot(C_bra_nM.conj(),
+                                      np.dot(g_MM, C_ket_nM.T))
+                        # g_nn = np.einsum('no,op,mp->nm', C_bra_nM.conj(),
+                        #                   g_MM, C_ket_nM)
                 else:
                     with self.timer("g_Mn"):
-                        g_Mn = np.einsum("mon,m->on", g_xNMn[xoutput], phase_m)
+                        g_Mn = np.einsum('mon,m->on', g_xNMn[xoutput],
+                                         phase_bra_N)
                     with self.timer("g_nn"):
-                        g_nn = np.dot(C2_nM.conj(), g_Mn)
+                        g_nn = np.dot(C_bra_nM.conj(), g_Mn)
                 with self.timer("g_lnn"):
                     # g_lnn += np.einsum('i,kl->ikl', u_lx[:, x], g_nn,
                     #                   optimize=OPTIMIZE)

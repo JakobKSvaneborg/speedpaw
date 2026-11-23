@@ -177,6 +177,12 @@ def test_atom_order(comm):
         FakeElectronPhononMatrix(atoms, None, phonon, indices=[0, 1],
                                  use_mean_minimum_images=False, comm=comm)
 
+    # Default: the atoms of the phonon calculation
+    elph = FakeElectronPhononMatrix(atoms, None, phonon,
+                                    use_mean_minimum_images=False,
+                                    comm=comm)
+    assert elph.indices == [3, 1]
+
 
 @pytest.mark.elph
 def test_old_ase_rejected(comm):
