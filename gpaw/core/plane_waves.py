@@ -22,7 +22,7 @@ from gpaw.new.c import (add_to_density, add_to_density_gpu, pw_insert,
                         pw_insert_gpu, pw_norm_gpu, pw_norm_kinetic_gpu)
 from gpaw.old.pw.descriptor import pad
 from gpaw.typing import (Array1D, Array2D, Array3D, ArrayLike1D, ArrayLike2D,
-                         Vector)
+                         ArrayND, Vector)
 from gpaw.utilities import as_complex_dtype, as_real_dtype
 
 if TYPE_CHECKING:
@@ -190,9 +190,10 @@ class PWDesc(Domain['PWArray']):
                       comm=comm or serial_comm,
                       _lazy=_lazy)
 
-    def indices(self, shape: tuple[int, ...]) -> Array1D:
+    def indices(self, shape: tuple[int, ...],
+                gpu: bool = False) -> Array1D:
         """Return indices into FFT-grid."""
-        Q_G = self._indices_cache.get(shape)
+        Q_G = self._indices_cache.get((*shape, gpu))
         if Q_G is None:
             # We should do this here instead of everywhere calling this: !!!!
             # if self.dtype == float:
@@ -202,7 +203,9 @@ class PWDesc(Domain['PWArray']):
             if (np.diff(Q_G) < 0).any():
                 a, b, c = shape
                 raise ValueError(f'{a}x{b}x{c} grid too small!')
-            self._indices_cache[shape] = Q_G
+            if gpu:
+                Q_G = cp.array(Q_G)
+            self._indices_cache[(*shape, gpu)] = Q_G
         return Q_G
 
     def minimal_uniform_grid(self,
@@ -228,22 +231,44 @@ class PWDesc(Domain['PWArray']):
         """Cut out G-vectors with (G+k)^2/2<E_kin."""
         return array_Q.ravel()[self.indices(array_Q.shape)]
 
-    def paste(self, coef_G: Array1D, array_Q: Array3D) -> None:
+    def paste(self, coef_nG: ArrayND, array_nQ: ArrayND,
+              size_c: tuple[int, int, int]) -> None:
         """Paste G-vectors with (G+k)^2/2<E_kin into 3-D FFT grid and
         zero-pad."""
-        Q_G = self.indices(array_Q.shape)
+        gpu = not isinstance(coef_nG, np.ndarray)
+        Q_G = self.indices(array_nQ.shape[-3:], gpu=gpu)
         if debug:
             assert (Q_G[1:] > Q_G[:-1]).all()
             assert (Q_G >= 0).all()
-            assert (Q_G < array_Q.size).all()
-            assert coef_G.shape == Q_G.shape
-            assert coef_G.flags.c_contiguous
+            assert (Q_G < array_nQ.size).all()
+            assert coef_nG.shape[-1] == Q_G.size
+            assert coef_nG.flags.c_contiguous
             assert Q_G.flags.c_contiguous
-            assert array_Q.flags.c_contiguous
+            assert array_nQ.flags.c_contiguous
+            if coef_nG.ndim > 1:
+                assert coef_nG.shape[0] \
+                    == array_nQ.shape[0], (coef_nG.shape[0], array_nQ.shape[0])
 
-        assert isinstance(coef_G, np.ndarray)
-        assert isinstance(array_Q, np.ndarray)
-        pw_insert(coef_G, Q_G, 1.0, array_Q)
+        if not gpu:
+            assert isinstance(array_nQ, np.ndarray)
+            if coef_nG.ndim > 1:
+                for coef_G, array_Q in zip(coef_nG, array_nQ):
+                    pw_insert(coef_G, Q_G, 1.0, array_Q)
+            else:
+                pw_insert(coef_nG, Q_G, 1.0, array_nQ)
+        else:
+            # GPU
+            array_nX: ArrayND
+            if coef_nG.ndim > 1:
+                array_nX = array_nQ.reshape((coef_nG.shape[0], -1))
+            else:
+                array_nX = array_nQ.ravel()
+            array_nX[:] = 0
+            pw_insert_gpu(coef_nG,
+                          Q_G,
+                          1.0,
+                          array_nX,
+                          *size_c)
 
     def map_indices(self, other: PWDesc) -> tuple[Array1D, list[Array1D]]:
         """Map from one (distributed) set of plane waves to smaller global set.
@@ -356,6 +381,10 @@ class PWArray(XArray[PWDesc]):
         return txt + ')'
 
     def __getitem__(self, index: int | slice) -> PWArray:
+        if self.comm.size == 1 and isinstance(index, slice) and \
+                index.stop in (len(self.data), None) and \
+                index.start in (0, None):
+            return self
         data = self.data[index]
         return PWArray(self.desc,
                        data.shape[:-1],
@@ -442,6 +471,7 @@ class PWArray(XArray[PWDesc]):
              grid=None,
              grid_spacing=None,
              out=None,
+             blocksize=None,
              periodic=False):
         """Do inverse FFT(s) to uniform grid(s).
 
@@ -475,14 +505,25 @@ class PWArray(XArray[PWDesc]):
         assert not out.desc.zerobc_c.any()
         assert comm.size == out.desc.comm.size, (comm, out.desc.comm)
 
-        plan = plan or out.desc.fft_plans(xp=xp)
+        plan = plan or out.desc.fft_plans(blocksize=blocksize, xp=xp)
         this = self.gather()
-        if this is not None:
-            for coef_G, out1 in zips(this._arrays(), out.flat()):
-                plan.ifft_sphere(coef_G, self.desc, out1)
+
+        if plan.blocksize is not None:
+            N = prod(self.dims)
+            coef_NG = None if this is None else this._arrays()
+            out_NR = out.flat()
+            for n1 in range(0, N, plan.blocksize):
+                n2 = min(n1 + plan.blocksize, N)
+                plan.ifft_sphere(
+                    coef_NG if coef_NG is None else coef_NG[n1:n2],
+                    self.desc, out_NR[n1:n2])
         else:
-            for out1 in out.flat():
-                plan.ifft_sphere(None, self.desc, out1)
+            if this is not None:
+                for coef_G, out1 in zips(this._arrays(), out.flat()):
+                    plan.ifft_sphere(coef_G, self.desc, out1)
+            else:
+                for out1 in out.flat():
+                    plan.ifft_sphere(None, self.desc, out1)
 
         if not periodic:
             out.multiply_by_eikr()
@@ -531,36 +572,6 @@ class PWArray(XArray[PWDesc]):
 
         return out if not isinstance(out, Empty) else None
 
-    def gather_all(self, out: np.ndarray | PWArray) -> None:
-        """Gather coefficients from self[r] on rank r.
-
-        On rank r, an array of all G-vector coefficients will be returned.
-        These will be gathered from self[r] on all the cores.
-        """
-        assert len(self.dims) == 1
-        pw = self.desc
-        comm = pw.comm
-
-        if isinstance(out, PWArray):
-            out = out.data
-
-        if comm.size == 1:
-            out[:] = self.data[0]
-            return
-
-        N = self.dims[0]
-        assert N <= comm.size
-
-        ng = pw.shape[0]
-        myng = pw.myshape[0]
-        maxmyng = pw.maxmysize
-
-        ssize_r, soffset_r, rsize_r, roffset_r = a2a_stuff(
-            comm, N, ng, myng, maxmyng)
-
-        comm.alltoallv(self.data, ssize_r, soffset_r,
-                       out, rsize_r, roffset_r)
-
     def scatter_from(self, data: Array1D | PWArray | None = None) -> None:
         """Scatter plane-wave coefficients from rank-0 to all ranks."""
         if isinstance(data, PWArray):
@@ -594,28 +605,6 @@ class PWArray(XArray[PWDesc]):
                     data=self.data,
                     dist=(comm, self.comm.size, self.desc.comm.size))
         fro.redist(to)
-
-    def scatter_from_all(self, a_G: np.ndarray) -> None:
-        """Scatter all coefficients from rank r to self on other cores."""
-        assert len(self.dims) == 1
-        pw = self.desc
-        comm = pw.comm
-        if comm.size == 1:
-            self.data[:] = a_G
-            return
-
-        N = self.dims[0]
-        assert N <= comm.size
-
-        ng = pw.shape[0]
-        myng = pw.myshape[0]
-        maxmyng = pw.maxmysize
-
-        rsize_r, roffset_r, ssize_r, soffset_r = a2a_stuff(
-            comm, N, ng, myng, maxmyng)
-
-        comm.alltoallv(a_G, ssize_r, soffset_r,
-                       self.data, rsize_r, roffset_r)
 
     def integrate(self, other: PWArray | None = None) -> np.ndarray:
         """Integral of self or self times cc(other)."""
@@ -738,8 +727,7 @@ class PWArray(XArray[PWDesc]):
 
     def abs_square(self,
                    weights: Array1D,
-                   out: UGArray,
-                   _slow: bool = False) -> None:
+                   out: UGArray) -> None:
         """Add weighted absolute square of self to output array.
 
         With `a_n(G)` being self and `w_n` the weights:::
@@ -755,41 +743,34 @@ class PWArray(XArray[PWDesc]):
         xp = self.xp
         a_nG = self
 
-        if domain_comm.size == 1:
-            if not _slow and xp is cp and pw.dtype == self.complex_dtype:
-                return abs_square_gpu(a_nG, weights, out)
-
-            a_R = out.desc.new(dtype=pw.dtype).empty(xp=xp)
-            for weight, a_G in zips(weights, a_nG):
-                if weight == 0.0:
-                    continue
-                a_G.ifft(out=a_R)
-                if xp is np:
-                    add_to_density(weight, a_R.data, out.data)
-                else:
-                    out.data += float(weight) * xp.abs(a_R.data)**2
-            return
-
         # Undistributed work arrays:
-        a1_R = out.desc.new(comm=None, dtype=pw.dtype).empty(xp=xp)
-        a1_G = pw.new(comm=None).empty(xp=xp)
+        blocksize = 1 if self.xp is np else 16
+        desc0 = out.desc.new(comm=None, dtype=pw.dtype)
+        pw0 = pw.new(comm=None)
+        plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
+        a_yR = desc0.empty(blocksize, xp=xp)
+        a_yG = pw0.empty(blocksize, xp=xp)
         b1_R = out.desc.new(comm=None).zeros(xp=xp)
+        weights = xp.asarray(weights)
 
         (N,) = self.mydims
-        for n1 in range(0, N, domain_comm.size):
-            n2 = min(n1 + domain_comm.size, N)
-            a_nG[n1:n2].gather_all(a1_G)
-            n = n1 + domain_comm.rank
-            if n >= N:
+        for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
+            # TODO: Vectorize
+            if len(n_x) == 0:
+                # This rank has no data.
                 continue
-            weight = weights[n]
-            if weight == 0.0:
+            weight_x = weights[n_x].copy()
+            a_xR = a_yR[:len(n_x)]
+            if (weight_x == 0.0).all():
                 continue
-            a1_G.ifft(out=a1_R)
+
+            plan.ifft_sphere(a_xG.data, pw0, a_xR)
             if xp is np:
-                add_to_density(weight, a1_R.data, b1_R.data)
+                for weight, a_R in zip(weight_x, a_xR.data):
+                    add_to_density(weight, a_R, b1_R.data)
             else:
-                b1_R.data += float(weight) * xp.abs(a1_R.data)**2
+                add_to_density_gpu(weight_x, a_xR.data,
+                                   b1_R.data)
 
         domain_comm.sum(b1_R.data)
         b_R = out.new()
@@ -897,7 +878,7 @@ class PWArray(XArray[PWDesc]):
         # Undistributed work arrays:
         dpsit1_R = taut_R.desc.new(comm=None, dtype=pw.dtype).empty(xp=xp)
         pw1 = pw.new(comm=None)
-        psit1_G = pw1.empty(xp=xp)
+        psit_xG = pw1.empty(1, xp=xp)
         iGpsit1_G = pw1.empty(xp=xp)
         taut1_R = taut_R.desc.new(comm=None).zeros(xp=xp)
         Gplusk1_Gv = pw1.reciprocal_vectors()
@@ -905,13 +886,15 @@ class PWArray(XArray[PWDesc]):
         Gplusk1_Gv = as_xp(Gplusk1_Gv, xp=xp)
 
         (N,) = psit_nG.mydims
-        for n1 in range(0, N, domain_comm.size):
-            n2 = min(n1 + domain_comm.size, N)
-            psit_nG[n1:n2].gather_all(psit1_G)
-            n = n1 + domain_comm.rank
-            if n >= N:
+        for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG):
+            # TODO: Vectorize me
+            if len(y) == 0:
+                # This rank got no data
                 continue
-            f = occ_n[n]
+
+            f = occ_n[y][0]
+            psit1_G = psit_yG[0]
+
             if f == 0.0:
                 continue
             for v in range(3):
@@ -1004,20 +987,6 @@ def pw_to_grid(x_h: PWArray | None, grid: UGDesc) -> UGArray:
     return x_r
 
 
-def a2a_stuff(comm, N, ng, myng, maxmyng):
-    """Create arrays for MPI alltoallv call."""
-    ssize_r = np.zeros(comm.size, int)
-    ssize_r[:N] = myng
-    soffset_r = np.arange(comm.size) * myng
-    soffset_r[N:] = 0
-    roffset_r = (np.arange(comm.size) * maxmyng).clip(max=ng)
-    rsize_r = np.zeros(comm.size, int)
-    if comm.rank < N:
-        rsize_r[:-1] = roffset_r[1:] - roffset_r[:-1]
-        rsize_r[-1] = ng - roffset_r[-1]
-    return ssize_r, soffset_r, rsize_r, roffset_r
-
-
 class Empty:
     def __init__(self, dims):
         self.dims = dims
@@ -1097,39 +1066,3 @@ def find_reciprocal_vectors(ecut: float,
     G_plus_k = G_plus_k_Qv[mask]
 
     return G_plus_k, ekin, indices.T
-
-
-def abs_square_gpu(psit_nG, weight_n, nt_R):
-    from gpaw.gpu import cupyx
-    pw = psit_nG.desc
-    dtype = as_complex_dtype(psit_nG.data.dtype)
-    plan = nt_R.desc.fft_plans(xp=cp, dtype=dtype)
-    Q_G = cp.asarray(plan.indices(pw))
-    weight_n = cp.asarray(weight_n)
-    N = len(weight_n)
-    shape = tuple(nt_R.desc.size_c)
-    B = 32
-    psit_bR = None
-    for b1 in range(0, N, B):
-        b2 = min(b1 + B, N)
-        nb = b2 - b1
-        if psit_bR is None:
-            psit_bR = cp.empty((nb,) + shape, psit_nG.data.dtype)
-        elif nb < B:
-            psit_bR = psit_bR[:nb]
-        psit_bR[:] = 0.0
-        # TODO: Remember to give real space size instead of
-        # reciprocal space size when doing real wave functions
-        # (now psit_bR is shared between real and reciprocal space)
-        pw_insert_gpu(psit_nG.data[b1:b2],
-                      Q_G,
-                      1.0,
-                      psit_bR.reshape((nb, -1)), *psit_bR.shape[1:])
-        psit_bR[:] = cupyx.scipy.fft.ifftn(
-            psit_bR,
-            shape,
-            norm='forward',
-            overwrite_x=True)
-        add_to_density_gpu(weight_n[b1:b2],
-                           psit_bR,
-                           nt_R.data)

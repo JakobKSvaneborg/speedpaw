@@ -145,7 +145,7 @@ class BasisMaker:
         """
 
         if psi_mg.ndim == 1:
-            return self.smoothify(psi_mg[None], j)[0]
+            return self.smoothify(psi_mg[np.newaxis], j)[0]
 
         valdata = self.valence_data
         l = valdata.l_j[j]
@@ -168,7 +168,7 @@ class BasisMaker:
         gmerge = valdata.rgd.floor(valdata.rcut_j[j])
         w_g = np.ones_like(r_g)
         w_g[0:gmerge] = (r_g[0:gmerge] / r_g[gmerge])**2.
-        w_g = w_g[None]
+        w_g = w_g[np.newaxis]
 
         psit_mg = psi_mg * w_g + np.dot(Qt_nm.T, s_ng - u_ng * w_g)
         return psit_mg
