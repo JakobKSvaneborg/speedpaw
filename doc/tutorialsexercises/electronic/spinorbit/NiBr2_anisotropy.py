@@ -11,8 +11,7 @@ def check_ani(Ez, Ex, target):
     assert abs(Ez - Ex - target) < 0.000020
 
 
-params = dict(mode={'name': 'pw', 'ecut': 800},
-              kpts={'size': (12, 12, 1),
+params = dict(kpts={'size': (12, 12, 1),
                     'gamma': True},
               mixer=MixerFull())
 occcalc = create_occ_calc({'name': 'fermi-dirac', 'width': 0.001})
@@ -23,8 +22,8 @@ a.center(vacuum=3, axis=2)
 
 magmoms = np.zeros((3, 3))
 magmoms[0, 0] = 2
-a.calc = GPAW(magmoms=magmoms,
-              soc=True,
+a.calc = GPAW(mode={'name': 'pw', 'ecut': 800, 'soc': True},
+              magmoms=magmoms,
               symmetry='off',
               occupations=FermiDirac(width=0.001),
               parallel={'domain': 1, 'band': 1},
@@ -33,8 +32,8 @@ Ex = a.get_potential_energy()
 
 magmoms = np.zeros((3, 3))
 magmoms[0, 2] = 2
-a.calc = GPAW(magmoms=magmoms,
-              soc=True,
+a.calc = GPAW(mode={'name': 'pw', 'ecut': 800, 'soc': True},
+              magmoms=magmoms,
               symmetry='off',
               occupations=FermiDirac(width=0.001),
               parallel={'domain': 1, 'band': 1},
@@ -44,30 +43,31 @@ check_ani(Ez, Ex, 0.000185)
 
 
 """Non-collinear plus SOC."""
-a.calc = GPAW(magmoms=magmoms,
-              soc=False,
+a.calc = GPAW(mode={'name': 'pw', 'ecut': 800},
+              magmoms=magmoms,
               convergence={'bands': 38},
               symmetry='off',
               parallel={'domain': 1, 'band': 1},
               **params)
 a.get_potential_energy()
 
-bzwfs = soc_eigenstates(a.calc, n2=38, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=38, occcalc=occcalc, zora=True)
 Ez = bzwfs.calculate_band_energy()
-bzwfs = soc_eigenstates(a.calc, n2=38, theta=90, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=38, theta=90, occcalc=occcalc, zora=True)
 Ex = bzwfs.calculate_band_energy()
-check_ani(Ez, Ex, 0.000270)
+check_ani(Ez, Ex, 0.000250)
 
 
 """Collinear plus SOC."""
 a.set_initial_magnetic_moments([2, 0, 0])
-a.calc = GPAW(convergence={'bands': 19},
+a.calc = GPAW(mode={'name': 'pw', 'ecut': 800},
+              convergence={'bands': 19},
               **params)
 a.get_potential_energy()
 
-bzwfs = soc_eigenstates(a.calc, n2=19, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=19, occcalc=occcalc, zora=True)
 Ez = bzwfs.calculate_band_energy()
-bzwfs = soc_eigenstates(a.calc, n2=19, theta=90, occcalc=occcalc)
+bzwfs = soc_eigenstates(a.calc, n2=19, theta=90, occcalc=occcalc, zora=True)
 Ex = bzwfs.calculate_band_energy()
 check_ani(Ez, Ex, 0.000247)
 

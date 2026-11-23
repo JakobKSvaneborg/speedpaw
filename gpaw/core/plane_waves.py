@@ -556,7 +556,7 @@ class PWArray(XArray[PWDesc]):
                 out = Empty(self.mydims)
 
         if comm.rank == 0:
-            data = self.xp.empty(self.desc.maxmysize * comm.size,
+            data = self.xp.empty((comm.size, self.desc.maxmysize),
                                  self.complex_dtype)
         else:
             data = None
@@ -565,7 +565,7 @@ class PWArray(XArray[PWDesc]):
             mydata = pad(input, self.desc.maxmysize)
             comm.gather(mydata, 0, data)
             if comm.rank == 0:
-                output[:] = data[:len(output)]
+                output[:] = data.ravel()[:len(output)]
 
         if broadcast:
             comm.broadcast(out.data, 0)

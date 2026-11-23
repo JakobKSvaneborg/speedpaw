@@ -13,8 +13,12 @@ print()
 print('Calculating parities without spin-orbit coupling')
 P_i = []
 for ik, X in zip(range(4), ['G', 'L', 'F', 'Z']):
-    ps = get_parity_eigenvalues(calc, ik=ik, spin_orbit=False, bands=range(Nv),
-                                inversion_center=r_v)
+    ps = get_parity_eigenvalues(
+        calc,
+        ik=ik,
+        spin_orbit=False,
+        bands=range(Nv),
+        inversion_center=r_v)
     P = np.prod(ps[:Nv])
     P_i.append(P)
     print(f'    Parity at {X}:', P)
@@ -22,9 +26,14 @@ print()
 print('Calculating parities with spin-orbit coupling')
 Pso_i = []
 for ik, X in zip(range(4), ['G', 'L', 'F', 'Z']):
-    ps = get_parity_eigenvalues(calc, ik=ik, spin_orbit=True,
-                                bands=range(Nv + 10),
-                                inversion_center=r_v, deg_tol=1.0e-8)
+    ps = get_parity_eigenvalues(
+        calc,
+        ik=ik,
+        spin_orbit=True,
+        zora=True,
+        bands=range(Nv + 10),
+        inversion_center=r_v,
+        deg_tol=1.0e-8)
     P = np.prod(ps[:Nv])
     Pso_i.append(P)
     print(f'    Parity at {X}:', P)

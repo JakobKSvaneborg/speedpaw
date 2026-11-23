@@ -10,6 +10,8 @@ Git master branch
 
 :git:`master <>`.
 
+* Fixed crashes when using functionals from a GPU-aware Libxc installation.
+
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
 
 * **Breaking change**:
@@ -19,8 +21,22 @@ Git master branch
   parallel computations, as documented :ref:`in GPAW 26.7.0 <mpichanges>`.
 
 * **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
-  :mr:`3552`/:issue:`1652`.  Hybrid functionals like HSE06 and PBE0
-  were fine!
+  :mr:`3552`/:issue:`1652`.
+
+* **Wrong forces for spin-polarized hybrid-functional calculations**
+  (EXX, HSE06, PBE0, ...).  Fixed in :mr:`3589`.
+
+* **Wrong electron-phonon supercell matrix** (``gpaw.elph``):
+
+  * The projector-derivative term was applied to the wrong copy of the
+    displaced atom for all supercells other than ``(1, 1, 1)``.  This bug
+    was present since the first version of the module and can change the
+    coupling matrix significantly.
+  * `\Gamma`-only supercell calculations missed part of the local
+    potential term.
+
+  The displacement calculations and phonons are clean, the bug was in the
+  post-processing part. Fixed in :mr:`3601`/:issue:`1667`.
 
 * GPAW compiled extension now requires a C++17 compliant compiler. Support for
   C99 compilation was dropped in the previous release.
@@ -67,7 +83,11 @@ Git master branch
   ``PolarizationPoissonSolver`` have not been ported from the legacy code.
 
 * Implicit solvation calculations are now supported in plane-wave mode, using
-  an updated conjugate-gradient Poisson solver.
+  a conjugate-gradient Poisson solver that runs in parallel on all cores.
+  The extra cost of the solvent over the same calculation in vacuum is about
+  1.05–1.12× per geometry step (24–96 cores). Plane-wave mode gives a significant
+  performance boost relative to finite-difference calculations, and also
+  accelerates Solvated Jellium Method (SJM) calculations.
 
 * The solvation extension now has a dipole correction, in both plane-wave
   and finite-difference modes. A Gaussian-derivative dipole layer is added

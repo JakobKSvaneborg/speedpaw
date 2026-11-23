@@ -9,7 +9,7 @@ thetas = np.linspace(0, 180, 13)
 
 energies = np.zeros(13)
 for index, theta in enumerate(thetas):
-    soc = soc_eigenstates(calc_fm, theta=theta, phi=0)
+    soc = soc_eigenstates(calc_fm, theta=theta, phi=0.0, zora=True)
     energies[index] += soc.calculate_band_energy() / 2
 
 energies = energies - energies[0]

@@ -66,4 +66,4 @@ def test_h(dtype, eigensolver):
 
 
 if __name__ == '__main__':
-    test_hse06(1, complex, 'ppcg')
+    test_hse06(complex, 'ppcg', 'HSE06')

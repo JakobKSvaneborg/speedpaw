@@ -8,6 +8,8 @@ import tarfile
 from io import BytesIO, StringIO
 from urllib.request import urlopen
 
+from gpaw.cli.main import CLIError
+
 sources = [('gpaw', 'official GPAW setups releases'),
            ('sg15', 'SG15 pseudopotentials'),
            ('basis', 'basis sets for LCAO mode'),
@@ -101,16 +103,16 @@ class CLICommand:
                 'in GPAW setup search paths')
 
     @staticmethod
-    def run(args, parser):
-        main(args, parser)
+    def run(args):
+        main(args)
 
 
-def main(args, parser):
+def main(args):
     if args.source is None:
         args.list_all = True
 
     def print_blurb():
-        print_setups_info(parser)
+        print_setups_info()
         print()
         print('Run gpaw install-data --SOURCE DIR to install the newest '
               'setups into DIR.')
@@ -157,7 +159,7 @@ def main(args, parser):
 
         if len(urls) == 0:
             url = baseurls[args.source]
-            parser.error(notfound_msg.format(url=url))
+            raise CLIError(notfound_msg.format(url=url))
 
         if args.version:
             matching_urls = [url for url in urls
@@ -175,7 +177,7 @@ def main(args, parser):
                     print_all_urls(args.source, file=fobj)
                 error_msg = fobj.getvalue()
                 if error_msg:
-                    parser.error(error_msg)
+                    raise CLIError(error_msg)
             url, = matching_urls
         else:
             url = urls[0]
@@ -264,7 +266,7 @@ def main(args, parser):
                     print(rcline, file=rcfd)
                 print('Setup path registered in %s.' % rcfilepath)
 
-                print_setups_info(parser)
+                print_setups_info()
     else:
         print('You can manually register the setups by adding the')
         print('following line to %s:' % rcfilepath)
@@ -316,12 +318,13 @@ def get_urls(source):
     return urls
 
 
-def print_setups_info(parser):
+def print_setups_info():
     try:
         import gpaw
     except ImportError as e:
-        parser.error('Cannot import \'gpaw\'.  GPAW does not appear to be '
-                     'installed. %s' % e)
+        raise CLIError(
+            'Cannot import \'gpaw\'.  GPAW does not appear to be '
+            'installed. %s' % e)
 
     # The contents of the rc file may have changed.  Thus, we initialize
     # setup_paths again to be sure that everything is as it should be.

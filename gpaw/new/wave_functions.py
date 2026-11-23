@@ -196,7 +196,7 @@ class WaveFunctions:
     def receive(self, kpt_comm, rank):
         raise NotImplementedError
 
-    def force_contribution(self, potential: Potential, F_av: Array2D):
+    def force_contribution(self, potential: Potential) -> Array2D:
         raise NotImplementedError
 
     def gather_wave_function_coefficients(self) -> np.ndarray | None:

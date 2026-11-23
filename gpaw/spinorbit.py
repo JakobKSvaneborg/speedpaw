@@ -368,7 +368,8 @@ def diagonalize(P_amsi: AtomArrays,
 
     v_nsm = v_nm.reshape((M // 2, 2, M))
     spin_projection_mv = np.einsum(
-        'nsm, vsz, nzm -> mv', v_nsm.conj(), s_vss, v_nsm, optimize=True)
+        'nsm, vsz, nzm -> mv',
+        v_nsm.conj(), s_vss, v_nsm, optimize=True).real
 
     return Pout_amsi, eig_m, v_nm.T, spin_projection_mv
 
@@ -541,7 +542,7 @@ class KPointData:
             for a, P_msi in self.P_amsi.items()}
 
 
-def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
+def soc_eigenstates(dft: DFT | ASECalculator | OldGPAW | str | Path,
                     n1: int = 0,
                     n2: int = None,
                     scale: float = 1.0,
@@ -551,8 +552,8 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
                     occcalc: OccupationNumberCalculator = None,
                     projected: bool = False,
                     ignore_xc_potential: bool = False,
-                    zora: bool | None = None
-                    ) -> SOCResult:
+                    zora: bool | None = None,
+                    log=None) -> SOCResult:
     """Calculate SOC eigenstates.
 
     Parameters:
@@ -582,16 +583,18 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
 
     Returns a SOCResult object covering the whole BZ.
     """
-    from gpaw import GPAW
+    from gpaw.dft import DFT
 
-    if isinstance(calc, (str, Path)):
-        calc = GPAW(calc)
+    if isinstance(dft, (str, Path)):
+        dft = DFT.from_gpw_file(dft)
+    elif not isinstance(dft, DFT):
+        dft = dft.dft
 
     if zora is None:
         raise ValueError('Please specify zora=...')
 
     ibzwfs, e_band, v_Kmn, spin_projections_Kmv = calculate_soc(
-        calc.dft,
+        dft,
         n1=n1,
         n2=n2,
         scale=scale,
@@ -603,7 +606,7 @@ def soc_eigenstates(calc: ASECalculator | OldGPAW | str | Path,
         zora=zora,
         eigenvalues=eigenvalues,
         projected=projected,
-        log=None)
+        log=log)
     return SOCResult(ibzwfs, e_band, v_Kmn, spin_projections_Kmv)
 
 
@@ -708,7 +711,8 @@ def get_radial_potential_derivative(a: Setup,
 
 def get_parity_eigenvalues(calc, ik=0, spin_orbit=False, bands=None, Nv=None,
                            inversion_center=[0, 0, 0], deg_tol=1.0e-6,
-                           tol=1.0e-6):
+                           tol=1.0e-6,
+                           zora=None):
     """Calculates parity eigenvalues at time-reversal invariant k-points.
     Only works in plane wave mode.
     """
@@ -749,7 +753,7 @@ def get_parity_eigenvalues(calc, ik=0, spin_orbit=False, bands=None, Nv=None,
         n1 = bands[0]
         n2 = bands[-1] + 1
         assert (bands == np.arange(n1, n2)).all()
-        soc = soc_eigenstates(calc, n1=n1, n2=n2)
+        soc = soc_eigenstates(calc, n1=n1, n2=n2, zora=zora)
         v_kmn = soc.eigenvectors()
         psit0_mG = np.dot(v_kmn[ik, :, ::2], psit_nG)
         psit1_mG = np.dot(v_kmn[ik, :, 1::2], psit_nG)

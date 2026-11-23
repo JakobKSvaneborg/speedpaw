@@ -367,30 +367,35 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         self.canonical_transformation(H_nn, psit2_nX, data_buffer)
 
     def force_contribution(self,
-                           potential: Potential,
-                           F_av: Array2D) -> None:
+                           potential: Potential) -> np.ndarray:
         xp = self.xp
         dH_asii = potential.dH_asii
         myeig_n = xp.asarray(self.myeig_n)
         myocc_n = xp.asarray(
             self.weight * self.spin_degeneracy * self.myocc_n)
 
+        F_av = xp.zeros((len(dH_asii), 3))
+
         if self.ncomponents == 4:
             self._non_collinear_force_contribution(dH_asii, myocc_n, F_av)
-            return
+        else:
+            F_anvi = self.pt_aiX.derivative(self.psit_nX)
+            for a, F_nvi in F_anvi.items():
+                F_nvi = F_nvi.conj()
+                F_nvi *= myocc_n[:, np.newaxis, np.newaxis]
+                dH_ii = dH_asii[a][self.spin]
+                P_ni = self.P_ani[a]
+                F_av[a] += 2 * xp.einsum(
+                    'nvi, nj, ji -> v', F_nvi, P_ni, dH_ii,
+                    optimize=True).real
+                F_nvi *= myeig_n[:, np.newaxis, np.newaxis]
+                dO_ii = xp.asarray(self.setups[a].dO_ii)
+                F_av[a] -= 2 * xp.einsum(
+                    'nvi, nj, ji -> v', F_nvi, P_ni, dO_ii,
+                    optimize=True).real
 
-        F_anvi = self.pt_aiX.derivative(self.psit_nX)
-        for a, F_nvi in F_anvi.items():
-            F_nvi = F_nvi.conj()
-            F_nvi *= myocc_n[:, np.newaxis, np.newaxis]
-            dH_ii = dH_asii[a][self.spin]
-            P_ni = self.P_ani[a]
-            F_av[a] += 2 * xp.einsum('nvi, nj, ji -> v', F_nvi, P_ni, dH_ii,
-                                     optimize=True).real
-            F_nvi *= myeig_n[:, np.newaxis, np.newaxis]
-            dO_ii = xp.asarray(self.setups[a].dO_ii)
-            F_av[a] -= 2 * xp.einsum('nvi, nj, ji -> v', F_nvi, P_ni, dO_ii,
-                                     optimize=True).real
+        self.domain_band_comm.sum(F_av)
+        return F_av
 
     def _non_collinear_force_contribution(self,
                                           dH_asii,

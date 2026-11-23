@@ -271,6 +271,8 @@ def test_cg_poisson_solver_constant_dielectric(density_generator):
     rho = density_generator(grid, pw, box)
 
     class MockDielectric:
+        eps_version = 0
+
         def __init__(self, eps_gradeps):
             self.eps_gradeps = [e.data for e in eps_gradeps]
 
@@ -316,6 +318,8 @@ def test_cg_poisson_solver_variable_dielectric(density_generator):
     rho = density_generator(grid, pw, box)
 
     class MockDielectric:
+        eps_version = 0
+
         def __init__(self, eps_gradeps):
             self.eps_gradeps = [e.data for e in eps_gradeps]
 
@@ -330,7 +334,7 @@ def test_cg_poisson_solver_variable_dielectric(density_generator):
     end = time.time()
     parprint(f'CG Solver timing: {end - start}')
 
-    phi_operator = solver._operator(phi.data.copy())
+    phi_operator = solver._backend.operator(phi.data.copy())
 
     expected = rho.data.copy()
     expected *= 4 * np.pi
@@ -367,8 +371,10 @@ def test_cg_poisson_solver_tail_subtraction():
     eps_r.data[:] = eps_z
 
     class MockDielectric:
-        """The CG solver just needs `self.eps_gradeps[0]` from the
-        `Dielectric` object."""
+        """The CG solver just needs self.eps_gradeps[0] and
+        self.eps_version from the Dielectric object."""
+        eps_version = 0
+
         def __init__(self, eps_r):
             self.eps_gradeps = [eps_r.data]
 
@@ -389,3 +395,58 @@ def test_cg_poisson_solver_tail_subtraction():
              (zgrid[index2] - zgrid[index1]))
 
     assert slope == pytest.approx(0.0, abs=1e-6)
+
+
+def test_cg_poisson_solver_distributed():
+    """The distributed solve (real plane waves, as for the density, on a
+    world-distributed grid) agrees with the serial one to rounding error,
+    with the same CG iteration counts."""
+    from gpaw.mpi import world
+    grid0 = generate_grid(BOX)  # serial; the helpers want full arrays
+    pw0 = PWDesc(ecut=20.0, cell=grid0.cell, dtype=float)
+    eps0, _ = spherical_dielectric_function(grid0, BOX, epsinf=80.0,
+                                            eps1=1.0)
+    rho0 = generate_dipole_charges(grid0, pw0, BOX)
+
+    grid = grid0.new(comm=world)
+    pw = PWDesc(ecut=20.0, cell=grid.cell, dtype=float, comm=world)
+    eps = grid.empty()
+    eps.scatter_from(eps0.data if world.rank == 0 else None)
+    rho = pw.empty()
+    rho.scatter_from(rho0.data if world.rank == 0 else None)
+
+    class MockDielectric:
+        eps_gradeps = [eps.data]
+        eps_version = 0
+
+    def solve(rtol, dist):
+        solver = SolvationPoissonSolver(pw, grid, MockDielectric(),
+                                        rtol=rtol, maxiter=1000,
+                                        distributed=dist)
+        pcg = solver._pcg
+        niter = []
+
+        def counting_pcg(*args):
+            x, result = pcg(*args)
+            niter.append(result['niter'])
+            return x, result
+
+        solver._pcg = counting_pcg
+        phi = pw.zeros()
+        energy = solver.solve(phi, rho)
+        energy = solver.solve(phi, rho)  # and a warm start
+        return solver, phi, energy, niter
+
+    for rtol in [1e-10, 1e-4]:
+        ref, phi_ref, e_ref, n_ref = solve(rtol, False)
+        solver, phi, e, n = solve(rtol, True)
+        assert not ref.distributed
+        assert solver.distributed == (world.size > 1)
+        err = np.array([abs(phi.data - phi_ref.data).max(),
+                        abs(phi_ref.data).max()])
+        world.max(err)
+        assert err[0] < 1e-12 * err[1]
+        assert e == pytest.approx(e_ref, rel=1e-12, abs=1e-14)
+        if world.rank == 0:  # the serial solver counts on rank 0 only
+            assert n == n_ref
+        assert 'distributed: ' in str(solver)

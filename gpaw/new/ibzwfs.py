@@ -404,14 +404,9 @@ class IBZWaveFunctions(Generic[WFT]):
         self.make_sure_wfs_are_read_from_gpw_file()
         F_av = self.xp.zeros((len(potential.dH_asii), 3))
         for wfs in self:
-            wfs.force_contribution(potential, F_av)
-        hamiltonian.update_wave_functions(self, forces=True)
-        for wfs in self.zero_padded_iter():
-            if isinstance(wfs, PWFDWaveFunctions):
-                hamiltonian.apply_orbital_dependent(
-                    self, D_asii, wfs.psit_nX, wfs.spin,
-                    calculate_energy=False, F_av=F_av)
-        self.kpt_band_comm.sum(F_av)
+            F_av += wfs.force_contribution(potential)
+        self.kpt_comm.sum(F_av)
+        F_av += hamiltonian.force_contribution(self, D_asii)
         return F_av
 
     def write(self, writer: Writer, flags) -> None:
@@ -656,12 +651,16 @@ class IBZWaveFunctions(Generic[WFT]):
 
         return e_kin + e_kin_paw
 
-    def number_of_occupied_bands(self,
-                                 tolerance: float = 1e-5) -> int:
-        nocc = 0
+    def highest_occupied_bands(self, tolerance: float = 1e-5) -> list[int]:
+
+        # return the highest occupied band
+        nocc_s = [0 for _ in range(self.nspins)]
         for wfs in self:
-            nocc = max(nocc, int((wfs.occ_n > tolerance).sum()))
-        return int(self.kpt_comm.max_scalar(nocc))
+            mask = wfs.occ_n > tolerance
+            highest_occupied = np.flatnonzero(mask)[-1] if np.any(mask) else -1
+            nocc_s[wfs.spin] = int(max(nocc_s[wfs.spin], highest_occupied + 1))
+
+        return [int(self.kpt_comm.max_scalar(nocc)) for nocc in nocc_s]
 
 
 def bytes_for_projectors(ibzwfs: IBZWaveFunctions) -> int:

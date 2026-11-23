@@ -44,12 +44,15 @@ class NoCavity:
 
 
 class Vacuum:
+    def __init__(self):
+        self.eps_version = 0
+
     def set_grid_descriptor(self, gd):
         self.eps_gradeps = [gd.zeros() for _ in range(4)]
         self.eps_gradeps[0][:] = 1.0
 
     def allocate(self):
-        pass
+        self.eps_version += 1
 
     def todict(self):
         return {}

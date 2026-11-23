@@ -229,15 +229,19 @@ class SolvationExtension(Extension):
         self._atoms_moved = False
 
     def force_contribution(self, nt_r, vHt_r):
-        if isinstance(vHt_r.desc, PWDesc):
-            # vHt_r (and nt_r) arrive as PWArray in plane-wave mode and are
-            # reconstructed onto the fine grid.
-            vHt_r = pw_to_grid(vHt_r, self.grid)
-            nt_r = None  # not implemented for density-dependent cavities
-
         F_av = np.zeros((len(self.atoms), 3))
-        add_el_force_correction(
-            nt_r, vHt_r, self.grad_v, self.cavity, self.dielectric, F_av)
+        if self.cavity.depends_on_atomic_positions:
+            if isinstance(vHt_r.desc, PWDesc):
+                # vHt arrives as a PWArray in plane-wave mode. Take its
+                # gradient in reciprocal space, as the PW Poisson operator
+                # does, so that the force is the exact derivative of the
+                # electrostatic energy that solver computes.
+                grad2_r = pw_grad_squared(vHt_r, self.grid)
+                nt_r = None  # not implemented for density-dependent cavities
+            else:
+                grad2_r = grad_squared(vHt_r, self.grad_v)
+            add_el_force_correction(
+                nt_r, grad2_r, self.cavity, self.dielectric, F_av)
 
         density = DensityWrapper(nt_r)
 
@@ -261,11 +265,15 @@ class SolvationExtension(Extension):
         return F_av
 
 
-def add_el_force_correction(nt_r, vHt_r, grad_v, cavity, dielectric, F_av):
-    if not cavity.depends_on_atomic_positions:
-        return
+def add_el_force_correction(nt_r, grad2_r, cavity, dielectric, F_av):
+    """Add the force from the moving cavity (shifting the dielectric).
 
-    fixed_r = grad_squared(vHt_r, grad_v)  # XXX grad_vHt_g inexact in bmgs
+    grad2_r is |grad vHt|^2 on the fine grid. In pw mode this is exact.
+    In fd mode it comes from finite-difference stencils, which are not the
+    exact derivative of the weighted-FD Poisson energy (an error that
+    decreases with h).
+    """
+    fixed_r = grad2_r.copy()
     fixed_r.data *= 1 / (8 * np.pi) * dielectric.del_eps_del_g_g
 
     density = DensityWrapper(nt_r)
@@ -279,6 +287,15 @@ def add_el_force_correction(nt_r, vHt_r, grad_v, cavity, dielectric, F_av):
 class DensityWrapper:
     def __init__(self, nt_r):
         self.nt_g = nt_r.data if nt_r is not None else None
+
+
+def pw_grad_squared(a_h, grid):
+    """|grad a|^2 on grid, with the gradient taken in reciprocal space."""
+    b_r = grid.zeros()
+    for G_G in a_h.desc.G_plus_k_Gv.T:
+        grad_h = a_h.desc.from_data(1j * G_G * a_h.data)
+        b_r.data += pw_to_grid(grad_h, grid).data**2
+    return b_r
 
 
 def grad_squared(a_r, grad_v):

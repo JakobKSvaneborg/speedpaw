@@ -37,7 +37,8 @@ class PW(Mode):
                  pulay_stress: float | None = None,
                  dedecut: float | str | None = None,
                  force_complex_dtype: bool = False,
-                 interpolation: str | int = 'fft'):
+                 interpolation: str | int = 'fft',
+                 soc=None):
         """Plane-wave basis mode.
 
         Only one of ``dedecut`` and ``pulay_stress`` can be used.
@@ -84,8 +85,8 @@ class PW(Mode):
             self.cell_cv = None
         else:
             self.cell_cv = cell / Bohr
-
         super().__init__(force_complex_dtype)
+        self.soc = soc
 
     def __call__(self, parallel, initksl, gd, **kwargs):
         dedepsilon = 0.0
@@ -123,6 +124,8 @@ class PW(Mode):
             dct['dedecut'] = self.dedecut
         if self.interpolation != 'fft':
             dct['interpolation'] = self.interpolation
+        if self.soc is not None:
+            dct['soc'] = self.soc
         return dct
 
 
