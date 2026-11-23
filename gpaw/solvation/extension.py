@@ -74,6 +74,22 @@ class Solvation(ExtensionInput):
                 'dipolelayer': (self.dipolelayer.todict()
                                 if self.dipolelayer else None)}
 
+    def __repr__(self):
+        # Only what differs from self._reference(); todict() has it all:
+        def diff(a, b):
+            if not (isinstance(a, dict) and isinstance(b, dict)):
+                return a
+            return {k: diff(v, b.get(k)) for k, v in a.items()
+                    if k not in b or v != b[k]}
+        args = diff(self.todict(), self._reference().todict())
+        return '{}({})'.format(type(self).__name__, ', '.join(
+            f'{k}={v!r}' for k, v in args.items()))
+
+    @classmethod
+    def _reference(cls):
+        from gpaw.solvation import get_HW14_water_kwargs
+        return cls(**get_HW14_water_kwargs())
+
     def build(self, builder: DFTComponentsBuilder):
         if builder.mode == 'pw':
             bad = [type(o).__name__ for o in (self.cavity, *self.interactions)
