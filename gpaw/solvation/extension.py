@@ -1,4 +1,5 @@
 import warnings
+from textwrap import indent
 
 import numpy as np
 from ase import Atoms
@@ -74,21 +75,8 @@ class Solvation(ExtensionInput):
                 'dipolelayer': (self.dipolelayer.todict()
                                 if self.dipolelayer else None)}
 
-    def __repr__(self):
-        # Only what differs from self._reference(); todict() has it all:
-        def diff(a, b):
-            if not (isinstance(a, dict) and isinstance(b, dict)):
-                return a
-            return {k: diff(v, b.get(k)) for k, v in a.items()
-                    if k not in b or v != b[k]}
-        args = diff(self.todict(), self._reference().todict())
-        return '{}({})'.format(type(self).__name__, ', '.join(
-            f'{k}={v!r}' for k, v in args.items()))
-
-    @classmethod
-    def _reference(cls):
-        from gpaw.solvation import get_HW14_water_kwargs
-        return cls(**get_HW14_water_kwargs())
+    def __repr__(self):  # the log header; build() logs the settings
+        return f'{type(self).__name__}()'
 
     def build(self, builder: DFTComponentsBuilder):
         if builder.mode == 'pw':
@@ -98,6 +86,11 @@ class Solvation(ExtensionInput):
                 raise NotImplementedError(
                     'Plane-wave solvation does not currently support '
                     f'density-dependent {", ".join(bad)}; use fd mode.')
+        parts = [self.cavity, self.dielectric, *self.interactions]
+        if self.dipolelayer:
+            parts.append(f'Dipole layer: {self.dipolelayer}')
+        builder.log('\nImplicit solvation:\n' +
+                    indent('\n'.join(map(str, parts)), '  ') + '\n')
         return SolvationExtension(
             cavity=self.cavity,
             dielectric=self.dielectric,
