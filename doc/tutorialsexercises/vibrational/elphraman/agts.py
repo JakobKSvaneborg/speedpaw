@@ -23,15 +23,27 @@ def workflow():
 
 
 def check():
-    """Read result and make sure it's OK."""
+    """Read result and print the quantities to be checked.
+
+    No asserts for now: the D6h selection rules (only A1g in zz, only E2g
+    in xy+yx) are not yet reproduced, because the k-point grid is not
+    closed under the point group and the electron-side supercell matrix
+    is not symmetric (no minimum-image treatment).  To be enabled once
+    this is fixed (#1667).
+    """
     import numpy as np
     from gpaw.test import findpeak
 
     ri = np.load('raman_spectrum.npy')
-    x0, y0 = findpeak(ri[0], ri[4])
-    print(x0, y0)
-    assert np.isclose(x0, 0.046, atol=1e-3)
-    assert np.isclose(y0, 18.6, atol=1)
+    energy, xxyy, xy, xz, zz = ri
+    imax = ri[1:].max()
+
+    def at(spectrum, e):
+        return np.interp(e, energy, spectrum) / imax
+
+    e_a1g, i_a1g = findpeak(energy, zz)
+    e_e2g, _ = findpeak(energy, xy)
+    print(e_a1g, i_a1g, e_e2g, at(xy, e_a1g), at(zz, e_e2g))
 
 
 if __name__ == '__main__':

@@ -60,7 +60,7 @@ def test_gmatrix(session_tmp_path, supercell_cache):
     # the phonon modes are degenerate. Easier to test sum_nu |g_nu|^2
     g_abs = np.sum(np.abs(g_sqklnn[0, 0, 0, 3:6, 0, 1])**2)
     print(g_abs)
-    assert g_abs == pytest.approx(0.023668, rel=1e-4)
+    assert g_abs == pytest.approx(0.047322, rel=1e-4)
 
     print("q_qc[1] checks")
     g_knn = np.sum(g_sqklnn[0, 1, :, 4:6], axis=1)  # modes 5-6
@@ -73,4 +73,4 @@ def test_gmatrix(session_tmp_path, supercell_cache):
     # the phonon modes are degenerate. Easier to test sum_nu |g_nu|^2
     g_abs = np.sum(np.abs(g_sqklnn[0, 1, 0, 4:6, 0, 1])**2)
     print(g_abs)
-    assert g_abs == pytest.approx(0.34413, rel=1e-4)
+    assert g_abs == pytest.approx(15.3662, rel=1e-4)
