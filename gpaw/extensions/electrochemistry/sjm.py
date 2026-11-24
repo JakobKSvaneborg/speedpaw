@@ -121,6 +121,9 @@ class SJM(ExtensionInput):
     """
 
     name = 'sjm'
+    # Normalized PW compensation charges, else the dipole layer's
+    # vacuum shift times their stray charge enters the energy:
+    backwards_compatible = False
 
     def __init__(self,
                  potentiostat: Potentiostat | dict | None = None,

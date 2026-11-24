@@ -94,7 +94,15 @@ class DFTComponentsBuilder:
                              'SC Non-collinear calculations')
 
         self._backwards_comatible = params.experimental.get(
-            'backwards_compatible', True)
+            'backwards_compatible',
+            all(getattr(ext, 'backwards_compatible', True)
+                for ext in params.extensions))
+        if not (self._backwards_comatible or
+                'backwards_compatible' in params.experimental):
+            self.log('Warning: Backwards compatibility was turned off by an '
+                     'extension, making the resulting numbers numerically '
+                     'different compared to previous GPAW versions. Note that '
+                     'Solvation and SJM turn this off by default.\n')
 
         ffilter: Callable | None
         if self.mode != 'pw':
