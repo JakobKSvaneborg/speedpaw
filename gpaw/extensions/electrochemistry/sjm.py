@@ -433,6 +433,8 @@ class SJM(ExtensionInput):
                 for key, part in [('potentiostat', self.potentiostat),
                                   ('solvation', self.solvation)]}
 
+    __repr__ = Solvation.__repr__
+
 
 def _write_trace_in_z(a_r: UGArray, filename: str) -> None:
     """Write a quantity as a function of the z coordinate only.
