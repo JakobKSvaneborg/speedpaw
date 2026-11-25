@@ -25,11 +25,7 @@
 #define THIRD  0.33333333333333333
 #define NMIN   1.0E-10
 
-#ifdef GPAW_64_BIT_INDEXING
 typedef int64_t gpaw_index_t;
-#else
-typedef int gpaw_index_t;
-#endif
 
 void gpaw_device_synchronize()
 {
