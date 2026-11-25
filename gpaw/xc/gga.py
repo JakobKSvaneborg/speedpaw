@@ -167,7 +167,7 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
     sigma_xg after calling this function.
     """
     if not isinstance(gradn_svg, np.ndarray):
-        tmp_r = np.empty_like(gradn_svg[0, 0])
+        tmp_r = np.empty(gradn_svg.shape[2:5])
         grad_v = [Grad(grad, tmp_r) for grad in grad_v]
     nspins = len(v_sg)
     # vv_g is a calculation buffer.  Its contents will be corrupted.
@@ -192,7 +192,7 @@ class Grad:
 
     def __call__(self, n_r, gradn_r):
         self.grad(cp.asnumpy(n_r), self.tmp_r)
-        gradn_r[:] = cp.asarray(self.tmp_r.data)
+        gradn_r[:] = cp.asarray(self.tmp_r)
 
 
 def gga_vars(gd, grad_v, n_sg):
