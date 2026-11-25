@@ -36,6 +36,7 @@ from gpaw.new.xc import create_functional
 from gpaw.setup import Setups
 from gpaw.typing import Array2D, ArrayLike1D, ArrayLike2D, DTypeLike
 from gpaw.utilities.gpts import get_number_of_grid_points
+from gpaw.utilities import compiled_with_sl
 
 if TYPE_CHECKING:
     from gpaw.dft import Parameters
@@ -523,6 +524,10 @@ def create_communicators(comm: MPIComm,
                         domain=domain,
                         band=band)
     comms = parallelization.build_communicators()
+    if not compiled_with_sl() and comms['b'].size > 1:
+        raise ValueError('Parallelization over band not supported '
+                         'without Scalapack!')
+
     comms['w'] = comm
 
     # We replace size=1 MPI communications with serial_comm so that
