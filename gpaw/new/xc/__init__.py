@@ -309,9 +309,16 @@ def gradient_and_sigma(grad_v, n_sr: UGArray) -> tuple[UGArray, UGArray]:
     xp = n_sr.xp
 
     gradn_svr = n_sr.desc.empty((nspins, 3), xp=xp)
+    if xp is not np:
+        n_sr = n_sr.to_xp(np)
+        gradn_r = n_sr.desc.empty()
     for v, grad in enumerate(grad_v):
         for s in range(nspins):
-            grad(n_sr[s], gradn_svr[s, v])
+            if xp is np:
+                grad(n_sr[s], gradn_svr[s, v])
+            else:
+                grad(n_sr[s], gradn_r)
+                gradn_svr.data[s, v] = xp.asarray(gradn_r.data)
 
     sigma_xr = n_sr.desc.empty(nspins * 2 - 1, xp=xp)
     dot_product(gradn_svr[0], None, sigma_xr[0])
