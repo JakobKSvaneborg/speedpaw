@@ -310,6 +310,8 @@ def gradient_and_sigma(grad_v, n_sr: UGArray) -> tuple[UGArray, UGArray]:
 
     gradn_svr = n_sr.desc.empty((nspins, 3), xp=xp)
     if xp is not np:
+        # Calculating the gradients on the GPU is currently broken,
+        # so we do it on the CPU:
         n_sr = n_sr.to_xp(np)
         gradn_r = n_sr.desc.empty()
     for v, grad in enumerate(grad_v):
