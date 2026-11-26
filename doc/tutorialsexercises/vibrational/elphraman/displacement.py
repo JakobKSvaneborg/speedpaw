@@ -7,7 +7,7 @@ def get_pw_calc(ecut, kpts):
     return GPAW(mode=PW(ecut),
                 parallel={'sl_auto': True, 'augment_grids': True},
                 xc='PBE',
-                kpts=kpts,
+                kpts={'size': kpts, 'gamma': True},
                 occupations=FermiDirac(0.02),
                 convergence={'energy': 1e-6,
                              'density': 1e-6},
