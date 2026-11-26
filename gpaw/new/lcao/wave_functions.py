@@ -13,6 +13,7 @@ from gpaw.new.wave_functions import WaveFunctions
 from gpaw.setup import Setups
 from gpaw.typing import Array2D
 from gpaw.utilities.blas import mmm
+from gpaw.utilities import compiled_with_sl
 
 
 class LCAOWaveFunctions(WaveFunctions, XP):
@@ -97,32 +98,36 @@ class LCAOWaveFunctions(WaveFunctions, XP):
 
     @property
     def L_MM(self):
-        if self._L_MM is None:
-            S_MM = self.S_MM.copy()
-            S_MM.invcholesky()
-            if self.ncomponents < 4:
-                if self.domain_comm.size == 1 or self.xp is not np:
-                    self._L_MM = S_MM
-                else:
-                    # Distribute L_MM over both band and domain comms:
-                    M, M = S_MM.shape
-                    # New view into S_MM:
-                    S2_MM = S_MM.new(
-                        dist=(self.domain_band_comm,
-                              self.band_comm.size, self.domain_comm.size,
-                              S_MM.dist.br, M),
-                        data=S_MM.data if self.domain_comm.rank == 0 else None)
-                    self._L_MM = S_MM.new(
-                        dist=(self.domain_band_comm,
-                              self.domain_band_comm.size, 1))
-                    S2_MM.redist(self._L_MM)
+        if self._L_MM is not None:
+            return self._L_MM
+        S_MM = self.S_MM.copy()
+        S_MM.invcholesky()
+        if self.ncomponents < 4:
+            distribute = (self.domain_comm.size > 1 and
+                          self.xp is np and
+                          compiled_with_sl())
+            if not distribute:
+                self._L_MM = S_MM
             else:
+                # Distribute L_MM over both band and domain comms:
                 M, M = S_MM.shape
-                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex)
-                L_sMsM.data[:] = 0.0
-                L_sMsM.data[:M, :M] = S_MM.data
-                L_sMsM.data[M:, M:] = S_MM.data
-                self._L_MM = L_sMsM
+                # New view into S_MM:
+                S2_MM = S_MM.new(
+                    dist=(self.domain_band_comm,
+                          self.band_comm.size, self.domain_comm.size,
+                          S_MM.dist.br, M),
+                    data=S_MM.data if self.domain_comm.rank == 0 else None)
+                self._L_MM = S_MM.new(
+                    dist=(self.domain_band_comm,
+                          self.domain_band_comm.size, 1))
+                S2_MM.redist(self._L_MM)
+        else:
+            M, M = S_MM.shape
+            L_sMsM = Matrix(2 * M, 2 * M, dtype=complex)
+            L_sMsM.data[:] = 0.0
+            L_sMsM.data[:M, :M] = S_MM.data
+            L_sMsM.data[M:, M:] = S_MM.data
+            self._L_MM = L_sMsM
         return self._L_MM
 
     def _short_string(self, global_shape):

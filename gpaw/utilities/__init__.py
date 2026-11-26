@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from contextlib import contextmanager
+from functools import cache
 from math import sqrt
 from pathlib import Path
 
@@ -304,10 +305,12 @@ def divrl(a_g, l, r_g):
     return b_g
 
 
+@cache
 def compiled_with_sl():
     return hasattr(cgpaw, 'new_blacs_context')
 
 
+@cache
 def compiled_with_libvdwxc():
     return hasattr(cgpaw, 'libvdwxc_create')
 
