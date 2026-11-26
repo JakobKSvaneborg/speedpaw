@@ -525,7 +525,7 @@ def create_communicators(comm: MPIComm,
                         band=band)
     comms = parallelization.build_communicators()
     if not compiled_with_sl() and comms['b'].size > 1:
-        raise ValueError('Parallelization over band not supported '
+        raise ValueError('Parallelization over bands not supported '
                          'without Scalapack!')
 
     comms['w'] = comm
