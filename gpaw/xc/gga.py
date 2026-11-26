@@ -168,7 +168,7 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
     """
     if not isinstance(gradn_svg, np.ndarray):
         tmp_r = np.empty(gradn_svg.shape[2:5])
-        grad_v = [Grad(grad, tmp_r) for grad in grad_v]
+        grad_v = [GPUGrad(grad, tmp_r) for grad in grad_v]
     nspins = len(v_sg)
     # vv_g is a calculation buffer.  Its contents will be corrupted.
     vv_g = sigma_xg[0]
@@ -185,7 +185,9 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
                 # TODO: can the number of gradient evaluations be reduced?
 
 
-class Grad:
+class GPUGrad:
+    # Our GPU-kernel for doing this is unstable, do we transfer to
+    # the CPU, do the work there and transfer back the result.
     def __init__(self, grad, tmp_r):
         self.grad = grad
         self.tmp_r = tmp_r
