@@ -15,15 +15,13 @@ Version 26.11.0
 
 November ??, 2026: :git:`26.11.0 <../26.11.0>`
 
-* Fixed crashes when using functionals from a GPU-aware Libxc installation.
-
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
 
 * **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
   :mr:`3552`/:issue:`1652`.
 
 * **Wrong forces for spin-polarized hybrid-functional calculations**
-  (EXX, HSE06, PBE0, ...).  Fixed in :mr:`3589`.
+  (EXX, HSE06, PBE0).  Fixed in :mr:`3589`.
 
 * **Wrong electron-phonon supercell matrix** (``gpaw.elph``):
 
@@ -78,6 +76,11 @@ November ??, 2026: :git:`26.11.0 <../26.11.0>`
   parallel computations, as documented in the
   :ref:`GPAW 26.7.0 release notes <mpichanges>`.
 
+* The default value for density convergence has been changed from
+  ``1.0e-4`` to ``1.0e-6`` (see :ref:`manual_convergence`).
+  This will lead to a few more steps in the SCF loop, but also more
+  accurate forces, stress tensors and magnetic moments.
+
 * GPAW's compiled extension now require a C++17 compliant compiler.
   Support for C99 compilation was dropped in the previous release.
 
@@ -89,10 +92,7 @@ November ??, 2026: :git:`26.11.0 <../26.11.0>`
 * GPAW GPU-extension now requires a CUDA device with compute capability 7.0 or
   newer for Nvidia GPUs, and ROCm version 5.0 or newer for AMD GPUs.
 
-* The default value for density convergence has been changed from
-  ``1.0e-4`` to ``1.0e-6`` (see :ref:`manual_convergence`).
-  This will lead to a few more steps in the SCF loop, but also more
-  accurate forces, stress tensors and magnetic moments.
+* Fixed crashes when using functionals from a GPU-aware Libxc installation.
 
 * Improved MGGA initialization (see :mr:`3451`).
 
