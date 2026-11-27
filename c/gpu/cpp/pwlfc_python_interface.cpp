@@ -215,6 +215,80 @@ PyObject* dH_aii_times_P_ani_gpu(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
+PyObject* add_to_atomic_density_matrices_gpu(PyObject* self, PyObject* args)
+{
+    PyObject* occ_n_obj;
+    PyObject* P_ani_obj;
+    PyObject* D_aii_obj;
+    PyObject* ni_a_obj;
+    PyObject* stream_obj;
+    if (!PyArg_ParseTuple(args, "OOOOO",
+                          &occ_n_obj, &P_ani_obj, &D_aii_obj, &ni_a_obj, &stream_obj))
+        return NULL;
+
+    gpuStream_t stream = (gpuStream_t) PyLong_AsVoidPtr(stream_obj);
+    if (gpaw::Array_DIM(ni_a_obj, 0) == 0)
+    {
+        Py_RETURN_NONE;
+    }
+
+    gpaw::PyObjectPinner pinner;
+
+    double* occ_n = pinner.borrow_array_data<double>(occ_n_obj);
+    if (!occ_n)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "Error in input occ_n.");
+        return NULL;
+    }
+    void* P_ani_dev = pinner.borrow_array_data<void>(P_ani_obj);
+    if (!P_ani_dev)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "Error in input P_ani.");
+        return NULL;
+    }
+    double* D_aii_dev = pinner.borrow_array_data<double>(D_aii_obj);
+    if (!D_aii_dev)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "Error in output D_aii.");
+        return NULL;
+    }
+    int32_t* ni_a = pinner.borrow_array_data<int32_t>(ni_a_obj);
+    if (!ni_a)
+    {
+        PyErr_SetString(PyExc_RuntimeError, "Error in input ni_a.");
+        return NULL;
+    }
+
+    int dtypenum = get_dtype(P_ani_obj);
+    assert(get_dtype(occ_n_obj) == NP_DOUBLE);
+    assert(get_dtype(D_aii_obj) == NP_DOUBLE);
+    assert(gpaw::Array_ITEMSIZE(ni_a_obj) == 4);
+
+    int nA = gpaw::Array_DIM(ni_a_obj, 0);
+    int nn = gpaw::Array_DIM(P_ani_obj, 0);
+    int nI = gpaw::Array_DIM(P_ani_obj, 1);
+    int nD = gpaw::Array_SIZE(D_aii_obj);
+    assert(gpaw::Array_SIZE(occ_n_obj) == nn);
+    if (PyErr_Occurred())
+    {
+        return NULL;
+    }
+
+    pinner.commit();
+
+    add_to_atomic_density_matrices_launch_kernel(
+        dtypenum, nA, nn, nI, nD, ni_a, occ_n, P_ani_dev, D_aii_dev, stream);
+
+    pinner.schedule_unpin(0);
+
+    if (PyErr_Occurred())
+    {
+        return NULL;
+    }
+
+    Py_RETURN_NONE;
+}
+
 
 PyObject* pwlfc_expand_gpu(PyObject* self, PyObject* args)
 {

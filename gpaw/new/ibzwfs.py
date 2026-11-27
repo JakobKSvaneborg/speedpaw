@@ -77,7 +77,7 @@ class IBZWaveFunctions(Generic[WFT]):
                create_wfs_func,
                kpt_comm: MPIComm = serial_comm,
                kpt_band_comm: MPIComm = serial_comm,
-               comm: MPIComm = serial_comm,
+               comm: MPIComm = serial_comm
                ) -> Self:
         nspins = ncomponents % 3
         rank_ks = ibz.ranks(kpt_comm, nspins)

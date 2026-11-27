@@ -121,6 +121,9 @@ class SJM(ExtensionInput):
     """
 
     name = 'sjm'
+    # Normalized PW compensation charges, else the dipole layer's
+    # vacuum shift times their stray charge enters the energy:
+    backwards_compatible = False
 
     def __init__(self,
                  potentiostat: Potentiostat | dict | None = None,
@@ -432,6 +435,8 @@ class SJM(ExtensionInput):
         return {key: {'name': type(part).__name__, **part.todict()}
                 for key, part in [('potentiostat', self.potentiostat),
                                   ('solvation', self.solvation)]}
+
+    __repr__ = Solvation.__repr__
 
 
 def _write_trace_in_z(a_r: UGArray, filename: str) -> None:

@@ -149,8 +149,7 @@ class BasisFunctionCollection(BasisFunctionCollectionBase):
         for atom_idx in range(self.num_atoms):
             atom_mu_range = self.get_mu_range_a(atom_idx)
             f_sM[:, atom_mu_range.start:atom_mu_range.stop] = (
-                as_xp(f_asi[atom_idx], xp)
-            )
+                as_xp(f_asi[atom_idx], xp))
 
         self._impl.add_to_density(nt_sG, f_sM)
 

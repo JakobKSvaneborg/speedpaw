@@ -187,10 +187,8 @@ class Formatter(argparse.HelpFormatter):
                             item,
                             width=width - 2,
                             initial_indent='* ',
-                            subsequent_indent='  ',
-                        )
-                        + '\n'
-                    )
+                            subsequent_indent='  ')
+                        + '\n')
             elif block[0] == ' ':
                 # Indented literal block:
                 out += block + '\n'

@@ -295,7 +295,7 @@ class RTTDDFT:
 
     def ipropagate(self,
                    time_step: float = 1e-3,
-                   maxiter: int = 2000,
+                   maxiter: int = 2000
                    ) -> Generator[float]:
         """Propagate the electronic system.
 

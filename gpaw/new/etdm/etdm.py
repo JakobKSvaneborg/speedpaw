@@ -21,7 +21,7 @@ class ETDM:
         a_u_init: np.ndarray,
         maxiter=100,
         tolerance=5.0e-4,
-        update_ref=False,
+        update_ref=False
     ):
         """
         Initialize the ETDM optimizer.

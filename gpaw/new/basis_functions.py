@@ -86,8 +86,7 @@ class BasisFunctionDesc:
         return (
             self.l == other.l
             and self.cutoff == other.cutoff
-            and np.array_equal(self.f_r, other.f_r)
-        )
+            and np.array_equal(self.f_r, other.f_r))
 
     @staticmethod
     def from_legacy_spline(spline: Spline) -> "BasisFunctionDesc":
@@ -154,8 +153,7 @@ class AtomStaticData:
 
         self.phi_aj: list[list[BasisFunctionDesc]] = [
             [self.phi_i[idx] for idx in indices]
-            for indices in self.spline_indices_a
-        ]
+            for indices in self.spline_indices_a]
         """Holds data-only descriptors of basis functions for each atom"""
 
         self.mu_range_a: list[range] = []
@@ -949,8 +947,7 @@ class BasisFunctionCollectionBase(ABC):
 
             # --- Fast pass: sphere vs AABB of the grid domain ---
             image_spheres = self.geometry.cull_spheres_domain_aabb(
-                image_spheres
-            )
+                image_spheres)
 
             # --- Exact pass: sphere vs grid block points ---
             image_spheres, sphere_idx_to_blocks, block_to_sphere_indices \

@@ -236,8 +236,7 @@ which_axpy = {
     np.float32: blas.saxpy,
     np.float64: blas.daxpy,
     np.complex64: blas.caxpy,
-    np.complex128: blas.zaxpy
-}
+    np.complex128: blas.zaxpy}
 
 
 def axpy(alpha, x, y):

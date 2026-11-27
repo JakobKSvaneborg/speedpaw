@@ -292,7 +292,7 @@ def read_dft_state(reader: ulm.Reader,
                    comm,
                    singlep: bool,
                    log,
-                   **kwargs,
+                   **kwargs
                    ) -> tuple[DFTComponentsBuilder,
                               Parameters,
                               tuple[IBZWaveFunctions,

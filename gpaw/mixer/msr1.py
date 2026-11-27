@@ -263,11 +263,13 @@ class MSR1Mixer(BaseMixer):
             beta_h = alpha_h.copy()
 
         # Rank 0 decides:
-        B = self.xp.asarray(B)
+        B = self.xp.asarray([B])
         self.world.broadcast(B, 0)
+        B = B[0]
         self.world.broadcast(beta_h, 0)
-        A = self.xp.asarray(A)
+        A = self.xp.asarray([A])
         self.world.broadcast(A, 0)
+        A = A[0]
 
         self.pk_1sX.data[:] = 0
         self.uk_1sX.data[:] = self.Rc_hsX[-1].data
@@ -313,9 +315,9 @@ class MSR1Mixer(BaseMixer):
                            s_hsX: XArray,
                            A_hh: ArrayND,
                            BR_h: ArrayND):
-        s_hh = s_hsX.matrix_elements(s_hsX)
-        s_hh.tril2full()
-        s_hh = s_hh.data
+        S_hh = s_hsX.matrix_elements(s_hsX)
+        S_hh.tril2full()
+        s_hh = S_hh.data
         s_hh *= B**2
 
         A_hh = self.xp.linalg.inv(A_hh)
@@ -395,8 +397,9 @@ class MSR1Mixer(BaseMixer):
                 good_broydenness -= 2**(-iter) * max_gb
         good_broydenness -= 2**(-iter) * max_gb
         good_broydenness *= self.gb_scale
-        self.world.broadcast(good_broydenness, 0)
-        return good_broydenness
+        gb = self.xp.asarray([good_broydenness])
+        self.world.broadcast(gb, 0)
+        return gb[0]
 
     def pratt_step(self, nt_sX: XArray, D_asii: AtomArrays,
                    density: Density) -> float:

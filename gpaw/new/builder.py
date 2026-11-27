@@ -36,6 +36,7 @@ from gpaw.new.xc import create_functional
 from gpaw.setup import Setups
 from gpaw.typing import Array2D, ArrayLike1D, ArrayLike2D, DTypeLike
 from gpaw.utilities.gpts import get_number_of_grid_points
+from gpaw.utilities import compiled_with_sl
 
 if TYPE_CHECKING:
     from gpaw.dft import Parameters
@@ -94,7 +95,15 @@ class DFTComponentsBuilder:
                              'SC Non-collinear calculations')
 
         self._backwards_comatible = params.experimental.get(
-            'backwards_compatible', True)
+            'backwards_compatible',
+            all(getattr(ext, 'backwards_compatible', True)
+                for ext in params.extensions))
+        if not (self._backwards_comatible or
+                'backwards_compatible' in params.experimental):
+            self.log('Warning: Backwards compatibility was turned off by an '
+                     'extension, making the resulting numbers numerically '
+                     'different compared to previous GPAW versions. Note that '
+                     'Solvation and SJM turn this off by default.\n')
 
         ffilter: Callable | None
         if self.mode != 'pw':
@@ -515,6 +524,10 @@ def create_communicators(comm: MPIComm,
                         domain=domain,
                         band=band)
     comms = parallelization.build_communicators()
+    if not compiled_with_sl() and comms['b'].size > 1:
+        raise ValueError('Parallelization over bands not supported '
+                         'without Scalapack!')
+
     comms['w'] = comm
 
     # We replace size=1 MPI communications with serial_comm so that

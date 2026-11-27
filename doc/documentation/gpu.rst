@@ -62,7 +62,7 @@ If you intend to go to really large systems, you need to enable 64-bit
 array indexing in kernels.  This is done by adding ``define_macros +=
 [('GPAW_64_BIT_INDEXING', None)]`` to the ``siteconfig.py``. Note: In GPAW
 master, GPAW's MPI wrappers are only equiped to send int32 messages (the
-int64 MPI is coming, but not yet merged to master.
+int64 MPI is coming, but not yet merged to master).
 
 
 In addition, libraries list should be appended by GPU blas and GPU runtime libraries. See the examples below for examples of how to utilize these commands.

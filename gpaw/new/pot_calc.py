@@ -116,7 +116,7 @@ class PotentialCalculator:
     def calculate_without_orbitals(self,
                                    density,
                                    ibzwfs=None,
-                                   vHt_x: XArray | None = None,
+                                   vHt_x: XArray | None = None
                                    ) -> tuple[Potential,
                                               DFTEnergies,
                                               AtomArrays]:
@@ -134,7 +134,7 @@ class PotentialCalculator:
     def calculate(self,
                   density,
                   ibzwfs=None,
-                  vHt_x: XArray | None = None,
+                  vHt_x: XArray | None = None
                   ) -> tuple[Potential, DFTEnergies, AtomArrays]:
         energies, vt_sR, dedtaut_sr, vHt_x, V_aL, e_stress = (
             self.calculate_pseudo_potential(density, vHt_x))

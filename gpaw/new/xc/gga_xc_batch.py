@@ -136,7 +136,7 @@ def get_density_and_grad(engine: Engine,
                          angular_gradient_nLv,
                          radial_spacing_g,
                          inverse_radius2_g,
-                         spinpol: bool,
+                         spinpol: bool
                          ) -> tuple[TensorResult, TensorResult]:
     """Construct two densities and aa/ab/bb sigma on the full radial grid."""
     # density_asng contains n_s(r) for both spins.
