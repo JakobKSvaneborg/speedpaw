@@ -9,15 +9,15 @@ Spin-direction constrained DFT
 ------------------------------
 
 Suppose we want to constrain the direction of the spin magnetic moment
-`\vec{m}_a` at some atomic site `a` along some target direction defined by
-the unit vector `\vec{\hat{u}}_a`. This can be done by
+`\mathbf{m}_a` at some atomic site `a` along some target direction defined by
+the unit vector `\mathbf{\hat{u}}_a`. This can be done by
 introducing the penalty functional
 
 .. math::
 
     E_\mathrm{cDFT}=\Lambda
-    \left({\vphantom{\frac{1}{1}}\vec{m}_a-\vec{\hat{u}}_a\left({\vec{\hat{u}}_a\cdot\vec{m}_a}\right)}\right)^2
-    =\Lambda\left({\vphantom{\frac{1}{1}}\vec{m}_a\cdot\vec{m}_a-\left({\vec{\hat{u}}_a\cdot\vec{m}_a}\right)^2}\right),
+    \left({\vphantom{\frac{1}{1}}\mathbf{m}_a-\mathbf{\hat{u}}_a\left({\mathbf{\hat{u}}_a\cdot\mathbf{m}_a}\right)}\right)^2
+    =\Lambda\left({\vphantom{\frac{1}{1}}\mathbf{m}_a\cdot\mathbf{m}_a-\left({\mathbf{\hat{u}}_a\cdot\mathbf{m}_a}\right)^2}\right),
 
 with the penalty `\Lambda` in units of eV pr.  `\mu_\mathrm{B}^2`.
 We take advantage of the PAW formalism to
@@ -26,9 +26,15 @@ Reminder, the atomic spin density matrices are defined through
 
 .. math::
 
-    D^a_{x,i_1i_2}&=\sum_{\vec{k}n}f_{\vec{k}n}\left({\braket{\widetilde{\psi}_{\vec{k}\uparrow n}}{\widetilde{p}^a_{i_1}}\braket{\widetilde{p}^a_{i_2}}{\widetilde{\psi}_{\vec{k}\downarrow n}}+\braket{\widetilde{\psi}_{\vec{k}\downarrow n}}{\widetilde{p}^a_{i_1}}\braket{\widetilde{p}^a_{i_2}}{\widetilde{\psi}_{\vec{k}\uparrow n}}}\right), \\
-    D^a_{y,i_1i_2}&=-i\sum_{\vec{k}n}f_{\vec{k}n}\left({\braket{\widetilde{\psi}_{\vec{k}\uparrow n}}{\widetilde{p}^a_{i_1}}\braket{\widetilde{p}^a_{i_2}}{\widetilde{\psi}_{\vec{k}\downarrow n}}-\braket{\widetilde{\psi}_{\vec{k}\downarrow n}}{\widetilde{p}^a_{i_1}}\braket{\widetilde{p}^a_{i_2}}{\widetilde{\psi}_{\vec{k}\uparrow n}}}\right), \\
-    D^a_{z,i_1i_2}&=\sum_{\vec{k}n}f_{\vec{k}n}\left({\braket{\widetilde{\psi}_{\vec{k}\uparrow n}}{\widetilde{p}^a_{i_1}}\braket{\widetilde{p}^a_{i_2}}{\widetilde{\psi}_{\vec{k}\uparrow n}}-\braket{\widetilde{\psi}_{\vec{k}\downarrow n}}{\widetilde{p}^a_{i_1}}\braket{\widetilde{p}^a_{i_2}}{\widetilde{\psi}_{\vec{k}\downarrow n}}}\right).
+    D^a_{x,i_1i_2}&=\hphantom{-\mathrm{i}}\sum_{\mathbf{k}n}f_n\left(\mathbf{k}\right)\left(
+        \left<\widetilde{\psi}_{\uparrow n}\left(\mathbf{k}\right)\middle|\widetilde{p}^a_{i_1}\right>\left<\widetilde{p}^a_{i_2}\middle|\widetilde{\psi}_{\downarrow n}\left(\mathbf{k}\right)\right>
+       +\left<\widetilde{\psi}_{\downarrow n}\left(\mathbf{k}\right)\middle|\widetilde{p}^a_{i_1}\right>\left<\widetilde{p}^a_{i_2}\middle|\widetilde{\psi}_{\uparrow n}\left(\mathbf{k}\right)\right>\right), \\
+    D^a_{y,i_1i_2}&=-\mathrm{i}\sum_{\mathbf{k}n}f_n\left(\mathbf{k}\right)\left(
+        \left<\widetilde{\psi}_{\uparrow n}\left(\mathbf{k}\right)\middle|\widetilde{p}^a_{i_1}\right>\left<\widetilde{p}^a_{i_2}\middle|\widetilde{\psi}_{\downarrow n}\left(\mathbf{k}\right)\right>
+       -\left<\widetilde{\psi}_{\downarrow n}\left(\mathbf{k}\right)\middle|\widetilde{p}^a_{i_1}\right>\left<\widetilde{p}^a_{i_2}\middle|\widetilde{\psi}_{\uparrow n}\left(\mathbf{k}\right)\right>\right), \\
+    D^a_{z,i_1i_2}&=\hphantom{-\mathrm{i}}\sum_{\mathbf{k}n}f_n\left(\mathbf{k}\right)\left(
+        \left<\widetilde{\psi}_{\uparrow n}\left(\mathbf{k}\right)\middle|\widetilde{p}^a_{i_1}\right>\left<\widetilde{p}^a_{i_2}\middle|\widetilde{\psi}_{\uparrow n}\left(\mathbf{k}\right)\right>
+       -\left<\widetilde{\psi}_{\downarrow n}\left(\mathbf{k}\right)\middle|\widetilde{p}^a_{i_1}\right>\left<\widetilde{p}^a_{i_2}\middle|\widetilde{\psi}_{\downarrow n}\left(\mathbf{k}\right)\right>\right).
 
 If we only wish to constrain the PAW part of the magnetic moment at site `a`, we can write (neglecting the negative sign as is standard in GPAW)
 
@@ -42,12 +48,10 @@ with
 
 .. math::
 
-    N_{i_1i_2}=
-    \braket{\phi^a_{i_1}}{\phi^a_{i_2}}_{\hspace{-2pt}\mathrm{PAW}}=
-    \delta_{l_1l_2}\delta_{m_1m_2}\braket{R^a_{j_1}}{R^a_{j_2}}_{\hspace{-2pt}\mathrm{PAW}}
+    N_{i_1i_2}=\left<\phi^a_{i_1}\middle|\phi^a_{i_2}\right>_{\hspace{-1pt}\mathrm{PAW}}
+              =\delta_{l_1l_2}\delta_{m_1m_2}\left<R^a_{j_1}\middle|R^a_{j_2}\right>_{\hspace{-1pt}\mathrm{PAW}}
 
-i.e. the inner product of partial waves `\phi^a_i` is restricted within PAW spheres.\par\bigskip
-Expanding the dot products in the penalty functional, we get
+i.e. the inner product of partial waves `\phi^a_i` is restricted within PAW spheres. Expanding the dot products in the penalty functional, we get
 
 .. math::
 
