@@ -85,7 +85,7 @@ def get_ecut(ecuts: np.ndarray,
 
 
 def convergence_check(dir: Path,
-                      plot=False,
+                      plot=False
                       ) -> tuple[np.ndarray,
                                  np.ndarray,
                                  np.ndarray,

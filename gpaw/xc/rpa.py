@@ -165,8 +165,7 @@ class RPACalculator:
             weight_w=weights / Hartree / (2 * np.pi),
             ibzq_qc=ibzq_qc,
             weight_q=weight_q,
-            ecut_i=ecut_i,
-        )
+            ecut_i=ecut_i)
 
         self.chi0calc = Chi0Calculator(
             self.gs, self.context.with_txt('chi0.txt'),
@@ -247,8 +246,7 @@ class RPACalculator:
                   end='\n', flush=True)
                 p('E_c(q) = ', end='', flush=False)
                 data.energy_qwi[q, :, i] = self.calculate_q(
-                    chi0_s, m1, m2, gcut
-                )
+                    chi0_s, m1, m2, gcut)
                 energy = data.contribution_from_qpoint(q, i=i)
                 p('%.3f eV' % (energy * Hartree), flush=True)
                 m1 = m2
@@ -287,8 +285,7 @@ class RPACalculator:
             chi0_wvv = chi0.chi0_Wvv[wblocks.myslice]
             chi0_wxvG = chi0.chi0_WxvG[wblocks.myslice]
             energy_w = self.calculate_optical_limit_rpa_energies(
-                qpd, chi0_wGG, chi0_wvv, chi0_wxvG, gcut
-            )
+                qpd, chi0_wGG, chi0_wvv, chi0_wxvG, gcut)
         else:
             energy_w = self.calculate_rpa_energies(qpd, chi0_wGG, gcut)
         return wblocks.all_gather(energy_w)

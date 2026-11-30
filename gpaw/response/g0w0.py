@@ -600,10 +600,10 @@ class G0W0Calculator:
         if self.wcalc.gs.nspins != 1:
             for fxc_mode in self.fxc_modes:
                 if fxc_mode != 'GW':
-                    raise RuntimeError('Including a xc kernel does not '
-                                       'currently work for spin-polarized '
-                                       f'systems. Invalid fxc_mode {fxc_mode}.'
-                                       )
+                    raise RuntimeError(
+                        'Including a xc kernel does not '
+                        'currently work for spin-polarized '
+                        f'systems. Invalid fxc_mode {fxc_mode}.')
 
         self.pair_distribution = distribute_k_points_and_bands(
             self.chi0calc.chi0_body_calc, b1, b2,

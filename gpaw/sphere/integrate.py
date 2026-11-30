@@ -281,8 +281,7 @@ def radial_truncation_function_spline(rcut, drcut, lambd=None):
         # The input f_g is the expansion coefficient of the requested
         # spherical harmonic for the function in question.
         # For l=0, Y = 1/sqrt(4π):
-        f_g=np.sqrt(4 * np.pi) * theta_g,
-    )
+        f_g=np.sqrt(4 * np.pi) * theta_g)
     return spline
 
 

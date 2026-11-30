@@ -22,7 +22,7 @@ def dipole_matrix_elements(*args, **kwargs):
 
 def dipole_matrix_elements_from_calc(calc: ASECalculator,
                                      n1: int,
-                                     n2: int,
+                                     n2: int
                                      ) -> np.ndarray:
     """Calculate dipole matrix-elements (units: eÅ).
 

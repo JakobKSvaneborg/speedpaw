@@ -70,9 +70,7 @@ class HybridXCBase(XCFunctional):
                 'omega': 0.75,
                 'cam': False,
                 'rsf': 'Yukawa',
-                'xc': 'HYB_GGA_XC_LCY_PBE'
-            }
-        }
+                'xc': 'HYB_GGA_XC_LCY_PBE'}}
         self.omega = None
         self.cam_alpha = None
         self.cam_beta = None

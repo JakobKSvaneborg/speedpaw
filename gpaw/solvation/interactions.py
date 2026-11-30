@@ -194,8 +194,7 @@ class LeakedDensityInteraction(Interaction):
         np.multiply(E0, density.nt_g, self.delta_E_delta_g_g)
         self.E = self.gd.integrate(
             density.nt_g * self.delta_E_delta_n_g,
-            global_integral=False
-        )
+            global_integral=False)
         return True
 
     def __str__(self):

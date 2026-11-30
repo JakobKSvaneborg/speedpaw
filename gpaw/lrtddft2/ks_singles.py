@@ -232,8 +232,7 @@ class KohnShamSingles:
         grad_psit2_G = [
             self.calc.wfs.gd.empty(),
             self.calc.wfs.gd.empty(),
-            self.calc.wfs.gd.empty()
-        ]
+            self.calc.wfs.gd.empty()]
 
         # Init gradient operators
         grad = []

@@ -1217,8 +1217,7 @@ parameters: dict[str, dict[str, Any]] = {
 #'At': Missing
  'Rn': {'core': '[Xe]4f5d',   'rcut': [2.30, 2.29, 2.31],
         'vbar': ('f', 1.96), 'rcutcomp': 2.02,
-        'filter': (0.62, 1.69)},
- }
+        'filter': (0.62, 1.69)}}
 
 # Extra setups
 parameters_extra = {
@@ -1264,8 +1263,8 @@ parameters_extra = {
 # 'Pt': {'name': 'soft', 'core': '[Xe]4f', 'rcut': [2.5, 2.7, 2.3],
 #        'rcutcomp': 2.5},  # ver. 0.8
  'Pb': {'name': 'v08',  'core': '[Xe]4f', 'rcut': [2.4, 2.6, 2.4]},  # ver. 0.8
- 'Bi': {'name': 'v08',  'core': '[Xe]4f', 'rcut': [2.2, 2.4, 2.2]},  # ver. 0.8
- }
+ 'Bi': {'name': 'v08',  'core': '[Xe]4f', 'rcut': [2.2, 2.4, 2.2]}}  # ver. 0.8
+
 
 tf_parameters = {
     'B': {'rcut': 1.2},

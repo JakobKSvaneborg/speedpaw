@@ -9,16 +9,14 @@ def test_vdwradii(comm):
         'Ne': 1.54,
         'Ar': 1.88,
         'Kr': 2.02,
-        'Xe': 2.16
-    }
+        'Xe': 2.16}
     # data from Felix Hanke (FHI-AIMS ?)
     data_Hanke = {  # units Anstrom
         'H': 1.640449351,
         'C': 1.8997461838999998,
         'N': 1.7674518813999998,
         'O': 1.6880752998999997,
-        'Cu': 1.9897063095999996,
-    }
+        'Cu': 1.9897063095999996}
     for symbol in ['He', 'Ne', 'Ar', 'Kr', 'H', 'C', 'N', 'O', 'Cu']:
         R = vdWradii([symbol], 'PBE', world=comm)[0]
         if symbol in data_Bondi:

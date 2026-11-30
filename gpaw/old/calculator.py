@@ -1150,8 +1150,7 @@ class GPAW(Calculator):
             nspins=self.wfs.nspins,
             nelectrons=nvalence,
             nkpts=self.wfs.kd.nibzkpts,
-            nbands=self.wfs.bd.nbands
-        )
+            nbands=self.wfs.bd.nbands)
 
         self.log('Occupation numbers:', occ, '\n')
         return occ

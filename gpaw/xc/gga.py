@@ -20,15 +20,12 @@ def stress_gga_term(gd, sigma_xg, gradn_svg, dedsigma_xg):
     for v1 in range(3):
         for v2 in range(3):
             stress_vv[v1, v2] -= 2 * stress_integral(
-                gd, gradn_svg[0, v1] * gradn_svg[0, v2], dedsigma_xg[0]
-            )
+                gd, gradn_svg[0, v1] * gradn_svg[0, v2], dedsigma_xg[0])
             if nspins == 2:
                 stress_vv[v1, v2] -= 2 * stress_integral(
-                    gd, gradn_svg[0, v1] * gradn_svg[1, v2], dedsigma_xg[1]
-                )
+                    gd, gradn_svg[0, v1] * gradn_svg[1, v2], dedsigma_xg[1])
                 stress_vv[v1, v2] -= 2 * stress_integral(
-                    gd, gradn_svg[1, v1] * gradn_svg[1, v2], dedsigma_xg[2]
-                )
+                    gd, gradn_svg[1, v1] * gradn_svg[1, v2], dedsigma_xg[2])
     return stress_vv
 
 

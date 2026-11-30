@@ -95,8 +95,7 @@ class ComplexLorentz:
                             (x - x0) / ((x - x0)**2 + self.width2)) -
                            1.0j * self.width *
                            (1 / ((x + x0)**2 + self.width2) -
-                            1 / ((x - x0)**2 + self.width2))
-                           )
+                            1 / ((x - x0)**2 + self.width2)))
 
     def set_width(self, width=0.08):
         self.width = width
@@ -115,8 +114,7 @@ class ComplexGauss:
                             dawsn((x - x0) * self.wm1)) -
                            1.0j * self.norm *
                            (np.exp(-((x + x0) * self.wm1)**2) -
-                            np.exp(-((x - x0) * self.wm1)**2))
-                           )
+                            np.exp(-((x - x0) * self.wm1)**2)))
 
     def set_width(self, width=0.08):
         self.norm = 1. / width * np.sqrt(np.pi / 2)

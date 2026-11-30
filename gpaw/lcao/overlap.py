@@ -343,8 +343,7 @@ class FourierTransformer(FourierBesselTransformer):
             a_g *= (-1)**((l1 - l2 - l) // 2)
             n = len(a_g) // 256
             s = Spline.from_data(
-                l, 2 * self.rcut, np.concatenate((a_g[::n], [0.0])),
-            )
+                l, 2 * self.rcut, np.concatenate((a_g[::n], [0.0])))
             splines.append(s)
         return OverlapExpansion(l1, l2, splines)
 

@@ -90,8 +90,7 @@ class LrCommunicators:
                         'its parent (or actually its parent parent) has '
                         'different size. Please set up LrCommunicators '
                         'explicitly to avoid this. Or contact developers '
-                        'if this is intentional.'
-                    )
+                        'if this is intentional.')
                 self.eh_comm = gpaw.mpi.serial_comm
             else:
                 self.parent_comm = gpaw.mpi.serial_comm

@@ -119,8 +119,7 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                 'The generalized susceptibility is not well behaved at the '
                 'real axis for metals. Please consider evaluating it in the '
                 'upper-half complex frequency plane.',
-                RealAxisWarning,
-            )
+                RealAxisWarning)
         return self._calculate(*self._set_up_internals(spincomponent, q_c, zd))
 
     def _set_up_internals(self, spincomponent, q_c, zd,

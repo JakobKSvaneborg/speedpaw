@@ -238,8 +238,7 @@ class FXCCorrelation:
             chi0_swvv = [chi0.chi0_Wvv[wblocks.myslice] for chi0 in chi0_s]
             chi0_swxvG = [chi0.chi0_WxvG[wblocks.myslice] for chi0 in chi0_s]
             energy_w = self.calculate_optical_limit_fxc_energies(
-                qpd, chi0_swGG, chi0_swvv, chi0_swxvG, gcut
-            )
+                qpd, chi0_swGG, chi0_swvv, chi0_swxvG, gcut)
         return wblocks.all_gather(energy_w)
 
     def calculate_optical_limit_fxc_energies(
@@ -286,8 +285,7 @@ class FXCCorrelation:
         ibzq2_q = [
             np.dot(ibzq_qc[i] - qpd.q_c,
                    ibzq_qc[i] - qpd.q_c)
-            for i in range(len(ibzq_qc))
-        ]
+            for i in range(len(ibzq_qc))]
 
         qi = np.argsort(ibzq2_q)[0]
 

@@ -400,11 +400,8 @@ def bandstructure(calc_ibz, cutoff, bandpath, delta_ibz_kn, s_power=1 / 2):
                 np.linalg.eigvalsh(
                     np.diag(
                         calc_ibz.get_eigenvalues(kpt=kpt)[
-                            : delta_ibz_kn.shape[1]
-                        ]
-                    )
-                    + delta_ibz_kn[kpt]
-                )
+                            : delta_ibz_kn.shape[1]])
+                    + delta_ibz_kn[kpt])
                 for kpt in range(len(k_ibz_kc))])
 
     k_bz_kc = reciprocal.kpt_Kc
