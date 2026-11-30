@@ -10,21 +10,18 @@ Git master branch
 
 :git:`master <>`.
 
-* Fixed crashes when using functionals from a GPU-aware Libxc installation.
+Version 26.11.0
+===============
+
+November 30, 2026: :git:`26.11.0 <../26.11.0>`
 
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
-
-* **Breaking change**:
-  The deprecated ``gpaw -P N python SCRIPT`` syntax has been removed.
-  Use the new syntax ``mpiexec -n N gpaw python SCRIPT``
-  or a similar command to run
-  parallel computations, as documented :ref:`in GPAW 26.7.0 <mpichanges>`.
 
 * **Wrong forces for ``xc='EXX'`` calculations**.  Fixed in
   :mr:`3552`/:issue:`1652`.
 
 * **Wrong forces for spin-polarized hybrid-functional calculations**
-  (EXX, HSE06, PBE0, ...).  Fixed in :mr:`3589`.
+  (EXX, HSE06, PBE0).  Fixed in :mr:`3589`.
 
 * **Wrong electron-phonon supercell matrix** (``gpaw.elph``):
 
@@ -52,21 +49,50 @@ Git master branch
   :class:`~gpaw.elph.ElectronPhononMatrix`.  Fixed in
   :mr:`3602`/:issue:`1667`.
 
-* GPAW compiled extension now requires a C++17 compliant compiler. Support for
-  C99 compilation was dropped in the previous release.
+* Spin-orbit coupling can now be calculated with the zeroth order
+  regular approximation (ZORA) correction, which
+  is important for heavy elements (see :doi:`10.1063/1.466059`).
+  In order to preserve backwards
+  compatibility, the new ``zora`` keyword argument of the
+  :func:`~gpaw.spinorbit.soc_eigenstates` function, used for post-process
+  non-selfconsistent SOC corrections, is now mandatory.  At some point
+  in the future, ``zora=True`` will become the default.
 
-    * If you encounter issues during compilation or linking or while loading
-      the ``_gpaw`` extension, please ensure your ``siteconfig.py`` is
-      configured to use a C++ compiler instead of a C compiler. Eg. ``mpic++``
-      instead of ``mpicc``.
+* The ``soc`` keyword has been deprecated.  It is now part of the "mode"
+  object: ``mode=PW(..., soc=True)``.
 
-* GPAW GPU-extension now requires a CUDA device with compute capability 7.0 or
-  newer for Nvidia GPUs, and ROCm version 5.0 or newer for AMD GPUs.
+* **Breaking change**: Self-consistent noncollinear calculations with
+  spin-orbit coupling turned on will now use the ZORA correction.
+  Use ``mode=PW(..., soc=True, _no_zora=True)`` to get the old behavior.
+
+* **Breaking change**: BSE (and BSE+) calculations with
+  ``add_soc=True`` (``bse_add_soc=True``) will now use the ZORA correction.
+  Use ``_no_zora=True`` to get the old behavior.
+
+* **Breaking change**:
+  The deprecated ``gpaw -P N python SCRIPT`` syntax has been removed.
+  Use the new syntax ``mpiexec -n N gpaw python SCRIPT``
+  or a similar command to run
+  parallel computations, as documented in the
+  :ref:`GPAW 26.7.0 release notes <mpichanges>`.
 
 * The default value for density convergence has been changed from
   ``1.0e-4`` to ``1.0e-6`` (see :ref:`manual_convergence`).
   This will lead to a few more steps in the SCF loop, but also more
   accurate forces, stress tensors and magnetic moments.
+
+* GPAW's compiled extension now require a C++17 compliant compiler.
+  Support for C99 compilation was dropped in the previous release.
+
+  If you encounter issues during compilation or linking or while loading
+  the ``_gpaw`` extension, please ensure your ``siteconfig.py`` is
+  configured to use a C++ compiler instead of a C compiler. Eg. ``mpic++``
+  instead of ``mpicc``.
+
+* GPAW GPU-extension now requires a CUDA device with compute capability 7.0 or
+  newer for Nvidia GPUs, and ROCm version 5.0 or newer for AMD GPUs.
+
+* Fixed crashes when using functionals from a GPU-aware Libxc installation.
 
 * Improved MGGA initialization (see :mr:`3451`).
 
@@ -99,7 +125,8 @@ Git master branch
 * Implicit solvation calculations are now supported in plane-wave mode, using
   a conjugate-gradient Poisson solver that runs in parallel on all cores.
   The extra cost of the solvent over the same calculation in vacuum is about
-  1.05–1.12× per geometry step (24–96 cores). Plane-wave mode gives a significant
+  1.05–1.12× per geometry step (24–96 cores). Plane-wave mode gives a
+  significant
   performance boost relative to finite-difference calculations, and also
   accelerates Solvated Jellium Method (SJM) calculations.
 
@@ -112,8 +139,8 @@ Git master branch
   :ref:`solvation dipole documentation<solvation_dipole>`
   for examples and options.
 
-* The solvated jellium method (``gpaw.extensions.electrochemistry.SJM``) has been ported
-  to :ref:`newgpaw`. Other than before it is now used as an
+* The solvated jellium method (``gpaw.extensions.electrochemistry.SJM``) has
+  been ported to :ref:`newgpaw`. Other than before it is now used as an
   extension to the GPAW calculator, as described in :ref:`sjm`.
   It now also allows the use of PW-mode.
   ``SJM(solvation=..., potentiostat={...})`` takes the implicit-solvent
@@ -129,7 +156,8 @@ Git master branch
   * ``pot_ref``, ``cip``, ``dirichlet`` and ``fdt`` have no equivalent yet,
     so constant inner potential (CIP) and fluctuation-dissipation theorem
     calculations still need the legacy ``gpaw.solvation.sjm.SJM`` calculator.
-  * The `plane` style for the ``H2O_layer`` keys has been made the default and
+  * The ``plane`` style for the ``H2O_layer`` keys has been made
+    the default and
     will be used if ``H2O_layer`` is set to ``True``. To return to the legacy
     behavior set ``H2O_layer={'style': 'ghost_atoms'}``.
   * We note that numerical values of potentials, energies and excess electrons
@@ -137,32 +165,15 @@ Git master branch
     implementation of the Poisson solver and changed defaults. Thus they
     should not be compared directly.
 
-* Calculations with enough grid-points (`8^3` per core or `16**3` on a GPU)
+* Calculations with enough grid-points (`8^3` per core or `16^3` on a GPU)
   will now distribute the density to all cores for better parallelization of
   the calculation of the Kohn-Sham potential.  Use
   ``parallel={'distribute_density': False}`` to disable this optimization.
 
-* Spin-orbit coupling can now be calculated with the zeroth order
-  regular approximation (ZORA) correction, which
-  is important for heavy elements (see :doi:`10.1063/1.466059`).
-  In order to preserve backwards
-  compatibility, the new ``zora`` keyword argument of the
-  :func:`~gpaw.spinorbit.soc_eigenstates` function, used for post-process
-  non-selfconsistent SOC corrections, is now mandatory.  At some point
-  in the future, ``zora=True`` will become the default.
-
-* The ``soc`` keyword has been deprecated.  It is now part of the "mode"
-  object: ``mode=PW(..., soc=True)``.
-
-* **Breaking change**: Self-consistent noncollinear calculations with
-  spin-orbit coupling turned on will now use the ZORA correction.
-  Use ``mode=PW(..., soc=True, _no_zora=True)`` to get the old behavior.
-
-* **Breaking change**: BSE (and BSE+) calculations with
-  ``add_soc=True`` (``bse_add_soc=True``) will now use the ZORA correction.
-  Use ``_no_zora=True`` to get the old behavior.
-
 * Fixed bug preventing use of SG15-potentials with semi-core states.
+
+* The ``gpaw test`` command will now do a test-calculation in serial
+  and if possible also in parallel on 2 cores.
 
 
 Version 26.7.0

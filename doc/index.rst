@@ -47,6 +47,8 @@ Force: -0.64 eV/Å
 News
 ====
 
+* :ref:`GPAW version 26.11.0 <releasenotes>` released (Nov 30, 2026).
+
 * `Guinea Pig Awareness Week <https://guineapigalliance.com/gpaw/>`__
   (GPAW) is back (Oct 26-30, 2026)
 
