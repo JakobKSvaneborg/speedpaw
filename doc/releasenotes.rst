@@ -13,7 +13,7 @@ Git master branch
 Version 26.11.0
 ===============
 
-November ??, 2026: :git:`26.11.0 <../26.11.0>`
+November 30, 2026: :git:`26.11.0 <../26.11.0>`
 
 * Minimum version requirements: Python 3.11, ASE 3.29.0.
 
