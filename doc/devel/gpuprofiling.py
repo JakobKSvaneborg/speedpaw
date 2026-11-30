@@ -15,7 +15,6 @@ atoms.calc = GPAW(
     parallel={"gpu": True},
     convergence={"density": 3, "eigenstates": 3, "energy": 10},
     kpts=(1, 1, 1),
-    random=True,
-)
+    random=True)
 with global_timer.context(GPUProfiler("gpu")) as timer:
     atoms.get_potential_energy()

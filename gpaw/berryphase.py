@@ -234,8 +234,7 @@ def _polarization_phase(calc):
         'phase_c': phase_c,
         'electronic_phase_c': electronic_phase_c,
         'atomic_phase_c': atomic_phase_c,
-        'dipole_phase_c': dipole_phase_c,
-    }
+        'dipole_phase_c': dipole_phase_c}
 
     return phases_c
 
@@ -250,8 +249,7 @@ def ionic_phase(atoms: Atoms):
 
     results = {
         'phase_c': atomic_phase_c,
-        'atomic_phase_c': atomic_phase_c,
-    }
+        'atomic_phase_c': atomic_phase_c}
 
     return results
 

@@ -174,8 +174,7 @@ def check_distance_to_non_pbc_boundary(atoms, eps=1):
         raise AtomsTooCloseToBoundary(
             'The atoms are too close to a non-pbc boundary '
             'which creates problems when using a dipole correction. '
-            f'Please center the atoms in the unit-cell. Distances: {dist_a}.'
-        )
+            f'Please center the atoms in the unit-cell. Distances: {dist_a}.')
 
 
 def distance_to_non_pbc_boundary(atoms):
