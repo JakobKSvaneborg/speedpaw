@@ -11,8 +11,7 @@ define_macros += [("GPAW_ASYNC",1)]
 libraries += ['mkl_intel_lp64' ,'mkl_sequential' ,'mkl_core',
         'mkl_lapack95_lp64',
         'mkl_scalapack_lp64', 'mkl_blacs_intelmpi_lp64',
-        'pthread', 'xc'
-        ]
+        'pthread', 'xc']
 
 libraries += ['xc']
 # change this to your installation directory

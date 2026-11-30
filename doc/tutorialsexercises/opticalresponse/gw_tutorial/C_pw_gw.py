@@ -8,7 +8,6 @@ gw = G0W0('C_pw_groundstate.gpw',
           eta=0.1,
           bands=(3, 5),
           evaluate_sigma=np.linspace(-50, 75, 500),
-          filename='C-g0w0-pw'
-          )
+          filename='C-g0w0-pw')
 
 gw.calculate()

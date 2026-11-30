@@ -21,8 +21,7 @@ calc = GPAW(mode=LCAO(force_complex_dtype=True),
                                                  (0.5, 0.5)}),
             mixer={'backend': 'no-mixing'},
             nbands='nao',
-            symmetry='off'
-            )
+            symmetry='off')
 
 H2O.calc = calc
 H2O.get_potential_energy()

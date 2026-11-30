@@ -8,8 +8,7 @@ extra_compile_args = [
     '-march=native',
     '-mtune=native',
     '-mavx2',
-    '-fopenmp',  # implies -fopenmp-simd
-]
+    '-fopenmp']  # implies -fopenmp-simd
 extra_link_args = ['-fopenmp']
 
 # blas

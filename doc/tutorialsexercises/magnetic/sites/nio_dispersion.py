@@ -37,8 +37,7 @@ calc = GPAW(mode=PW(1000),
             convergence={'density': 1.0e-6, 'bands': Nb},
             kpts={'size': (Nk, Nk, Nk), 'gamma': True},
             parallel={'domain': 1, 'distribute_density': False},
-            txt='gs.txt',
-            )
+            txt='gs.txt')
 bulk.calc = calc
 bulk.get_potential_energy()
 
@@ -98,8 +97,7 @@ calc = GPAW(mode=PW(1000),
             convergence={'density': 1.0e-6, 'bands': Nb},
             kpts={'size': (Nk, Nk, Nk), 'gamma': True},
             parallel={'domain': 1, 'distribute_density': False},
-            txt='gs_U.txt',
-            )
+            txt='gs_U.txt')
 bulk.calc = calc
 bulk.get_potential_energy()
 

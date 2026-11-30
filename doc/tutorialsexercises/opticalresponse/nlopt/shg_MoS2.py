@@ -20,8 +20,7 @@ params_gs = {
     'occupations': FermiDirac(width=0.05),
     'kpts': {'size': (nk, nk, 1), 'gamma': True},
     'xc': 'PBE',
-    'txt': 'gs.txt'
-}
+    'txt': 'gs.txt'}
 
 # Ground state calculation:
 gs_name = 'gs.gpw'

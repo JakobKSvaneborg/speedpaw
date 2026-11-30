@@ -39,8 +39,7 @@ for n, unocc in enumerate(unocc_n):
     EZ_abr = calculate_pair_site_zeeman_energy(
         gs, sites, context,
         q_c=[0., 0., 0.],  # q-vector of the pair function
-        nbands=nocc + unocc,  # number of bands to include
-    )
+        nbands=nocc + unocc)  # number of bands to include
     EZ_nr[n] = EZ_abr[0, 0]
 
 # Save site sum rule data

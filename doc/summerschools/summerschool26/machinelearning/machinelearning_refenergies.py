@@ -21,15 +21,14 @@ print(elements)
 
 energies = {}
 
-# We need to sort elements, as the order of the set will vary between MPI tasks! 
+# We need to sort elements, as the order of the set will vary between MPI tasks!
 for element in sorted(elements):
     atoms = Atoms(element, positions=[[0,0,0]], cell=cell, pbc=True)
     atoms.center()
     atoms.calc = GPAW(xc='PBE',
                       mode={'name': 'pw', 'ecut': pwcutoff},
                       kpts={'size': kpts},
-                      txt=f'{element}.txt',
-                     )
+                      txt=f'{element}.txt')
     energies[element] = atoms.get_potential_energy()
 
 for element, energy in energies.items():

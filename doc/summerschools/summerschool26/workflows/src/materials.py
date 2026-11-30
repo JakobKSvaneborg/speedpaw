@@ -15,7 +15,6 @@ def workflow(rn):
     calculator = {
         'mode': 'pw',
         'kpts': {'density': 1.0},
-        'txt': 'gpaw.txt'
-    }
+        'txt': 'gpaw.txt'}
     wf = ParametrizedMaterialsWorkflow(calculator=calculator)
     rn.run_workflow(wf)

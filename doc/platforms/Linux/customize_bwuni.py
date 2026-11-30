@@ -6,5 +6,4 @@ extra_link_args += [
     '-lmkl_intel_lp64',
     '-lmkl_core',
     '-lmkl_sequential',
-    '-lmkl_blacs_intelmpi_lp64',
-]
+    '-lmkl_blacs_intelmpi_lp64']

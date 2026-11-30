@@ -46,8 +46,8 @@ rmin_a, rmax_a = get_site_radii_range(gs)
 rc_r = np.linspace(rmin_a[0], rmax_a[0], 51)
 sites = AtomicSites(
     indices=[0],  # indices of the magnetic atoms
-    radii=[rc_r],  # spherical cutoff radii for each magnetic atom
-)
+    radii=[rc_r])  # spherical cutoff radii for each magnetic atom
+
 # and calculate the site properties of interest
 m_ar = calculate_site_magnetization(gs, sites)
 EZ_ar = calculate_site_zeeman_energy(gs, sites)

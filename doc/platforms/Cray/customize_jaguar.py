@@ -7,8 +7,7 @@ mpilinker = mpicompiler
 extra_compile_args += [
     '-O3',
     '-funroll-all-loops',
-    '-fPIC',
-    ]
+    '-fPIC']
 
 libraries= []
 
@@ -30,8 +29,7 @@ extra_link_args = [
     numpy_base+'random/mtrand.a',
     '-L'+dir_base+'zlib-1.2.3-1/lib -lz',
     '-L'+dir_base+'expat-2.0.1-1/lib -lexpat',
-    '-L'+acml_base+' -lacml',
-]
+    '-L'+acml_base+' -lacml']
 
 define_macros += [('GPAW_NO_UNDERSCORE_CBLACS', '1')]
 define_macros += [('GPAW_NO_UNDERSCORE_CSCALAPACK', '1')]

@@ -10,8 +10,7 @@ from gpaw.solvation import (
     EffectivePotentialCavity,
     LinearDielectric,
     GradientSurface,
-    SurfaceInteraction
-)
+    SurfaceInteraction)
 
 
 def write_everything(calc, label):

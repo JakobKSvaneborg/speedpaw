@@ -7,8 +7,7 @@ extra_compile_args = [
     '-O3',
     '-march=native',
     '-mtune=native',
-    '-fopenmp',  # implies -fopenmp-simd
-]
+    '-fopenmp']  # implies -fopenmp-simd
 extra_link_args = ['-fopenmp']
 
 # MKL
