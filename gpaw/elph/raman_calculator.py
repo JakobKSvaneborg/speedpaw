@@ -20,9 +20,10 @@ class ResonantRamanCalculator:
         self,
         calc: GPAW,
         wph_w: ArrayND,
-        momname: str = "mom_skvnm.npy",
+        momname: str = 'mom_skvnm.npy',
         elphname: str = "gsqklnn.npy",
-        raman_name: str = "Rlab"):
+        raman_name: str = "Rlab"
+    ):
         """Resonant Raman Matrix calculator
 
         Parameters
@@ -84,7 +85,8 @@ class ResonantRamanCalculator:
         nc: int,
         nv: int,
         w_in: float,
-        wph_w: ArrayND) -> ArrayND:
+        wph_w: ArrayND
+    ) -> ArrayND:
         """Resonant term of the Raman tensor"""
         nmodes = elph_lnn.shape[0]
         term_l = np.zeros((nmodes), dtype=complex)
