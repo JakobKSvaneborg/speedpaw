@@ -100,7 +100,7 @@ def calculate_soc(dft: DFT,
     eig_skn = ibzwfs.get_all_eigs(broadcast=True)[:, :, n1:n2]
     if eigenvalues is not None:
         assert eigenvalues.shape == eig_skn.shape
-        eig_skn = eigenvalues * Ha
+        eig_skn = eigenvalues / Ha
 
     # <phi_i|dV_adr / r * L_v|phi_j>
     D_asii = dft.density.D_asii
