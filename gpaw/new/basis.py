@@ -100,5 +100,5 @@ class SimpleBasis:
                 _nt_sR += f_s[:, np.newaxis, np.newaxis, np.newaxis] * (
                     phit_R.data**2)
                 I += 1
-        if self.xp is not np:
+        if not isinstance(nt_sR, np.ndarray):
             nt_sR.set(_nt_sR)

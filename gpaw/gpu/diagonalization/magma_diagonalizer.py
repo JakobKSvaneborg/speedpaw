@@ -81,6 +81,7 @@ class MagmaDiagonalizer(NonDistributedDiagonalizer):
                 options.uplo,
                 options.gpus_per_process)
 
+            assert isinstance(eigvecs, cp.ndarray)
             eigvecs.set(host_matrix)
             eigvals = cp.asarray(eigvals)
 

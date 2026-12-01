@@ -185,6 +185,7 @@ class BaseMixer:
             # XXX: Needed since we do compensation on cpu
             out_cpu = out.to_xp(np)
             self.ghat_aLr.add_to(out_cpu, ccc_asL)
+            assert not isinstance(out.data, np.ndarray)
             out.data.set(out_cpu.data)
         else:
             self.ghat_aLr.add_to(out, ccc_asL)
