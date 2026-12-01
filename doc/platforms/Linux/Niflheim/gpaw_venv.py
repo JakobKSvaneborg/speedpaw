@@ -44,16 +44,13 @@ toolchains = {
         mathchain='gfbf-2025b',
         compchain='GCC-14.3.0',
         mpiname='gompi',
-        corechain=_gcccore,
-    ),
+        corechain=_gcccore),
     'intel': dict(
         fullchain='intel-2025b',
         mathchain='iimkl-2025b',
         compchain='intel-compilers-2025.2.0',
         mpiname='iimpi',
-        corechain=_gcccore,
-    )
-}
+        corechain=_gcccore)}
 
 # These modules are always loaded
 module_cmds_all = """\
@@ -80,8 +77,7 @@ module_cmds_tc = {
     'foss': """\
 module load libvdwxc/0.5.0-{fullchain}
 """,
-    'intel': ""
-}
+    'intel': ''}
 
 # Arch dependend modules for GPU stuff - not loaded with --piponly
 module_cmds_gpu = """\
@@ -149,11 +145,15 @@ def compile_gpaw_c_code(gpaw: Path, activate: Path, intel_only: bool) -> None:
     for host in nifllogin:
         if host == 'fjorm' and intel_only:
             continue
-        run(f'time ssh {host} ". {activate} && GPAW_BUILD_JOBS=16 pip install -q --no-build-isolation -e {gpaw}[docs]"')
+        run(f'time ssh {host} ". {activate} && GPAW_BUILD_JOBS=16 '
+            f'pip install -q --no-build-isolation -e {gpaw}[docs]"')
         # Save compiled file
-        remote_arch = run(f"ssh {host} 'echo $CPU_ARCH'", capture_output=True).stdout.decode().strip()  # Single quote needed in command
+        # Single quote needed in command
+        remote_arch = run(f"ssh {host} 'echo $CPU_ARCH'",
+                          capture_output=True).stdout.decode().strip()
         paths = list(gpaw.glob('_gpaw.*.so'))
-        assert len(paths) == 1, f'Expected one shared library, found {str(paths)}'
+        assert len(paths) == 1, ('Expected one shared library, '
+                                 f'found {str(paths)}')
         path = paths[0]
         targetpath = gpaw / 'niflheim_build' / remote_arch
         print(f'Moving {path} to {targetpath}')

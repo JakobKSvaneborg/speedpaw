@@ -43,8 +43,7 @@ df = DielectricFunction(calc='si_large.gpw',
                         frequencies=[0.0],
                         hilbert=False,
                         eta=0.0001,
-                        ecut=150,
-                        )
+                        ecut=150)
 
 epsNLF, epsLF = df.get_macroscopic_dielectric_constant()
 

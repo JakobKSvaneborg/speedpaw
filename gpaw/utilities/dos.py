@@ -30,8 +30,7 @@ def print_projectors(setup):
                ['y', 'z', 'x'],
                ['xy', 'yz', '3z^2-r^2', 'xz', 'x^2-y^2'],
                ['3x^2y-y^3', 'xyz', '5yz^2-yr^2', '5z^3-3zr^2',
-                '5xz^2-xr^2', 'x^2z-y^2z', 'x^3-3xy^2'],
-               ]
+                '5xz^2-xr^2', 'x^2z-y^2z', 'x^3-3xy^2']]
     print(' i n l m')
     print('--------')
     i = 0

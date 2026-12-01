@@ -328,8 +328,7 @@ class MSR1Mixer(BaseMixer):
 
         def errfct(lamb):
             beta_h = self.xp.linalg.solve(
-                A_hh + lamb * self.xp.eye(nold - 1), BR_h
-            )
+                A_hh + lamb * self.xp.eye(nold - 1), BR_h)
             rtnval = (beta_h @ s_hh @ beta_h) - self.trust_radius**2
             return rtnval if self.xp is np else rtnval.get()
 
@@ -352,8 +351,7 @@ class MSR1Mixer(BaseMixer):
                 low_lim = upp_lim
 
         beta_h = self.xp.linalg.solve(
-            A_hh + root * self.xp.eye(nold - 1), BR_h
-        )
+            A_hh + root * self.xp.eye(nold - 1), BR_h)
         scale_factor = self.trust_radius / predicted_radius
         return beta_h, scale_factor
 

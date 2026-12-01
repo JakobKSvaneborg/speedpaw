@@ -88,8 +88,7 @@ class ComputeMaterial:
 @tb.dynamical_workflow_generator_task
 def parametrize_materials_workflow(calculator):
     material_symbols = [
-        'Al', 'Si', 'Ti', 'Cu', 'Ag', 'Au', 'Pd', 'Pt',
-    ]
+        'Al', 'Si', 'Ti', 'Cu', 'Ag', 'Au', 'Pd', 'Pt']
 
     for symbol in material_symbols:
         yield f'mat-{symbol}', ComputeMaterial(

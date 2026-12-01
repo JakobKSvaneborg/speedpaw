@@ -725,8 +725,7 @@ class DielectricFunction(DielectricFunctionCalculator):
             intraband=intraband,
             qsymmetry=qsymmetry,
             integrationmode=integrationmode,
-            rate=rate, eshift=eshift
-        )
+            rate=rate, eshift=eshift)
         super().__init__(chi0calc)
         self.truncation = truncation
 

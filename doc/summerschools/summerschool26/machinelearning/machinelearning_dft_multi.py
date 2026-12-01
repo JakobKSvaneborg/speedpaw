@@ -16,8 +16,7 @@ calc = GPAW(xc='PBE',
             mode={'name': 'pw', 'ecut': pwcutoff},
             kpts={'size': kpts},
             convergence={'forces': 0.01},
-            txt=output + '.txt',
-)
+            txt=output + '.txt')
 # snippet-gpaw-end
 
 # snippet-traj-start

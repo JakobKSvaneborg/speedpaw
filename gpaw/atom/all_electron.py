@@ -877,8 +877,7 @@ class ValenceData:
             pt_jg=multiply_r(setupdata.pt_jg),
             vr_g=vr_g,
             r2dvdr_g=r2dvdr_g,
-            scalarrel=scalarrel,
-        )
+            scalarrel=scalarrel)
 
     @property
     def N(self):

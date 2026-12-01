@@ -53,21 +53,20 @@ def f(filename):
 # The papers here are:
 label_bib = {
     'gpaw1':
-        'Mortensen et al., Phys. Rev. B (2005)',
         # DOI:10.1103/PhysRevB.71.035109
+        'Mortensen et al., Phys. Rev. B (2005)',
     'gpaw2':
-        'Enkovaara et al., J. Phys.: Condens. Matter (2010)',
         # DOI:10.1088/0953-8984/22/25/253202
+        'Enkovaara et al., J. Phys.: Condens. Matter (2010)',
     'lcao':
-        'Larsen et al., Phys. Rev. B (2009)',
         # DOI:10.1103/PhysRevB.80.195112
+        'Larsen et al., Phys. Rev. B (2009)',
     'tddft':
-        'Walter et al., J. Chem. Phys. (2008)',
         # DOI:10.1063/1.2943138
+        'Walter et al., J. Chem. Phys. (2008)',
     'response':
-        'Yan et al., Phys. Rev. B (2011)',
         # DOI:10.1103/PhysRevB.83.245122
-}
+        'Yan et al., Phys. Rev. B (2011)'}
 
 plt.figure(figsize=(8, 4))
 total = {}

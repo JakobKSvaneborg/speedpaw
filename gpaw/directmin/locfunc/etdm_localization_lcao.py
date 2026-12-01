@@ -58,8 +58,7 @@ class LCAOETDMLocalize:
 
         self.solver.release_subspace()
         self.solver.dm_helper.set_reference_orbitals(
-            self.wfs, self.solver.n_dim
-        )
+            self.wfs, self.solver.n_dim)
         self.solver.searchdir_algo.reset()
         for k, kpt in enumerate(self.wfs.kpt_u):
             self.solver.hess[k] = get_approx_analytical_hessian(
@@ -74,12 +73,10 @@ class LCAOETDMLocalize:
         self._log('\nINNER LOOP:')
         self._log(
             '                      Kohn-Sham'
-            '          SIC        Total             '
-        )
+            '          SIC        Total             ')
         self._log(
             '           time         energy:'
-            '      energy:      energy:       G_max:'
-        )
+            '      energy:      energy:       G_max:')
 
     def log_iteration(self, niter, e_total, g_max):
         if self.log is None:

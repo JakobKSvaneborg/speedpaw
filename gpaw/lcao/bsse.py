@@ -19,8 +19,7 @@ zero_function = Spline.from_data(0, min_locfun_radius, [0.0, 0.0, 0.0])
 #
 # We'll use a function which is almost zero for these things
 nonzero_function = Spline.from_data(
-    0, min_locfun_radius, [0.0, 1.0e-12, 0.0],  # XXX
-)
+    0, min_locfun_radius, [0.0, 1.0e-12, 0.0])  # XXX
 
 
 class GhostSetup(BaseSetup):

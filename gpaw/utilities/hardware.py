@@ -9,8 +9,7 @@ moab = {
     'name': '-N ',
     'nodes': '-l nodes=',
     'ppn': ':ppn=',
-    'walltime': '-l walltime=',
-}
+    'walltime': '-l walltime='}
 sbatch = {
     'cmdstr': '#SBATCH ',
     'jobid': '$SLURM_JOB_ID',
@@ -19,15 +18,13 @@ sbatch = {
     'name': '--job-name=',
     'nodes': '--nodes=',
     'tasks': '--tasks-per-node=',
-    'walltime': '--time=',
-}
+    'walltime': '--time='}
 
 _hardware_info = {
     "bwUniCluster": {
         "cores_per_node": 16,
         "loginnodes": [r'uc1n*'],
-        'scheduler': moab,
-    },
+        'scheduler': moab},
     "jureca": {
         "cores_per_node": 24,
         "loginnodes": ["jureca"],
@@ -39,20 +36,15 @@ _hardware_info = {
             'mailtype': '--mail-type=ALL',
             'name': '--job-name=',
             'nodes': '--nodes=',
-            'walltime': '--time=',
-        },
-    },
+            'walltime': '--time='}},
     "nemo": {
         "cores_per_node": 20,
         "loginnodes": [r"login1.nemo.privat"],
-        'scheduler': moab,
-    },
+        'scheduler': moab},
     "justus2": {
         "cores_per_node": 48,
         "loginnodes": [r"login??"],
-        'scheduler': sbatch,
-    }
-}
+        'scheduler': sbatch}}
 
 
 def dhms(secs):

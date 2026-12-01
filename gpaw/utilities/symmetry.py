@@ -205,7 +205,7 @@ def prune_symmetries(rotation_scc: Array3D,
                      *,
                      symmorphic: bool = True,
                      guarantee_group: bool = True,
-                     _backwards_compatible: bool = False,
+                     _backwards_compatible: bool = False
                      ) -> tuple[Array3D, Array2D, Array2D]:
     """Remove symmetries that are not satisfied by the atoms."""
 

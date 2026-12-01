@@ -48,11 +48,10 @@ if cupy:
     for capability in ccap:
         gpu_compile_args += [
             '-gencode',
-            f'arch=compute_{capability},code=sm_{capability}'
-        ]
+            f'arch=compute_{capability},code=sm_{capability}']
     print("gpu_compile_args:", gpu_compile_args, file=sys.stderr)
     libraries += ['cudart', 'cublas']
     library_dirs += [os.path.join(cupy, 'lib'), os.path.join(cuda, 'lib')]
-    
+
 # Now add a EasyBuild "cover-all-bases" library_dirs
 library_dirs += os.getenv('LD_LIBRARY_PATH').split(':')

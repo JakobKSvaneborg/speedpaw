@@ -90,8 +90,7 @@ class ComputeMaterialsWorkflow:
 def parametrize_materials_workflow(calculator):
 
     material_symbols = [
-        'Al', 'Si', 'Ti', 'Cu', 'Ag', 'Au', 'Pd', 'Pt',
-    ]
+        'Al', 'Si', 'Ti', 'Cu', 'Ag', 'Au', 'Pd', 'Pt']
 
     for symbol in material_symbols:
         yield f'mat-{symbol}', ComputeMaterialsWorkflow(

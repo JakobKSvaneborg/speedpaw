@@ -149,8 +149,7 @@ class MGGA(XCFunctional):
                     self.distribute_and_interpolate(
                         tau_swG[s, w], tau_cross_g)
                     stress_contrib = stress_integral(
-                        self.gd, tau_cross_g, dedtaut_sg[s]
-                    )
+                        self.gd, tau_cross_g, dedtaut_sg[s])
                     stress_vv[v1, v2] -= stress_contrib
                     if v1 != v2:
                         stress_vv[v2, v1] -= stress_contrib

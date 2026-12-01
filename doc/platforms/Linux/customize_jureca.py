@@ -13,8 +13,7 @@ libraries = ['mkl_intel_lp64' ,'mkl_sequential' ,'mkl_core',
              'mkl_scalapack_lp64', 'mkl_blacs_intelmpi_lp64',
              'pthread',
              'readline', 'termcap',
-             'xc'
-             ]
+             'xc']
 #libraries = []
 #libraries += []
 

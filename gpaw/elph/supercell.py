@@ -103,8 +103,7 @@ class Supercell:
             'gpts': pot_shape[1:],
             'spinpol': pot_shape[0] == 2,
             'symmetry': {'point_group': False},
-            'parallel': {'domain': 1, 'band': 1},
-        }
+            'parallel': {'domain': 1, 'band': 1}}
         if 'h' in calcdict:
             raise ValueError(
                 "'h' cannot be set; grid is determined from cache")
@@ -351,8 +350,7 @@ class Supercell:
                                 "natom": len(self.atoms),
                                 "supercell": self.supercell,
                                 "gshape": g_sNNMM.shape,
-                                "gtype": g_sNNMM.dtype.name,
-                            }
+                                "gtype": g_sNNMM.dtype.name}
                             handle.save(info)
 
     def set_basis_info(self, *args) -> dict:
@@ -422,8 +420,7 @@ class Supercell:
                 dH1_asp = {}
                 for atom in dHm_asp.keys():
                     dH1_asp[atom] = (dHp_asp[atom] - dHm_asp[atom]) / (
-                        2 * delta / Bohr
-                    )
+                        2 * delta / Bohr)
                 dH1_xasp.append(dH1_asp)
                 x += 1
         return np.array(V1t_xsG), dH1_xasp

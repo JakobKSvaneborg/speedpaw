@@ -688,8 +688,7 @@ class OldSJM(SolvationGPAW):
                 self.log(
                     f'Number of electrons is {p.excess_electrons:.4f} '
                     f'using the FDT, with slope of {p.slope:.4f} V/electron '
-                    f'and vacuum capacitance of ({capacitance:.4f} muF/cm2).'
-                )
+                    f'and vacuum capacitance of ({capacitance:.4f} muF/cm2).')
 
             else:
                 p.excess_electrons += ((p.target_potential - true_potential)

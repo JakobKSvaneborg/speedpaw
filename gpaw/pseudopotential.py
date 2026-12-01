@@ -271,8 +271,7 @@ class PseudoPotential(BaseSetup):
         r, l_comp, g_comp = data.get_compensation_charge_functions()
         assert l_comp == [0]  # Presumably only spherical charges
         self.ghat_l = [
-            Spline.from_data(l, r[-1], g) for l, g in zip(l_comp, g_comp)
-        ]
+            Spline.from_data(l, r[-1], g) for l, g in zip(l_comp, g_comp)]
         self.rcgauss = data.rcgauss
 
         # accuracy is rather sensitive to this

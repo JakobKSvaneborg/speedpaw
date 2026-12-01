@@ -85,8 +85,7 @@ elif GPAW_MPI_BACKEND == 'cgpaw':
     else:
         raise ValueError(
             "GPAW_MPI_BACKEND='cgpaw' requested "
-            "but GPAW is not compiled with MPI"
-        )
+            "but GPAW is not compiled with MPI")
 elif GPAW_MPI_BACKEND == 'serial':
     if probably_executed_by_mpi_launcher():
         msg = (
@@ -97,14 +96,12 @@ elif GPAW_MPI_BACKEND == 'serial':
 ! GPAW appears to be running inside MPI launcher,             !
 ! but MPI parallelism is disabled.                            !
 ! Steps required to enable MPI parallelization:               !
-'''  # noqa: E122
-        )
+''')  # noqa: E122
         if not cgpaw.have_mpi:
             msg += (
 '''
 ! - Build GPAW with MPI support                               !
-'''.lstrip()  # noqa: E122
-            )
+'''.lstrip())  # noqa: E122
         msg += (
 '''
 ! - Run GPAW using `gpaw python` and MPI launcher:            !
@@ -117,8 +114,7 @@ elif GPAW_MPI_BACKEND == 'serial':
 ! More information here:                                      !
 !   https://gpaw.readthedocs.io/releasenotes.html#mpichanges  !
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-'''.lstrip()  # noqa: E122
-        )
+'''.lstrip())  # noqa: E122
         raise RuntimeError(msg)
 
     world = None  # type: ignore

@@ -104,8 +104,7 @@ class Chi0Integrand(Integrand):
             out_ngmax = self.qpd.ngmax
 
         return self._get_any_matrix_element(
-            point, target_method=target_method,
-        ).reshape(-1, out_ngmax)
+            point, target_method=target_method).reshape(-1, out_ngmax)
 
     def _get_any_matrix_element(self, point, target_method):
         qpd = self.qpd

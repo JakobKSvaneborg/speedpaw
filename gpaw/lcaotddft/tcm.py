@@ -117,8 +117,7 @@ class TCM:
             plt.imshow(img, origin='lower',
                        extent=[energy_o[0], energy_o[-1],
                                energy_u[0], energy_u[-1]],
-                       interpolation='bilinear',
-                       )
+                       interpolation='bilinear')
         else:
             linecolor = 'k'
             if cmap == 'magma':

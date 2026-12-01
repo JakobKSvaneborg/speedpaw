@@ -455,8 +455,7 @@ class UPFSetupData:
 
     def get_local_potential(self):
         vbar = Spline.from_data(
-            0, self.rgd.r_g[len(self.vbar_g) - 1], self.vbar_g,
-        )
+            0, self.rgd.r_g[len(self.vbar_g) - 1], self.vbar_g)
         return vbar
 
     # XXXXXXXXXXXXXXXXX stolen from hghsetupdataf

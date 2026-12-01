@@ -43,8 +43,7 @@ class Multipole:
             for m in range(2 * l + 1):
                 self.y_Lg.append(
                     np.sqrt(4 * np.pi / (2 * l + 1)) * r_g ** l *
-                    npY(L, rhat_cg[0], rhat_cg[1], rhat_cg[2])
-                )
+                    npY(L, rhat_cg[0], rhat_cg[1], rhat_cg[2]))
                 self.l_L.append(l)
                 L += 1
 

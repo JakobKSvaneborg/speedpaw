@@ -74,8 +74,7 @@ class LCAOETDM:
                  constraints=None,
                  subspace_convergence=5e-4,
                  localize_every=None,
-                 printinnerloop=False,
-                 ):
+                 printinnerloop=False):
         """Class for direct orbital optimization in LCAO mode.
 
         Parameters
@@ -946,8 +945,7 @@ class LCAOETDM:
                'need_init_orbs': self.need_init_orbs,
                'constraints': self.constraints,
                'subspace_convergence': self.subspace_convergence,
-               'excited_state': self.excited_state
-               }
+               'excited_state': self.excited_state}
         if self.gmf:
             ret['partial_diagonalizer'] = \
                 self.searchdir_algo.partial_diagonalizer.todict()

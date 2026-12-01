@@ -80,8 +80,7 @@ class Dielectric(NeedsGD):
             np.multiply(
                 self.del_eps_del_g_g,
                 cavity.grad_g_vg[i],
-                self.eps_gradeps[1 + i]
-            )
+                self.eps_gradeps[1 + i])
         self.eps_version += 1
 
     def update_eps_only(self):
@@ -128,5 +127,4 @@ class CMDielectric(Dielectric):
         t = 1. - self.cavity.g_g
         self.eps_gradeps[0][:] = (3. * (ei + 2.)) / ((ei - 1.) * t + 3.) - 2.
         self.del_eps_del_g_g[:] = (
-            (3. * (ei - 1.) * (ei + 2.)) / ((ei - 1.) * t + 3.) ** 2
-        )
+            (3. * (ei - 1.) * (ei + 2.)) / ((ei - 1.) * t + 3.) ** 2)

@@ -17,8 +17,7 @@ class TDDFTPES(BasePES):
         self.tolerance = {
             'occupation': 1e-10,
             'magnetic': 2e-6,
-            'grid': 0,
-        }
+            'grid': 0}
         for key in tolerance.keys():
             if key not in self.tolerance:
                 raise RuntimeError("Tolerance key '%s' not known."

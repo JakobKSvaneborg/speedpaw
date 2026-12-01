@@ -8,8 +8,7 @@ from gpaw.solvation import (
     Power12Potential,          # a specific effective potential
     LinearDielectric,  # rule to construct permittivity func from the cavity
     GradientSurface,  # rule to calculate the surface area from the cavity
-    SurfaceInteraction  # rule to calculate non-electrostatic interactions
-)
+    SurfaceInteraction)  # rule to calculate non-electrostatic interactions
 
 # all parameters on the user side of the solvation API follow the ASE
 # unit conventions (eV, Angstrom, ...)

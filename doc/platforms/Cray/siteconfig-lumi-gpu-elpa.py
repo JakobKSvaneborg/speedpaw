@@ -15,8 +15,7 @@ extra_compile_args = [
     '-Wno-stringop-overflow',  # suppress warnings from MPI_STATUSES_IGNORE
     '-Wno-deprecated-declarations',  # PySys_SetArgv() etc deprecated in Python 3.11
     '-Wno-unknown-pragmas',  # suppress warnings from disabled openmp
-    '-Werror',
-    ]
+    '-Werror']
 # extra_link_args = ['-fopenmp']
 
 # FFTW
@@ -48,6 +47,5 @@ gpu_include_dirs = []
 gpu_compile_args = [
     '-g',
     '-O3',
-    '--offload-arch=gfx90a',
-    ]
+    '--offload-arch=gfx90a']
 libraries += ['amdhip64', 'hipblas']

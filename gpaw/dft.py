@@ -441,8 +441,7 @@ class Mixer(Parameter):
             'no-mixing': NoMixing,
             'pulay': Pulay,
             'msr1': MSR1,
-            'multi': MultiMixer
-        }
+            'multi': MultiMixer}
 
         # Clean for dict for backwards compatibility
         if isinstance(mixer, dict):

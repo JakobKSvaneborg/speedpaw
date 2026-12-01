@@ -16,9 +16,7 @@ Nk = 8
 ecut = 600
 calc = GPAW(mode=PW(ecut),
             xc='LDA',
-            kpts=(Nk, Nk, Nk),
-            # txt='gs_fe.txt',
-            )
+            kpts=(Nk, Nk, Nk))
 
 bulk.calc = calc
 bulk.get_potential_energy()

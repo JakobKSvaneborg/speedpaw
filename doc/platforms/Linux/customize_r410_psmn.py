@@ -5,8 +5,7 @@ compiler = 'gcc'
 extra_compile_args += [
     '-O3',
     '-funroll-all-loops',
-    '-fPIC',
-    ]
+    '-fPIC']
 
 libraries = ['gfortran']
 
@@ -21,8 +20,7 @@ extra_link_args = [
     blas_lib_path+'libacml.a',
     lapack_lib_path+'libacml.a',
     '-Wl,-rpath=' + mpi_prefix + 'lib,'
-    '-rpath=' + blas_lib_path
-    ]
+    '-rpath=' + blas_lib_path]
 
 mpicompiler= mpi_prefix + 'bin/mpicc'
 mpilinker = mpicompiler

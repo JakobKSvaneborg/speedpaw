@@ -183,8 +183,7 @@ class QEHChiCalc(ChiCalc):
         else:
             ecut = {
                 'class': 'spherical',
-                'ecut': ecut
-            }
+                'ecut': ecut}
         info['ecut'] = ecut
         info['eta'] = chi0_body.eta
         info['truncation'] = df.truncation

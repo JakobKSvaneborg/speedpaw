@@ -8,8 +8,7 @@ calc = GPAW(mode=PW(600),
             parallel={'band': 1, 'domain': 1},
             occupations=FermiDirac(width=0.01),
             kpts=(15, 15, 1),
-            txt='WS2_gs.txt',
-            )
+            txt='WS2_gs.txt')
 
 a = 3.160
 c = 12.0

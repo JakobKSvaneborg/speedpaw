@@ -8,8 +8,7 @@ library_dirs += ['/opt/intel/Compiler/11.0/074/mkl/lib/em64t']
 libraries = ['mkl_intel_lp64' ,'mkl_sequential' ,'mkl_core',
              'mkl_lapack',
              'mkl_scalapack_lp64', 'mkl_blacs_intelmpi_lp64',
-             'pthread'
-             ]
+             'pthread']
 
 libraries += ['xc']
 # change this to your installation directory

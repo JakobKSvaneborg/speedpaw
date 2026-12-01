@@ -497,8 +497,7 @@ class VDWXC(XCFunctional):
         assert self.libvdwxc is not None
 
         stress0_vv = self.semilocal_xc.stress_tensor_contribution(
-            n_sg, skip_sum=skip_sum
-        )
+            n_sg, skip_sum=skip_sum)
 
         sigma_xg, dedsigma_xg, gradn_svg = gga_vars(self.gd, self.grad_v, n_sg)
         n_sg[:] = np.abs(n_sg)  # XXXX What to do about this?
@@ -804,8 +803,7 @@ def test_selfconsistent(world):
         calc = GPAW(mode='lcao',
                     xc=xc,
                     setups='sg15',
-                    txt='gpaw.%s.txt' % str(xc)  # .kernel.name
-                    )
+                    txt='gpaw.%s.txt' % str(xc))  # .kernel.name
         system.calc = calc
         return system.get_potential_energy()
 

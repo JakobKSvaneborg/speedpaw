@@ -265,8 +265,7 @@ class ECNPropagator(LCAOPropagator):
         q = 0
         if ksl.using_blacs:
             Vkick_vmm = self.wfs.ksl.distribute_overlap_matrix(
-                Vkick_qvmM[kpt.q]
-            )
+                Vkick_qvmM[kpt.q])
         else:
             gcomm.sum(Vkick_qvmM[q])
             Vkick_vmm = Vkick_qvmM[q]
@@ -281,8 +280,7 @@ class ECNPropagator(LCAOPropagator):
         self.calculate_velocity_operator_matrix()
         for kpt in self.wfs.kpt_u:
             kpt.A_MM = (
-                -magnitude * np.einsum('v,vMN->MN', direction, kpt.Vkick_vmm)
-            )
+                -magnitude * np.einsum('v,vMN->MN', direction, kpt.Vkick_vmm))
 
         # Update Hamiltonian (and density)
         self.hamiltonian.update()

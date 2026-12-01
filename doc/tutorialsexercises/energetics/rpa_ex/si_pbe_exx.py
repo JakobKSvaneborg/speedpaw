@@ -24,8 +24,7 @@ bulk_calc = GPAW(mode=PW(pwcutoff),
                  xc='PBE',
                  occupations=FermiDirac(0.01),
                  txt='si_pbe_exx_pbe_output.txt',
-                 parallel={'band': 1}
-                 )
+                 parallel={'band': 1})
 
 bulk_crystal.calc = bulk_calc
 e0_bulk_pbe = bulk_crystal.get_potential_energy()

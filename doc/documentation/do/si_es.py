@@ -17,8 +17,7 @@ calc = GPAW(mode={'name': 'pw',    # Use plane wave mode
             eigensolver=FDPWETDM(converge_unocc=True),
             mixer={'backend': 'no-mixing'},
             occupations={'name': 'fixed-uniform'},
-            spinpol=True,
-            )
+            spinpol=True)
 
 atoms.calc = calc
 E_gs = atoms.get_potential_energy()

@@ -81,9 +81,7 @@ class LinearAbsorbingBoundary(DummyAbsorbingBoundary):
                 np.array([
                     gd.N_c[0] * gd.h_cv[0, 0] * 0.5,  # middle
                     gd.N_c[1] * gd.h_cv[1, 1] * 0.5,
-                    gd.N_c[2] * gd.h_cv[2, 2] * 0.5
-                ])
-            ]
+                    gd.N_c[2] * gd.h_cv[2, 2] * 0.5])]
 
         for i in range(gd.n_c[0]):
             x = (i + gd.beg_c[0]) * gd.h_cv[0, 0]
@@ -153,9 +151,7 @@ class P4AbsorbingBoundary(DummyAbsorbingBoundary):
                 np.array([
                     gd.N_c[0] * gd.h_cv[0, 0] * 0.5,  # middle
                     gd.N_c[1] * gd.h_cv[1, 1] * 0.5,
-                    gd.N_c[2] * gd.h_cv[2, 2] * 0.5
-                ])
-            ]
+                    gd.N_c[2] * gd.h_cv[2, 2] * 0.5])]
 
         if self.width is None:
             self.width = np.linalg.norm(

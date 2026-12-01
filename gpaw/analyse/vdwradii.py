@@ -10,8 +10,7 @@ Bondi64jpc_vdWradii = {  # units Anstrom
     'Ne': 1.54,
     'Ar': 1.88,
     'Kr': 2.02,
-    'Xe': 2.16
-}
+    'Xe': 2.16}
 # Van der Waals Radii after
 # Pekka Pyykko, Chem. Rev. 97 (1997) 597-636
 # Table 2
@@ -20,8 +19,7 @@ Pyykko97cr_vdWradii = {  # units Anstrom
     'Ar': 1.88,
     'Kr': 2.00,
     'Xe': 2.18,
-    'Rn': 2.24
-}
+    'Rn': 2.24}
 collected_vdWradii = Bondi64jpc_vdWradii
 collected_vdWradii['Rn'] = Pyykko97cr_vdWradii['Rn']
 

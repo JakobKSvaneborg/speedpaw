@@ -1022,7 +1022,6 @@ class FastPoissonSolver(BasePoissonSolver):
         lines = [f'{self.__class__.__name__} using',
                  f'    Stencil: {self.stencil_description}',
                  f'    FFT axes: {self.fft_axes}',
-                 f'    FST axes: {self.fst_axes}',
-                 ]
+                 f'    FST axes: {self.fst_axes}']
         lines.append(BasePoissonSolver.get_description(self))
         return '\n'.join(lines)

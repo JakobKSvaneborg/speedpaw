@@ -116,8 +116,7 @@ class UnixCCompiler(CCompiler):
                    'linker_so'    : ["cc", "-shared"],
                    'linker_exe'   : ["cc"],
                    'archiver'     : ["ar", "-cr"],
-                   'ranlib'       : None,
-                  }
+                   'ranlib'       : None}
 
     if sys.platform[:6] == "darwin":
         executables['ranlib'] = ["ranlib"]

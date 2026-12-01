@@ -64,7 +64,7 @@ class SolvationRealSpaceHamiltonian(RealSpaceHamiltonian):
         solvation = mem.subnode('Solvation')
         for name, obj in [
             ('Cavity', self.cavity),
-            ('Dielectric', self.dielectric),
+            ('Dielectric', self.dielectric)
         ] + [('Interaction: ' + ia.subscript, ia) for ia in self.interactions]:
             obj.estimate_memory(solvation.subnode(name))
 

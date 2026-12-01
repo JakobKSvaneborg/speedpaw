@@ -21,8 +21,7 @@ calc = GPAW(mode=FD(force_complex_dtype=True),
                                                  (0.5, 0.5)},
                                  grad_tol_pz_localization=1.0e-4),
             mixer={'backend': 'no-mixing'},
-            symmetry='off'
-            )
+            symmetry='off')
 
 H2O.set_calculator(calc)
 H2O.get_potential_energy()

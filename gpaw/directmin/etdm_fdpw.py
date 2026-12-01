@@ -332,8 +332,7 @@ class FDPWETDM:
                 'blocksize': self.blocksize,
                 'converge_unocc': self.converge_unocc,
                 'maxiter_unocc': self.maxiter_unocc,
-                'excited_state': self.excited_state
-                }
+                'excited_state': self.excited_state}
 
     def initialize_dm_helper(self, wfs, ham, dens, log):
         self.initialize_eigensolver(wfs, ham)

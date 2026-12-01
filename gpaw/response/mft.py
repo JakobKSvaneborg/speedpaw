@@ -66,8 +66,7 @@ class IsotropicExchangeCalculator:
         # Check that chiks has the assumed properties
         assumed_props = dict(
             gammacentered=True,
-            nblocks=1
-        )
+            nblocks=1)
         for key, item in assumed_props.items():
             assert getattr(chiks_calc, key) == item, \
                 f'Expected chiks.{key} == {item}. '\

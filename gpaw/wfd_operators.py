@@ -27,11 +27,9 @@ class WeightedFDOperator(FDOperator):
             if 0 in op.offset_p:
                 assert op.offset_p[0] == 0
                 self.offset_ps.append(
-                    np.ascontiguousarray(op.offset_p.copy())
-                )
+                    np.ascontiguousarray(op.offset_p.copy()))
                 self.coef_ps.append(
-                    np.ascontiguousarray(op.coef_p.copy())
-                )
+                    np.ascontiguousarray(op.coef_p.copy()))
             else:
                 self.offset_ps.append(
                     np.ascontiguousarray(np.hstack(([0], op.offset_p))))
@@ -76,5 +74,4 @@ class WeightedFDOperator(FDOperator):
         self.operator = cgpaw.WOperator(
             self.nweights, self.weights,
             self.coef_ps, self.offset_ps, self.gd.n_c, self.mp,
-            self.gd.neighbor_cd, self.dtype == float, self.comm, self.cfd
-        )
+            self.gd.neighbor_cd, self.dtype == float, self.comm, self.cfd)

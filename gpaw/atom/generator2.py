@@ -821,8 +821,7 @@ class PAWSetupGenerator:
         *,
         potential_components: plt.Axes | None = None,
         partial_waves: plt.Axes | None = None,
-        projectors: plt.Axes | None = None,
-    ) -> None:
+        projectors: plt.Axes | None = None) -> None:
         if potential_components is not None:
             from .plot_dataset import \
                 get_plot_pot_comps_params_from_generator as get_pc_args
@@ -1550,8 +1549,7 @@ def main(args):
             plot_projectors=bool(args.plot),
             plot_logarithmic_derivatives=args.logarithmic_derivatives,
             separate_figures=args.separate_figures,
-            savefig=(None if args.plot in (True, False) else args.plot),
-        )
+            savefig=(None if args.plot in (True, False) else args.plot))
         if ax_objs and plot_fname is None:
             plt.show()
 

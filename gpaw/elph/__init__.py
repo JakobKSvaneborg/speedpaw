@@ -70,5 +70,4 @@ __all__ = [
     "Supercell",
     "ElectronPhononMatrix",
     "ResonantRamanCalculator",
-    "RamanData",
-]
+    "RamanData"]

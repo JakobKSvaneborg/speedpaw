@@ -123,8 +123,7 @@ class ElectronPhononMatrix:
                 select_atoms=info['indices'].tolist(),
                 delta=info['delta'],
                 center_refcell=True,
-                use_mean_minimum_images=self.use_mean_minimum_images,
-            )
+                use_mean_minimum_images=self.use_mean_minimum_images)
         elif isinstance(phonon, dict):
             # this would need to be updated if Phonon defaults change
             assert phonon.get('center_refcell', True)

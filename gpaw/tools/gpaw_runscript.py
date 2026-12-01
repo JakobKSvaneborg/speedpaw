@@ -18,8 +18,7 @@ defaults = {
     'time': 86400,  # one day in seconds
     'wd': None,
     'queue': None,
-    'smt': False,
-}
+    'smt': False}
 
 
 platforms = {'aix5': 'loadleveler'}

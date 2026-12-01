@@ -768,8 +768,7 @@ class CDFTPotential(ExternalPotential):
             'regions': self.indices_i,
             'constraints': self.v_i * Hartree,
             'n_charge_regions': self.n_charge_regions,
-            'difference': self.difference
-        }
+            'difference': self.difference}
 
     def get_atomic_hamiltonians(self, setups, atom):
         h_cdft_a = np.zeros(setups.shape)

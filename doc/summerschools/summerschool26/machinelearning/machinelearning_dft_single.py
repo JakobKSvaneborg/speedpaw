@@ -16,8 +16,8 @@ atoms.calc = GPAW(xc='PBE',
                   mode={'name': 'pw', 'ecut': pwcutoff},
                   kpts={'size': kpts},
                   convergence={'forces': 0.01},
-                  txt='-',  # output + '.txt',
-)
+                  # txt=output + '.txt')
+                  txt='-')
 forces = atoms.get_forces()
 write(output + '.traj', atoms)
 
