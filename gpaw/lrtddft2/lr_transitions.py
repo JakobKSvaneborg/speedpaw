@@ -122,8 +122,7 @@ class LrtddftTransitions:
             raise RuntimeError(
                 'Linear response matrix is not large enough for the given '
                 'number of processes (or block size) in sl_lrtddft. Please, '
-                'use less processes (or smaller block size).'
-            )
+                'use less processes (or smaller block size).')
 
         # build local part
         omega_matrix = np.zeros((nlrows, nlcols), dtype=float)
@@ -553,8 +552,7 @@ class LrtddftTransitions:
         if index_of_transition >= neigs:
             raise RuntimeError(
                 'Error in get_transition_contributions: '
-                'Index >= number of transitions'
-            )
+                'Index >= number of transitions')
 
         k = index_of_transition
         # local k index

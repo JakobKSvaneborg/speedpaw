@@ -55,8 +55,7 @@ class Davidson(Eigensolver):
         # if use_elpa in parallel is set to True.
         dist_diagonalizers = {
             'scalapack': ScalapackDiagonalizer,
-            'elpa': ElpaDiagonalizer
-        }
+            'elpa': ElpaDiagonalizer}
 
         super().initialize(wfs)
         slcomm, nrows, ncols, slsize = wfs.scalapack_parameters

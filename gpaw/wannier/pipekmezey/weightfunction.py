@@ -20,15 +20,13 @@ from ase.units import Bohr
 
 # Cut-offs: [Ang]
 Rc = {'Fe': 3.762,
-      'O': 3.762,
-      # 'H' : 3.762
-      }
+      'O': 3.762}
+# 'H' : 3.762
 
 # Gauss-width: [Ang]
 mu = {'Fe': 1.0,
-      'O': 0.6,
-      # 'H' : 0.6
-      }
+      'O': 0.6}
+# 'H' : 0.6
 
 
 class WeightFunc:

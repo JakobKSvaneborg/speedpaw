@@ -45,8 +45,8 @@ class ReciprocalSpaceDensity(Density):
                 spline_aj.append([setup.nct])
         self.nct = PWLFC(spline_aj, self.pd2)
 
-        self.ghat = PWLFC([setup.ghat_l for setup in setups], self.pd3,
-                          )  # blocksize=256, comm=self.xc_redistributor.comm)
+        self.ghat = PWLFC([setup.ghat_l for setup in setups], self.pd3)
+        # blocksize=256, comm=self.xc_redistributor.comm)
 
     def set_positions(self, spos_ac, atom_partition):
         super().set_positions(spos_ac, atom_partition)

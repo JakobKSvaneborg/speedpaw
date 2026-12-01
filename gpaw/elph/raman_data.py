@@ -33,8 +33,7 @@ class RamanData:
         self.gridev_w = np.linspace(
             0.0,
             gridmax,
-            num=int(gridmax / (gridspacing * invcm) + 1),
-        )  # eV
+            num=int(gridmax / (gridspacing * invcm) + 1))  # eV
 
     def calculate_raman_intensity(self, d_i, d_o, T=300, sigma=5.0):
         """
@@ -62,8 +61,7 @@ class RamanData:
             self.gridev_w = np.linspace(
                 0.0,
                 self.wph_w[-1] * 1.1,
-                num=int(self.wph_w[-1] / (sigmaev / 5) + 100),
-            )
+                num=int(self.wph_w[-1] / (sigmaev / 5) + 100))
 
         int_bare = np.zeros_like(self.gridev_w, dtype=float)
         int_occ = np.zeros_like(self.gridev_w, dtype=float)
@@ -102,8 +100,7 @@ class RamanData:
         """
         if isinstance(entries, str):
             entries = [
-                entries,
-            ]
+                entries]
 
         spectrum_w = np.zeros_like(self.gridev_w)
 
@@ -123,7 +120,7 @@ class RamanData:
         grid_w,
         spectra_nw,
         labels_n=None,
-        relative=False,
+        relative=False
     ):
         """Plots a given Raman spectrum.
 
