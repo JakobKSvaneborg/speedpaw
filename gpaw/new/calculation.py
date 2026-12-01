@@ -595,8 +595,10 @@ class DFT:
                eigensolver=None,
                mixer=None,
                occupations=None,
-               convergence=None) -> None:
+               convergence=None,
+               txt=None) -> None:
         from gpaw.dft import XC, Eigensolver, Mixer, Occupations
+        from gpaw.new.logger import Logger
 
         # build kwargs
         allargs = {'xc': xc, 'eigensolver': eigensolver,
@@ -606,6 +608,8 @@ class DFT:
 
         atoms = self.atoms
         params = self.params
+        if txt is not None:
+            self.log = Logger(txt, comm=self.comm)
         log = self.log
 
         prop_update = {'xc': XC.from_param,
