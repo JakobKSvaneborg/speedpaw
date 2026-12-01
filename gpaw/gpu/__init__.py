@@ -315,7 +315,7 @@ def as_numpy(a: np.ndarray | cupy.ndarray
         return
     b = a.get()
     yield b
-    a[:] = cupy.asarray(b)
+    a.set(b)
 
 
 def as_np(array: np.ndarray | cupy.ndarray, dtype=None) -> np.ndarray:

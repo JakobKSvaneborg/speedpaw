@@ -101,4 +101,4 @@ class SimpleBasis:
                     phit_R.data**2)
                 I += 1
         if self.xp is not np:
-            nt_sR[:] = self.xp.asarray(_nt_sR)
+            nt_sR.set(_nt_sR)
