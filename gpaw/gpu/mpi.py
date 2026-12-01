@@ -1,7 +1,5 @@
 import numpy as np
 
-from gpaw.gpu import cupy as cp
-
 
 class CuPyMPI:
     """Quick'n'dirty wrapper to make things work without a GPU-aware MPI."""
