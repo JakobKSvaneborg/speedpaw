@@ -1,8 +1,8 @@
 from math import pi
 
 import numpy as np
-
 from gpaw.fd_operators import Gradient
+from gpaw.gpu import cupy as cp
 from gpaw.sphere.lebedev import Y_nL, weight_n
 from gpaw.utilities.blas import axpy
 from gpaw.xc.functional import XCFunctional
@@ -163,6 +163,9 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
     Adds arbitrary data to sigma_xg.  Be sure to pass a copy if you need
     sigma_xg after calling this function.
     """
+    if not isinstance(gradn_svg, np.ndarray):
+        tmp_r = np.empty(gradn_svg.shape[2:5])
+        grad_v = [GPUGrad(grad, tmp_r) for grad in grad_v]
     nspins = len(v_sg)
     # vv_g is a calculation buffer.  Its contents will be corrupted.
     vv_g = sigma_xg[0]
@@ -179,6 +182,18 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
                 # TODO: can the number of gradient evaluations be reduced?
 
 
+class GPUGrad:
+    # Our GPU-kernel for doing this is unstable, do we transfer to
+    # the CPU, do the work there and transfer back the result.
+    def __init__(self, grad, tmp_r):
+        self.grad = grad
+        self.tmp_r = tmp_r
+
+    def __call__(self, n_r, gradn_r):
+        self.grad(cp.asnumpy(n_r), self.tmp_r)
+        gradn_r[:] = cp.asarray(self.tmp_r)
+
+
 def gga_vars(gd, grad_v, n_sg):
     nspins = len(n_sg)
     sigma_xg, gradn_svg = calculate_sigma(gd, grad_v, n_sg)
@@ -187,6 +202,7 @@ def gga_vars(gd, grad_v, n_sg):
 
 
 def get_gradient_ops(gd, nn, xp):
+    xp = np  # xp=cp currently broken:
     return [Gradient(gd, v, n=nn, xp=xp).apply for v in range(3)]
 
 
