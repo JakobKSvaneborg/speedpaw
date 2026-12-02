@@ -585,18 +585,19 @@ def soc_eigenstates(dft: DFT | ASECalculator | str | Path,
     Returns a SOCResult object covering the whole BZ.
     """
     from gpaw.dft import DFT
+    from gpaw.old.calculator import GPAW as OldGPAW
 
+    if isinstance(dft, OldGPAW):
+        raise TypeError(
+            'soc_eigenstates() does not support calculators from the '
+            'old GPAW implementation (selected by legacy_gpaw=True or by '
+            'parameters the new one does not support).  If the new '
+            'implementation can read the calculation, pass the path of '
+            'its gpw-file instead.')
     if isinstance(dft, (str, Path)):
         dft = DFT.from_gpw_file(dft)
     elif not isinstance(dft, DFT):
         dft = dft.dft
-        if not isinstance(dft, DFT):
-            raise TypeError(
-                'soc_eigenstates() does not support calculators from the '
-                'old GPAW implementation (selected by legacy_gpaw=True or by '
-                'parameters the new one does not support).  If the new '
-                'implementation can read the calculation, pass the path of '
-                'its gpw-file instead.')
 
     if zora is None:
         raise ValueError('Please specify zora=...')
