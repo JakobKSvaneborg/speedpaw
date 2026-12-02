@@ -170,10 +170,17 @@ class DOSCalculator:
             Name of restart-file or GPAW calculator object.
         """
         from gpaw import GPAW
+        from gpaw.new.ase_interface import ASECalculator
         if not isinstance(filename, (str, Path)):
             calc = filename
         else:
             calc = GPAW(filename, txt=None)
+        if not isinstance(calc, ASECalculator):
+            raise TypeError(
+                'DOSCalculator.from_calculator() does not support calculators '
+                'from the old GPAW implementation (selected by '
+                'legacy_gpaw=True or by parameters the new one does not '
+                'support).')
 
         wfs: IBZWaveFunctions | SOCResult
         if soc:
