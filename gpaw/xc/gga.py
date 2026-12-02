@@ -191,7 +191,7 @@ class GPUGrad:
 
     def __call__(self, n_r, gradn_r):
         self.grad(cp.asnumpy(n_r), self.tmp_r)
-        gradn_r[:] = cp.asarray(self.tmp_r)
+        gradn_r.set(self.tmp_r)
 
 
 def gga_vars(gd, grad_v, n_sg):

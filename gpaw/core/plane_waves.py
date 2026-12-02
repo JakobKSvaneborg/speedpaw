@@ -579,7 +579,7 @@ class PWArray(XArray[PWDesc]):
         comm = self.desc.comm
         if comm.size == 1:
             assert data is not None
-            self.data[:] = self.xp.asarray(data)
+            self.data[:] = self.xp.asarray(data)  # is asarray needed?
             return
 
         if comm.rank == 0:

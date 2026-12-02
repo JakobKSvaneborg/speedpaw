@@ -1,7 +1,5 @@
 import numpy as np
 
-from gpaw.gpu import cupy as cp
-
 
 class CuPyMPI:
     """Quick'n'dirty wrapper to make things work without a GPU-aware MPI."""
@@ -46,7 +44,7 @@ class CuPyMPI:
                 c = None
             self.comm.gather(a.get(), rank, c)
             if rank == self.rank:
-                b[:] = cp.asarray(c)
+                b.set(c)
 
     def scatter(self, fro, to, root=0):
         if isinstance(to, np.ndarray):
@@ -58,7 +56,7 @@ class CuPyMPI:
         else:
             a = None
         self.comm.scatter(a, b, root)
-        to[:] = cp.asarray(b)
+        to.set(b)
 
     def broadcast(self, a, root):
         if isinstance(a, np.ndarray):
@@ -66,7 +64,7 @@ class CuPyMPI:
             return
         b = a.get()
         self.comm.broadcast(b, root)
-        a[...] = cp.asarray(b)
+        a.set(b)
 
     def receive(self, a, src, tag=0, block=True):
         if isinstance(a, np.ndarray):
@@ -74,7 +72,7 @@ class CuPyMPI:
         b = np.empty(a.shape, a.dtype)
         req = self.comm.receive(b, src, tag, block)
         if block:
-            a[:] = cp.asarray(b)
+            a.set(b)
             return
         return CuPyRequest(req, b, a)
 
@@ -98,20 +96,20 @@ class CuPyMPI:
         a = np.empty(to.shape, to.dtype)
         self.comm.alltoallv(fro.get(), ssizes, soffsets,
                             a, rsizes, roffsets)
-        to[:] = cp.asarray(a)
+        to.set(a)
 
     def wait(self, request):
         if not isinstance(request, CuPyRequest):
             return self.comm.wait(request)
         self.comm.wait(request.request)
         if request.target is not None:
-            request.target[:] = cp.asarray(request.buffer)
+            request.target.set(request.buffer)
 
     def waitall(self, requests):
         self.comm.waitall([request.request for request in requests])
         for request in requests:
             if request.target is not None:
-                request.target[:] = cp.asarray(request.buffer)
+                request.target.set(request.buffer)
 
     def barrier(self):
         self.comm.barrier()
