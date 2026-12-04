@@ -2,39 +2,23 @@
  *  Please see the accompanying LICENSE file for further information. */
 
 #include "extensions.h"
+#include "gpaw_utils.h"
 #include "bmgs.h"
-#include <pthread.h>
 
 #ifdef K
-struct RST1DA{
-  int thread_id;
-  int nthds;
-  const TGPAW* a;
-  int n;
-  int m;
-  TGPAW* b;
-};
-
-void *RST1DW(void *threadarg)
+void RST1D(const TGPAW* a, int n, int m, TGPAW* GPAW_RESTRICT b)
 {
-  struct RST1DA *args = (struct RST1DA *) threadarg;
-  int m = args->m;
-  int chunksize = m / args->nthds + 1;
-  int nstart = args->thread_id * chunksize;
-  if (nstart >= m)
-    return NULL;
-  int nend = nstart + chunksize;
-  if (nend > m)
-    nend = m;
+  a += K - 1;
+  int len = (n - K * 2 + 3) / 2;
 
   for (int j = 0; j < m; j++)
     {
-      const TGPAW* aa = args->a + j * args->n;
-      TGPAW* bb = args->b + j;
+      const TGPAW* aa = a + j * n;
+      TGPAW* GPAW_RESTRICT bb = b + j;
 
-      for (int i = 0; i < (args->n - K * 2 + 3) / 2; i++)
+      for (int i = 0; i < len; i++)
         {
-          if      (K == 2)
+          if (K == 2)
             bb[0] = 0.5 * (aa[0] +
               0.5 * (aa[1] + aa[-1]));
 
@@ -59,79 +43,28 @@ void *RST1DW(void *threadarg)
           bb += m;
         }
     }
-  return NULL;
-}
-
-void RST1D(const TGPAW* a, int n, int m, TGPAW* b)
-{
-  a += K - 1;
-
-  int nthds = 1;
-#ifdef GPAW_OMP_MONLY
-  if (getenv("OMP_NUM_THREADS") != NULL)
-    nthds = atoi(getenv("OMP_NUM_THREADS"));
-#endif
-  struct RST1DA *wargs = GPAW_MALLOC(struct RST1DA, nthds);
-  pthread_t *thds = GPAW_MALLOC(pthread_t, nthds);
-
-  for(int i=0; i < nthds; i++)
-    {
-      (wargs+i)->thread_id = i;
-      (wargs+i)->nthds = nthds;
-      (wargs+i)->a = a;
-      (wargs+i)->n = n;
-      (wargs+i)->m = m;
-      (wargs+i)->b = b;
-    }
-#ifdef GPAW_OMP_MONLY
-  for(int i=1; i < nthds; i++)
-    pthread_create(thds + i, NULL, RST1DW, (void*) (wargs+i));
-#endif
-  RST1DW(wargs);
-#ifdef GPAW_OMP_MONLY
-  for(int i=1; i < nthds; i++)
-    pthread_join(*(thds+i), NULL);
-#endif
-  free(wargs);
-  free(thds);
 }
 
 #else
 #  define K 2
 #  define RST1D Z(bmgs_restrict1D2)
-#  define RST1DA Z(bmgs_restrict1D2_args)
-#  define RST1DW Z(bmgs_restrict1D2_worker)
 #  include "restrict.cpp"
 #  undef RST1D
-#  undef RST1DA
-#  undef RST1DW
 #  undef K
 #  define K 4
 #  define RST1D Z(bmgs_restrict1D4)
-#  define RST1DA Z(bmgs_restrict1D4_args)
-#  define RST1DW Z(bmgs_restrict1D4_worker)
 #  include "restrict.cpp"
 #  undef RST1D
-#  undef RST1DA
-#  undef RST1DW
 #  undef K
 #  define K 6
 #  define RST1D Z(bmgs_restrict1D6)
-#  define RST1DA Z(bmgs_restrict1D6_args)
-#  define RST1DW Z(bmgs_restrict1D6_worker)
 #  include "restrict.cpp"
 #  undef RST1D
-#  undef RST1DA
-#  undef RST1DW
 #  undef K
 #  define K 8
 #  define RST1D Z(bmgs_restrict1D8)
-#  define RST1DA Z(bmgs_restrict1D8_args)
-#  define RST1DW Z(bmgs_restrict1D8_worker)
 #  include "restrict.cpp"
 #  undef RST1D
-#  undef RST1DA
-#  undef RST1DW
 #  undef K
 
 void Z(bmgs_restrict)(int k, TGPAW* a, const int n[3], TGPAW* b, TGPAW* w)

@@ -18,6 +18,20 @@ typedef int* MPI_Comm;
 #endif
 
 
+#include <stddef.h>
+
+typedef struct
+{
+  double* sendbuf;
+  size_t sendbuf_cap;
+  double* recvbuf;
+  size_t recvbuf_cap;
+  double* buf;
+  size_t buf_cap;
+  double* buf2;
+  size_t buf2_cap;
+} bc_thread_bufs;
+
 typedef struct
 {
   int size1[3];
@@ -38,6 +52,8 @@ typedef struct
   int ndouble;
   bool cfd;
   MPI_Comm comm;
+  bc_thread_bufs* thread_bufs;
+  int nthread_bufs;
 #ifdef GPAW_GPU
   bool gpu_sjoin[3];
   bool gpu_rjoin[3];
@@ -53,6 +69,12 @@ boundary_conditions* bc_init(const long size1[3],
            const long npadding[3][2],
            const long neighbors[3][2],
            MPI_Comm comm, bool real, bool cfd);
+void bc_free(boundary_conditions* bc);
+void bc_ensure_threads(boundary_conditions* bc, int nthreads);
+void bc_get_buffers(boundary_conditions* bc, int thread_id,
+                    size_t nsend, size_t nrecv, size_t nbuf, size_t nbuf2,
+                    double** sendbuf, double** recvbuf,
+                    double** buf, double** buf2);
 void bc_unpack1(const boundary_conditions* bc,
     const double* input, double* output, int i,
     MPI_Request recvreq[2],

@@ -6,7 +6,8 @@ from math import pi
 
 import numpy as np
 from numpy.fft import fft, fft2, fftn, ifft, ifft2, ifftn, irfft2, rfft2
-from scipy.fftpack import dst as scipydst
+from scipy.fft import (dst as scipydst, fft as scipyfft, ifft as scipyifft,
+                       irfft as scipyirfft, rfft as scipyrfft)
 
 from gpaw import PoissonConvergenceError
 from gpaw.dipole_correction import DipoleCorrection, dipole_correction
@@ -15,7 +16,8 @@ from gpaw.old.domain import decompose_domain
 from gpaw.transformers import Transformer
 from gpaw.utilities.ewald import madelung
 from gpaw.utilities.gauss import Gaussian
-from gpaw.utilities.grid import grid2grid
+from gpaw.utilities.grid import get_domains_from_gd, grid2grid
+from gpaw.utilities.grid_redistribute import RedistributePlan
 from gpaw.utilities.timing import NullTimer
 from gpaw.utilities.tools import construct_reciprocal
 
@@ -922,70 +924,200 @@ class FastPoissonSolver(BasePoissonSolver):
         domain = gd.N_c.copy()
         domain[axes[2]] = 1
         parsize_c = decompose_domain(domain, gd.comm.size)
-        gd2d = gd.new_descriptor(parsize_c=parsize_c)
+        gd2d = gd.new_descriptor(parsize_c=parsize_c,
+                                 allow_empty_domains=True)
         self.gd2d = gd2d
 
         # Calculate eigenvalues in fst/fft decomposition for
         # non-cholesky axes in parallel
         xp = self.xp
-        r_cx = xp.indices(gd2d.n_c)
-        r_cx += xp.asarray(gd2d.beg_c[:, xp.newaxis, xp.newaxis, xp.newaxis])
-        r_cx = r_cx.astype(complex)
-        for c, axis in enumerate(fftfst_axes):
-            r_cx[axis] *= 2j * xp.pi / gd2d.N_c[axis]
-            if axis in fst_axes:
-                r_cx[axis] /= 2
-        for c, axis in enumerate(cholesky_axes):
-            r_cx[axis] = 0.0
-        xp.exp(r_cx, out=r_cx)
-        fft_lambdas = xp.zeros_like(r_cx[0], dtype=complex)
         laplace = Laplace(self.gd, -0.25 / pi, self.nn)
         self.stencil_description = laplace.description
 
-        for coeff, offset_c in zip(laplace.coef_p, laplace.offset_pc):
-            offset_c = np.array(offset_c)
-            if not any(offset_c):
-                # The centerpoint is handled with (temp-1.0)
-                continue
-            non_zero_axes, = np.where(offset_c)
-            if set(non_zero_axes).issubset(fftfst_axes):
-                temp = xp.ones_like(fft_lambdas)
-                for c, axis in enumerate(fftfst_axes):
-                    temp *= r_cx[axis] ** offset_c[axis]
-                fft_lambdas += coeff * (temp - 1.0)
+        def _build_inv_lambdas(gd2d_target):
+            r_cx = xp.indices(gd2d_target.n_c)
+            r_cx += xp.asarray(
+                gd2d_target.beg_c[:, xp.newaxis, xp.newaxis, xp.newaxis])
+            r_cx = r_cx.astype(complex)
+            for axis in fftfst_axes:
+                r_cx[axis] *= 2j * xp.pi / gd.N_c[axis]
+                if axis in fst_axes:
+                    r_cx[axis] /= 2
+            for axis in cholesky_axes:
+                r_cx[axis] = 0.0
+            xp.exp(r_cx, out=r_cx)
+            fft_lambdas = xp.zeros_like(r_cx[0], dtype=complex)
 
-        assert xp.linalg.norm(fft_lambdas.imag) < 1e-10
-        fft_lambdas = fft_lambdas.real.copy()  # arr.real is not contiguous
+            for coeff, offset_c in zip(laplace.coef_p, laplace.offset_pc):
+                offset_c = np.array(offset_c)
+                if not any(offset_c):
+                    # The centerpoint is handled with (temp-1.0)
+                    continue
+                non_zero_axes, = np.where(offset_c)
+                if set(non_zero_axes).issubset(fftfst_axes):
+                    temp = xp.ones_like(fft_lambdas)
+                    for axis in fftfst_axes:
+                        temp *= r_cx[axis] ** offset_c[axis]
+                    fft_lambdas += coeff * (temp - 1.0)
 
-        # If there is no Cholesky decomposition, the system is already
-        # fully diagonal and we can directly invert the linear problem
-        # by dividing with the eigenvalues.
-        # TODO: Remove cholesky alltogether, since it is not used
+            if fft_lambdas.size > 0:
+                assert xp.linalg.norm(fft_lambdas.imag) < 1e-10
+            fft_lambdas = fft_lambdas.real.copy()
+            with np.errstate(divide='ignore'):
+                return xp.where(
+                    xp.abs(fft_lambdas) > 1e-10, 1.0 / fft_lambdas, 0)
+
         assert len(cholesky_axes) == 0
-        # if len(cholesky_axes) == 0:
-        with np.errstate(divide='ignore'):
-            self.inv_fft_lambdas = xp.where(
-                xp.abs(fft_lambdas) > 1e-10, 1.0 / fft_lambdas, 0)
+        self.inv_fft_lambdas = _build_inv_lambdas(gd2d)
+
+        comm = gd.comm
+
+        def _make_plan(gd_src, gd_dst):
+            n1_cp, r2p1 = get_domains_from_gd(comm, gd_src)
+            n2_cp, r2p2 = get_domains_from_gd(comm, gd_dst)
+            return RedistributePlan(comm, n1_cp, n2_cp, r2p1, r2p2, xp=xp)
+
+        self._plan_to_1d = _make_plan(gd, gd1d)
+        self._plan_from_1d = _make_plan(gd1d, gd)
+        self._plan_1d_to_2d = _make_plan(gd1d, gd2d)
+        self._plan_2d_to_1d = _make_plan(gd2d, gd1d)
+
+        fst_scale = 1.0
+        for axis in fst_axes:
+            fst_scale *= 0.5 / gd.N_c[axis]
+        self._inv_fft_lambdas_fst = self.inv_fft_lambdas * fst_scale
+
+        if xp is np:
+            self._work1d_real = gd1d.empty(dtype=float, xp=np)
+            if len(fft_axes) == 0:
+                self._work2d_real = gd2d.empty(dtype=float, xp=np)
+            else:
+                rfft_axis = fft_axes[0]
+                N_r_c = gd.N_c.copy()
+                N_r_c[rfft_axis] = gd.N_c[rfft_axis] // 2 + 1
+                gd1d_r = gd1d.new_descriptor(N_c=N_r_c,
+                                             allow_empty_domains=True)
+                domain_r = N_r_c.copy()
+                domain_r[axes[2]] = 1
+                parsize_r_c = decompose_domain(domain_r, gd.comm.size)
+                gd2d_r = gd.new_descriptor(
+                    N_c=N_r_c, parsize_c=parsize_r_c,
+                    allow_empty_domains=True)
+                self._gd1d_r = gd1d_r
+                self._gd2d_r = gd2d_r
+                self._plan_1d_r_to_2d_r = _make_plan(gd1d_r, gd2d_r)
+                self._plan_2d_r_to_1d_r = _make_plan(gd2d_r, gd1d_r)
+                self._inv_fft_lambdas_r = (
+                    _build_inv_lambdas(gd2d_r) * fst_scale)
+                self._work1d_r = gd1d_r.empty(dtype=complex, xp=np)
+                self._work2d_r = gd2d_r.empty(dtype=complex, xp=np)
+        else:
+            self._work1d_real = None
+            self._work2d_real = None
 
     def solve_neutral(self, phi_g, rho_g, timer=None):
         if len(self.cholesky_axes) != 0:
             raise NotImplementedError
+        if timer is None:
+            timer = NullTimer()
 
         gd = self.gd
         gd1d = self.gd1d
         gd2d = self.gd2d
-        comm = self.gd.comm
         axes = self.axes
+
+        if self.xp is np and np.issubdtype(rho_g.dtype, np.floating):
+            pbc_c = gd.pbc_c
+            work1d = self._work1d_real
+            with timer('Communicate to 1D'):
+                self._plan_to_1d.execute(rho_g, work1d)
+
+            if len(self.fft_axes) == 0:
+                # 0D periodic: stay float64 throughout using PocketFFT DST
+                with timer('FFT 2D'):
+                    if work1d.size > 0:
+                        work1d = scipydst(work1d, axis=axes[0], type=1,
+                                          overwrite_x=False)
+                        work1d = scipydst(work1d, axis=axes[1], type=1,
+                                          overwrite_x=True)
+                with timer('Communicate to 2D'):
+                    work2d = self._work2d_real
+                    self._plan_1d_to_2d.execute(work1d, work2d)
+                with timer('FFT 1D'):
+                    if work2d.size > 0:
+                        work2d = scipydst(work2d, axis=axes[2], type=1,
+                                          overwrite_x=True)
+                        work2d *= self._inv_fft_lambdas_fst
+                        work2d = scipydst(work2d, axis=axes[2], type=1,
+                                          overwrite_x=True)
+                with timer('Communicate from 2D'):
+                    self._plan_2d_to_1d.execute(work2d, work1d)
+                with timer('FFT 2D'):
+                    if work1d.size > 0:
+                        work1d = scipydst(work1d, axis=axes[1], type=1,
+                                          overwrite_x=True)
+                        work1d = scipydst(work1d, axis=axes[0], type=1,
+                                          overwrite_x=True)
+                with timer('Communicate from 1D'):
+                    self._plan_from_1d.execute(work1d, phi_g)
+                return 1
+
+            # 1D, 2D, or 3D periodic: use rfft along axes[0] (fft_axes[0])
+            with timer('FFT 2D'):
+                if work1d.size > 0:
+                    if not pbc_c[axes[1]]:
+                        # 1D periodic: real DST on axes[1] before rfft
+                        work1d = scipydst(work1d, axis=axes[1], type=1,
+                                          overwrite_x=False)
+                    work1d_c = scipyrfft(work1d, axis=axes[0])
+                    if pbc_c[axes[1]]:
+                        work1d_c = scipyfft(work1d_c, axis=axes[1],
+                                            overwrite_x=True)
+                else:
+                    work1d_c = self._work1d_r
+            with timer('Communicate to 2D'):
+                work2d_c = self._work2d_r
+                self._plan_1d_r_to_2d_r.execute(work1d_c, work2d_c)
+            with timer('FFT 1D'):
+                if work2d_c.size > 0:
+                    if pbc_c[axes[2]]:
+                        work2d_c = scipyfft(work2d_c, axis=axes[2],
+                                            overwrite_x=True)
+                    else:
+                        work2d_c = scipydst(work2d_c, axis=axes[2], type=1,
+                                            overwrite_x=True)
+                    work2d_c *= self._inv_fft_lambdas_r
+                    if pbc_c[axes[2]]:
+                        work2d_c = scipyifft(work2d_c, axis=axes[2],
+                                             overwrite_x=True)
+                    else:
+                        work2d_c = scipydst(work2d_c, axis=axes[2], type=1,
+                                            overwrite_x=True)
+            with timer('Communicate from 2D'):
+                self._plan_2d_r_to_1d_r.execute(work2d_c, work1d_c)
+            with timer('FFT 2D'):
+                if work1d_c.size > 0:
+                    if pbc_c[axes[1]]:
+                        work1d_c = scipyifft(work1d_c, axis=axes[1],
+                                             overwrite_x=True)
+                    work1d = scipyirfft(work1d_c, n=gd.N_c[axes[0]],
+                                        axis=axes[0])
+                    if not pbc_c[axes[1]]:
+                        work1d = scipydst(work1d, axis=axes[1], type=1,
+                                          overwrite_x=True)
+            with timer('Communicate from 1D'):
+                self._plan_from_1d.execute(work1d, phi_g)
+            return 1
 
         with timer('Communicate to 1D'):
             work1d_g = gd1d.empty(dtype=rho_g.dtype, xp=self.xp)
-            grid2grid(comm, gd, gd1d, rho_g, work1d_g, xp=self.xp)
+            self._plan_to_1d.execute(rho_g, work1d_g)
         with timer('FFT 2D'):
             work1d_g = transform2(work1d_g, axes=axes[:2],
                                   pbc=gd.pbc_c[axes[:2]])
         with timer('Communicate to 2D'):
             work2d_g = gd2d.empty(dtype=work1d_g.dtype, xp=self.xp)
-            grid2grid(comm, gd1d, gd2d, work1d_g, work2d_g, xp=self.xp)
+            self._plan_1d_to_2d.execute(work1d_g, work2d_g)
         with timer('FFT 1D'):
             work2d_g = transform(work2d_g, axis=axes[2],
                                  pbc=gd.pbc_c[axes[2]])
@@ -999,13 +1131,13 @@ class FastPoissonSolver(BasePoissonSolver):
                                   pbc=gd.pbc_c[axes[2]])
         with timer('Communicate from 2D'):
             work1d_g = gd1d.empty(dtype=work2d_g.dtype, xp=self.xp)
-            grid2grid(comm, gd2d, gd1d, work2d_g, work1d_g, xp=self.xp)
+            self._plan_2d_to_1d.execute(work2d_g, work1d_g)
         with timer('FFT 2D'):
             work1d_g = itransform2(work1d_g, axes=axes[1::-1],
                                    pbc=gd.pbc_c[axes[1::-1]])
         with timer('Communicate from 1D'):
             work_g = gd.empty(dtype=work1d_g.dtype, xp=self.xp)
-            grid2grid(comm, gd1d, gd, work1d_g, work_g, xp=self.xp)
+            self._plan_from_1d.execute(work1d_g, work_g)
 
         phi_g[:] = work_g.real
         return 1  # Non-iterative method, return 1 iteration
