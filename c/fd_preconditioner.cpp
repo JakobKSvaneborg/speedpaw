@@ -50,6 +50,49 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 &residuals, &nresiduals_obj, &step, &phases_obj) == 0)
         return NULL;
 
+    if (!PyArray_Check((PyObject*)residuals) ||
+        !PyArray_Check((PyObject*)d0) || !PyArray_Check((PyObject*)q0) ||
+        !PyArray_Check((PyObject*)r1) || !PyArray_Check((PyObject*)d1) ||
+        !PyArray_Check((PyObject*)q1) || !PyArray_Check((PyObject*)r2) ||
+        !PyArray_Check((PyObject*)d2) || !PyArray_Check((PyObject*)q2)) {
+        PyErr_SetString(PyExc_TypeError, "All array arguments must be numpy arrays.");
+        return NULL;
+    }
+
+    const int ndouble = kin0->bc->ndouble;
+    if (rest0->bc->ndouble != ndouble || rest1->bc->ndouble != ndouble ||
+        intp1->bc->ndouble != ndouble || intp2->bc->ndouble != ndouble ||
+        kin1->bc->ndouble != ndouble || kin2->bc->ndouble != ndouble) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Inconsistent real/complex precision across operators.");
+        return NULL;
+    }
+    const int expected_type = (ndouble == 1) ? NPY_DOUBLE : NPY_CDOUBLE;
+
+    if (!PyArray_ISCARRAY_RO(residuals) ||
+        !PyArray_ISCARRAY(d0) || !PyArray_ISCARRAY(q0) ||
+        !PyArray_ISCARRAY(r1) || !PyArray_ISCARRAY(d1) ||
+        !PyArray_ISCARRAY(q1) || !PyArray_ISCARRAY(r2) ||
+        !PyArray_ISCARRAY(d2) || !PyArray_ISCARRAY(q2)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "residuals and work arrays must be C-contiguous.");
+        return NULL;
+    }
+    if (PyArray_TYPE(residuals) != expected_type ||
+        PyArray_TYPE(d0) != expected_type || PyArray_TYPE(q0) != expected_type ||
+        PyArray_TYPE(r1) != expected_type || PyArray_TYPE(d1) != expected_type ||
+        PyArray_TYPE(q1) != expected_type || PyArray_TYPE(r2) != expected_type ||
+        PyArray_TYPE(d2) != expected_type || PyArray_TYPE(q2) != expected_type) {
+        PyErr_SetString(PyExc_TypeError,
+                        "residuals and work arrays must match operator dtype.");
+        return NULL;
+    }
+    if (PyArray_DATA(d0) == PyArray_DATA(residuals)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Output d0 must not alias residuals.");
+        return NULL;
+    }
+
     /* Resolve the number of input grids. Array residuals can contain
      * either a single or multiple grids. */
     nin = 1;
@@ -61,11 +104,6 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     }
     assert(nin >= 0);
 
-    /* Calculate the size of a single grid on every level of coarseness. */
-    size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
-    size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
-    size2 = (size_t)PyArray_DIMS(d2)[1] * PyArray_DIMS(d2)[2] * PyArray_DIMS(d2)[3];
-
     if (PyArray_NDIM(d0) != 4 || PyArray_NDIM(q0) != 4 ||
         PyArray_NDIM(r1) != 4 || PyArray_NDIM(d1) != 4 || PyArray_NDIM(q1) != 4 ||
         PyArray_NDIM(r2) != 4 || PyArray_NDIM(d2) != 4 || PyArray_NDIM(q2) != 4) {
@@ -73,6 +111,11 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 "Work arrays do not have 4 dimensions.");
         return NULL;
     }
+
+    /* Calculate the size of a single grid on every level of coarseness. */
+    size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
+    size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
+    size2 = (size_t)PyArray_DIMS(d2)[1] * PyArray_DIMS(d2)[2] * PyArray_DIMS(d2)[3];
 
     PyArrayObject* nresiduals = NULL;
     if (nresiduals_obj != NULL && nresiduals_obj != Py_None) {
@@ -82,6 +125,12 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             return NULL;
         }
         nresiduals = (PyArrayObject*)nresiduals_obj;
+        if (!PyArray_ISCARRAY_RO(nresiduals) ||
+            PyArray_TYPE(nresiduals) != expected_type) {
+            PyErr_SetString(PyExc_TypeError,
+                            "nresiduals must be contiguous and match operator dtype.");
+            return NULL;
+        }
         if (!DIMS_SAME(residuals, nresiduals)) {
             PyErr_SetString(PyExc_TypeError,
               "Arrays residuals and nresiduals do not have the same shape.");
@@ -120,7 +169,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    bool real = (PyArray_DESCR(residuals)->type_num == NPY_DOUBLE);
+    bool real = (ndouble == 1);
 
     const double_complex* ph = NULL;
     if (!real) {
@@ -130,8 +179,19 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                             "phases must be a numpy array for complex inputs.");
             return NULL;
         }
-        ph = COMPLEXP((PyArrayObject*)phases_obj);
+        PyArrayObject* ph_arr = (PyArrayObject*)phases_obj;
+        if (PyArray_TYPE(ph_arr) != NPY_CDOUBLE ||
+            !PyArray_ISCARRAY_RO(ph_arr) ||
+            PyArray_SIZE(ph_arr) != 6) {
+            PyErr_SetString(PyExc_ValueError,
+                            "phases must be a contiguous complex128 array of size 6.");
+            return NULL;
+        }
+        ph = COMPLEXP(ph_arr);
     }
+
+    if (nin == 0)
+        Py_RETURN_NONE;
 
     // Chunk size must depend only on domain-invariant inputs across MPI ranks.
     int chunksize = (nin >= 4) ? 4 : ((nin > 0) ? nin : 1);

@@ -751,6 +751,8 @@ class PWArray(XArray[PWDesc]):
                                       dtype=pw.dtype)
             if (xp is np and isinstance(plan, fftw.FFTWPlans) and
                     a_nG.data.ndim == 2 and
+                    a_nG.data.dtype == np.complex128 and
+                    out.data.dtype == np.float64 and
                     a_nG.data.flags.c_contiguous and
                     out.data.flags.c_contiguous):
                 if a_nG.data.shape[0] > 0:
@@ -771,7 +773,9 @@ class PWArray(XArray[PWDesc]):
         a_yG = pw0.empty(blocksize, xp=xp)
         b1_R = out.desc.new(comm=None).zeros(xp=xp)
 
-        if xp is np and isinstance(plan, fftw.FFTWPlans):
+        if (xp is np and isinstance(plan, fftw.FFTWPlans) and
+                a_nG.data.dtype == np.complex128 and
+                out.data.dtype == np.float64):
             is_real = bool(np.issubdtype(pw.dtype, np.floating))
             Q_G = pw0.indices(plan.tmp_Q.shape[-3:])
             weights_arr = np.ascontiguousarray(weights, dtype=np.float64)

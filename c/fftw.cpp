@@ -244,7 +244,17 @@ static PyObject* fftw_pw_apply_local_potential(PyObject* args)
     }
 
     fftw_plan ifft_plan = (fftw_plan)PyLong_AsVoidPtr(ifft_plan_obj);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
     fftw_plan fft_plan = (fftw_plan)PyLong_AsVoidPtr(fft_plan_obj);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (ifft_plan == NULL || fft_plan == NULL) {
+        PyErr_SetString(PyExc_ValueError, "NULL FFTW plan.");
+        return NULL;
+    }
 
     const double_complex* psit_base = (const double_complex*)PyArray_DATA(psit_bG_obj);
     double_complex* out_base = (double_complex*)PyArray_DATA(out_bG_obj);
@@ -393,6 +403,13 @@ static PyObject* fftw_pw_abs_square(PyObject* args)
     }
 
     fftw_plan ifft_plan = (fftw_plan)PyLong_AsVoidPtr(ifft_plan_obj);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (ifft_plan == NULL) {
+        PyErr_SetString(PyExc_ValueError, "NULL FFTW plan.");
+        return NULL;
+    }
 
     const double_complex* a_base = (const double_complex*)PyArray_DATA(a_bG_obj);
     const npy_int32* Q_G = (const npy_int32*)PyArray_DATA(Q_G_obj);
@@ -473,6 +490,13 @@ PyObject * FFTWExecute(PyObject *self, PyObject *args)
     }
 
     fftw_plan plan = (fftw_plan)PyLong_AsVoidPtr(plan_obj);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (plan == NULL) {
+        PyErr_SetString(PyExc_ValueError, "NULL FFTW plan.");
+        return NULL;
+    }
     fftw_execute(plan);
     Py_RETURN_NONE;
 }
@@ -487,7 +511,12 @@ PyObject * FFTWDestroy(PyObject *self, PyObject *args)
     }
 
     fftw_plan plan = (fftw_plan)PyLong_AsVoidPtr(plan_obj);
-    fftw_destroy_plan(plan);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (plan != NULL) {
+        fftw_destroy_plan(plan);
+    }
     Py_RETURN_NONE;
 }
 

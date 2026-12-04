@@ -146,3 +146,13 @@ def test_ppcg_noncontiguous_active_indices():
         si.calc = calc
         energies.append(si.get_potential_energy())
     assert energies[0] == pytest.approx(energies[1], abs=1e-7)
+
+
+def test_cupy_zero_column_matrix_dist():
+    from gpaw.core.matrix import Matrix
+    from gpaw.gpu import cupy as cp
+
+    m1 = Matrix(4, 0, xp=cp)
+    assert m1.data.shape == (4, 0)
+    m2 = Matrix(0, 0, xp=cp)
+    assert m2.data.shape == (0, 0)

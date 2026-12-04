@@ -334,3 +334,60 @@ def test_response_integrator_tasks_and_chiks(mpi):
     chi0 = chi0_calc.calculate([0.0, 0.0, 0.0])
     assert np.all(np.isfinite(chi0.body.data_WgG))
     assert np.all(np.isfinite(chi0.optical_extension.wings_WxvG))
+
+
+def test_fd_and_precond_safety_guards():
+    import gpaw.cgpaw as cgpaw
+    from gpaw.core import UGDesc
+    from gpaw.fd_operators import Laplace
+    from gpaw.new.fd.hamiltonian import FDHamiltonian
+    from gpaw.preconditioner import Preconditioner
+
+    grid = UGDesc.from_cell_and_grid_spacing([5.0, 5.2, 5.4], 0.25,
+                                             dtype=float)
+    ham = FDHamiltonian(grid, kin_stencil=2)
+    vt_R = grid.zeros()
+    vt_R.data[:] = 0.25
+    rng = np.random.default_rng(11)
+
+    # Complex / float32 fallback in FDHamiltonian.apply_local_potential
+    cgrid = grid.new(dtype=complex)
+    psi_f32 = grid.empty(2)
+    psi_f32_arr = psi_f32.data.astype(np.float32)
+    psi_f32 = grid.from_data(psi_f32_arr)
+    out_f32 = grid.from_data(np.empty_like(psi_f32_arr))
+    ham.apply_local_potential(vt_R, psi_f32, out_f32)
+    assert np.all(np.isfinite(out_f32.data))
+
+    # Direct C Operator.apply rejects precision / shape mismatches
+    psi_c = cgrid.from_data(rng.standard_normal((2, *grid.size)) + 0j)
+    out_c = cgrid.empty(2)
+    with pytest.raises((TypeError, ValueError)):
+        ham.kin.operator.apply(psi_c.data, out_c.data,
+                               cgrid.phase_factor_cd, vt_R.data)
+    with pytest.raises((TypeError, ValueError)):
+        ham.kin.operator.apply(psi_f32_arr, out_f32.data,
+                               grid.phase_factor_cd, vt_R.data)
+
+    # Preconditioner aliasing / non-contiguous fallback and C guard checks
+    gd = grid._gd
+    kin0 = Laplace(gd, -0.5, 2, float)
+    precond = Preconditioner(gd, kin0, dtype=float, block=2)
+    res = gd.empty(2, dtype=float)
+    res[:] = rng.standard_normal(res.shape)
+    out_alias = res.copy()
+    precond(res, phases=np.ones((3, 2), dtype=complex), out=out_alias)
+    out_inplace = res.copy()
+    out_inplace[:] = precond(out_inplace,
+                             phases=np.ones((3, 2), dtype=complex),
+                             out=out_inplace)
+    assert np.allclose(out_alias, out_inplace, atol=1e-12)
+
+    views = precond._get_scratch_views(2)
+    with pytest.raises((TypeError, ValueError)):
+        cgpaw.fd_precond(*precond._c_args, res, *views[1:], res, None,
+                         precond.step, np.ones((3, 2), dtype=complex))
+    with pytest.raises((TypeError, ValueError)):
+        cgpaw.fd_precond(*precond._c_args, views[0][:, ::2], *views[1:],
+                         res, None, precond.step,
+                         np.ones((3, 2), dtype=complex))

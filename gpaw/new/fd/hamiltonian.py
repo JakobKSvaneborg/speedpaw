@@ -31,10 +31,15 @@ class FDHamiltonian(Hamiltonian):
         out_data = out.data
         if (hasattr(self.kin, 'operator') and self.kin.xp is np
                 and psit_data.ndim in (3, 4)
+                and psit_data.dtype == self.kin.dtype
+                and psit_data.dtype in (np.float64, np.complex128)
+                and out_data.dtype == psit_data.dtype
+                and psit_data.shape == out_data.shape
+                and vt_data.shape == tuple(self._gd.n_c)
+                and psit_data.shape[-3:] == vt_data.shape
                 and vt_data.dtype == np.float64 and vt_data.flags.c_contiguous
                 and psit_data.flags.c_contiguous
-                and out_data.flags.c_contiguous
-                and psit_data.dtype == out_data.dtype):
+                and out_data.flags.c_contiguous):
             self.kin.operator.apply(psit_data, out_data,
                                     psit_nR.desc.phase_factor_cd, vt_data)
             return

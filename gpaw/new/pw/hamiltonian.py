@@ -69,7 +69,10 @@ class PWHamiltonian(Hamiltonian):
         else:
             pw_local, e_kin_G, Q_G = cached
 
-        if xp is np and isinstance(plan, FFTWPlans):
+        if (xp is np and isinstance(plan, FFTWPlans) and
+                psit_nG.data.dtype == np.complex128 and
+                out_nG.data.dtype == np.complex128 and
+                vt_R.data.dtype in (np.float64, np.complex128)):
             is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
             vt_arr = np.ascontiguousarray(vt_R.data)
             if (pw.comm.size == 1 and self.blocksize == 1 and
@@ -91,7 +94,12 @@ class PWHamiltonian(Hamiltonian):
             self._psit_xG_buf[:needed].reshape(
                 (self.blocksize, pw_local.myshape[0])))
 
-        if xp is np and isinstance(plan, FFTWPlans):
+        if (xp is np and isinstance(plan, FFTWPlans) and
+                psit_nG.data.ndim == 2 and
+                psit_nG.data.dtype == np.complex128 and
+                out_nG.data.dtype == np.complex128 and
+                vt_R.data.dtype in (np.float64, np.complex128) and
+                (pw.comm.size > 1 or out_nG.data.flags.c_contiguous)):
             is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
             vt_arr = np.ascontiguousarray(vt_R.data)
             for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):

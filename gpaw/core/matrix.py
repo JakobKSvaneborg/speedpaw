@@ -160,7 +160,8 @@ class Matrix(XP):
             if self.xp is np:
                 dist = NoDistribution(M, N)
             else:
-                dist = CuPyDistribution(M, N, serial_comm, 1, 1, M, N)
+                dist = CuPyDistribution(M, N, serial_comm, 1, 1,
+                                        max(1, M), max(1, N))
         elif isinstance(dist, tuple):
             dist = create_distribution(M, N, *dist[:5], xp=self.xp)
         else:

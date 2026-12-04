@@ -90,7 +90,12 @@ class Preconditioner:
         step = self.step
         d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
         d0 = d0_buf if out is None else out
-        if self.use_c_precond and self.xp is np and self._c_args is not None:
+        if (self.use_c_precond and self.xp is np and self._c_args is not None
+                and residuals.flags.c_contiguous and d0.flags.c_contiguous
+                and residuals.dtype == self.scratch0.dtype
+                and d0.dtype == residuals.dtype
+                and d0.dtype in (np.float64, np.complex128)
+                and not np.shares_memory(d0, residuals)):
             cgpaw.fd_precond(*self._c_args,
                              d0, q0, r1, d1, q1, r2, d2, q2,
                              residuals, None, step, phases)

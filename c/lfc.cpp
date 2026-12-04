@@ -923,14 +923,14 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
                                 int M1p = MAX(M1, Mstart);
                                 int nm1p = MIN(M1 + nm1, Mstop) - M1p;
                                 double* Vt_row0 = Vt_x + (size_t)(M1p - Mstart) * nM;
-                                const double* B_row0 = B_buf.data() + (size_t)(r1 - r_off0) * c_tot - c_off0;
+                                const double* B_row0 = B_buf.data() + (size_t)(r1 - r_off0) * c_tot;
                                 for (size_t k2 = g2.w_beg; k2 < g2.w_end; k2++) {
                                     int W2 = batch_W[k2];
                                     int M2 = vol_W[W2].M;
                                     int nm2 = vol_W[W2].nm;
                                     int c2 = col2_W[W2];
                                     double* Vt_mm = Vt_row0 + M2;
-                                    const double* B_mm = B_row0 + c2;
+                                    const double* B_mm = B_row0 + (c2 - c_off0);
                                     for (int m1 = 0; m1 < nm1p; m1++) {
                                         double* dst = Vt_mm + (size_t)m1 * nM;
                                         const double* src = B_mm + (size_t)m1 * c_tot;

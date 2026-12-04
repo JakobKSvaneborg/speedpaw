@@ -210,3 +210,53 @@ def test_gaunt_and_symmetry_group_check():
 
     with pytest.raises(SymmetryAnalysisBug):
         Symmetries(cell=si.cell, rotations=sym.rotation_scc[:-1])
+
+
+def test_fftw_guards_and_pw_fallback():
+    import gpaw.cgpaw as cgpaw
+    from gpaw.core import PWDesc, UGDesc
+    from gpaw.fftw import create_plans
+    from gpaw.new.pw.hamiltonian import PWHamiltonian
+
+    if not hasattr(cgpaw, 'FFTWExecute'):
+        return
+
+    with pytest.raises((TypeError, ValueError)):
+        cgpaw.FFTWExecute(0)
+
+    # Batched FFTW apply_local_potential & abs_square with blocksize=None
+    # and ny > blocksize
+    grid = UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8])
+    pw = PWDesc(ecut=80.0 / 27.211386, cell=grid.cell, dtype=complex)
+    rng = np.random.default_rng(7)
+    psit = pw.from_data(rng.standard_normal((5, pw.shape[0])) +
+                        1j * rng.standard_normal((5, pw.shape[0])))
+    vt = grid.zeros()
+    vt.data[:] = 0.5
+    Q_G = pw.indices(grid.size)
+
+    for bsize in [None, 2]:
+        plan = create_plans(grid.size, complex, blocksize=bsize)
+        out_fast = np.empty_like(psit.data)
+        plan.apply_local_potential(psit.data, out_fast, Q_G, pw.ekin_G,
+                                   vt.data, False, batched=True)
+        out_ref = np.empty_like(psit.data)
+        plan.apply_local_potential(psit.data, out_ref, Q_G, pw.ekin_G,
+                                   vt.data, False, batched=False)
+        assert np.allclose(out_fast, out_ref, atol=1e-12)
+
+        dens_fast = np.zeros(grid.size, dtype=float)
+        dens_ref = np.zeros(grid.size, dtype=float)
+        w = np.ones(5, dtype=float)
+        plan.abs_square(psit.data, Q_G, w, dens_fast, False, batched=True)
+        plan.abs_square(psit.data, Q_G, w, dens_ref, False, batched=False)
+        assert np.allclose(dens_fast, dens_ref, atol=1e-12)
+
+    # Non-contiguous output falls back cleanly in PWHamiltonian & abs_square
+    ham = PWHamiltonian(grid, pw)
+    raw = np.empty((10, pw.shape[0]), dtype=complex)
+    out_nc = pw.from_data(raw[::2])
+    ham.apply_local_potential(vt, psit, out_nc)
+    out_c = pw.empty(5)
+    ham.apply_local_potential(vt, psit, out_c)
+    assert np.allclose(out_nc.data, out_c.data, atol=1e-12)

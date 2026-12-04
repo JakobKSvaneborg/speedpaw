@@ -280,17 +280,55 @@ static PyObject * Operator_apply(OperatorObject *self,
   if (!PyArg_ParseTuple(args, "OO|OO", &input, &output, &phases_obj, &vt_obj))
     return NULL;
 
-  int nin = 1;
-  if (PyArray_NDIM(input) == 4)
-    nin = PyArray_DIMS(input)[0];
+  if (!PyArray_Check((PyObject*)input) || !PyArray_Check((PyObject*)output)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input and output must be numpy arrays.");
+    return NULL;
+  }
 
   boundary_conditions* bc = self->bc;
+  const int expected_type = (bc->ndouble == 1) ? NPY_DOUBLE : NPY_CDOUBLE;
+
+  if (!PyArray_ISCARRAY_RO(input) || !PyArray_ISCARRAY(output)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input and output must be contiguous arrays.");
+    return NULL;
+  }
+  if (PyArray_TYPE(input) != expected_type ||
+      PyArray_TYPE(output) != expected_type) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input/output dtype does not match operator precision.");
+    return NULL;
+  }
+
+  const int ndim = PyArray_NDIM(input);
+  if ((ndim != 3 && ndim != 4) || PyArray_NDIM(output) != ndim) {
+    PyErr_SetString(PyExc_ValueError,
+                    "input and output must be matching 3D or 4D arrays.");
+    return NULL;
+  }
+  for (int d = 0; d < ndim; d++) {
+    if (PyArray_DIM(input, d) != PyArray_DIM(output, d)) {
+      PyErr_SetString(PyExc_ValueError,
+                      "input and output shapes do not match.");
+      return NULL;
+    }
+  }
+  const int g_off = ndim - 3;
+  if (PyArray_DIM(input, g_off + 0) != bc->size1[0] ||
+      PyArray_DIM(input, g_off + 1) != bc->size1[1] ||
+      PyArray_DIM(input, g_off + 2) != bc->size1[2]) {
+    PyErr_SetString(PyExc_ValueError,
+                    "input/output grid shape does not match operator grid.");
+    return NULL;
+  }
+
+  int nin = (ndim == 4) ? (int)PyArray_DIM(input, 0) : 1;
+  bool real = (bc->ndouble == 1);
 
   const double* in = DOUBLEP(input);
   double* out = DOUBLEP(output);
   const double_complex* ph;
-
-  bool real = (PyArray_DESCR(input)->type_num == NPY_DOUBLE);
 
   if (real)
     ph = 0;
@@ -301,7 +339,15 @@ static PyObject * Operator_apply(OperatorObject *self,
                       "phases must be a numpy array for complex inputs.");
       return NULL;
     }
-    ph = COMPLEXP((PyArrayObject*)phases_obj);
+    PyArrayObject* ph_arr = (PyArrayObject*)phases_obj;
+    if (PyArray_TYPE(ph_arr) != NPY_CDOUBLE ||
+        !PyArray_ISCARRAY_RO(ph_arr) ||
+        PyArray_SIZE(ph_arr) != 6) {
+      PyErr_SetString(PyExc_ValueError,
+                      "phases must be a contiguous complex128 array of size 6.");
+      return NULL;
+    }
+    ph = COMPLEXP(ph_arr);
   }
 
   const double* vt = NULL;
@@ -322,6 +368,9 @@ static PyObject * Operator_apply(OperatorObject *self,
     }
     vt = DOUBLEP(vt_arr);
   }
+
+  if (nin <= 0)
+    Py_RETURN_NONE;
 
   // Chunk size must depend only on domain-invariant inputs so all MPI domain
   // ranks agree on message sizes and tag counts.
