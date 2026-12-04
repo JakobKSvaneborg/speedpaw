@@ -1,6 +1,7 @@
 """BLACS distributed matrix object."""
 from __future__ import annotations
 
+from functools import lru_cache
 from types import ModuleType
 from typing import Literal, overload
 
@@ -20,6 +21,19 @@ from gpaw.utilities import compiled_with_sl
 from gpaw.utilities.elpa import LibElpa
 
 HAS_SCALAPACK = compiled_with_sl()
+
+_SUPPORTED_DTYPES = frozenset((
+    np.dtype(np.float32),
+    np.dtype(np.float64),
+    np.dtype(np.complex64),
+    np.dtype(np.complex128),
+))
+
+
+@lru_cache(maxsize=64)
+def _tril_mask(xp, n: int):
+    return xp.tri(n, k=-1, dtype=bool)
+
 
 _global_blacs_context_store: dict[tuple[_Communicator, int, int], int] = {}
 
@@ -127,8 +141,7 @@ class Matrix(XP):
             else:
                 dtype = data.dtype
         self.dtype = np.dtype(dtype)
-        assert np.dtype(self.dtype) in \
-            [np.float32, np.float64, np.complex64, np.complex128], dtype
+        assert self.dtype in _SUPPORTED_DTYPES, dtype
 
         self.xp: ModuleType
         if xp is None:
@@ -143,15 +156,15 @@ class Matrix(XP):
         if isinstance(dist, MatrixDistribution):
             assert self.shape == dist.full_shape
             dist = dist.to_xp(xp)  # make sure xp and dist match
+        elif dist is None:
+            if self.xp is np:
+                dist = NoDistribution(M, N)
+            else:
+                dist = CuPyDistribution(M, N, serial_comm, 1, 1, M, N)
+        elif isinstance(dist, tuple):
+            dist = create_distribution(M, N, *dist[:5], xp=self.xp)
         else:
-            if dist is None:
-                dist = ()
-            elif not isinstance(dist, tuple):
-                dist = (dist,)
-            kwargs = {
-                key: val for key, val in zip(['comm', 'r', 'c', 'br', 'bc'],
-                                             dist)}
-            dist = create_distribution(M, N, xp=self.xp, **kwargs)
+            dist = create_distribution(M, N, dist, xp=self.xp)
         self.dist = dist
 
         self.data: Array2D
@@ -488,7 +501,8 @@ class Matrix(XP):
                 S = S.gather()
             if H is not None:
                 H.dist.eigh_serial(H, S, eigs, cc, limit)
-            self.dist.comm.broadcast(eigs, 0)
+            if self.dist.comm.size > 1:
+                self.dist.comm.broadcast(eigs, 0)
             self.scatter_from(H)
             return eigs
 
@@ -592,8 +606,12 @@ class Matrix(XP):
 
         if dist.all_data_on_rank_zero:
             if dist.comm.rank == 0:
-                lower = self.xp.tri(M, k=-1, dtype=bool)
-                self.data.T[lower] = self.data[lower].conj()
+                lower = (_tril_mask(self.xp, M) if M <= 512
+                         else self.xp.tri(M, k=-1, dtype=bool))
+                if np.issubdtype(self.dtype, np.floating):
+                    self.data.T[lower] = self.data[lower]
+                else:
+                    self.data.T[lower] = self.data[lower].conj()
             return
 
         if self.xp is cp or not HAS_SCALAPACK:
@@ -826,7 +844,19 @@ class NoDistribution(MatrixDistribution):
         if symmetric:
             if opa == 'N':
                 assert opb == 'C' or opb == 'T' and a.dtype == float
-                if a is b:
+                same_data = (
+                    a is b or
+                    (a.data.flags.c_contiguous and
+                     b.data.flags.c_contiguous and
+                     a.data.ctypes.data == b.data.ctypes.data and
+                     a.data.shape == b.data.shape and
+                     a.data.strides == b.data.strides and
+                     a.dtype == b.dtype and
+                     (blas.no_c_blas or
+                      a.dtype in (np.float64, np.complex128))))
+                if same_data:
+                    if beta == 1.0 and a.shape[1] == 0:
+                        return
                     blas.rk(alpha, a.data, beta, c.data)
                 else:
                     if beta == 1.0 and a.shape[1] == 0:
