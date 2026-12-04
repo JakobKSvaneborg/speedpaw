@@ -1230,28 +1230,35 @@ class BasisFunctions(LocalizedFunctionsCollection):
         Results are added to DVt_vMM.
         """
         assert np.all(vt_G.shape == self.gd.n_c)
-        cspline_M = []
-        for a, sphere in enumerate(self.sphere_a):
-            for j, spline in enumerate(sphere.spline_j):
-                nm = 2 * spline.get_angular_momentum_number() + 1
-                cspline_M.extend([spline.spline] * nm)
+        cspline_M = getattr(self, '_cspline_M_arr', None)
+        if cspline_M is None:
+            cspline_list = []
+            for sphere in self.sphere_a:
+                for spline in sphere.spline_j:
+                    nm = 2 * spline.get_angular_momentum_number() + 1
+                    cspline_list.extend([spline.spline] * nm)
+            cspline_M = np.array(cspline_list)
+            self._cspline_M_arr = cspline_M
         gd = self.gd
+        h_cv = getattr(self, '_h_cv_c', None)
+        if h_cv is None:
+            h_cv = np.ascontiguousarray(gd.h_cv)
+            self._h_cv_c = h_cv
         Mstart = self.Mstart
         Mstop = self.Mstop
         F_vM = np.zeros((3, Mstop - Mstart))
         assert self.Mmax == rhoT_MM.shape[1]
         assert Mstop - Mstart == rhoT_MM.shape[0]
         assert rhoT_MM.flags.c_contiguous
-        for v in range(3):
-            self.lfc.calculate_potential_matrix_force_contribution(
-                vt_G, rhoT_MM, F_vM[v],
-                np.ascontiguousarray(gd.h_cv),
-                gd.n_c, q, v,
-                np.array(cspline_M),
-                gd.beg_c,
-                self.pos_Wv,
-                Mstart,
-                Mstop)
+        self.lfc.calculate_potential_matrix_force_contribution(
+            vt_G, rhoT_MM, F_vM,
+            h_cv,
+            gd.n_c, q, -1,
+            cspline_M,
+            gd.beg_c,
+            self.pos_Wv,
+            Mstart,
+            Mstop)
 
         F_av = np.zeros((len(self.M_a), 3))
         a = 0
