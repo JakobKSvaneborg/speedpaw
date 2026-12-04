@@ -343,45 +343,62 @@ def test_fd_and_precond_safety_guards():
     from gpaw.new.fd.hamiltonian import FDHamiltonian
     from gpaw.preconditioner import Preconditioner
 
-    grid = UGDesc.from_cell_and_grid_spacing([5.0, 5.2, 5.4], 0.25,
-                                             dtype=float)
+    grid = UGDesc(cell=[5.0, 5.2, 5.4], size=[12, 16, 12], dtype=float)
     ham = FDHamiltonian(grid, kin_stencil=2)
     vt_R = grid.zeros()
     vt_R.data[:] = 0.25
     rng = np.random.default_rng(11)
 
-    # Complex / float32 fallback in FDHamiltonian.apply_local_potential
+    # Non-contiguous vt_R fallback in FDHamiltonian.apply_local_potential
     cgrid = grid.new(dtype=complex)
-    psi_f32 = grid.empty(2)
-    psi_f32_arr = psi_f32.data.astype(np.float32)
-    psi_f32 = grid.from_data(psi_f32_arr)
-    out_f32 = grid.from_data(np.empty_like(psi_f32_arr))
-    ham.apply_local_potential(vt_R, psi_f32, out_f32)
-    assert np.all(np.isfinite(out_f32.data))
-
-    # Direct C Operator.apply rejects precision / shape mismatches
+    psi_f32_arr = np.zeros((2, *grid.size), dtype=np.float32)
+    out_f32_arr = np.zeros_like(psi_f32_arr)
     psi_c = cgrid.from_data(rng.standard_normal((2, *grid.size)) + 0j)
     out_c = cgrid.empty(2)
+
+    vt_double = np.zeros((grid.size[0] * 2, *grid.size[1:]), dtype=float)
+    vt_double[::2] = 0.25
+    vt_nc = grid.from_data(vt_double[::2])
+    raw_in = np.zeros((4, *grid.size), dtype=float)
+    raw_in[::2] = rng.standard_normal((2, *grid.size))
+    raw_out = np.zeros_like(raw_in)
+    psi_ref = grid.from_data(raw_in[::2].copy())
+    out_ncvt = grid.empty(2)
+    out_ref = grid.empty(2)
+    ham.apply_local_potential(vt_nc, psi_ref, out_ncvt)
+    ham.apply_local_potential(vt_R, psi_ref, out_ref)
+    assert np.allclose(out_ncvt.data, out_ref.data, atol=1e-12)
+
+    # Direct C Operator.apply rejects precision / contiguity / shape mismatches
     with pytest.raises((TypeError, ValueError)):
         ham.kin.operator.apply(psi_c.data, out_c.data,
                                cgrid.phase_factor_cd, vt_R.data)
     with pytest.raises((TypeError, ValueError)):
-        ham.kin.operator.apply(psi_f32_arr, out_f32.data,
+        ham.kin.operator.apply(psi_f32_arr, out_f32_arr,
+                               grid.phase_factor_cd, vt_R.data)
+    with pytest.raises((TypeError, ValueError)):
+        ham.kin.operator.apply(raw_in[::2], raw_out[::2],
+                               grid.phase_factor_cd, vt_R.data)
+    with pytest.raises((TypeError, ValueError)):
+        ham.kin.operator.apply(psi_ref.data, np.empty((3, *grid.size)),
                                grid.phase_factor_cd, vt_R.data)
 
-    # Preconditioner aliasing / non-contiguous fallback and C guard checks
+    # Preconditioner C vs Python parity and C guard checks
     gd = grid._gd
     kin0 = Laplace(gd, -0.5, 2, float)
     precond = Preconditioner(gd, kin0, dtype=float, block=2)
     res = gd.empty(2, dtype=float)
     res[:] = rng.standard_normal(res.shape)
-    out_alias = res.copy()
-    precond(res, phases=np.ones((3, 2), dtype=complex), out=out_alias)
-    out_inplace = res.copy()
-    out_inplace[:] = precond(out_inplace,
-                             phases=np.ones((3, 2), dtype=complex),
-                             out=out_inplace)
-    assert np.allclose(out_alias, out_inplace, atol=1e-12)
+    out_c_precond = res.copy()
+    precond(res, phases=np.ones((3, 2), dtype=complex), out=out_c_precond)
+    out_py_precond = res.copy()
+    precond.use_c_precond = False
+    try:
+        precond(res, phases=np.ones((3, 2), dtype=complex),
+                out=out_py_precond)
+    finally:
+        precond.use_c_precond = True
+    assert np.allclose(out_c_precond, out_py_precond, atol=1e-12)
 
     views = precond._get_scratch_views(2)
     with pytest.raises((TypeError, ValueError)):
@@ -391,3 +408,6 @@ def test_fd_and_precond_safety_guards():
         cgpaw.fd_precond(*precond._c_args, views[0][:, ::2], *views[1:],
                          res, None, precond.step,
                          np.ones((3, 2), dtype=complex))
+    with pytest.raises((TypeError, ValueError)):
+        cgpaw.fd_precond(*precond._c_args, *views, res.astype(np.float32),
+                         None, precond.step, np.ones((3, 2), dtype=complex))
