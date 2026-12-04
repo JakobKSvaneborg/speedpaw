@@ -52,7 +52,7 @@ from ase.units import Bohr
 import gpaw.cgpaw as cgpaw
 from gpaw.ffbt import FourierBesselTransformer, ffbt
 from gpaw.sphere.gaunt import gaunt
-from gpaw.sphere.spherical_harmonics import Yl, nablarlYL
+from gpaw.sphere.spherical_harmonics import YL, Yl, nablarlYL
 from gpaw.spline import Spline
 from gpaw.utilities.timing import nulltimer
 from gpaw.utilities.tools import tri2full
@@ -107,27 +107,31 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         else:
             self.lmaxgaunt = max(oe.lmaxgaunt for oe in oe_jj.ravel())
             self.lmaxspline = max(oe.lmaxspline for oe in oe_jj.ravel())
+        slices = []
+        Ma1 = 0
+        for oe_j in oe_jj:
+            Mb1 = 0
+            Ma2 = Ma1
+            for oe in oe_j:
+                Ma2 = Ma1 + oe.shape[0]
+                Mb2 = Mb1 + oe.shape[1]
+                slices.append((slice(Ma1, Ma2), slice(Mb1, Mb2), oe))
+                Mb1 = Mb2
+            Ma1 = Ma2
+        self._slices = slices
 
     def slice(self, x_xMM):
         assert x_xMM.shape[-2:] == self.shape
-        Ma1 = 0
-        for j1, oe_j in enumerate(self.oe_jj):
-            Mb1 = 0
-            Ma2 = Ma1
-            for j2, oe in enumerate(oe_j):
-                Ma2 = Ma1 + oe.shape[0]
-                Mb2 = Mb1 + oe.shape[1]
-                yield x_xMM[..., Ma1:Ma2, Mb1:Mb2], oe
-                Mb1 = Mb2
-            Ma1 = Ma2
+        for s1, s2, oe in self._slices:
+            yield x_xMM[..., s1, s2], oe
 
     def evaluate(self, r, rlY_lm):
         timer.start('tsoe eval')
         x_MM = self.zeros()
         G_LLL = gaunt(self.lmaxgaunt)
         rlY_L = rlY_lm.toarray(self.lmaxspline)
-        for x_mm, oe in self.slice(x_MM):
-            oe.evaluate(r, rlY_L, G_LLL, x_mm)
+        for s1, s2, oe in self._slices:
+            oe.evaluate(r, rlY_L, G_LLL, x_MM[..., s1, s2])
         timer.stop('tsoe eval')
         return x_MM
 
@@ -136,9 +140,9 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         G_LLL = gaunt(self.lmaxgaunt)
         rlY_L = rlY_lm.toarray(self.lmaxspline)
         drlYdR_Lc = drlYdR_lmc.toarray(self.lmaxspline)
-        # print(drlYdR_lmc.shape)
-        for x_cmm, oe in self.slice(x_cMM):
-            oe.derivative(r, Rhat, rlY_L, G_LLL, drlYdR_Lc, x_cmm)
+        for s1, s2, oe in self._slices:
+            oe.derivative(r, Rhat, rlY_L, G_LLL, drlYdR_Lc,
+                          x_cMM[..., s1, s2])
         return x_cMM
 
 
@@ -488,12 +492,73 @@ class LazySphericalHarmonics:
         return self.Y_lm1
 
 
+_DERIV_TERMS_CACHE: dict = {}
+_DERIV_L1_CONST = None
+
+
+def _get_deriv_terms(l: int):
+    terms_by_m = _DERIV_TERMS_CACHE.get(l)
+    if terms_by_m is not None:
+        return terms_by_m
+    L0 = l**2
+    terms_by_m = []
+    for m in range(2 * l + 1):
+        dx = []
+        dy = []
+        dz = []
+        for N, (px, py, pz) in YL[L0 + m]:
+            if px:
+                dx.append((N * px, px - 1, py, pz))
+            if py:
+                dy.append((N * py, px, py - 1, pz))
+            if pz:
+                dz.append((N * pz, px, py, pz - 1))
+        terms_by_m.append((tuple(dx), tuple(dy), tuple(dz)))
+    terms_by_m = tuple(terms_by_m)
+    _DERIV_TERMS_CACHE[l] = terms_by_m
+    return terms_by_m
+
+
 class LazySphericalHarmonicsDerivative(LazySphericalHarmonics):
     def evaluate(self, l):
+        global _DERIV_L1_CONST
+        if l == 0:
+            return np.zeros((1, 3))
+        if l == 1:
+            if _DERIV_L1_CONST is None:
+                arr = np.empty((3, 3))
+                for m in range(3):
+                    arr[m, :] = nablarlYL(1 + m, self.R_c)
+                _DERIV_L1_CONST = arr
+            return _DERIV_L1_CONST.copy()
+        if l**2 + 2 * l >= len(YL):
+            drlYdR_mc = np.empty((2 * l + 1, 3))
+            L0 = l**2
+            for m in range(2 * l + 1):
+                drlYdR_mc[m, :] = nablarlYL(L0 + m, self.R_c)
+            return drlYdR_mc
+        x, y, z = float(self.R_c[0]), float(self.R_c[1]), float(self.R_c[2])
+        xp = [1.0] * l
+        yp = [1.0] * l
+        zp = [1.0] * l
+        for p in range(1, l):
+            xp[p] = xp[p - 1] * x
+            yp[p] = yp[p - 1] * y
+            zp[p] = zp[p - 1] * z
         drlYdR_mc = np.empty((2 * l + 1, 3))
-        L0 = l**2
-        for m in range(2 * l + 1):
-            drlYdR_mc[m, :] = nablarlYL(L0 + m, self.R_c)
+        for m, (dx, dy, dz) in enumerate(_get_deriv_terms(l)):
+            vx = 0.0
+            for c, px, py, pz in dx:
+                vx += c * xp[px] * yp[py] * zp[pz]
+            vy = 0.0
+            for c, px, py, pz in dy:
+                vy += c * xp[px] * yp[py] * zp[pz]
+            vz = 0.0
+            for c, px, py, pz in dz:
+                vz += c * xp[px] * yp[py] * zp[pz]
+            drlYdR_mc[m, 0] = vx
+            drlYdR_mc[m, 1] = vy
+            drlYdR_mc[m, 2] = vz
         return drlYdR_mc
 
 
@@ -534,8 +599,11 @@ class BlochPhases:
 
     def apply(self, src_xMM, dst_qxMM):
         assert dst_qxMM.dtype == complex, dst_qxMM.dtype
-        for phase, dst_xMM in zip(self.phase_q, dst_qxMM):
-            dst_xMM[:] += phase * src_xMM
+        if len(self.phase_q) == 1:
+            dst_qxMM[0] += self.phase_q[0] * src_xMM
+        else:
+            dst_qxMM += self.phase_q[
+                (slice(None),) + (None,) * src_xMM.ndim] * src_xMM
 
     def inverse(self):
         return BlochPhases(-self.ibzk_qc, self.offset)
