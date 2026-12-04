@@ -21,7 +21,7 @@ from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.chi0 import Chi0Calculator, get_frequency_descriptor
 from gpaw.response.coulomb_kernels import CoulombKernel
 from gpaw.response.mpa_sampling import mpa_frequency_sampling
-from gpaw.response.pair import phase_shifted_fft_indices
+from gpaw.response.pair import KPointPair, phase_shifted_fft_indices
 from gpaw.response.pw_parallelization import Blocks1D
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.screened_interaction import (GammaIntegrationMode,
@@ -310,23 +310,37 @@ gw_logo = """\
 """
 
 
-def get_max_nblocks(world, calc, ecut, max_nblocks):
+def get_max_nblocks(world, calc, ecut, max_nblocks, gs=None):
     nblocks = world.size
     if max_nblocks:
         nblocks = min(world.size, max_nblocks)
 
-    if not isinstance(calc, (str, Path)):
-        raise Exception('Using a calulator is not implemented at '
-                        'the moment, load from file!')
-        # nblocks_calc = calc
+    if gs is None:
+        if not isinstance(calc, (str, Path)):
+            raise Exception('Using a calulator is not implemented at '
+                            'the moment, load from file!')
+        gs = ResponseGroundStateAdapter.from_gpw_file(calc, lazy=True)
+
+    gd = gs.gd
+    kd = gs.kd
+    ecut_min = np.min(ecut) / Ha if not isinstance(ecut, dict) else ecut
+    if isinstance(ecut_min, dict):
+        nG = min(
+            SingleQPWDescriptor.from_q(q_c, ecut_min, gd).ngmax
+            for q_c in kd.ibzk_kc)
     else:
-        nblocks_calc = GPAW(calc, communicator=world)
-    ngmax = []
-    for q_c in nblocks_calc.wfs.kd.bzk_kc:
-        qpd = SingleQPWDescriptor.from_q(q_c, np.min(ecut) / Ha,
-                                         nblocks_calc.wfs.gd)
-        ngmax.append(qpd.ngmax)
-    nG = np.min(ngmax)
+        N_c = gd.N_c
+        i_Qc = np.indices(N_c).transpose((1, 2, 3, 0))
+        i_Qc += N_c // 2
+        i_Qc %= N_c
+        i_Qc -= N_c // 2
+        B_cv = 2.0 * pi * gd.icell_cv
+        G_Qv = i_Qc.reshape((-1, 3)) @ B_cv
+        cutoff2 = 2.0 * float(ecut_min)
+        nG = min(
+            int((((G_Qv + np.dot(q_c, B_cv))**2).sum(axis=1)
+                 <= cutoff2).sum())
+            for q_c in kd.ibzk_kc)
 
     while nblocks > nG**0.5 + 1 or world.size % nblocks != 0:
         nblocks -= 1
@@ -789,10 +803,14 @@ class G0W0Calculator:
 
     @timer('evaluate sigma')
     def calculate_q(self, ie, k, kpt1, kpt2, qpd, Wdict,
-                    *, symop, sigmas, blocks1d, pawcorr):
+                    *, symop, sigmas, blocks1d, pawcorr, mypawcorr=None):
         """Calculates the contribution to the self-energy and its derivative
         for a given set of k-points, kpt1 and kpt2."""
-        mypawcorr, I_G = symop.apply_symop_q(qpd, pawcorr, kpt1, kpt2)
+        if mypawcorr is None:
+            mypawcorr, I_G = symop.apply_symop_q(qpd, pawcorr, kpt1, kpt2)
+        else:
+            I_G = phase_shifted_fft_indices(
+                kpt1.k_c, kpt2.k_c, qpd, coordinate_transformation=symop.apply)
         if debug:
             N_c = qpd.gd.N_c
             i_cG = symop.apply(np.unravel_index(qpd.Q_qG[0], N_c))
@@ -801,22 +819,43 @@ class G0W0Calculator:
             shift0_c = Q_c - symop.apply(qpd.q_c)
             self.check(ie, i_cG, shift0_c, N_c, Q_c, mypawcorr)
 
-        for n in range(kpt1.n2 - kpt1.n1):
-            eps1 = kpt1.eps_n[n]
+        n_left = kpt1.n2 - kpt1.n1
+        if n_left <= 0:
+            return
+
+        M = kpt2.n2 - kpt2.n1
+        nG = len(I_G)
+        max_chunk_bytes = 32 * 1024 * 1024
+        B_n = max(1, min(16, max_chunk_bytes // max(1, M * nG * 16)))
+
+        pair_calc = self.chi0calc.pair_calc
+        kptpair = KPointPair(kpt1, kpt2, I_G)
+        m_m = np.arange(kpt2.n1, kpt2.n2)
+        f_m = kpt2.f_n
+
+        assert set(Wdict) == set(sigmas)
+
+        for n0 in range(0, n_left, B_n):
+            n1 = min(n0 + B_n, n_left)
+            bn = n1 - n0
+            n_n = np.arange(kpt1.n1 + n0, kpt1.n1 + n1)
+
             self.context.timer.start('get_nmG')
-            n_mG = get_nmG(kpt1, kpt2, mypawcorr,
-                           n, qpd, I_G, self.chi0calc.pair_calc)
+            n_nmG = pair_calc.get_pair_density(
+                qpd, kptpair, n_n, m_m, pawcorr=mypawcorr, block=True)
             self.context.timer.stop('get_nmG')
 
             if symop.sign == 1:
-                n_mG = n_mG.conj()
+                np.conjugate(n_nmG, out=n_nmG)
 
-            f_m = kpt2.f_n
-            deps_m = eps1 - kpt2.eps_n
+            eps1_n = kpt1.eps_n[n0:n1]
+            deps_nm = eps1_n[:, np.newaxis] - kpt2.eps_n[np.newaxis, :]
+            deps_flat = deps_nm.ravel()
+            f_flat = np.broadcast_to(f_m[np.newaxis, :], (bn, M)).ravel()
+            n_KG = n_nmG.reshape((bn * M, nG))
 
-            nn = kpt1.n1 + n - self.bands[0]
-
-            assert set(Wdict) == set(sigmas)
+            nn0 = kpt1.n1 + n0 - self.bands[0]
+            nn1 = nn0 + bn
 
             for fxc_mode in self.fxc_modes:
                 sigma = sigmas[fxc_mode]
@@ -825,19 +864,23 @@ class G0W0Calculator:
                 if len(self.evaluate_sigma) > 0:
                     # m is band index of all (both unoccupied and occupied)
                     # wave functions in G
-                    for deps, f, n_G in zip(deps_m, f_m, n_mG):
-                        nc_G = n_G.conj()
-                        myn_G = n_G[blocks1d.myslice]
-                        for w, omega in enumerate(self.evaluate_sigma):
-                            S_gG, _ = Wmodel.get_HW(deps - eps1 + omega, f)
-                            if S_gG is None:
-                                continue
-                            sigma.sigma_eskwn[ie, kpt1.s, k, w, nn] += \
-                                myn_G @ S_gG @ nc_G
+                    for j in range(bn):
+                        eps1 = eps1_n[j]
+                        nn = nn0 + j
+                        for deps, f, n_G in zip(deps_nm[j], f_m, n_nmG[j]):
+                            nc_G = n_G.conj()
+                            myn_G = n_G[blocks1d.myslice]
+                            for w, omega in enumerate(self.evaluate_sigma):
+                                S_gG, _ = Wmodel.get_HW(
+                                    deps - eps1 + omega, f)
+                                if S_gG is None:
+                                    continue
+                                sigma.sigma_eskwn[ie, kpt1.s, k, w, nn] += \
+                                    myn_G @ S_gG @ nc_G
 
                 self.context.timer.start('Wmodel.contract_HW')
-                sigma_m, dsigma_m = Wmodel.contract_HW(
-                    deps_m, f_m, n_mG, blocks1d.myslice)
+                sigma_K, dsigma_K = Wmodel.contract_HW(
+                    deps_flat, f_flat, n_KG, blocks1d.myslice)
                 self.context.timer.stop('Wmodel.contract_HW')
 
                 # ie: ecut index for extrapolation
@@ -846,9 +889,11 @@ class G0W0Calculator:
                 # nn: band index of *
                 # * wave function, where the sigma expectation value is
                 # evaluated
-                slot = ie, kpt1.s, k, nn
-                sigma.sigma_eskn[slot] += sigma_m.real.sum()
-                sigma.dsigma_eskn[slot] += dsigma_m.real.sum()
+                slot = ie, kpt1.s, k, slice(nn0, nn1)
+                sigma.sigma_eskn[slot] += sigma_K.reshape(bn, M).real.sum(
+                    axis=1)
+                sigma.dsigma_eskn[slot] += dsigma_K.reshape(bn, M).real.sum(
+                    axis=1)
 
     def check(self, ie, i_cG, shift0_c, N_c, Q_c, pawcorr):
         # Can we delete this check? XXX
@@ -982,8 +1027,13 @@ class G0W0Calculator:
 
             self.context.timer.stop('W')
 
+            qG_Gv = qpdi.get_reciprocal_vectors(add_q=True)
             for nQ, (bzq_c, symop) in enumerate(QSymmetryOp.get_symops(
                     self.wcalc.qd, iq, q_c)):
+                mypawcorr = (
+                    pawcorr.remap_by_symop(
+                        symop, qG_Gv, symop.get_M_vv(qpdi.gd.cell_cv))
+                    if pawcorr is not None else None)
 
                 for (progress, kpt1, kpt2)\
                         in self.pair_distribution.kpt_pairs_by_q(bzq_c, 0, m2):
@@ -995,7 +1045,8 @@ class G0W0Calculator:
                                      symop=symop,
                                      sigmas=sigmas,
                                      blocks1d=blocks1d,
-                                     pawcorr=pawcorr)
+                                     pawcorr=pawcorr,
+                                     mypawcorr=mypawcorr)
             del Wdict
 
         for sigma in sigmas.values():
@@ -1318,7 +1369,8 @@ class G0W0(G0W0Calculator):
             max_nblocks = mpa['npoles'] if mpa else None
             if ppa:
                 max_nblocks = 1
-            nblocks = get_max_nblocks(context.comm, gpwfile, ecut, max_nblocks)
+            nblocks = get_max_nblocks(
+                context.comm, gpwfile, ecut, max_nblocks, gs=gs)
 
         kpts = list(select_kpts(kpts, gs.kd))
 

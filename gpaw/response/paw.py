@@ -15,6 +15,7 @@ from gpaw.sphere.gaunt import gaunt, super_gaunt
 from gpaw.sphere.rshe import RealSphericalHarmonicsExpansion
 from gpaw.sphere.spherical_harmonics import Y
 from gpaw.spline import Spline
+from gpaw.utilities.blas import mmm
 
 # Important note: The test suite monkeypatches this value to 2**10 so
 # you may get different results in tests and production until we
@@ -508,18 +509,65 @@ def fourier_bessel_transform(k_G, l, rgd, f_g):
 
 
 class PWPAWCorrectionData:
-    def __init__(self, Q_aGii, qpd, pawdatasets, pos_av, atomrotations):
-        # Sometimes we loop over these in ways that are very dangerous.
-        # It must be list, not dictionary.
-        assert isinstance(Q_aGii, list)
-        assert len(Q_aGii) == len(pos_av) == len(pawdatasets.by_atom)
+    """Factored species-level PAW correction data for pair densities.
 
-        self.Q_aGii = Q_aGii
+    Stores unique species-level tensors ``Qbar_sGii`` (one ``(nG, ni, ni)``
+    array per species) and per-atom phase factors ``x_aG`` ``(natoms, nG)``,
+    avoiding materializing ``(natoms, nG, ni, ni)`` in memory. A lazy
+    ``Q_aGii`` property is provided for backwards compatibility.
+    """
+
+    def __init__(self, Q_aGii=None, qpd=None, pawdatasets=None,
+                 pos_av=None, atomrotations=None, *,
+                 Qbar_sGii=None, x_aG=None):
+        assert pos_av is not None and pawdatasets is not None
+        natoms = len(pos_av)
+        assert natoms == len(pawdatasets.by_atom)
+
+        if Qbar_sGii is not None:
+            assert Q_aGii is None
+            assert x_aG is not None
+            assert len(x_aG) == natoms
+            self._Qbar_sGii = Qbar_sGii
+            self._x_aG = x_aG
+            self._Q_aGii_override = None
+        else:
+            # Sometimes we loop over these in ways that are very dangerous.
+            # It must be list, not dictionary.
+            assert isinstance(Q_aGii, list)
+            assert len(Q_aGii) == natoms
+            self._Q_aGii_override = Q_aGii
+            self._Qbar_sGii = None
+            self._x_aG = None
 
         self.qpd = qpd
         self.pawdatasets = pawdatasets
         self.pos_av = pos_av
         self.atomrotations = atomrotations
+
+        species_atoms: dict = {}
+        for a, species_id in enumerate(pawdatasets.id_by_atom):
+            species_atoms.setdefault(species_id, []).append(a)
+        self._species_atoms = {
+            s: np.asarray(atoms, dtype=int)
+            for s, atoms in species_atoms.items()}
+
+    @property
+    def Qbar_sGii(self):
+        return self._Qbar_sGii
+
+    @property
+    def x_aG(self):
+        return self._x_aG
+
+    @property
+    def Q_aGii(self):
+        if self._Q_aGii_override is not None:
+            return self._Q_aGii_override
+        id_by_atom = self.pawdatasets.id_by_atom
+        return [self._x_aG[a, :, np.newaxis, np.newaxis]
+                * self._Qbar_sGii[id_by_atom[a]]
+                for a in range(len(self.pos_av))]
 
     def _new(self, Q_aGii):
         return PWPAWCorrectionData(Q_aGii, qpd=self.qpd,
@@ -527,22 +575,55 @@ class PWPAWCorrectionData:
                                    pos_av=self.pos_av,
                                    atomrotations=self.atomrotations)
 
+    def _new_species(self, Qbar_sGii, x_aG):
+        return PWPAWCorrectionData(qpd=self.qpd,
+                                   pawdatasets=self.pawdatasets,
+                                   pos_av=self.pos_av,
+                                   atomrotations=self.atomrotations,
+                                   Qbar_sGii=Qbar_sGii,
+                                   x_aG=x_aG)
+
     def remap(self, M_vv, G_Gv, sym, sign):
-        Q_aGii = []
-        for a, Q_Gii in enumerate(self.Q_aGii):
-            x_G = self._get_x_G(G_Gv, M_vv, self.pos_av[a])
-            U_ii = self.atomrotations.get_by_a(a).R_sii[sym]
+        if self._Qbar_sGii is None:
+            Q_aGii = []
+            for a, Q_Gii in enumerate(self._Q_aGii_override):
+                x_G = self._get_x_G(G_Gv, M_vv, self.pos_av[a])
+                U_ii = self.atomrotations.get_by_a(a).R_sii[sym]
 
-            Q_Gii = np.einsum('ij,kjl,ml->kim',
-                              U_ii,
-                              Q_Gii * x_G[:, None, None],
-                              U_ii,
-                              optimize='optimal')
+                Q_Gii = np.einsum('ij,kjl,ml->kim',
+                                  U_ii,
+                                  Q_Gii * x_G[:, None, None],
+                                  U_ii,
+                                  optimize='optimal')
+                if sign == -1:
+                    Q_Gii = Q_Gii.conj()
+                Q_aGii.append(Q_Gii)
+
+            return self._new(Q_aGii)
+
+        if len(self.pos_av) > 0:
+            pos_diff = self.pos_av - self.pos_av @ M_vv.T
+            x_new_aG = self._x_aG * np.exp(1j * (pos_diff @ G_Gv.T))
+        else:
+            x_new_aG = self._x_aG.copy()
+        if sign == -1:
+            x_new_aG = x_new_aG.conj()
+
+        Qbar_new = {}
+        for species_id, Qbar_Gii in self._Qbar_sGii.items():
+            atom_idx = self._species_atoms.get(species_id)
+            if atom_idx is None or len(atom_idx) == 0:
+                Qbar_rot = Qbar_Gii.conj() if sign == -1 else Qbar_Gii
+                Qbar_new[species_id] = np.ascontiguousarray(Qbar_rot)
+                continue
+            U_ii = self.atomrotations.get_by_a(int(atom_idx[0])).R_sii[sym]
+            U_c = np.asarray(U_ii, dtype=Qbar_Gii.dtype)
+            Qbar_rot = np.matmul(np.matmul(U_c, Qbar_Gii), U_c.T)
             if sign == -1:
-                Q_Gii = Q_Gii.conj()
-            Q_aGii.append(Q_Gii)
+                Qbar_rot = Qbar_rot.conj()
+            Qbar_new[species_id] = np.ascontiguousarray(Qbar_rot)
 
-        return self._new(Q_aGii)
+        return self._new_species(Qbar_new, np.ascontiguousarray(x_new_aG))
 
     def _get_x_G(self, G_Gv, M_vv, pos_v):
         # This doesn't really belong here.  Or does it?  Maybe this formula
@@ -554,17 +635,158 @@ class PWPAWCorrectionData:
 
     def multiply(self, P_ani, band):
         assert isinstance(P_ani, list)
-        assert len(P_ani) == len(self.Q_aGii)
+        natoms = len(self.pos_av)
+        assert len(P_ani) == natoms
 
-        C1_aGi = [Qa_Gii @ P1_ni[band].conj()
-                  for Qa_Gii, P1_ni in zip(self.Q_aGii, P_ani)]
+        if self._Qbar_sGii is None:
+            C1_aGi = [Qa_Gii @ P1_ni[band].conj()
+                      for Qa_Gii, P1_ni in zip(self._Q_aGii_override, P_ani)]
+            return C1_aGi
+
+        C1_aGi = [None] * natoms
+        for species_id, atom_idx in self._species_atoms.items():
+            Qbar_Gii = self._Qbar_sGii[species_id]
+            nG, ni, _ = Qbar_Gii.shape
+            if nG == 0 or ni == 0:
+                for a in atom_idx:
+                    C1_aGi[int(a)] = np.zeros((nG, ni), dtype=Qbar_Gii.dtype)
+                continue
+            P_Ki = np.ascontiguousarray(
+                np.stack([P_ani[int(a)][band] for a in atom_idx], axis=0)
+                .conj(),
+                dtype=Qbar_Gii.dtype)
+            Cbar_GiK = (Qbar_Gii.reshape(nG * ni, ni) @ P_Ki.T).reshape(
+                nG, ni, len(atom_idx))
+            x_Ka = self._x_aG[atom_idx]
+            for k, a in enumerate(atom_idx):
+                C1_aGi[int(a)] = x_Ka[k, :, np.newaxis] * Cbar_GiK[:, :, k]
         return C1_aGi
+
+    def contract(self, P1_ani, P2_ami, out_nmG):
+        """Accumulate PAW pair-density corrections into ``out_nmG``.
+
+        Uses a bounded 2-GEMM species-level contraction so per-atom
+        ``(nG, ni, ni)`` tensors are never materialized.
+        """
+        Bn, Bm, nG = out_nmG.shape
+        natoms = len(self.pos_av)
+        if Bn == 0 or Bm == 0 or nG == 0 or natoms == 0:
+            return
+
+        if self._Qbar_sGii is None:
+            for Q_Gii, P1_ni, P2_mi in zip(
+                    self._Q_aGii_override, P1_ani, P2_ami):
+                ni = Q_Gii.shape[1]
+                if ni == 0:
+                    continue
+                P1_sub = np.asarray(P1_ni[:Bn])
+                P2_sub = np.asarray(P2_mi[:Bm])
+                if Bn <= Bm:
+                    C1_Gin = Q_Gii @ P1_sub.conj().T
+                    out_nmG += (P2_sub @ C1_Gin).transpose(2, 1, 0)
+                else:
+                    C2_Gni = P1_sub.conj() @ Q_Gii.transpose(0, 2, 1)
+                    out_nmG += (C2_Gni @ P2_sub.T).transpose(1, 2, 0)
+            return
+
+        max_a_bytes = 8 * 1024 * 1024
+        max_tile_bytes = 16 * 1024 * 1024
+        small_n = (Bn <= Bm)
+        B_first = Bn if small_n else Bm
+        B_second = Bm if small_n else Bn
+
+        for species_id, atom_idx in self._species_atoms.items():
+            Qbar_Gii = self._Qbar_sGii[species_id]
+            ni = Qbar_Gii.shape[1]
+            if ni == 0:
+                continue
+            Ks = len(atom_idx)
+            ac = max(1, min(Ks, max_a_bytes // max(1, B_second * ni * 16)))
+            for a0 in range(0, Ks, ac):
+                a1 = min(a0 + ac, Ks)
+                ac_cur = a1 - a0
+                a_slice = atom_idx[a0:a1]
+                x_sub_Ga = np.ascontiguousarray(self._x_aG[a_slice].T)
+                if small_n:
+                    P_first = np.ascontiguousarray(
+                        np.stack(
+                            [P1_ani[int(a)][:Bn] for a in a_slice], axis=0
+                        ).conj().transpose(2, 0, 1).reshape(
+                            ni, ac_cur * Bn),
+                        dtype=complex)
+                    P_second = np.ascontiguousarray(
+                        np.stack(
+                            [P2_ami[int(a)][:Bm] for a in a_slice], axis=0
+                        ).transpose(0, 2, 1).reshape(ac_cur * ni, Bm),
+                        dtype=complex)
+                else:
+                    P_first = np.ascontiguousarray(
+                        np.stack(
+                            [P2_ami[int(a)][:Bm] for a in a_slice], axis=0
+                        ).transpose(2, 0, 1).reshape(ni, ac_cur * Bm),
+                        dtype=complex)
+                    P_second = np.ascontiguousarray(
+                        np.stack(
+                            [P1_ani[int(a)][:Bn] for a in a_slice], axis=0
+                        ).conj().transpose(0, 2, 1).reshape(
+                            ac_cur * ni, Bn),
+                        dtype=complex)
+
+                bytes_per_g = max(
+                    1,
+                    (2 * ni * ac_cur * B_first + B_first * B_second) * 16)
+                gc = max(1, min(nG, max_tile_bytes // bytes_per_g))
+                Cbar_buf = np.empty((gc * ni, ac_cur * B_first), dtype=complex)
+                out_buf = np.empty((gc * B_first, B_second), dtype=complex)
+
+                for g0 in range(0, nG, gc):
+                    g1 = min(g0 + gc, nG)
+                    g_cur = g1 - g0
+                    Q_sub = (Qbar_Gii[g0:g1] if small_n
+                             else Qbar_Gii[g0:g1].transpose(0, 2, 1))
+                    Q_mat = np.ascontiguousarray(
+                        Q_sub.reshape(g_cur * ni, ni), dtype=complex)
+                    Cbar_view = Cbar_buf[:g_cur * ni]
+                    mmm(1.0, Q_mat, 'N', P_first, 'N', 0.0, Cbar_view)
+                    C_gn_K = np.ascontiguousarray(
+                        (Cbar_view.reshape(g_cur, ni, ac_cur, B_first)
+                         * x_sub_Ga[g0:g1, np.newaxis, :, np.newaxis]
+                         ).transpose(0, 3, 2, 1)
+                    ).reshape(g_cur * B_first, ac_cur * ni)
+                    out_view = out_buf[:g_cur * B_first]
+                    mmm(1.0, C_gn_K, 'N', P_second, 'N', 0.0, out_view)
+                    if small_n:
+                        out_nmG[:, :, g0:g1] += out_view.reshape(
+                            g_cur, Bn, Bm).transpose(1, 2, 0)
+                    else:
+                        out_nmG[:, :, g0:g1] += out_view.reshape(
+                            g_cur, Bm, Bn).transpose(2, 1, 0)
 
     def reduce_ecut(self, G2G):
         # XXX actually we should return this with another PW descriptor.
-        return self._new([Q_Gii.take(G2G, axis=0) for Q_Gii in self.Q_aGii])
+        if self._Qbar_sGii is None:
+            return self._new(
+                [Q_Gii.take(G2G, axis=0) for Q_Gii in self._Q_aGii_override])
+        Qbar_new = {
+            s: np.ascontiguousarray(Qbar.take(G2G, axis=0))
+            for s, Qbar in self._Qbar_sGii.items()}
+        x_new = np.ascontiguousarray(self._x_aG[:, G2G])
+        return self._new_species(Qbar_new, x_new)
 
     def almost_equal(self, otherpawcorr, G_G):
+        if (self._Qbar_sGii is not None
+                and otherpawcorr._Qbar_sGii is not None):
+            id_by_atom = self.pawdatasets.id_by_atom
+            other_id_by_atom = otherpawcorr.pawdatasets.id_by_atom
+            for a in range(len(self.pos_av)):
+                Q_a = (self._x_aG[a, :, np.newaxis, np.newaxis]
+                       * self._Qbar_sGii[id_by_atom[a]])
+                Q_b = (otherpawcorr._x_aG[a, G_G, np.newaxis, np.newaxis]
+                       * otherpawcorr._Qbar_sGii[other_id_by_atom[a]][G_G])
+                if abs(Q_a - Q_b).max() > 1e-12:
+                    return False
+            return True
+
         for a, Q_Gii in enumerate(otherpawcorr.Q_aGii):
             e = abs(self.Q_aGii[a] - Q_Gii[G_G]).max()
             if e > 1e-12:
@@ -586,25 +808,23 @@ def get_pair_density_paw_corrections(pawdatasets, qpd, spos_ac, atomrotations):
     qG_Gv = qpd.get_reciprocal_vectors(add_q=True)
     pos_av = spos_ac @ qpd.gd.cell_cv
 
-    # Calculate pair density PAW correction tensor
-    Qbar_xGii = {}
+    # Calculate pair density PAW correction tensor once per species
+    Qbar_sGii = {}
     for species_index, pawdata in pawdatasets.by_species.items():
-        # Calculate atom-centered correction tensor
-        Qbar_Gii = calculate_pair_density_correction(qG_Gv, pawdata=pawdata)
-        # Add dependency on the atomic position (phase factor)
-        Qbar_xGii[species_index] = Qbar_Gii
+        Qbar_sGii[species_index] = np.ascontiguousarray(
+            calculate_pair_density_correction(qG_Gv, pawdata=pawdata))
 
-    Q_aGii = []
-    for a, (pos_v, pawdata) in enumerate(zip(pos_av, pawdatasets.by_atom)):
-        x_G = np.exp(-1j * (qG_Gv @ pos_v))
-        species_index = pawdatasets.id_by_atom[a]
-        Qbar_Gii = Qbar_xGii[species_index]
-        Q_aGii.append(x_G[:, np.newaxis, np.newaxis] * Qbar_Gii)
+    if len(pos_av) > 0:
+        x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
+    else:
+        x_aG = np.zeros((0, len(qG_Gv)), dtype=complex)
 
-    return PWPAWCorrectionData(Q_aGii, qpd=qpd,
+    return PWPAWCorrectionData(qpd=qpd,
                                pawdatasets=pawdatasets,
                                pos_av=pos_av,
-                               atomrotations=atomrotations)
+                               atomrotations=atomrotations,
+                               Qbar_sGii=Qbar_sGii,
+                               x_aG=x_aG)
 
 
 def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,

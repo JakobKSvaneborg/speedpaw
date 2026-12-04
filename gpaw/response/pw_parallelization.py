@@ -4,6 +4,10 @@ import numpy as np
 
 from gpaw.blacs import BlacsDescriptor, BlacsGrid, Redistributor
 
+# Keep BLACS global column count well below int32 limits (2**31 - 1)
+# even when nG >= 46,341 (where nG**2 overflows signed 32-bit int).
+_MAX_BLACS_ELEMS = 2**26
+
 
 class Blocks1D:
     def __init__(self, blockcomm, N):
@@ -176,6 +180,53 @@ class PlaneWaveBlockDistributor:
 
         if to_freq is None:
             to_freq = (len(in_wGG) == nw)
+
+        # Keep BLACS global column count well below int32 limits (2**31 - 1)
+        # even when nG >= 46,341 (where nG**2 overflows signed 32-bit int).
+        max_blacs_elems = _MAX_BLACS_ELEMS
+        if nG * nG > max_blacs_elems:
+            if self._bg1 is None:
+                self._bg1 = BlacsGrid(comm, comm.size, 1)
+                self._bg2 = BlacsGrid(comm, 1, comm.size)
+            if to_freq:
+                wa = min(comm.rank * mynw, nw)
+                wb = min(wa + mynw, nw)
+                outshape = (wb - wa, nG, nG)
+            else:
+                ga = min(comm.rank * mynG, nG)
+                gb = min(ga + mynG, nG)
+                outshape = (nw, gb - ga, nG)
+            out_wGG = np.empty(outshape, complex)
+            g2_chunk = max(1, min(nG, max_blacs_elems // max(1, nG)))
+            for c0 in range(0, nG, g2_chunk):
+                c1 = min(c0 + g2_chunk, nG)
+                cc = c1 - c0
+                ncols = nG * cc
+                key = (nw, nG, cc, to_freq)
+                cached = self._redist_cache.get(key)
+                if cached is None:
+                    md1 = BlacsDescriptor(
+                        self._bg1, nw, ncols, mynw, ncols)
+                    md2 = BlacsDescriptor(
+                        self._bg2, nw, ncols, nw, mynG * cc)
+                    mdin, mdout = (md2, md1) if to_freq else (md1, md2)
+                    r = Redistributor(comm, mdin, mdout)
+                    cached = (mdin, mdout, r)
+                    if len(self._redist_cache) >= 16:
+                        self._redist_cache.popitem(last=False)
+                    self._redist_cache[key] = cached
+                else:
+                    self._redist_cache.move_to_end(key)
+                    mdin, mdout, r = cached
+                assert mdout.shape[1] % cc == 0
+                in_sub = np.ascontiguousarray(
+                    in_wGG[:, :, c0:c1]).reshape(mdin.shape)
+                out_sub = np.empty(mdout.shape, complex)
+                r.redistribute(in_sub, out_sub)
+                out_wGG[:, :, c0:c1] = out_sub.reshape(
+                    (outshape[0], outshape[1], cc))
+            return out_wGG
+
         key = (nw, nG, to_freq)
         cached = self._redist_cache.get(key)
         if cached is None:
@@ -279,6 +330,43 @@ class PlaneWaveBlockDistributor:
 
         if self.blockcomm.size == 1:
             return in_wGG[wa:wb].copy()
+
+        max_blacs_elems = _MAX_BLACS_ELEMS
+        if nG * nG > max_blacs_elems:
+            if self._freq_bg1 is None:
+                if self.intrablockcomm.rank == 0:
+                    self._freq_bg1 = BlacsGrid(comm, 1, comm.size)
+                else:
+                    self._freq_bg1 = BlacsGrid(None, 1, 1)
+                self._freq_bg2 = BlacsGrid(world, world.size, 1)
+            out_wGG = np.empty((wb - wa, nG, nG), complex)
+            g2_chunk = max(1, min(nG, max_blacs_elems // max(1, nG)))
+            for c0 in range(0, nG, g2_chunk):
+                c1 = min(c0 + g2_chunk, nG)
+                cc = c1 - c0
+                ncols = nG * cc
+                key = (nw, nG, cc)
+                r = self._freq_redist_cache.get(key)
+                if r is None:
+                    md1 = BlacsDescriptor(
+                        self._freq_bg1, nw, ncols, nw, mynG * cc)
+                    md2 = BlacsDescriptor(
+                        self._freq_bg2, nw, ncols, mynw, ncols)
+                    r = Redistributor(world, md1, md2)
+                    if len(self._freq_redist_cache) >= 16:
+                        self._freq_redist_cache.popitem(last=False)
+                    self._freq_redist_cache[key] = r
+                else:
+                    self._freq_redist_cache.move_to_end(key)
+                if self.intrablockcomm.rank == 0:
+                    in_sub = np.ascontiguousarray(
+                        in_wGG[:, :, c0:c1]).reshape((nw, -1))
+                else:
+                    in_sub = np.zeros((0, 0), complex)
+                out_sub = np.empty((wb - wa, ncols), complex)
+                r.redistribute(in_sub, out_sub)
+                out_wGG[:, :, c0:c1] = out_sub.reshape((wb - wa, nG, cc))
+            return out_wGG
 
         if self.intrablockcomm.rank == 0:
             in_wGG = in_wGG.reshape((nw, -1))

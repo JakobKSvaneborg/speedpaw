@@ -12,10 +12,12 @@ from gpaw.response.frequencies import NonLinearFrequencyDescriptor
 from gpaw.response.integrators import (Domain, Integrand, PointIntegrator,
                                        TetrahedronIntegrator)
 from gpaw.response.kpoints import KPointDomain, KPointDomainGenerator
-from gpaw.response.pair import KPointPairFactory
-from gpaw.response.pw_parallelization import block_partition
+from gpaw.response.pair import (KPointPair, KPointPairFactory,
+                                phase_shifted_fft_indices)
+from gpaw.response.pw_parallelization import Blocks1D, block_partition
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.symmetry import QSymmetryAnalyzer, QSymmetryInput
+from gpaw.utilities.progressbar import ProgressBar
 
 if TYPE_CHECKING:
     from gpaw.response.context import ResponseContext
@@ -142,6 +144,129 @@ class Chi0Integrand(Integrand):
 
         return n_nmG
 
+    def ensure_pawcorr(self):
+        if self._chi0calc.pawcorr is None:
+            pairden_paw_corr = self.gs.pair_density_paw_corrections
+            self._chi0calc.pawcorr = pairden_paw_corr(self.qpd)
+
+    def band_eigenvalues(self, point):
+        qpd = self.qpd
+        gs = self.gs
+        kd = gs.kd
+        k_v = point.kpt_c
+        k_c = np.dot(qpd.gd.cell_cv, k_v) / (2 * np.pi)
+        kptfinder = self.gs.kpoints.kptfinder
+        K1 = kptfinder.find(k_c)
+        K2 = kptfinder.find(k_c + qpd.q_c)
+        ik1 = kd.bz2ibz_k[K1]
+        ik2 = kd.bz2ibz_k[K2]
+        assert kd.comm.size == 1
+        kpt1 = gs.kpt_ks[ik1][point.spin]
+        kpt2 = gs.kpt_ks[ik2][point.spin]
+        return kpt1.eps_n[self.n1:self.n2], kpt2.eps_n[self.m1:self.m2]
+
+    def iter_tiles(self, point, pair_calc=None,
+                   max_tile_bytes=128 * 1024 * 1024):
+        """Yield bounded ``(n0, n1, m0, m1, n_tile_MG, deps_tile_M)`` tiles.
+
+        Keeps every materialized pair-density tile at or below
+        ``max_tile_bytes`` (default 128 MiB) while batching multiple
+        transitions per FFT/PAW/BLAS pass.
+        """
+        qpd = self.qpd
+        k_v = point.kpt_c
+        k_c = np.dot(qpd.gd.cell_cv, k_v) / (2 * np.pi)
+        kptfinder = self.gs.kpoints.kptfinder
+        K1 = kptfinder.find(k_c)
+        K2 = kptfinder.find(k_c + qpd.q_c)
+
+        weight = np.sqrt(self.generator.get_kpoint_weight(k_c)
+                         / self.generator.how_many_symmetries())
+
+        self.ensure_pawcorr()
+        if pair_calc is None:
+            pair_calc = self._chi0calc.pair_calc
+        if self.optical:
+            target_method = pair_calc.get_optical_pair_density
+            out_ngmax = qpd.ngmax + 2
+        else:
+            target_method = pair_calc.get_pair_density
+            out_ngmax = qpd.ngmax
+
+        n_occ = self.n2 - self.n1
+        n_unocc = self.m2 - self.m1
+        if n_occ <= 0 or n_unocc <= 0 or out_ngmax <= 0:
+            return
+
+        bytes_per_grid = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+        bytes_per_G = max(1, out_ngmax * 16)
+
+        max_m_wf = max(
+            self.blockcomm.size,
+            (max_tile_bytes * self.blockcomm.size) // bytes_per_grid)
+        B_m = min(n_unocc, max_m_wf)
+        if n_occ * B_m * bytes_per_G <= max_tile_bytes:
+            B_n = n_occ
+        else:
+            B_n = min(n_occ, 16, max(1, (64 * 1024 * 1024) // bytes_per_grid))
+            B_m = min(B_m, max(1, max_tile_bytes // (B_n * bytes_per_G)))
+            if B_n * B_m * bytes_per_G > max_tile_bytes:
+                B_n = max(1, max_tile_bytes // bytes_per_G)
+                B_m = 1
+        if B_m < n_unocc and B_m > self.blockcomm.size:
+            B_m = (B_m // self.blockcomm.size) * self.blockcomm.size
+
+        with self.context.timer('fft indices'):
+            k1_c = self.gs.ibz2bz[K1].map_kpoint()
+            k2_c = self.gs.ibz2bz[K2].map_kpoint()
+            Q_G = phase_shifted_fft_indices(k1_c, k2_c, qpd)
+
+        kpt1_full = None
+        if n_occ * bytes_per_grid <= 64 * 1024 * 1024 or n_occ <= B_n:
+            with self.context.timer('get k-points'):
+                kpt1_full = self.kptpair_factory.get_k_point(
+                    point.spin, K1, self.n1, self.n2)
+
+        for m0 in range(self.m1, self.m2, B_m):
+            m1 = min(m0 + B_m, self.m2)
+            with self.context.timer('get k-points'):
+                kpt2 = self.kptpair_factory.get_k_point(
+                    point.spin, K2, m0, m1, blockcomm=self.blockcomm)
+            m_m = np.arange(m0, m1)
+
+            for n0 in range(self.n1, self.n2, B_n):
+                n1 = min(n0 + B_n, self.n2)
+                if kpt1_full is not None:
+                    kpt1 = kpt1_full
+                else:
+                    with self.context.timer('get k-points'):
+                        kpt1 = self.kptpair_factory.get_k_point(
+                            point.spin, K1, n0, n1)
+
+                kptpair = KPointPair(kpt1, kpt2, Q_G)
+                n_n = np.arange(n0, n1)
+                with self.context.timer('Get matrix element'):
+                    n_nmG = target_method(
+                        qpd, kptpair, n_n, m_m,
+                        pawcorr=self._chi0calc.pawcorr,
+                        block=True)
+                    if self.integrationmode == 'point integration':
+                        n_nmG *= weight
+
+                    df_nm = (kpt1.f_n[n0 - kpt1.n1:n1 - kpt1.n1, np.newaxis]
+                             - kpt2.f_n[np.newaxis, :])
+                    df_nm[df_nm <= 1e-20] = 0.0
+                    n_nmG *= df_nm[..., np.newaxis]**0.5
+
+                with self.context.timer('Get eigenvalues'):
+                    deps_nm = (
+                        kpt1.eps_n[n0 - kpt1.n1:n1 - kpt1.n1, np.newaxis]
+                        - kpt2.eps_n[np.newaxis, :])
+
+                yield (n0, n1, m0, m1,
+                       n_nmG.reshape(-1, out_ngmax),
+                       deps_nm.reshape(-1))
+
     @timer('Get eigenvalues')
     def eigenvalues(self, point):
         """A function that can return the eigenvalues.
@@ -170,6 +295,128 @@ class Chi0Integrand(Integrand):
         deps_nm = np.subtract(kpt1.eps_n[self.n1:self.n2][:, np.newaxis],
                               kpt2.eps_n[self.m1:self.m2])
         return deps_nm.reshape(-1)
+
+
+class TiledPointIntegrator(PointIntegrator):
+    """PointIntegrator that streams Chi0Integrand in bounded tiles."""
+
+    def integrate(self, *, task, wd, domain, integrand, out_wxx):
+        if type(integrand) is not Chi0Integrand:
+            return super().integrate(
+                task=task, wd=wd, domain=domain,
+                integrand=integrand, out_wxx=out_wxx)
+
+        self.context.print('Integral kind:', task.kind)
+
+        mydomain = self.mydomain(domain)
+
+        prefactor = (2 * np.pi)**3 / self.vol / domain.nkpts
+        out_wxx /= prefactor * self.kncomm.size
+
+        integrand.ensure_pawcorr()
+        pair_calc = integrand._chi0calc.pair_calc
+
+        pb = ProgressBar(self.context.fd)
+        for _, point in pb.enumerate(mydomain):
+            for _, _, _, _, n_MG, deps_M in integrand.iter_tiles(
+                    point, pair_calc=pair_calc):
+                task.run(wd, n_MG, deps_M, out_wxx)
+
+        self.kncomm.sum(out_wxx)
+
+        if self.blockcomm.size == 1 and task.symmetrizable_unless_blocked:
+            nx = out_wxx.shape[1]
+            il = np.tril_indices(nx, -1)
+            iu = il[::-1]
+            for out_xx in out_wxx:
+                out_xx[iu] = out_xx[il].conj()
+
+        out_wxx *= prefactor
+
+
+class TiledTetrahedronIntegrator(TetrahedronIntegrator):
+    """TetrahedronIntegrator that streams Chi0Integrand in bounded tiles."""
+
+    @timer('Spectral function integration')
+    def integrate(self, *, domain, integrand, wd, out_wxx, task):
+        if type(integrand) is not Chi0Integrand:
+            return super().integrate(
+                domain=domain, integrand=integrand,
+                wd=wd, out_wxx=out_wxx, task=task)
+
+        tesselation, alldomains = domain.tesselation()
+        mydomain = self.mydomain(alldomains)
+
+        n_occ = integrand.n2 - integrand.n1
+        n_unocc = integrand.m2 - integrand.m1
+
+        with self.context.timer('eigenvalues'):
+            npts = len(alldomains)
+            if (self.context.comm.size
+                    == self.blockcomm.size * self.kncomm.size):
+                eig_comm = self.context.comm
+            elif self.blockcomm.size >= self.kncomm.size:
+                eig_comm = self.blockcomm
+            else:
+                eig_comm = self.kncomm
+
+            eps1_snk = np.zeros(
+                (alldomains.nspins, n_occ, tesselation.nkpts), float)
+            eps2_smk = np.zeros(
+                (alldomains.nspins, n_unocc, tesselation.nkpts), float)
+            if npts > 0:
+                if eig_comm.size == 1:
+                    for point in alldomains:
+                        e1, e2 = integrand.band_eigenvalues(point)
+                        eps1_snk[point.spin, :, point.K] = e1
+                        eps2_smk[point.spin, :, point.K] = e2
+                else:
+                    blocks = Blocks1D(eig_comm, npts)
+                    for idx in range(blocks.a, blocks.b):
+                        point = alldomains[idx]
+                        e1, e2 = integrand.band_eigenvalues(point)
+                        eps1_snk[point.spin, :, point.K] = e1
+                        eps2_smk[point.spin, :, point.K] = e2
+                    eig_comm.sum(eps1_snk)
+                    eig_comm.sum(eps2_smk)
+
+        integrand.ensure_pawcorr()
+        pair_calc = integrand._chi0calc.pair_calc
+
+        pb = ProgressBar(self.context.fd)
+        for _, point in pb.enumerate(mydomain):
+            simplices_s = tesselation.pts_k[point.K]
+            vol_s = tesselation.simplex_volumes[simplices_s]
+            cached = (simplices_s, vol_s)
+            neigh = tesselation.neighbours_k[point.K]
+            e1_nk = eps1_snk[point.spin]
+            e2_mk = eps2_smk[point.spin]
+
+            for n0, n1, m0, m1, n_MG, _ in integrand.iter_tiles(
+                    point, pair_calc=pair_calc):
+                deps_Mk = (
+                    e2_mk[np.newaxis, m0 - integrand.m1:m1 - integrand.m1, :]
+                    - e1_nk[n0 - integrand.n1:n1 - integrand.n1, np.newaxis, :]
+                ).reshape(-1, tesselation.nkpts)
+                teteps_Mk = deps_Mk[:, neigh]
+                i0_M, i1_M = wd.get_index_range(
+                    teteps_Mk.min(1), teteps_Mk.max(1))
+                with self.context.timer('tetrahedron weight'):
+                    W_Mw = [
+                        tesselation.tetrahedron_weight(
+                            point.K, deps_k, wd.omega_w[i0:i1], _cached=cached)
+                        for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M)
+                    ]
+                task.run(n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx)
+
+        self.kncomm.sum(out_wxx)
+
+        if self.blockcomm.size == 1 and task.symmetrizable_unless_blocked:
+            nx = out_wxx.shape[1]
+            il = np.tril_indices(nx, -1)
+            iu = il[::-1]
+            for out_xx in out_wxx:
+                out_xx[iu] = out_xx[il].conj()
 
 
 class Chi0ComponentCalculator:
@@ -225,10 +472,10 @@ class Chi0ComponentCalculator:
         """Get the appointed k-point integrator class."""
         if self.integrationmode == 'point integration':
             self.context.print('Using integrator: PointIntegrator')
-            cls = PointIntegrator
+            cls = TiledPointIntegrator
         elif self.integrationmode == 'tetrahedron integration':
             self.context.print('Using integrator: TetrahedronIntegrator')
-            cls = TetrahedronIntegrator
+            cls = TiledTetrahedronIntegrator
             if not self.qsymmetry.disabled:
                 self.check_high_symmetry_ibz_kpts()
         else:
