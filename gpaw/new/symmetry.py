@@ -406,14 +406,21 @@ class SymmetrizationPlan:
         return rotation_sii
 
     def apply_distributed(self, D_asii, dist_D_asii):
+        nsym = len(self.symmetries)
+        if nsym == 1:
+            for a1, D_sii in dist_D_asii.items():
+                D_sii[:] = D_asii[a1]
+            return
         for a1, D_sii in dist_D_asii.items():
-            D_sii[:] = 0.0
             rotation_sii = self.rotations(self.l_aj[a1])
-            for a2, rotation_ii in zips(self.symmetries.atommap_sa[:, a1],
-                                        rotation_sii):
-                D_sii += np.einsum('ij, sjk, lk -> sil',
-                                   rotation_ii, D_asii[a2], rotation_ii)
-        dist_D_asii.data *= 1.0 / len(self.symmetries)
+            D_csii = np.stack(
+                [D_asii[a2] for a2 in self.symmetries.atommap_sa[:, a1]])
+            D_sii[:] = (
+                rotation_sii[:, None] @
+                D_csii @
+                rotation_sii.swapaxes(-1, -2)[:, None]
+            ).sum(axis=0)
+        dist_D_asii.data *= 1.0 / nsym
 
     def rotate_projections(self,
                            P_ani: AtomArrays,
