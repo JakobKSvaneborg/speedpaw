@@ -293,11 +293,8 @@ class PPCG(PWFDEigensolver):
             MBuf_S_diag = Matrix(M=m, N=m,
                                  data=buffer_bb[block:nblocks, block:nblocks],
                                  xp=xp)
-            MBuf_H_off = Matrix(M=m, N=block,
-                                data=buffer_bb[block:nblocks, :block], xp=xp)
-            MBuf_H_diag = Matrix(M=m, N=m,
-                                 data=buffer_bb[block:nblocks, block:nblocks],
-                                 xp=xp)
+            MBuf_H_bb = Matrix(M=m, N=nblocks,
+                               data=buffer_bb[block:nblocks], xp=xp)
         else:
             buffer_bb = S_bb
             MBuf_S_off = Matrix(M=m, N=block,
@@ -305,13 +302,10 @@ class PPCG(PWFDEigensolver):
             MBuf_S_diag = Matrix(M=m, N=m,
                                  data=S_bb[block:nblocks, block:nblocks],
                                  xp=xp)
-            MBuf_H_off = Matrix(M=m, N=block,
-                                data=H_bb[block:nblocks, :block], xp=xp)
-            MBuf_H_diag = Matrix(M=m, N=m,
-                                 data=H_bb[block:nblocks, block:nblocks],
-                                 xp=xp)
+            MBuf_H_bb = Matrix(M=m, N=nblocks,
+                               data=H_bb[block:nblocks], xp=xp)
         cached = (H_bb, S_bb, buffer_bb, MH_bb, MS_bb,
-                  MBuf_S_off, MBuf_S_diag, MBuf_H_off, MBuf_H_diag)
+                  MBuf_S_off, MBuf_S_diag, MBuf_H_bb)
         self._block_matrices[key] = cached
         return cached
 
@@ -503,7 +497,7 @@ class PPCG(PWFDEigensolver):
 
                     m = nblocks - block
                     (H_bb, S_bb, buffer_bb, MH_bb, MS_bb,
-                     MBuf_S_off, MBuf_S_diag, MBuf_H_off, MBuf_H_diag) = \
+                     MBuf_S_off, MBuf_S_diag, MBuf_H_bb) = \
                         self._get_block_matrices(block, nblocks, xp)
 
                     bkey = (block, nblocks)
@@ -578,32 +572,17 @@ class PPCG(PWFDEigensolver):
                         Ht(buff_bn, out=Hbuff_m)
                     dH(Pbuf_bn, out_ani=HPbuf_m)
                     Hbuff_m.matrix_elements(
-                        buff_b, cc=True, out=MBuf_H_off,
+                        buff_n,
+                        cc=True, out=MBuf_H_bb,
                         domain_sum=False, symmetric=False)
                     if self.promote_inner_dtype:
-                        H_bb[block:nblocks, :block] = \
-                            buffer_bb[block:nblocks, :block]
-                        buffer_bb[block:nblocks, :block] = 0
+                        H_bb[block:nblocks] = buffer_bb[block:nblocks]
+                        buffer_bb[block:nblocks] = 0
                     HPbuf_m.matrix.multiply(
-                        Pbuf_b, out=MBuf_H_off,
+                        Pbuf_n, out=MBuf_H_bb,
                         symmetric=False, beta=1, opb='C')
                     if self.promote_inner_dtype:
-                        H_bb[block:nblocks, :block] += \
-                            buffer_bb[block:nblocks, :block]
-
-                    Hbuff_m.matrix_elements(
-                        buff_bn, cc=True, out=MBuf_H_diag,
-                        domain_sum=False, symmetric=True)
-                    if self.promote_inner_dtype:
-                        H_bb[block:nblocks, block:nblocks] = \
-                            buffer_bb[block:nblocks, block:nblocks]
-                        buffer_bb[block:nblocks, block:nblocks] = 0
-                    HPbuf_m.matrix.multiply(
-                        Pbuf_bn, out=MBuf_H_diag,
-                        symmetric=True, beta=1, opb='C')
-                    if self.promote_inner_dtype:
-                        H_bb[block:nblocks, block:nblocks] += \
-                            buffer_bb[block:nblocks, block:nblocks]
+                        H_bb[block:nblocks] += buffer_bb[block:nblocks]
                     if domain_comm.size > 1:
                         domain_comm.sum(H_bb[block:nblocks])
 
