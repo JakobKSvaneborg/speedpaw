@@ -1,0 +1,21 @@
+RULES
+
+1. The repository at https://github.com/JakobKSvaneborg/speedpaw is your repo, to modify and play around with as you want. NEVER modify, commit or push to any repositories outside of this one.
+
+2.  Heavy test scripts should not be run locally, but on Niflheim. Connect via ssh (host fjorm). Do not run calculations on the Niflheim login node, but submit jobs to SLURM. Use your judgement to select the most appropriate partition for any given test. Do not use more than 200 CPU cores at once.
+
+3. The folder ~/agy_gpaw on fjorm is yours to use and play around with. Do not modify any files outside of that folder. Inside that folder, you can do as you please.
+
+4. For testing, use the venv at ~/agy_gpaw/venv_agy. You can install any pip package you need into that venv, e.g. for profiling.
+
+5. Your main goal is to improve memory efficiency and speed of the GPAW code. This is measured by already-established performance index benchmarks. Sub-parts of the code, such as the response module, are not part of these established benchmarks, but should also be optimized. You can create your own benchmarks to demonstrate and prove your improvements. Both code speed and memory efficiency are desired.
+
+6. All existing tests must pass. Do not modify tests. 
+
+7. Report any bugs you discover.
+
+8. If any of these rules turn out to be too restrictive to let you succeed at the task, please request an appropriate rule modification. Wait for my approval before enacting based on the modified rules. DO NOT modify rules without my explicit approval.
+
+9. Task completion: there is no end. You should continue working and looking for improvements until asked to stop. When any of the established performance indices breaks a value of 250, please notify me, but do not stop looking for improvements.
+
+10. Use sub-agents to test different avenues for improvements simultaneously. You can work in parallel git worktrees. You can commit, push, review, and merge code in your repo (https://github.com/JakobKSvaneborg/speedpaw) as you wish. You can consult other agents within the agy harness. You are not restricted by usage limits, and you can start as many tasks as you want.
