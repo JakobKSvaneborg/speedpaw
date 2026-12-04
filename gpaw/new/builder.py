@@ -538,22 +538,27 @@ def _choose_band_parallelization(navail: int,
     if navail <= 1 or nbands is None:
         return 1
 
-    too_small_for_fd = False
-    if mode in ('fd', 'lcao') and size_c is not None:
+    too_small_for_domain = False
+    if mode in ('fd', 'lcao', 'pw') and size_c is not None:
         from gpaw.old.domain import decompose_domain
         try:
             parsize_c = decompose_domain(size_c, navail)
         except RuntimeError:
-            too_small_for_fd = True
+            too_small_for_domain = True
         else:
             sub_c = np.asarray(size_c) // np.asarray(parsize_c)
-            min_sub = 5 if mode == 'lcao' else 6
-            too_small_for_fd = (
+            min_sub = 4 if mode == 'pw' else (5 if mode == 'lcao' else 6)
+            too_small_for_domain = (
                 int(sub_c.min()) < min_sub or
                 (mode == 'fd' and int(np.prod(size_c)) // navail < 8**3))
 
-    if too_small_for_fd:
+    if too_small_for_domain:
         max_band = min(8, max(1, nbands // 4))
+    elif mode == 'pw':
+        if navail >= 64 and nbands >= 512:
+            max_band = min(8, nbands // 16)
+        else:
+            return 1
     elif mode != 'lcao' and navail > 16 and nbands >= 64:
         max_band = min(8, nbands // 16)
     else:

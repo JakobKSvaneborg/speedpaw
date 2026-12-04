@@ -3,6 +3,7 @@
 #include "operators.h"
 #include "bmgs.h"
 #include "gpu.h"
+#include <cstddef>
 #include <stdlib.h>
 #include <pthread.h>
 #include <mpi.h>
@@ -14,7 +15,7 @@ static gpuEvent_t operator_event[2];
 static int operator_streams = 0;
 
 static double *operator_buf_gpu = NULL;
-static int operator_buf_size = 0;
+static size_t operator_buf_size = 0;
 static int operator_init_count = 0;
 
 /*
@@ -37,7 +38,7 @@ void operator_alloc_buffers(OperatorObject *self, int blocks)
 {
     const boundary_conditions* bc = self->bc;
     const int* size2 = bc->size2;
-    int ng2 = (bc->ndouble * size2[0] * size2[1] * size2[2]) * blocks;
+    size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2] * blocks;
 
     if (ng2 > operator_buf_size) {
         gpuFree(operator_buf_gpu);
@@ -135,10 +136,10 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
 
     int gpu_overlap = bmgs_fd_boundary_test(&self->stencil_gpu, boundary,
                                             bc->ndouble);
-    int nsendrecvs = 0;
+    size_t nsendrecvs = 0;
     for (int i=0; i < 3; i++) {
         for (int j=0; j < 2; j++) {
-            nsendrecvs += MAX(bc->nsend[i][j], bc->nrecv[i][j])
+            nsendrecvs += (size_t)MAX(bc->nsend[i][j], bc->nrecv[i][j])
                         * blocks * sizeof(double);
         }
     }
@@ -232,7 +233,7 @@ static void _operator_apply_gpu(OperatorObject *self,
 {
     boundary_conditions* bc = self->bc;
     const int *size1 = bc->size1;
-    int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
+    ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
 
     MPI_Request recvreq[3][2];
     MPI_Request sendreq[3][2];
@@ -255,10 +256,10 @@ static void _operator_apply_gpu(OperatorObject *self,
 
     int gpu_overlap = bmgs_fd_boundary_test(&self->stencil_gpu, boundary,
                                             bc->ndouble);
-    int nsendrecvs = 0;
+    size_t nsendrecvs = 0;
     for (int i=0; i < 3; i++) {
         for (int j=0; j < 2; j++) {
-            nsendrecvs += MAX(bc->nsend[i][j], bc->nrecv[i][j])
+            nsendrecvs += (size_t)MAX(bc->nsend[i][j], bc->nrecv[i][j])
                         * blocks * sizeof(double);
         }
     }
@@ -267,8 +268,8 @@ static void _operator_apply_gpu(OperatorObject *self,
         gpuEventRecord(operator_event[1], 0);
 
     for (int n=0; n < nin; n += blocks) {
-        const double *in2 = in + n * ng;
-        double *out2 = out + n * ng;
+        const double *in2 = in + (ptrdiff_t)n * ng;
+        double *out2 = out + (ptrdiff_t)n * ng;
         int myblocks = MIN(blocks, nin - n);
         if (gpu_overlap) {
             gpuStreamWaitEvent(operator_stream[0], operator_event[1], 0);

@@ -26,7 +26,9 @@ EXHAUSTIVE = 8
 
 _MAX_PLAN_CACHE = 16
 _MAX_STRONG_PLAN_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_PLAN_BYTES = 128 * 1024 * 1024
 _plan_cache: OrderedDict[tuple, FFTPlans] = OrderedDict()
+_plan_cache_bytes = 0
 _weak_plan_cache: weakref.WeakValueDictionary[tuple, FFTPlans] = (
     weakref.WeakValueDictionary())
 _plan_cache_lock = threading.Lock()
@@ -34,9 +36,11 @@ _plan_cache_lock = threading.Lock()
 
 def clear_plan_cache() -> None:
     """Clear cached CPU/GPU FFT plan references."""
+    global _plan_cache_bytes
     with _plan_cache_lock:
         _plan_cache.clear()
         _weak_plan_cache.clear()
+        _plan_cache_bytes = 0
 
 
 def have_fftw() -> bool:
@@ -99,16 +103,19 @@ def create_plans(size_c: IntVector,
                  xp: ModuleType = np,
                  blocksize: int | None = None) -> FFTPlans:
     """Create plan-objects for FFT and inverse FFT."""
+    global _plan_cache_bytes
     norm_size = tuple(int(n) for n in size_c)
     norm_dtype = np.dtype(dtype)
     use_fftw = (xp is np and have_fftw() and
                 get_dtype_precision(norm_dtype) != 'single')
 
     if use_fftw:
+        npts = norm_size[0] * norm_size[1] * norm_size[2]
         if FFTWPlans._overwrite_flags is not None:
             effective_flags = FFTWPlans._overwrite_flags
-        elif (norm_size[0] * norm_size[1] * norm_size[2] <= 4096 and
-              flags == MEASURE):
+        elif (flags == MEASURE and
+              (npts <= 4096 or
+               (blocksize is not None and blocksize > 1 and npts > 128**3))):
             effective_flags = ESTIMATE
         else:
             effective_flags = flags
@@ -127,21 +134,6 @@ def create_plans(size_c: IntVector,
         if plan is not None:
             return plan
 
-        # Reuse an already-cached higher-effort plan for equivalent descriptors
-        if use_fftw and effective_flags != PATIENT:
-            for alt_flags in (PATIENT, MEASURE):
-                if alt_flags == effective_flags:
-                    continue
-                alt_key = (norm_size, norm_dtype, alt_flags, xp, tid,
-                           blocksize)
-                plan = _plan_cache.get(alt_key)
-                if plan is not None:
-                    _plan_cache.move_to_end(alt_key)
-                    return plan
-                plan = _weak_plan_cache.get(alt_key)
-                if plan is not None:
-                    return plan
-
         # Create new plan while holding lock so FFTW planner calls are
         # serialized:
         if xp is not np:
@@ -152,11 +144,16 @@ def create_plans(size_c: IntVector,
         else:
             plan = NumpyFFTPlans(norm_size, norm_dtype, blocksize=blocksize)
 
-        if (isinstance(plan, FFTWPlans) and
-                plan.tmp_Q.nbytes <= _MAX_STRONG_PLAN_BYTES):
+        nbytes = int(plan.tmp_Q.nbytes)
+        if isinstance(plan, FFTWPlans) and nbytes <= _MAX_STRONG_PLAN_BYTES:
+            while (_plan_cache and
+                   (len(_plan_cache) >= _MAX_PLAN_CACHE or
+                    _plan_cache_bytes + nbytes > _MAX_TOTAL_PLAN_BYTES)):
+                _, evicted = _plan_cache.popitem(last=False)
+                _plan_cache_bytes = max(
+                    0, _plan_cache_bytes - int(evicted.tmp_Q.nbytes))
             _plan_cache[key] = plan
-            if len(_plan_cache) > _MAX_PLAN_CACHE:
-                _plan_cache.popitem(last=False)
+            _plan_cache_bytes += nbytes
         else:
             _weak_plan_cache[key] = plan
         return plan

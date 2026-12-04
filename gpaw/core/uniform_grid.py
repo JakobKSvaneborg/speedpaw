@@ -402,6 +402,13 @@ class UGArray(XArray[UGDesc]):
         return f_xR
 
     def __getitem__(self, index):
+        if self.xp is not np:
+            if isinstance(index, np.ndarray):
+                index = self.xp.asarray(index)
+            elif isinstance(index, tuple):
+                index = tuple(
+                    self.xp.asarray(i) if isinstance(i, np.ndarray) else i
+                    for i in index)
         data = self.data[index]
         return UGArray(data=data,
                        dims=data.shape[:-3],

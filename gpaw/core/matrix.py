@@ -635,6 +635,18 @@ class Matrix(XP):
         n1, n2 = self.dist.my_row_range()
         M, N = self.shape
         assert M == N
+        if n1 == n2:
+            return
+        if hasattr(d, '__len__') and getattr(d, 'ndim', 1) > 0:
+            n_local = n2 - n1
+            if len(d) == M and M != n_local:
+                d = d[n1:n2]
+            elif len(d) != n_local:
+                raise ValueError(
+                    f'Expected 1D array of length {M} or {n_local}, '
+                    f'got {len(d)}')
+            if self.xp is not np and isinstance(d, np.ndarray):
+                d = self.xp.asarray(d)
         self.data.ravel()[n1::N + 1] += d
 
     def to_cpu(self) -> Matrix:

@@ -28,11 +28,23 @@ class CuPyMPI:
     def max_scalar(self, a, root=-1):
         return self.comm.max_scalar(a, root)
 
-    def max(self, array):
-        self.comm.max(array)
+    def max(self, array, root=-1):
+        if isinstance(array, np.ndarray):
+            self.comm.max(array, root)
+            return
+        a = array.get()
+        self.comm.max(a, root)
+        array.set(a)
 
     def all_gather(self, a, b):
-        self.comm.all_gather(a, b)
+        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+            self.comm.all_gather(a, b)
+            return
+        a_host = a if isinstance(a, np.ndarray) else a.get()
+        b_host = b if isinstance(b, np.ndarray) else np.empty(b.shape, b.dtype)
+        self.comm.all_gather(a_host, b_host)
+        if not isinstance(b, np.ndarray):
+            b.set(b_host)
 
     def gather(self, a, rank, b):
         if isinstance(a, np.ndarray):

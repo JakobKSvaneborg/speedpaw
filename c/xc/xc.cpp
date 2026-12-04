@@ -72,7 +72,7 @@ static void XCFunctional_dealloc(XCFunctionalObject *self)
 
 template <bool gga, bool spinpol, bool use_pbe_ex, bool use_pbe_corr>
 static void xc_calculate_loop(const XCFunctionalObject* self,
-                              int ng,
+                              npy_intp ng,
                               const double* n_g,
                               const double* sigma_g,
                               double* e_g,
@@ -84,7 +84,7 @@ static void xc_calculate_loop(const XCFunctionalObject* self,
 
   if constexpr (!spinpol)
     {
-      for (int g = 0; g < ng; g++)
+      for (npy_intp g = 0; g < ng; g++)
         {
           double n = n_g[g];
           if (n < NMIN)
@@ -152,7 +152,7 @@ static void xc_calculate_loop(const XCFunctionalObject* self,
           dedsigma2_g = dedsigma1_g + ng;
         }
 
-      for (int g = 0; g < ng; g++)
+      for (npy_intp g = 0; g < ng; g++)
         {
           double na = 2.0 * na_g[g];
           if (na < NMIN)
@@ -249,7 +249,7 @@ XCFunctional_calculate(XCFunctionalObject *self, PyObject *args)
                         &sigma_array, &dedsigma_array, &tau_array, &dedtau_array))
     return NULL;
 
-  int ng = 1;
+  npy_intp ng = 1;
   for (int d = 0; d < PyArray_NDIM(e_array); d++)
     ng *= PyArray_DIM(e_array, d);
 
@@ -275,7 +275,7 @@ XCFunctional_calculate(XCFunctionalObject *self, PyObject *args)
       tau_g = DOUBLEP(tau_array);
       dedtau_g = DOUBLEP(dedtau_array);
       int nspin = PyArray_DIM(n_array, 0) == 1 ? 1 : 2;
-      calc_mgga(&self->mgga, nspin, ng, n_g, sigma_g, tau_g, e_g, v_g,
+      calc_mgga(&self->mgga, nspin, (int)ng, n_g, sigma_g, tau_g, e_g, v_g,
                 dedsigma_g, dedtau_g);
       Py_RETURN_NONE;
     }

@@ -104,6 +104,49 @@ class PWAtomCenteredFunctions(AtomCenteredFunctions):
 
 
 _F_GI_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_F_GI_GLOBAL_MAX_BYTES = 256 * 1024 * 1024
+_F_GI_SAVE_MEMORY_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _init_f_gi_registry():
+    from collections import OrderedDict
+    import itertools
+    import weakref
+    return OrderedDict(), itertools.count(), weakref
+
+
+_f_GI_lru, _pwlfc_id_counter, _weakref_mod = _init_f_gi_registry()
+_f_GI_global_bytes = 0
+
+
+def _evict_pwlfc_cache(cache_id: int) -> None:
+    global _f_GI_global_bytes
+    for cc_bool in (False, True):
+        entry = _f_GI_lru.pop((cache_id, cc_bool), None)
+        if entry is not None:
+            _f_GI_global_bytes = max(0, _f_GI_global_bytes - entry[1])
+
+
+def _touch_f_gi_lru(cache_id: int, cc_bool: bool) -> None:
+    key = (cache_id, cc_bool)
+    if key in _f_GI_lru:
+        _f_GI_lru.move_to_end(key)
+
+
+def _register_f_gi_lru(lfc: 'PWLFC', cc_bool: bool, nbytes: int) -> bool:
+    global _f_GI_global_bytes
+    if nbytes > _F_GI_GLOBAL_MAX_BYTES:
+        return False
+    while _f_GI_lru and _f_GI_global_bytes + nbytes > _F_GI_GLOBAL_MAX_BYTES:
+        (old_id, old_cc), (inst_ref, old_bytes) = _f_GI_lru.popitem(last=False)
+        _f_GI_global_bytes = max(0, _f_GI_global_bytes - old_bytes)
+        inst = inst_ref()
+        if inst is not None:
+            inst._f_GI_cache.pop(old_cc, None)
+    key = (lfc._cache_id, cc_bool)
+    _f_GI_lru[key] = (_weakref_mod.ref(lfc), nbytes)
+    _f_GI_global_bytes += nbytes
+    return True
 
 
 class PWLFC:  # (BaseLFC)
@@ -173,6 +216,8 @@ class PWLFC:  # (BaseLFC)
         self._f_GI_buf = None
         self._f_GI_cache: dict[bool, np.ndarray] = {}
         self._deriv_buf = None
+        self._cache_id = next(_pwlfc_id_counter)
+        _weakref_mod.finalize(self, _evict_pwlfc_cache, self._cache_id)
 
     @trace
     def initialize(self) -> None:
@@ -244,6 +289,7 @@ class PWLFC:  # (BaseLFC)
     @trace
     def set_positions(self, spos_ac, atomdist):
         self._f_GI_cache.clear()
+        _evict_pwlfc_cache(self._cache_id)
         self.initialize()
 
         xp = self.xp
@@ -334,11 +380,17 @@ class PWLFC:  # (BaseLFC)
                   else as_complex_dtype(self.dtype))
         cc_bool = bool(cc)
         cached = self._f_GI_cache.get(cc_bool)
-        if cached is None and self.nI > 0 and nG_total > 0:
+        if cached is not None:
+            _touch_f_gi_lru(self._cache_id, cc_bool)
+        elif self.nI > 0 and nG_total > 0:
             nrows_total = (2 * nG_total) if self.real else nG_total
             nbytes = nrows_total * self.nI * np.dtype(fdtype).itemsize
+            inst_limit = (
+                min(_F_GI_CACHE_MAX_BYTES, _F_GI_SAVE_MEMORY_MAX_BYTES)
+                if self.save_memory else _F_GI_CACHE_MAX_BYTES)
             used_bytes = sum(arr.nbytes for arr in self._f_GI_cache.values())
-            if used_bytes + nbytes <= _F_GI_CACHE_MAX_BYTES:
+            if (used_bytes + nbytes <= inst_limit and
+                    _register_f_gi_lru(self, cc_bool, nbytes)):
                 cached = xp.empty((nrows_total, self.nI), fdtype)
                 self._run_expand(0, nG_total, cc_bool, cached)
                 self._f_GI_cache[cc_bool] = cached

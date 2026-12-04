@@ -17,7 +17,7 @@ from gpaw.new.eigensolver import Eigensolver, calculate_weights
 from gpaw.new.energies import DFTEnergies
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.new.ibzwfs import IBZWaveFunctions
-from gpaw.new.pw.hamiltonian import PWHamiltonian
+from gpaw.new.pw.hamiltonian import PWHamiltonian, SpinorPWHamiltonian
 from gpaw.new.pw.hybrids import PWHybridHamiltonian
 from gpaw.utilities import as_real_dtype
 from gpaw.utilities.blas import axpy, which_axpy
@@ -27,17 +27,28 @@ def slparams(nbands: int,
              comm: MPIComm,
              limit: int = 400) -> tuple[MPIComm, int, int, int]:
     """Decide on scalapack parameters."""
-    if nbands < limit:
+    if nbands < limit or comm.size <= 1:
         return serial_comm, 1, 1, 0
     # How much of comm should we use?
     # At least 30,000 numbers per core, approximately:
-    ncores = nbands**2 / 30_000
-    # We also want ncores to factor into a product of two integers:
-    ncores = int(floor(ncores**0.5) * ceil(ncores**0.5))
-    if ncores < comm.size:
-        pass  # comm = comm.new_communicator(range(ncores))
-    else:
+    ncores_est = nbands**2 / 30_000
+    comm_root = int(comm.size**0.5)
+    # Prefer a square BLACS grid so LibElpa (rows == columns and
+    # rows * columns == comm.size) can activate when possible:
+    if (comm_root * comm_root == comm.size and
+            nbands >= 2 * comm_root and
+            comm.size <= 4 * max(4.0, ncores_est)):
         ncores = comm.size
+    elif ncores_est >= comm.size:
+        ncores = comm.size
+    else:
+        root = max(2, int(round(ncores_est**0.5)))
+        sq = root * root
+        if sq <= comm.size:
+            ncores = sq
+        else:
+            ncores = int(floor(ncores_est**0.5) * ceil(ncores_est**0.5))
+            ncores = min(comm.size, max(1, ncores))
     return (comm, *suggest_blocking(nbands, ncores))
 
 
@@ -159,7 +170,8 @@ class PWFDEigensolver(Eigensolver):
         hamiltonian.update_wave_functions(ibzwfs)
 
         vt_sR = potential.vt_sR
-        if isinstance(hamiltonian, PWHamiltonian) and vt_sR.desc.comm.size > 1:
+        if (isinstance(hamiltonian, (PWHamiltonian, SpinorPWHamiltonian)) and
+                vt_sR.desc.comm.size > 1):
             vt_sR = vt_sR.gather(broadcast=True)
 
         apply = partial(hamiltonian.apply,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import cached_property
 from math import pi
@@ -29,6 +30,13 @@ if TYPE_CHECKING:
     from gpaw.core import UGArray, UGDesc
 
 
+_PW_RECIP_CACHE_MAXSIZE = 16
+_PW_RECIP_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_pw_recip_cache: OrderedDict[tuple, tuple[np.ndarray, np.ndarray, dict]] = (
+    OrderedDict())
+_pw_recip_cache_bytes = 0
+
+
 class PWDesc(Domain['PWArray']):
     itemsize = 16
 
@@ -40,7 +48,8 @@ class PWDesc(Domain['PWArray']):
                  kpt: Vector | None = None,  # in units of reciprocal cell
                  comm: MPIComm = serial_comm,
                  dtype=None,
-                 _lazy=False):
+                 _lazy=False,
+                 _shared: tuple | None = None):
         """Description of plane-wave basis.
 
         parameters
@@ -59,6 +68,7 @@ class PWDesc(Domain['PWArray']):
         dtype:
             Data-type (float or complex).
         """
+        global _pw_recip_cache_bytes
         if ecut is None:
             assert gcut is not None
             ecut = 0.5 * gcut**2
@@ -69,12 +79,48 @@ class PWDesc(Domain['PWArray']):
         self.ecut = ecut
         super().__init__(cell, (True, True, True), kpt, comm, dtype)
 
-        G_plus_k_Gv, ekin_G, self.indices_cG = find_reciprocal_vectors(
-            ecut, self.cell_cv, self.kpt_c, self.dtype)
+        cache_key = (
+            float(ecut),
+            tuple(float(x) for x in self.cell_cv.ravel()),
+            tuple(float(k) for k in self.kpt_c),
+            self.dtype)
+
+        G_plus_k_all = None
+        shared_indices_cache = None
+        if _shared is not None:
+            self.indices_cG, ekin_G_all, G_plus_k_all, shared_indices_cache = (
+                _shared)
+        else:
+            entry = _pw_recip_cache.get(cache_key)
+            if entry is not None:
+                _pw_recip_cache.move_to_end(cache_key)
+                self.indices_cG, ekin_G_all, shared_indices_cache = entry
+            else:
+                G_plus_k_all, ekin_G_all, self.indices_cG = (
+                    find_reciprocal_vectors(
+                        ecut, self.cell_cv, self.kpt_c, self.dtype))
+                self.indices_cG.flags.writeable = False
+                ekin_G_all.flags.writeable = False
+                shared_indices_cache = {}
+                nbytes = int(self.indices_cG.nbytes + ekin_G_all.nbytes)
+                if nbytes <= _PW_RECIP_CACHE_MAX_BYTES:
+                    while (_pw_recip_cache and
+                           (len(_pw_recip_cache) >= _PW_RECIP_CACHE_MAXSIZE or
+                            _pw_recip_cache_bytes + nbytes >
+                            _PW_RECIP_CACHE_MAX_BYTES)):
+                        _, (idx_old, ek_old, _) = _pw_recip_cache.popitem(
+                            last=False)
+                        _pw_recip_cache_bytes = max(
+                            0,
+                            _pw_recip_cache_bytes -
+                            int(idx_old.nbytes + ek_old.nbytes))
+                    _pw_recip_cache[cache_key] = (
+                        self.indices_cG, ekin_G_all, shared_indices_cache)
+                    _pw_recip_cache_bytes += nbytes
 
         # Find distribution:
         S = comm.size
-        ng = len(ekin_G)
+        ng = self.indices_cG.shape[1]
         self.maxmysize = (ng + S - 1) // S
         ng1 = min(comm.rank * self.maxmysize, ng)
         ng2 = min(ng1 + self.maxmysize, ng)
@@ -87,10 +133,17 @@ class PWDesc(Domain['PWArray']):
             self._G_plus_k_Gv = None
         else:
             # Distribute things:
-            self._ekin_G = ekin_G[ng1:ng2].copy()
+            if G_plus_k_all is not None:
+                self._G_plus_k_Gv = G_plus_k_all[ng1:ng2].copy()
+            else:
+                B_cv = 2.0 * pi * self.icell
+                self._G_plus_k_Gv = (
+                    self.indices_cG[:, ng1:ng2].T + self.kpt_c) @ B_cv
+            if ekin_G_all is not None:
+                self._ekin_G = ekin_G_all[ng1:ng2].copy()
+            else:
+                self._ekin_G = 0.5 * (self._G_plus_k_Gv**2).sum(axis=1)
             self._ekin_G.flags.writeable = False
-            # self.myindices_cG = self.indices_cG[:, ng1:ng2]
-            self._G_plus_k_Gv = G_plus_k_Gv[ng1:ng2].copy()
 
         self.shape = (ng,)
         self.myshape = (ng2 - ng1,)
@@ -98,6 +151,7 @@ class PWDesc(Domain['PWArray']):
         # Convert from np.float64 to float to avoid fake cupy problem ...
         # XXX Fix cpupy!!!
         self.dv = float(abs(np.linalg.det(self.cell_cv)))
+        self._shared_indices_cache = shared_indices_cache
         self._indices_cache: dict[tuple[int, ...], Array1D] = {}
 
     def __repr__(self) -> str:
@@ -182,30 +236,57 @@ class PWDesc(Domain['PWArray']):
         comm = self.comm if comm == 'inherit' else comm or serial_comm
         if ecut is None and gcut is None:
             ecut = self.ecut
-        return PWDesc(gcut=gcut,
-                      ecut=ecut,
+        elif gcut is not None:
+            assert ecut is None
+            ecut = 0.5 * gcut**2
+        kpt_val = self.kpt_c if kpt is None else kpt
+        dtype_val = dtype or self.dtype
+        shared = None
+        if (ecut == self.ecut and
+                np.array_equal(np.asarray(kpt_val, float), self.kpt_c) and
+                np.dtype(dtype_val) == self.dtype):
+            full = self.comm.size == 1
+            shared = (
+                self.indices_cG,
+                self._ekin_G if full else None,
+                self._G_plus_k_Gv if full else None,
+                self._shared_indices_cache)
+        return PWDesc(ecut=ecut,
                       cell=self.cell_cv,
-                      kpt=self.kpt_c if kpt is None else kpt,
-                      dtype=dtype or self.dtype,
+                      kpt=kpt_val,
+                      dtype=dtype_val,
                       comm=comm or serial_comm,
-                      _lazy=_lazy)
+                      _lazy=_lazy,
+                      _shared=shared)
 
     def indices(self, shape: tuple[int, ...],
                 gpu: bool = False) -> Array1D:
         """Return indices into FFT-grid."""
-        Q_G = self._indices_cache.get((*shape, gpu))
+        key = (*shape, gpu)
+        Q_G = self._indices_cache.get(key)
         if Q_G is None:
-            # We should do this here instead of everywhere calling this: !!!!
-            # if self.dtype == float:
-            #     shape = (shape[0], shape[1], shape[2] // 2 + 1)
-            Q_G = np.ravel_multi_index(self.indices_cG, shape,  # type: ignore
-                                       mode='wrap').astype(np.int32)
-            if (np.diff(Q_G) < 0).any():
-                a, b, c = shape
-                raise ValueError(f'{a}x{b}x{c} grid too small!')
+            cpu_key = (*shape, False)
+            Q_cpu = self._indices_cache.get(cpu_key)
+            if Q_cpu is None and self._shared_indices_cache is not None:
+                Q_cpu = self._shared_indices_cache.get(cpu_key)
+            if Q_cpu is None:
+                # We should do this here instead of everywhere calling this:
+                # if self.dtype == float:
+                #     shape = (shape[0], shape[1], shape[2] // 2 + 1)
+                Q_cpu = np.ravel_multi_index(
+                    self.indices_cG, shape, mode='wrap').astype(np.int32)
+                if (np.diff(Q_cpu) < 0).any():
+                    a, b, c = shape
+                    raise ValueError(f'{a}x{b}x{c} grid too small!')
+                if self._shared_indices_cache is not None and len(
+                        self._shared_indices_cache) < 8:
+                    self._shared_indices_cache[cpu_key] = Q_cpu
             if gpu:
-                Q_G = cp.array(Q_G)
-            self._indices_cache[(*shape, gpu)] = Q_G
+                Q_G = cp.array(Q_cpu)
+            else:
+                Q_G = Q_cpu
+                self._indices_cache[cpu_key] = Q_cpu
+            self._indices_cache[key] = Q_G
         return Q_G
 
     def minimal_uniform_grid(self,

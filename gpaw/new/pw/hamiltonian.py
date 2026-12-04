@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 
 import numpy as np
@@ -12,12 +13,20 @@ from gpaw.gpu import cupy as cp
 from gpaw.new import trace, zips
 from gpaw.new.c import pw_precond
 from gpaw.new.hamiltonian import Hamiltonian
+from gpaw.utilities import as_complex_dtype, as_real_dtype
+
+_PW_CACHE_MAXSIZE = 16
 
 
 class PWHamiltonian(Hamiltonian):
     def __init__(self, grid, dtype, xp=np, blocksize: None | int = None):
         if blocksize is None:
-            blocksize = 1 if xp is np else 16
+            if xp is np:
+                blocksize = 1
+            else:
+                bytes_per_grid = max(
+                    1, int(np.prod(grid.size_c)) * np.dtype(dtype).itemsize)
+                blocksize = max(1, min(16, (256 * 1024**2) // bytes_per_grid))
         self.blocksize = blocksize
         self.grid = grid
         self.grid_local = grid.new(comm=None, dtype=dtype)
@@ -27,8 +36,8 @@ class PWHamiltonian(Hamiltonian):
         # It's a bit too expensive to create all the local PW-descriptors
         # for all the k-points every time we apply the Hamiltonian, so we
         # cache them:
-        self.pw_cache: dict[tuple[float, ...],
-                            tuple[PWDesc, object, object]] = {}
+        self.pw_cache: OrderedDict[tuple, tuple[PWDesc, object, object]] = (
+            OrderedDict())
         self._psit_xG_buf = None
 
     @property
@@ -58,15 +67,22 @@ class PWHamiltonian(Hamiltonian):
         plan = self.plan
         tmp_R = plan.tmp_R
         tmp_Q = plan.tmp_Q
-        key = tuple(float(k) for k in pw.kpt_c)
+        key = (tuple(float(k) for k in pw.kpt_c),
+               float(pw.ecut),
+               pw.dtype,
+               tuple(int(s) for s in tmp_Q.shape[-3:]))
         cached = self.pw_cache.get(key)
         if cached is None:
             pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
-            e_kin_G = xp.asarray(pw_local.ekin_G)
+            e_kin_G = xp.asarray(
+                pw_local.ekin_G, dtype=as_real_dtype(pw_local.dtype))
             Q_G = pw_local.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
             cached = (pw_local, e_kin_G, Q_G)
             self.pw_cache[key] = cached
+            if len(self.pw_cache) > _PW_CACHE_MAXSIZE:
+                self.pw_cache.popitem(last=False)
         else:
+            self.pw_cache.move_to_end(key)
             pw_local, e_kin_G, Q_G = cached
 
         if (xp is np and isinstance(plan, FFTWPlans) and
@@ -225,21 +241,31 @@ class SpinorPWHamiltonian(Hamiltonian):
         self.grid_local = None
         self.plan = None
         self.blocksize = 0
-        self.pw_cache: dict[tuple[float, ...], tuple] = {}
+        self.pw_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._ab_buf = None
         self._psit_buf = None
 
-    def _ensure_plan(self, grid, xp):
+    def _ensure_plan(self, grid, xp, dtype=None):
+        target_dtype = as_complex_dtype(grid.dtype if dtype is None else dtype)
         if (self.grid_local is None or
                 self.plan is None or
                 self.plan.xp is not xp or
+                self.grid_local.dtype != target_dtype or
                 not np.array_equal(self.grid_local.size_c, grid.size_c)):
-            self.grid_local = grid.new(comm=None, dtype=complex)
-            self.blocksize = 2 if xp is np else 16
+            self.grid_local = grid.new(comm=None, dtype=target_dtype)
+            if xp is np:
+                self.blocksize = 2
+            else:
+                bytes_per_grid = max(
+                    1,
+                    int(np.prod(self.grid_local.size_c)) *
+                    np.dtype(target_dtype).itemsize)
+                cap = max(2, min(16, (256 * 1024**2) // bytes_per_grid))
+                self.blocksize = max(2, (cap // 2) * 2)
             self.plan = self.grid_local.fft_plans(
                 xp=xp, blocksize=self.blocksize, flags=MEASURE)
             self._ab_buf = xp.empty(
-                (self.blocksize, *self.grid_local.size_c), dtype=complex)
+                (self.blocksize, *self.grid_local.size_c), dtype=target_dtype)
             self.pw_cache.clear()
 
     def apply(self,
@@ -257,33 +283,45 @@ class SpinorPWHamiltonian(Hamiltonian):
         xp = psit_nsG.xp
         vt_xR = vt_xR.gather(broadcast=True)
 
-        self._ensure_plan(vt_xR.desc, xp)
+        self._ensure_plan(vt_xR.desc, xp, dtype=psit_nsG.desc.dtype)
         plan = self.plan
         assert plan is not None
         tmp_R = plan.tmp_R
         tmp_Q = plan.tmp_Q
 
-        key = tuple(float(k) for k in pw.kpt_c)
+        key = (tuple(float(k) for k in pw.kpt_c),
+               float(pw.ecut),
+               pw.dtype,
+               tuple(int(s) for s in tmp_Q.shape[-3:]))
         cached = self.pw_cache.get(key)
+        real_dtype = as_real_dtype(pw.dtype)
         if cached is None:
             pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
             Q_G = pw_local.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
             if self.qspiral_v is None:
-                ekin0_G = ekin1_G = xp.asarray(pw_local.ekin_G)
+                ekin0_G = ekin1_G = xp.asarray(
+                    pw_local.ekin_G, dtype=real_dtype)
             else:
                 ekin0_G = xp.asarray(
                     0.5 * ((pw_local.G_plus_k_Gv +
-                            0.5 * self.qspiral_v)**2).sum(1))
+                            0.5 * self.qspiral_v)**2).sum(1),
+                    dtype=real_dtype)
                 ekin1_G = xp.asarray(
                     0.5 * ((pw_local.G_plus_k_Gv -
-                            0.5 * self.qspiral_v)**2).sum(1))
+                            0.5 * self.qspiral_v)**2).sum(1),
+                    dtype=real_dtype)
             cached = (pw_local, Q_G, ekin0_G, ekin1_G)
             self.pw_cache[key] = cached
+            if len(self.pw_cache) > _PW_CACHE_MAXSIZE:
+                self.pw_cache.popitem(last=False)
         else:
+            self.pw_cache.move_to_end(key)
             pw_local, Q_G, ekin0_G, ekin1_G = cached
 
-        v, x, y, z = vt_xR.data
-        iy = y * 1j
+        vt_data = (vt_xR.data.astype(real_dtype, copy=False)
+                   if vt_xR.data.dtype != real_dtype else vt_xR.data)
+        v, x, y, z = vt_data
+        iy = y * (np.complex64(1j) if real_dtype == np.float32 else 1j)
         vpz = v + z
         vmz = v - z
         xmiy = x - iy

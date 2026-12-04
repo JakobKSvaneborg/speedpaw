@@ -73,7 +73,10 @@ def mmm(alpha: T,
     assert a2 == b1
     assert c.shape == (a1, b2)
 
-    assert a.dtype == b.dtype == c.dtype
+    if a.dtype != b.dtype or a.dtype != c.dtype:
+        raise TypeError(
+            f'mmm requires matching dtypes, got '
+            f'{a.dtype}, {b.dtype}, {c.dtype}')
     assert a.strides[1] == c.itemsize or a.size == 0
     assert b.strides[1] == c.itemsize or b.size == 0
     assert c.strides[1] == c.itemsize or c.size == 0

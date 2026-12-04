@@ -12,17 +12,18 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <cassert>
+#include <cstddef>
 
 #ifndef GPU_USE_COMPLEX
 
 #define INLINE inline
-static INLINE void* gpaw_malloc(int n)
+static INLINE void* gpaw_malloc(size_t n)
 {
     void *p = malloc(n);
     assert(p != NULL);
     return p;
 }
-#define GPAW_MALLOC(T, n) (T*)(gpaw_malloc((n) * sizeof(T)))
+#define GPAW_MALLOC(T, n) (T*)(gpaw_malloc((size_t)(n) * sizeof(T)))
 
 #define BLOCK_Y 16
 
@@ -41,7 +42,7 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
     int B = blockIdx.x * blockDim.y + threadIdx.y;
     if (B >= nB_gpu)
         return;
-    int x = blockIdx.y;
+    ptrdiff_t x = blockIdx.y;
 
     int nii, Gb, Ga, nG;
     LFVolume_gpu* v;
@@ -54,8 +55,8 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
     Ga = G_B1[B];
     Gb = G_B2[B];
     nG = Gb - Ga;
-    a_G += Ga + na_G * x;
-    c_M += nM * x;
+    a_G += (ptrdiff_t)Ga + (ptrdiff_t)na_G * x;
+    c_M += (ptrdiff_t)nM * x;
     Tgpu av = MAKED(0);
     if (G < nG) {
         for (int i=0; i < nii; i++) {
@@ -119,12 +120,12 @@ void *transp(void *matrix, int rows, int cols, size_t item_size)
     char *cursor;
     char carry[ALIGNMENT];
     size_t block_size, remaining_size;
-    int nadir, lag, orbit, ents;
+    size_t nadir, lag, orbit, ents;
 
     if (rows == 1 || cols == 1)
         return matrix;
 
-    ents = rows * cols;
+    ents = (size_t)rows * (size_t)cols;
     cursor = (char *) matrix;
     remaining_size = item_size;
     while ((block_size = ALIGNMENT < remaining_size ? ALIGNMENT

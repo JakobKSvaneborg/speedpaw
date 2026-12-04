@@ -428,6 +428,8 @@ class SymmetrizationPlan:
                 D_sii[:] = D_asii[a1]
             return
         for a1, D_sii in dist_D_asii.items():
+            if D_sii.size == 0:
+                continue
             rotation_sii = self.rotations(self.l_aj[a1])
             D_csii = np.stack(
                 [D_asii[a2] for a2 in self.symmetries.atommap_sa[:, a1]])

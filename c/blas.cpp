@@ -66,6 +66,21 @@ PyObject* mmm(PyObject *self, PyObject *args)
                           &alpha, &M1, &trans1, &M2, &trans2, &beta, &M3))
         return NULL;
 
+    if (!PyArray_Check(M1) || !PyArray_Check(M2) || !PyArray_Check(M3)) {
+        PyErr_SetString(PyExc_TypeError, "mmm arguments must be NumPy arrays.");
+        return NULL;
+    }
+
+    int t1 = PyArray_TYPE(M1);
+    int t2 = PyArray_TYPE(M2);
+    int t3 = PyArray_TYPE(M3);
+    if (t1 != t2 || t1 != t3 || (t1 != NPY_DOUBLE && t1 != NPY_CDOUBLE)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "mmm requires matching float64 or complex128 array dtypes.");
+        return NULL;
+    }
+
     double* a = (double*) PyArray_DATA(M2);
     double* b = (double*) PyArray_DATA(M1);
     double* c = (double*) PyArray_DATA(M3);

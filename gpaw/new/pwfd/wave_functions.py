@@ -5,7 +5,7 @@ from functools import partial
 from math import pi
 
 import numpy as np
-from scipy.linalg.blas import dtrmm
+from scipy.linalg.blas import dtrmm, ztrmm
 
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
@@ -240,13 +240,15 @@ class PWFDWaveFunctions(WaveFunctions, XP):
             domain_comm.broadcast(S.data, 0)
         # S now contains L^*
 
+        trmm = (dtrmm if S.data.dtype == np.float64
+                else (ztrmm if S.data.dtype == np.complex128 else None))
         if (psit_nX.comm.size == 1 and self.xp is np and
-                S.data.dtype == np.float64 and S.data.flags.c_contiguous):
+                trmm is not None and S.data.flags.c_contiguous):
             psit_mat = psit_nX.matrix.data
-            if psit_mat.dtype == np.float64 and psit_mat.flags.c_contiguous:
+            if psit_mat.dtype == S.data.dtype and psit_mat.flags.c_contiguous:
                 if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
-                    dtrmm(1.0, S.data.T, psit_mat.T, side=1, lower=0,
-                          trans_a=0, diag=0, overwrite_b=1)
+                    trmm(1.0, S.data.T, psit_mat.T, side=1, lower=0,
+                         trans_a=0, diag=0, overwrite_b=1)
             else:
                 if psit2_nX is None:
                     psit2_nX = psit_nX.new()
@@ -254,10 +256,10 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                 psit_nX.data[:] = psit2_nX.data
 
             P_mat = P_ani.matrix.data
-            if P_mat.dtype == np.float64 and P_mat.flags.c_contiguous:
+            if P_mat.dtype == S.data.dtype and P_mat.flags.c_contiguous:
                 if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
-                    dtrmm(1.0, S.data.T, P_mat.T, side=1, lower=0,
-                          trans_a=0, diag=0, overwrite_b=1)
+                    trmm(1.0, S.data.T, P_mat.T, side=1, lower=0,
+                         trans_a=0, diag=0, overwrite_b=1)
             elif P_ani.data.size > 0:
                 S.multiply(P_ani, out=P2_ani)
                 P_ani.data[:] = P2_ani.data

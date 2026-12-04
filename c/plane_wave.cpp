@@ -4,26 +4,29 @@
 #include <cstdlib>
 #include <cmath>
 
+template <typename T>
 void _pw_insert(int nG,
                 int nQ,
-                double_complex* c_G,
-                npy_int32* Q_G,
+                const T* c_G,
+                const npy_int32* Q_G,
                 double scale,
-                double_complex* tmp_Q)
+                T* tmp_Q)
 // Does the same as these two lines of Python:
 //
 //     tmp_Q[:] = 0.0
 //     tmp_Q.ravel()[Q_G] = c_G * scale
 {
+    using Real = typename T::value_type;
+    const Real s = static_cast<Real>(scale);
     int Q1 = 0;
     for (int G = 0; G < nG; G++) {
         int Q2 = Q_G[G];
         for (; Q1 < Q2; Q1++)
-            tmp_Q[Q1] = 0.0;
-        tmp_Q[Q1++] = c_G[G] * scale;
-        }
+            tmp_Q[Q1] = T(0.0, 0.0);
+        tmp_Q[Q1++] = c_G[G] * s;
+    }
     for (; Q1 < nQ; Q1++)
-        tmp_Q[Q1] = 0.0;
+        tmp_Q[Q1] = T(0.0, 0.0);
 }
 
 PyObject *pw_insert(PyObject *self, PyObject *args)
@@ -36,16 +39,39 @@ PyObject *pw_insert(PyObject *self, PyObject *args)
                           &c_G_obj, &Q_G_obj, &scale, &tmp_Q_obj))
         return NULL;
 
-    CHK_ARRAY(c_G_obj);
-    CHK_ARRAY(Q_G_obj);
+    CHK_ARRAY_RO(c_G_obj);
+    CHK_ARRAY_RO(Q_G_obj);
     CHK_ARRAY(tmp_Q_obj);
 
-    double_complex *c_G = (double_complex*) PyArray_DATA(c_G_obj);
+    if (PyArray_TYPE(Q_G_obj) != NPY_INT32) {
+        PyErr_SetString(PyExc_TypeError, "Q_G must be int32.");
+        return NULL;
+    }
+    int c_type = PyArray_TYPE(c_G_obj);
+    int q_type = PyArray_TYPE(tmp_Q_obj);
+    if (c_type != q_type || (c_type != NPY_CDOUBLE && c_type != NPY_CFLOAT)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pw_insert requires matching complex64 or complex128 arrays.");
+        return NULL;
+    }
+
     npy_int32 *Q_G = (npy_int32*) PyArray_DATA(Q_G_obj);
-    double_complex *tmp_Q = (double_complex*) PyArray_DATA(tmp_Q_obj);
     int nG = PyArray_SIZE(c_G_obj);
     int nQ = PyArray_SIZE(tmp_Q_obj);
-    _pw_insert(nG, nQ, c_G, Q_G, scale, tmp_Q);
+    if (c_type == NPY_CDOUBLE) {
+        _pw_insert<double_complex>(
+            nG, nQ,
+            (const double_complex*)PyArray_DATA(c_G_obj),
+            Q_G, scale,
+            (double_complex*)PyArray_DATA(tmp_Q_obj));
+    } else {
+        _pw_insert<std::complex<float>>(
+            nG, nQ,
+            (const std::complex<float>*)PyArray_DATA(c_G_obj),
+            Q_G, scale,
+            (std::complex<float>*)PyArray_DATA(tmp_Q_obj));
+    }
     Py_RETURN_NONE;
 }
 
