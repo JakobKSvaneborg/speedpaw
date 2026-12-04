@@ -229,13 +229,19 @@ class DFT:
         self.ibzwfs.move(self.relpos_ac, wf_atomdist)
         self.density.move(self.relpos_ac, atomdist)
         if self.ibzwfs.has_wave_functions():
+            from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
+            if isinstance(self.ibzwfs, PWFDIBZWaveFunctions):
+                self.ibzwfs.orthonormalize()
             self.density.update(self.ibzwfs)
         self.potential.move(wf_atomdist)
         self.scf_loop.hamiltonian.move(self.relpos_ac)
         self.scf_loop.mixer.move(self.relpos_ac, atomdist)
 
-        self.potential, self.energies, _ = self.pot_calc.calculate(
-            self.density, self.ibzwfs, self.potential.vHt_x)
+        if not (self.pot_calc.xc.type == 'MGGA' and
+                self.scf_loop.update_density_and_potential and
+                self.ibzwfs.has_wave_functions()):
+            self.potential, self.energies, _ = self.pot_calc.calculate(
+                self.density, self.ibzwfs, self.potential.vHt_x)
 
         mm_av = self.results.get('non_collinear_magmoms')
         if mm_av is None:
