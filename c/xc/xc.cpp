@@ -272,6 +272,12 @@ XCFunctional_calculate(XCFunctionalObject *self, PyObject *args)
   double* dedtau_g = 0;
   if (self->mgga)
     {
+      if (ng > INT_MAX)
+        {
+          PyErr_SetString(PyExc_OverflowError,
+                          "grid size exceeds INT_MAX in calc_mgga.");
+          return NULL;
+        }
       tau_g = DOUBLEP(tau_array);
       dedtau_g = DOUBLEP(dedtau_array);
       int nspin = PyArray_DIM(n_array, 0) == 1 ? 1 : 2;

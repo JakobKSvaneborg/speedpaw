@@ -9,6 +9,9 @@
 #endif
 
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("no-fast-math")))
+#endif
 static PyObject* aberth_roots_impl(PyObject* args)
 {
     PyArrayObject* b_GGm_obj;
@@ -18,6 +21,19 @@ static PyObject* aberth_roots_impl(PyObject* args)
     if (!PyArg_ParseTuple(args, "OOO",
                           &b_GGm_obj, &E_GGp_obj, &fallback_GG_obj))
         return NULL;
+
+    if (!PyArray_Check(b_GGm_obj) || !PyArray_Check(E_GGp_obj) ||
+        !PyArray_Check(fallback_GG_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "aberth_roots expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(E_GGp_obj) ||
+        !PyArray_ISWRITEABLE(fallback_GG_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "Output arrays must be writeable.");
+        return NULL;
+    }
 
     if (PyArray_NDIM(b_GGm_obj) != 3 || PyArray_NDIM(E_GGp_obj) != 3 ||
         PyArray_NDIM(fallback_GG_obj) != 2)
@@ -323,6 +339,26 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
                           &eta, &factor))
         return NULL;
 
+    if (!PyArray_Check(sigma_m_obj) || !PyArray_Check(dsigma_m_obj) ||
+        !PyArray_Check(deps_m_obj) || !PyArray_Check(occ_m_obj) ||
+        !PyArray_Check(myn_gm_obj) || !PyArray_Check(n_Gm_obj) ||
+        !PyArray_Check(omegat_GGp_obj) || !PyArray_Check(W_GGp_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "contract_mpa_hw expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(sigma_m_obj) ||
+        !PyArray_ISWRITEABLE(dsigma_m_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "sigma_m and dsigma_m must be writeable.");
+        return NULL;
+    }
+    if (sigma_m_obj == dsigma_m_obj)
+    {
+        PyErr_SetString(PyExc_ValueError, "sigma_m and dsigma_m must not alias.");
+        return NULL;
+    }
+
     if (PyArray_NDIM(omegat_GGp_obj) != 3 || PyArray_NDIM(W_GGp_obj) != 3)
     {
         PyErr_SetString(PyExc_TypeError, "omegat_GGp and W_GGp should be 3D.");
@@ -455,9 +491,7 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
         double* loc_dsi = ds_im.data();
         #else
         double* loc_sr = sigma_d;
-        double* loc_si = nullptr;
         double* loc_dsr = dsigma_d;
-        double* loc_dsi = nullptr;
         #endif
 
         double ot_re_s[32], ot_im_s[32], w_re_s[32], w_im_s[32];
@@ -700,14 +734,11 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
 //  - 9 args: (x_GG, dx_GG, omega, f, omegat, W, eta, factor, trailing)
 //  - 10 args: band-batched contraction (sigma_m, dsigma_m, deps_m, occ_m,
 //             myn_gm, n_Gm, omegat_GGp, W_GGp, eta, factor)
+#if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fast-math")))
-PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
+#endif
+static PyObject* evaluate_mpa_poly_8_9(PyObject* args)
 {
-    if (PyTuple_GET_SIZE(args) == 3)
-        return aberth_roots_impl(args);
-    if (PyTuple_GET_SIZE(args) == 10)
-        return contract_mpa_hw_impl(args);
-
     PyArrayObject* x_GG_obj;
     PyArrayObject* dx_GG_obj;
     double omega;
@@ -722,6 +753,24 @@ PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
                           &x_GG_obj, &dx_GG_obj, &omega, &f,
                           &omegat_obj, &W_obj, &eta, &factor, &trailing))
         return NULL;
+
+    if (!PyArray_Check(x_GG_obj) || !PyArray_Check(dx_GG_obj) ||
+        !PyArray_Check(omegat_obj) || !PyArray_Check(W_obj))
+    {
+         PyErr_SetString(PyExc_TypeError, "evaluate_mpa_poly expects NumPy arrays.");
+         return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(x_GG_obj) || !PyArray_ISWRITEABLE(dx_GG_obj))
+    {
+         PyErr_SetString(PyExc_ValueError, "x_GG and dx_GG must be writeable.");
+         return NULL;
+    }
+
+    if (PyArray_NDIM(x_GG_obj) != 2 || PyArray_NDIM(dx_GG_obj) != 2)
+    {
+         PyErr_SetString(PyExc_TypeError, "x_GG and dx_GG should be 2 dimensional.");
+         return NULL;
+    }
 
     if (PyArray_NDIM(W_obj) != 3)
     {
@@ -761,6 +810,13 @@ PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
             PyErr_SetString(PyExc_TypeError, "Unmatched dimensions between omegat_nnG and W_nGG.");
             return NULL;
         }
+    }
+
+    if (PyArray_DIMS(x_GG_obj)[0] != nG1 || PyArray_DIMS(x_GG_obj)[1] != nG2 ||
+        PyArray_DIMS(dx_GG_obj)[0] != nG1 || PyArray_DIMS(dx_GG_obj)[1] != nG2)
+    {
+         PyErr_SetString(PyExc_ValueError, "x_GG and dx_GG dimensions do not match omegat.");
+         return NULL;
     }
 
     // Check input types
@@ -877,4 +933,13 @@ PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
         }
     }
     Py_RETURN_NONE;
+}
+
+PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
+{
+    if (PyTuple_GET_SIZE(args) == 3)
+        return aberth_roots_impl(args);
+    if (PyTuple_GET_SIZE(args) == 10)
+        return contract_mpa_hw_impl(args);
+    return evaluate_mpa_poly_8_9(args);
 }

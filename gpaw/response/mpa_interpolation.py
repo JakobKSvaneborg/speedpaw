@@ -218,12 +218,26 @@ def pade_solve(X_wGG: Array3D, z_w: Array1D) -> tuple[Array3D, Array2D]:
 
     def _companion_eigvals(b_sub):
         n_sub = len(b_sub)
-        companion = np.zeros((n_sub, npols, npols), dtype=np.complex128)
-        companion.reshape((n_sub, -1))[:, npols::npols + 1] = 1.0
-        companion[:, :, -1] = -b_sub[:, :npols]
-        return eigvals(companion)
+        if n_sub == 0:
+            return np.empty((0, npols), dtype=np.complex128)
+        bytes_per = max(1, npols * npols * 16)
+        chunk = max(1, (64 * 1024 * 1024) // bytes_per)
+        if n_sub <= chunk:
+            companion = np.zeros((n_sub, npols, npols), dtype=np.complex128)
+            companion.reshape((n_sub, -1))[:, npols::npols + 1] = 1.0
+            companion[:, :, -1] = -b_sub[:, :npols]
+            return eigvals(companion)
+        out = np.empty((n_sub, npols), dtype=np.complex128)
+        for i0 in range(0, n_sub, chunk):
+            i1 = min(n_sub, i0 + chunk)
+            m = i1 - i0
+            companion = np.zeros((m, npols, npols), dtype=np.complex128)
+            companion.reshape((m, -1))[:, npols::npols + 1] = 1.0
+            companion[:, :, -1] = -b_sub[i0:i1, :npols]
+            out[i0:i1] = eigvals(companion)
+        return out
 
-    if 1 <= npols <= 12 and nG1 > 0 and nG2 > 0:
+    if 1 <= npols <= 16 and nG1 > 0 and nG2 > 0:
         try:
             E_GGp = np.empty((nG1, nG2, npols), dtype=np.complex128)
             fallback_GG = np.empty((nG1, nG2), dtype=np.uint8)

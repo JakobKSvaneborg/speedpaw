@@ -555,7 +555,7 @@ def _choose_band_parallelization(navail: int,
     if too_small_for_domain:
         max_band = min(8, max(1, nbands // 4))
     elif mode == 'pw':
-        if navail >= 64 and nbands >= 512:
+        if navail >= 64 and nbands >= 400:
             max_band = min(8, nbands // 16)
         else:
             return 1

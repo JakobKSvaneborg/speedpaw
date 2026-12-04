@@ -152,9 +152,10 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
 
     if est_bytes <= _MAX_TCI_CACHE_BYTES:
         dThetadR_vMM, dTdR_vMM, dPdR_avMi = tci_deriv.calculate_derivatives(q)
-        add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range)
+        add_kinetic_term(rhoT_MM, dTdR_vMM[:, m1:m2], F_av, indices, mya,
+                         my_row_range)
         add_pot_term(potential.vt_sR[wfs.spin], wfs.basis, q, rhoT_MM, F_av)
-        add_den_mat_term(erhoT_MM, dThetadR_vMM, F_av, indices, mya,
+        add_den_mat_term(erhoT_MM, dThetadR_vMM[:, m1:m2], F_av, indices, mya,
                          my_row_range)
         for a, dPdR_vMi in dPdR_avMi.items():
             dO_ii = setups[a].dO_ii

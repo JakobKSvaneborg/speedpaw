@@ -5,8 +5,8 @@
 #include <cmath>
 
 template <typename T>
-void _pw_insert(int nG,
-                int nQ,
+bool _pw_insert(npy_intp nG,
+                npy_intp nQ,
                 const T* c_G,
                 const npy_int32* Q_G,
                 double scale,
@@ -16,17 +16,24 @@ void _pw_insert(int nG,
 //     tmp_Q[:] = 0.0
 //     tmp_Q.ravel()[Q_G] = c_G * scale
 {
+    for (npy_intp G = 0; G < nG; G++) {
+        npy_intp Q2 = (npy_intp)Q_G[G];
+        npy_intp prev = (G > 0) ? (npy_intp)Q_G[G - 1] : -1;
+        if (Q2 < 0 || Q2 >= nQ || Q2 <= prev)
+            return false;
+    }
     using Real = typename T::value_type;
     const Real s = static_cast<Real>(scale);
-    int Q1 = 0;
-    for (int G = 0; G < nG; G++) {
-        int Q2 = Q_G[G];
+    npy_intp Q1 = 0;
+    for (npy_intp G = 0; G < nG; G++) {
+        npy_intp Q2 = (npy_intp)Q_G[G];
         for (; Q1 < Q2; Q1++)
             tmp_Q[Q1] = T(0.0, 0.0);
         tmp_Q[Q1++] = c_G[G] * s;
     }
     for (; Q1 < nQ; Q1++)
         tmp_Q[Q1] = T(0.0, 0.0);
+    return true;
 }
 
 PyObject *pw_insert(PyObject *self, PyObject *args)
@@ -39,6 +46,11 @@ PyObject *pw_insert(PyObject *self, PyObject *args)
                           &c_G_obj, &Q_G_obj, &scale, &tmp_Q_obj))
         return NULL;
 
+    if (!PyArray_Check(c_G_obj) || !PyArray_Check(Q_G_obj) ||
+        !PyArray_Check(tmp_Q_obj)) {
+        PyErr_SetString(PyExc_TypeError, "pw_insert expects NumPy arrays.");
+        return NULL;
+    }
     CHK_ARRAY_RO(c_G_obj);
     CHK_ARRAY_RO(Q_G_obj);
     CHK_ARRAY(tmp_Q_obj);
@@ -57,24 +69,54 @@ PyObject *pw_insert(PyObject *self, PyObject *args)
     }
 
     npy_int32 *Q_G = (npy_int32*) PyArray_DATA(Q_G_obj);
-    int nG = PyArray_SIZE(c_G_obj);
-    int nQ = PyArray_SIZE(tmp_Q_obj);
+    npy_intp nG = PyArray_SIZE(c_G_obj);
+    npy_intp nQ = PyArray_SIZE(tmp_Q_obj);
+    if (PyArray_SIZE(Q_G_obj) != nG) {
+        PyErr_SetString(PyExc_ValueError, "Q_G length must match c_G length.");
+        return NULL;
+    }
+    bool ok;
     if (c_type == NPY_CDOUBLE) {
-        _pw_insert<double_complex>(
+        ok = _pw_insert<double_complex>(
             nG, nQ,
             (const double_complex*)PyArray_DATA(c_G_obj),
             Q_G, scale,
             (double_complex*)PyArray_DATA(tmp_Q_obj));
     } else {
-        _pw_insert<std::complex<float>>(
+        ok = _pw_insert<std::complex<float>>(
             nG, nQ,
             (const std::complex<float>*)PyArray_DATA(c_G_obj),
             Q_G, scale,
             (std::complex<float>*)PyArray_DATA(tmp_Q_obj));
     }
+    if (!ok) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "Q_G indices must be strictly increasing and within [0, len(tmp_Q)).");
+        return NULL;
+    }
     Py_RETURN_NONE;
 }
 
+
+template <typename TComplex, typename TG2>
+static void _pw_precond(npy_intp nG,
+                        const TG2* G2_G,
+                        const TComplex* R_G,
+                        double ekin,
+                        TComplex* out_G)
+{
+    using TReal = typename TComplex::value_type;
+    const double inv_ekin3 = 1.0 / (3.0 * ekin);
+    const double scale = -4.0 / (3.0 * ekin);
+    for (npy_intp G = 0; G < nG; G++) {
+        double x = inv_ekin3 * static_cast<double>(G2_G[G]);
+        double a = 27.0 + x * (18.0 + x * (12.0 + x * 8.0));
+        double xx = x * x;
+        TReal fac = static_cast<TReal>(scale * a / (a + 16.0 * xx * xx));
+        out_G[G] = fac * R_G[G];
+    }
+}
 
 PyObject *pw_precond(PyObject *self, PyObject *args)
 {
@@ -87,20 +129,53 @@ PyObject *pw_precond(PyObject *self, PyObject *args)
                           &G2_G_obj, &R_G_obj, &ekin, &out_G_obj))
         return NULL;
 
+    if (!PyArray_Check(G2_G_obj) || !PyArray_Check(R_G_obj) ||
+        !PyArray_Check(out_G_obj)) {
+        PyErr_SetString(PyExc_TypeError, "pw_precond expects NumPy arrays.");
+        return NULL;
+    }
     CHK_ARRAY_RO(G2_G_obj);
     CHK_ARRAY_RO(R_G_obj);
     CHK_ARRAY(out_G_obj);
 
-    double *G2_G = (double*) PyArray_DATA(G2_G_obj);
-    double_complex *R_G = (double_complex*) PyArray_DATA(R_G_obj);
-    double_complex *out_G = (double_complex*) PyArray_DATA(out_G_obj);
-    int nG = PyArray_SIZE(G2_G_obj);
+    npy_intp nG = PyArray_SIZE(G2_G_obj);
+    if (PyArray_SIZE(R_G_obj) != nG || PyArray_SIZE(out_G_obj) != nG) {
+        PyErr_SetString(PyExc_ValueError,
+                        "pw_precond arrays must have equal length.");
+        return NULL;
+    }
 
-    for (int G = 0; G < nG; G++) {
-        double x = 1 / ekin / 3 * G2_G[G];
-        double a = 27.0 + x * (18.0 + x * (12.0 + x * 8.0));
-        double xx = x * x;
-        out_G[G] = -4.0 / 3 / ekin * a / (a + 16.0 * xx * xx) * R_G[G];
+    int g2_type = PyArray_TYPE(G2_G_obj);
+    int r_type = PyArray_TYPE(R_G_obj);
+    int o_type = PyArray_TYPE(out_G_obj);
+    if ((g2_type != NPY_DOUBLE && g2_type != NPY_FLOAT) ||
+        r_type != o_type || (r_type != NPY_CDOUBLE && r_type != NPY_CFLOAT)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pw_precond requires float32/float64 G2_G and matching complex64/complex128 R_G, out_G.");
+        return NULL;
+    }
+
+    if (r_type == NPY_CDOUBLE) {
+        auto* R_G = (const double_complex*)PyArray_DATA(R_G_obj);
+        auto* out_G = (double_complex*)PyArray_DATA(out_G_obj);
+        if (g2_type == NPY_DOUBLE) {
+            _pw_precond(nG, (const double*)PyArray_DATA(G2_G_obj),
+                        R_G, ekin, out_G);
+        } else {
+            _pw_precond(nG, (const float*)PyArray_DATA(G2_G_obj),
+                        R_G, ekin, out_G);
+        }
+    } else {
+        auto* R_G = (const std::complex<float>*)PyArray_DATA(R_G_obj);
+        auto* out_G = (std::complex<float>*)PyArray_DATA(out_G_obj);
+        if (g2_type == NPY_DOUBLE) {
+            _pw_precond(nG, (const double*)PyArray_DATA(G2_G_obj),
+                        R_G, ekin, out_G);
+        } else {
+            _pw_precond(nG, (const float*)PyArray_DATA(G2_G_obj),
+                        R_G, ekin, out_G);
+        }
     }
     Py_RETURN_NONE;
 }

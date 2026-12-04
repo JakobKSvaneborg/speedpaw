@@ -69,7 +69,10 @@ class LCAOEigensolver(Eigensolver):
             wfs.C_nM = wfs.C_nM.create()
         if comm.size == 1:
             wfs.C_nM.data[:] = C_Mn.data.T[:N]
-        elif (C_Mn.dist.columns == 1 and wfs.C_nM.dist.columns == 1 and
+        elif (C_Mn.dist.simple and wfs.C_nM.dist.simple and
+              C_Mn.dist.comm is wfs.C_nM.dist.comm and
+              C_Mn.shape[0] > 0 and
+              C_Mn.dist.columns == 1 and wfs.C_nM.dist.columns == 1 and
               C_Mn.dist.rows == comm.size and wfs.C_nM.dist.rows == comm.size):
             P = comm.size
             M_tot = C_Mn.shape[0]

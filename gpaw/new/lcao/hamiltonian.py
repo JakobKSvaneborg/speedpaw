@@ -34,7 +34,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         self.basis = basis
         self.include_kinetic = include_kinetic
         self._V_rest_cache: dict[
-            int, tuple[Array3D, tuple[np.ndarray, Array3D | None]]] = {}
+            int, tuple[Array3D, tuple[np.ndarray, Array3D | None], int]] = {}
         self._V_rest_nz_cache: dict[int, tuple[Array3D, np.ndarray]] = {}
         self._V_rest_cache_bytes = 0
 
@@ -48,7 +48,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         V_rest = V_xMM[1:]
         if len(sdisp_rest) == 0 or V_rest.size == 0:
             result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
-            self._V_rest_cache[key] = (V_xMM, result)
+            self._V_rest_cache[key] = (V_xMM, result, 0)
             return result
 
         cached_bytes = 0
@@ -80,13 +80,12 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         while self._V_rest_cache and (
                 self._V_rest_cache_bytes + cached_bytes
                 > _MAX_V_REST_CACHE_BYTES):
-            old_key, (_, old_res) = self._V_rest_cache.popitem()
+            old_key, (_, _, old_bytes) = self._V_rest_cache.popitem()
             self._V_rest_nz_cache.pop(old_key, None)
-            if old_res[1] is not None and old_res[1].base is None:
-                self._V_rest_cache_bytes = max(
-                    0, self._V_rest_cache_bytes - old_res[1].nbytes)
+            self._V_rest_cache_bytes = max(
+                0, self._V_rest_cache_bytes - old_bytes)
 
-        self._V_rest_cache[key] = (V_xMM, result)
+        self._V_rest_cache[key] = (V_xMM, result, cached_bytes)
         self._V_rest_cache_bytes += cached_bytes
         if nz_idx_stream is not None:
             self._V_rest_nz_cache[key] = (V_xMM, nz_idx_stream)

@@ -645,7 +645,7 @@ class Matrix(XP):
                 raise ValueError(
                     f'Expected 1D array of length {M} or {n_local}, '
                     f'got {len(d)}')
-            if self.xp is not np and isinstance(d, np.ndarray):
+            if self.xp is not np and not isinstance(d, self.xp.ndarray):
                 d = self.xp.asarray(d)
         self.data.ravel()[n1::N + 1] += d
 

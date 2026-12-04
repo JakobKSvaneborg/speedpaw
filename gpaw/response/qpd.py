@@ -9,14 +9,14 @@ from gpaw.old.pw.descriptor import PWDescriptor
 
 class SingleQPWDescriptor(PWDescriptor):
     def __init__(self, ecut, gd, dtype=None, kd=None,
-                 fftwflags=fftw.ESTIMATE, gammacentered=False,
+                 fftwflags=fftw.MEASURE, gammacentered=False,
                  _new=False, blocksize=None):
         super().__init__(ecut, gd, dtype=dtype, kd=kd,
                          fftwflags=fftwflags, gammacentered=gammacentered,
                          _new=_new, blocksize=blocksize)
 
     @staticmethod
-    def from_q(q_c, ecut, gd, gammacentered=False, fftwflags=fftw.ESTIMATE):
+    def from_q(q_c, ecut, gd, gammacentered=False, fftwflags=fftw.MEASURE):
         """Construct a plane wave descriptor for q_c with a given cutoff."""
         qd = KPointDescriptor([q_c])
         if not isinstance(ecut, dict):
@@ -60,7 +60,7 @@ class SingleQPWDescriptor(PWDescriptor):
 
 class SingleCylQPWDescriptor(SingleQPWDescriptor):
     def __init__(self, ecut_xy, ecut_z, gd, dtype=None, kd=None,
-                 fftwflags=fftw.ESTIMATE, gammacentered=False):
+                 fftwflags=fftw.MEASURE, gammacentered=False):
 
         ecut0 = 0.5 * pi**2 / (gd.h_cv**2).sum(1).max()
         if ecut_xy is None:

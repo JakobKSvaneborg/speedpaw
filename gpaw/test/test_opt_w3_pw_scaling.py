@@ -34,7 +34,9 @@ def test_choose_band_parallelization_pw_and_slparams():
         24, 200, np.array([60, 60, 60]), 'pw') == 1
     assert _choose_band_parallelization(
         32, 300, np.array([64, 64, 64]), 'pw') == 1
-    # Large core & band counts enable band parallelization in PW
+    # Large core & band counts (>= 400 aligned with slparams) split PW bands
+    assert _choose_band_parallelization(
+        64, 400, np.array([96, 96, 96]), 'pw') == 8
     assert _choose_band_parallelization(
         64, 512, np.array([96, 96, 96]), 'pw') == 8
     # Too-small PW domain subgrid triggers band split
@@ -427,3 +429,66 @@ def test_ppcg_blocksize_maintain_hp_and_parity(monkeypatch):
     e_ppcg2 = si.get_potential_energy()
     assert abs(e_ppcg - e_dav) < 1e-9
     assert abs(e_ppcg - e_ppcg2) < 1e-10
+
+
+def test_pw_precond_complex64_and_ppcg_s24_blocksize(monkeypatch):
+    # 1. pw_precond must support complex64 (+ float32 or float64 G2_G)
+    rng = np.random.default_rng(13)
+    G2_64 = rng.uniform(0.1, 20.0, size=128)
+    G2_32 = G2_64.astype(np.float32)
+    r64 = (rng.normal(size=128) + 1j * rng.normal(size=128)).astype(
+        np.complex128)
+    r32 = r64.astype(np.complex64)
+    ekin = 2.5
+
+    o64 = np.empty_like(r64)
+    cgpaw.pw_precond(G2_64, r64, ekin, o64)
+
+    o32_from64 = np.empty_like(r32)
+    cgpaw.pw_precond(G2_64, r32, ekin, o32_from64)
+    assert np.allclose(o32_from64, o64, rtol=1e-6, atol=1e-6)
+
+    o32_from32 = np.empty_like(r32)
+    cgpaw.pw_precond(G2_32, r32, ekin, o32_from32)
+    assert np.allclose(o32_from32, o64, rtol=1e-5, atol=1e-5)
+
+    # 2. PPCG rounds max_blocksize up to multiple of S for S <= 64 (e.g. 24)
+    pw_24 = PWDesc(ecut=10.0, cell=[4.0, 4.0, 4.0])
+    setups = Setups([1], 'paw', {}, 'LDA')
+    atomdist = AtomDistribution([0], serial_comm)
+    psit = pw_24.empty(8)
+    psit.randomize(seed=9)
+    real_wfs = PWFDWaveFunctions(
+        psit, spin=0, q=0, k=0, setups=setups,
+        relpos_ac=np.array([[0.5, 0.5, 0.5]]),
+        atomdist=atomdist, domain_band_comm=serial_comm)
+    ham = PWHamiltonian(UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8]), float)
+    ppcg24 = PPCG(
+        nbands=8,
+        wf_grid=pw_24,
+        band_comm=serial_comm,
+        hamiltonian=ham,
+        convergence={'eigenstates': 1e-8},
+        domain_band_comm=serial_comm,
+        niter=2,
+        max_buffer_mem=512 * 1024**2)
+    nG = pw_24.myshape[0]
+
+    class _FakeIBZ24:
+        xp = np
+        _wfs_u = [real_wfs]
+        comm = serial_comm
+        band_comm = serial_comm
+        domain_comm = serial_comm
+        nbands = 8
+
+        def get_max_shape(self):
+            return (nG,)
+
+        def __iter__(self):
+            return iter(self._wfs_u)
+
+    fake_ibz = _FakeIBZ24()
+    monkeypatch.setattr(pw_24, 'comm', SimpleNamespace(size=24))
+    ppcg24._initialize(fake_ibz)
+    assert ppcg24.max_blocksize == 48

@@ -17,6 +17,8 @@
 #include "transformers.h"
 #include "threading.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>  // for memcpy
 #include <cassert>
@@ -28,20 +30,20 @@ void bmgs_fd_fz(const bmgsstencil* s, const float_complex* GPAW_RESTRICT a,
                 float_complex* GPAW_RESTRICT b);
 
 template <int K, typename T>
-static void restrict1D_f(const T* a, int n, int m, T* GPAW_RESTRICT b)
+static void restrict1D_f(const T* a, int n, ptrdiff_t m, T* GPAW_RESTRICT b)
 {
     a += K - 1;
     const int len = (n - K * 2 + 3) / 2;
     if (len <= 0 || m <= 0)
         return;
-    constexpr int JB = 32;
-    for (int jb = 0; jb < m; jb += JB) {
-        const int jend = (jb + JB < m) ? (jb + JB) : m;
+    constexpr ptrdiff_t JB = 32;
+    for (ptrdiff_t jb = 0; jb < m; jb += JB) {
+        const ptrdiff_t jend = (jb + JB < m) ? (jb + JB) : m;
         for (int i = 0; i < len; i++) {
-            const T* aa_base = a + (ptrdiff_t)jb * n + 2 * i;
+            const T* aa_base = a + jb * n + 2 * i;
             T* GPAW_RESTRICT bb = b + (ptrdiff_t)i * m;
-            for (int j = jb; j < jend; j++) {
-                const T* aa = aa_base + (ptrdiff_t)(j - jb) * n;
+            for (ptrdiff_t j = jb; j < jend; j++) {
+                const T* aa = aa_base + (j - jb) * n;
                 if constexpr (K == 2)
                     bb[j] = 0.5f * (aa[0] + 0.5f * (aa[1] + aa[-1]));
                 else if constexpr (K == 4)
@@ -67,7 +69,7 @@ static void restrict1D_f(const T* a, int n, int m, T* GPAW_RESTRICT b)
 template <typename T>
 static void restrict_f(int k, T* a, const int n[3], T* b, T* w)
 {
-    void (*plg)(const T*, int, int, T*);
+    void (*plg)(const T*, int, ptrdiff_t, T*);
     if (k == 2)
         plg = restrict1D_f<2, T>;
     else if (k == 4)
@@ -78,35 +80,35 @@ static void restrict_f(int k, T* a, const int n[3], T* b, T* w)
         plg = restrict1D_f<8, T>;
 
     int e = k * 2 - 3;
-    int nb[3] = {(n[0] - e) / 2, (n[1] - e) / 2, (n[2] - e) / 2};
-    plg(a, n[2], n[0] * n[1], w);
-    plg(w, n[1], n[0] * nb[2], a);
+    ptrdiff_t nb[3] = {(n[0] - e) / 2, (n[1] - e) / 2, (n[2] - e) / 2};
+    plg(a, n[2], (ptrdiff_t)n[0] * n[1], w);
+    plg(w, n[1], (ptrdiff_t)n[0] * nb[2], a);
     plg(a, n[0], nb[1] * nb[2], b);
 }
 
 template <int K, typename T>
-static void interpolate1D_f(const T* a, const int n, const int m,
+static void interpolate1D_f(const T* a, const int n, const ptrdiff_t m,
                             T* GPAW_RESTRICT b, const int skip[2])
 {
     a += K / 2 - 1;
     if (n <= 0 || m <= 0)
         return;
     const ptrdiff_t stride_a = (ptrdiff_t)(K - 1 - skip[1] + n);
-    constexpr int JB = 32;
-    for (int jb = 0; jb < m; jb += JB) {
-        const int jend = (jb + JB < m) ? (jb + JB) : m;
+    constexpr ptrdiff_t JB = 32;
+    for (ptrdiff_t jb = 0; jb < m; jb += JB) {
+        const ptrdiff_t jend = (jb + JB < m) ? (jb + JB) : m;
         for (int i = 0; i < n; i++) {
-            const T* aa_base = a + (ptrdiff_t)jb * stride_a + i;
+            const T* aa_base = a + jb * stride_a + i;
             const ptrdiff_t r0 = (ptrdiff_t)2 * i - skip[0];
             if (!(i == 0 && skip[0])) {
                 T* GPAW_RESTRICT row0 = b + r0 * m;
-                for (int j = jb; j < jend; j++)
-                    row0[j] = aa_base[(ptrdiff_t)(j - jb) * stride_a];
+                for (ptrdiff_t j = jb; j < jend; j++)
+                    row0[j] = aa_base[(j - jb) * stride_a];
             }
             if (!(i == n - 1 && skip[1])) {
                 T* GPAW_RESTRICT row1 = b + (r0 + 1) * m;
-                for (int j = jb; j < jend; j++) {
-                    const T* aa = aa_base + (ptrdiff_t)(j - jb) * stride_a;
+                for (ptrdiff_t j = jb; j < jend; j++) {
+                    const T* aa = aa_base + (j - jb) * stride_a;
                     if constexpr (K == 2)
                         row1[j] = 0.5f * (aa[0] + aa[1]);
                     else if constexpr (K == 4)
@@ -132,7 +134,7 @@ static void interpolate_f(int k, const int skip[3][2],
                           const T* a, const int size[3],
                           T* GPAW_RESTRICT b, T* GPAW_RESTRICT w)
 {
-    void (*ip)(const T*, const int, const int, T*, const int[2]);
+    void (*ip)(const T*, const int, const ptrdiff_t, T*, const int[2]);
     if (k == 2)
         ip = interpolate1D_f<2, T>;
     else if (k == 4)
@@ -143,12 +145,12 @@ static void interpolate_f(int k, const int skip[3][2],
         ip = interpolate1D_f<8, T>;
 
     int e = k - 1;
-    ip(a, size[2] - e + skip[2][1], size[0] * size[1], b, skip[2]);
+    ip(a, size[2] - e + skip[2][1], (ptrdiff_t)size[0] * size[1], b, skip[2]);
     ip(b, size[1] - e + skip[1][1],
-       size[0] * ((size[2] - e) * 2 - skip[2][0] + skip[2][1]),
+       (ptrdiff_t)size[0] * ((size[2] - e) * 2 - skip[2][0] + skip[2][1]),
        w, skip[1]);
     ip(w, size[0] - e + skip[0][1],
-       ((size[1] - e) * 2 - skip[1][0] + skip[1][1]) *
+       (ptrdiff_t)((size[1] - e) * 2 - skip[1][0] + skip[1][1]) *
        ((size[2] - e) * 2 - skip[2][0] + skip[2][1]),
        b, skip[0]);
 }
@@ -392,10 +394,14 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
           "Arrays d2, q2, r2 do not have the same shape.");
         return NULL;
     }
-    if ((PyArray_NDIM(residuals) == 3 &&
-            memcmp(PyArray_DIMS(residuals), PyArray_DIMS(d0) + 1,
-              3 * sizeof(PyArray_DIMS(d0)[0])) != 0) &&
-            !DIMS_SAME(residuals, d0)) {
+    bool bad_res_shape = false;
+    if (PyArray_NDIM(residuals) == 3) {
+        bad_res_shape = (memcmp(PyArray_DIMS(residuals), PyArray_DIMS(d0) + 1,
+                                3 * sizeof(PyArray_DIMS(d0)[0])) != 0);
+    } else {
+        bad_res_shape = !DIMS_SAME(residuals, d0);
+    }
+    if (bad_res_shape) {
         PyErr_SetString(PyExc_TypeError,
           "Input grid shape does not match with arrays d0 and q0.");
         return NULL;
@@ -475,6 +481,33 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             ph_f[k] = float_complex((float)ph[k].real(), (float)ph[k].imag());
     }
 
+    double fp32_scale = 1.0;
+    double fp32_inv_scale = 1.0;
+    if (use_fp32 && nin > 0 && n0 > 0) {
+        const size_t total_elems = (size_t)nin * n0;
+        const double* src_scan = nres_base ? nres_base : res_base;
+        double local_max = 0.0;
+        #pragma omp parallel for reduction(max:local_max) schedule(static)
+        for (size_t i = 0; i < total_elems; i++) {
+            double v = std::fabs(src_scan[i]);
+            if (v > local_max)
+                local_max = v;
+        }
+        double global_max = local_max;
+        if (kin0->bc->comm != MPI_COMM_NULL) {
+            MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX,
+                          kin0->bc->comm);
+        }
+        if (global_max == 0.0) {
+            std::memset(d0_base, 0, total_elems * sizeof(double));
+            Py_RETURN_NONE;
+        }
+        if (std::isfinite(global_max)) {
+            fp32_scale = global_max;
+            fp32_inv_scale = 1.0 / global_max;
+        }
+    }
+
     #pragma omp parallel
     {
         int nthreads, thread_id;
@@ -528,14 +561,18 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                    for (size_t i = 0; i < len0; i++)
-                        buf0_f[i] = (float)nresp[i];
+                    for (size_t i = 0; i < len0; i++) {
+                        float v = (float)(nresp[i] * fp32_inv_scale);
+                        buf0_f[i] = (std::fabs(v) < 1e-30f) ? 0.0f : v;
+                    }
                 } else {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                    for (size_t i = 0; i < len0; i++)
-                        buf0_f[i] = (float)(-resp[i]);
+                    for (size_t i = 0; i < len0; i++) {
+                        float v = (float)(-resp[i] * fp32_inv_scale);
+                        buf0_f[i] = (std::fabs(v) < 1e-30f) ? 0.0f : v;
+                    }
                 }
 
                 const float_complex* ph_f_ptr = real ? NULL : ph_f;
@@ -597,7 +634,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len0; i++)
-                    d0p[i] = (double)buf0_f[i];
+                    d0p[i] = (double)buf0_f[i] * fp32_scale;
 
                 apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
                              d0_base, q0_base, real, ph);

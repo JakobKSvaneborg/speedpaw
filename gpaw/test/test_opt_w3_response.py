@@ -118,16 +118,19 @@ def test_radial_grid_cache_collision_h1():
 
 
 @pytest.mark.response
-def test_qpd_default_fftw_estimate():
+def test_qpd_default_fftw_measure_and_copy_with():
     gd = GridDescriptor([12, 12, 12], np.eye(3) * 8.0, comm=None)
     qpd1 = SingleQPWDescriptor.from_q([0.0, 0.0, 0.0], 2.0, gd)
-    assert qpd1.fftwflags == fftw.ESTIMATE
+    assert qpd1.fftwflags == fftw.MEASURE
     qpd2 = SingleQPWDescriptor.from_q(
         [0.0, 0.0, 0.0],
         {'class': SingleCylQPWDescriptor,
          'kwargs': {'ecut_xy': 1.5, 'ecut_z': 1.5}},
         gd)
-    assert qpd2.fftwflags == fftw.ESTIMATE
+    assert qpd2.fftwflags == fftw.MEASURE
+    qpd_est = SingleQPWDescriptor.from_q(
+        [0.0, 0.0, 0.0], 2.0, gd, fftwflags=fftw.ESTIMATE)
+    assert qpd_est.copy_with(ecut=1.5).fftwflags == fftw.ESTIMATE
 
 
 @pytest.mark.response
@@ -593,3 +596,36 @@ def test_make_derivative_bse_tetrahedron_mpi_parity(in_tmp_dir, mpi):
             ref = np.diag(np.arange(1, N + 1, dtype=complex))
             ref = np.delete(np.delete(ref, [0, 3], axis=0), [0, 3], axis=1)
             assert np.allclose(A_glob, ref, atol=1e-12)
+
+
+@pytest.mark.response
+def test_mpa_npols14_type_guards_and_wstc_scaled_a():
+    # 1. evaluate_mpa_poly must reject non-array inputs with TypeError
+    with pytest.raises(TypeError):
+        evaluate_mpa_poly([[1.0]], np.zeros((1, 1, 1), complex),
+                          np.zeros((1, 1), dtype=np.uint8))
+
+    # 2. pade_solve works cleanly up to npols = 14 via Aberth-Ehrlich
+    npols = 14
+    rng = np.random.default_rng(7)
+    poles_true = (np.linspace(0.5, 8.0, npols) - 0.1j)
+    res_true = rng.uniform(0.1, 1.0, size=npols)
+    z_w = np.array([0.0 + 0.05j * (k + 1) for k in range(2 * npols)],
+                   dtype=np.complex128)
+    X_wGG = np.zeros((2 * npols, 2, 2), dtype=np.complex128)
+    for w_i, z in enumerate(z_w):
+        val = np.sum(2 * poles_true * res_true / (z**2 - poles_true**2))
+        X_wGG[w_i] = val * np.array([[1.0, 0.1], [0.1, 0.8]])
+    E_GGp, npr_GG = pade_solve(X_wGG, z_w)
+    assert E_GGp.shape == (2, 2, npols)
+    assert np.all(np.isfinite(E_GGp))
+    assert np.all(npr_GG >= 0)
+
+    # 3. Anisotropic WSTC cap reduces self.a proportionally to Nyquist spacing
+    cell_cv = np.diag([20.0, 20.0, 8.0])
+    wstc = WignerSeitzTruncatedCoulomb(cell_cv, (8, 8, 1))
+    L_c = (np.linalg.inv(cell_cv * np.array([8, 8, 1])[:, None])**2
+           ).sum(0)**-0.5
+    max_safe_a = min(n / (6.0 * L) for n, L in zip(wstc.gd.N_c, L_c))
+    assert wstc.gd.N_c.prod() < 24 * 1024 * 1024  # shrunk from ~86M
+    assert wstc.a <= max_safe_a + 1e-12

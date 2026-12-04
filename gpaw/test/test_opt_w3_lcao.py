@@ -392,3 +392,23 @@ def test_fd_noncollinear_vt_sr_no_hartree_pollution():
                           communicator=world, txt=None)
     e_pol = atoms_pol.get_potential_energy()
     assert abs(e_pol - e_sp) < 1e-6
+
+
+def test_lcao_band_parallel_forces_parity():
+    # Regression test: add_force_contributions must slice dTdR_vMM[:, m1:m2]
+    # and dThetadR_vMM[:, m1:m2] when band_comm.size > 1.
+    atoms = Atoms('CO', positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]],
+                  cell=[5.0, 5.0, 6.0], pbc=False)
+    atoms.center()
+    calc_band = GPAW(mode='lcao', basis='dzp', h=0.25, nbands=12,
+                     parallel={'band': world.size},
+                     symmetry='off', communicator=world, txt=None)
+    atoms.calc = calc_band
+    f_band = atoms.get_forces()
+
+    atoms_dom = atoms.copy()
+    atoms_dom.calc = GPAW(mode='lcao', basis='dzp', h=0.25, nbands=12,
+                          parallel={'domain': world.size},
+                          symmetry='off', communicator=world, txt=None)
+    f_dom = atoms_dom.get_forces()
+    assert np.allclose(f_band, f_dom, rtol=1e-10, atol=1e-10)

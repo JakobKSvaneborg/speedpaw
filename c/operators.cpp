@@ -391,6 +391,8 @@ static PyObject * Operator_apply(OperatorObject *self,
   int chunkinc = chunksize;
   if (getenv("GPAW_CHUNK_INC") != NULL)
     chunkinc = atoi(getenv("GPAW_CHUNK_INC"));
+  if (chunkinc < 1)
+    chunkinc = 1;
 
   int max_threads = 1;
 #ifdef _OPENMP

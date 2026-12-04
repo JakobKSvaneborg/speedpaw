@@ -38,8 +38,9 @@ class WignerSeitzTruncatedCoulomb:
         total_pts = int(np.prod(nr_c))
         if total_pts > max_pts:
             scale = (max_pts / total_pts) ** (1.0 / 3.0)
-            nr_c = [get_efficient_fft_size(max(8, int(n * scale)))
+            nr_c = [get_efficient_fft_size(max(12, int(n * scale)))
                     for n in nr_c]
+            self.a = min(self.a, *(n / (6.0 * L) for n, L in zip(nr_c, L_c)))
 
         self.gd = GridDescriptor(nr_c, bigcell_cv, comm=mpi.serial_comm)
         v_ijk = self.gd.empty()

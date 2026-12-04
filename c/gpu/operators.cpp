@@ -355,9 +355,16 @@ PyObject * Operator_apply_gpu(OperatorObject* self, PyObject* args)
                           &type, &phases))
         return NULL;
 
+    if (!PyTuple_Check(shape)) {
+        PyErr_SetString(PyExc_TypeError, "shape must be a tuple.");
+        return NULL;
+    }
     int nin = 1;
-    if (PyTuple_Size(shape) == 4)
+    if (PyTuple_Size(shape) == 4) {
         nin = (int) PyLong_AsLong(PyTuple_GetItem(shape, 0));
+        if (PyErr_Occurred())
+            return NULL;
+    }
 
     const double *in = (double*) input_gpu;
     double *out = (double*) output_gpu;
@@ -367,8 +374,19 @@ PyObject * Operator_apply_gpu(OperatorObject* self, PyObject* args)
     const double_complex *ph;
     if (real)
         ph = 0;
-    else
+    else {
+        if (!phases || (PyObject*)phases == Py_None ||
+            !PyArray_Check(phases) ||
+            PyArray_TYPE(phases) != NPY_CDOUBLE ||
+            !PyArray_ISCARRAY_RO(phases) ||
+            PyArray_SIZE(phases) < 6) {
+            PyErr_SetString(
+                PyExc_ValueError,
+                "phases must be a contiguous complex128 array of size >= 6.");
+            return NULL;
+        }
         ph = COMPLEXP(phases);
+    }
 
     boundary_conditions* bc = self->bc;
     int mpi_size = 1;

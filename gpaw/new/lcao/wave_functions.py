@@ -191,6 +191,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             self.basis.construct_density(
                 rho_MM, nt_sR.data[self.spin], q=self.q)
         else:
+            assert self.band_comm.size == 1
             M = self.T_MM.shape[0]
             rho00_MM = rho_MM[:M, :M]
             rho01_MM = rho_MM[:M, M:]

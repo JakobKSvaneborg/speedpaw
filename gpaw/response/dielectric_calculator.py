@@ -208,15 +208,15 @@ class _GammaDielectricFunctionCalculator:
         return self._dfc.chi0_GG
 
     def get_epsinv_GG(self):
-        # Block-Schur optical-limit inversion: for mode == 'GW', the G>0 body
-        # of eps_GG at q_f ~ 1e-6 agrees with q_v=0 to O(1e-12) after
-        # inversion-symmetric Monkhorst-Pack averaging, reducing 64 O(N_G^3)
-        # inversions to a single (N_G-1)x(N_G-1) inversion + batched rank-64
-        # Schur updates.
+        # Block-Schur optical-limit inversion: for bare 3D Coulomb
+        # (mode == 'GW', truncation=None), the G>0 body at q_f ~ 1e-6 agrees
+        # with q_v=0 to O(1e-6) after inversion-symmetric averaging, reducing
+        # 64 O(N_G^3) inversions to one (N_G-1)x(N_G-1) inversion + batched
+        # rank-64 Schur updates.
         nG = self.chi0_GG.shape[0]
         if (self._dfc.mode == 'GW'
                 and nG >= 2
-                and self.truncation in (None, '2D')
+                and self.truncation is None
                 and hasattr(self.gamma_int, 'qf_qv')
                 and len(self.gamma_int.qf_qv) > 1):
             return self._get_epsinv_schur_GG()

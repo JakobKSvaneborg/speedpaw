@@ -374,3 +374,35 @@ def test_fd_hamiltonian_kinetic_energy_cupy_mask_guard():
     expected_c = (2.0 * np.sum(raw[0] * 0.5 * raw[0]) +
                   1.0 * np.sum(raw[1] * 0.5 * raw[1])) * grid.dv
     assert np.isclose(e_contig, expected_c, rtol=1e-13, atol=1e-13)
+
+
+def test_fd_precond_4d_shape_guard_and_tiny_scaling(mpi):
+    gd = GridDescriptor((16, 16, 16), (6.0, 6.0, 6.0),
+                        pbc_c=(True, True, True), comm=mpi.comm)
+    kin = Laplace(gd, -0.5, 3, float)
+    pc_fp32 = Preconditioner(gd, kin, dtype=float, block=2, fp32=True)
+    pc_fp64 = Preconditioner(gd, kin, dtype=float, block=2, fp32=False)
+
+    # 1. 4D mismatched spatial shape must raise TypeError cleanly (no OOB)
+    bad_res = np.zeros((2, 4, 4, 4), dtype=float)
+    with pytest.raises(TypeError):
+        cgpaw.fd_precond(
+            *pc_fp32._c_args,
+            pc_fp32.scratch0[0, :2], pc_fp32.scratch0[1, :2],
+            pc_fp32.scratch1[0, :2], pc_fp32.scratch1[1, :2],
+            pc_fp32.scratch1[2, :2],
+            pc_fp32.scratch2[0, :2], pc_fp32.scratch2[1, :2],
+            pc_fp32.scratch2[2, :2],
+            bad_res, None, pc_fp32.step, None, 1)
+
+    # 2. Ultra-tiny 1e-42 residuals stay normal & match FP64 after scaling
+    rng = np.random.default_rng(19)
+    res_tiny = rng.normal(size=(2,) + tuple(gd.n_c)) * 1e-42
+    kpt = SimpleNamespace(phase_cd=None)
+    out32 = np.empty_like(res_tiny)
+    out64 = np.empty_like(res_tiny)
+    pc_fp32(res_tiny, kpt, out=out32)
+    pc_fp64(res_tiny, kpt, out=out64)
+    rel_err = (np.linalg.norm(out32 - out64) /
+               max(np.linalg.norm(out64), 1e-55))
+    assert rel_err < 1e-5

@@ -146,7 +146,7 @@ class PPCG(PWFDEigensolver):
                 self.max_blocksize = 32
                 if isinstance(self.wf_grid, PWDesc):
                     S = self.wf_grid.comm.size
-                    if 1 < S <= 16:
+                    if 1 < S <= 64:
                         self.max_blocksize = int(
                             np.ceil(self.max_blocksize / S)) * S
             else:
@@ -155,7 +155,7 @@ class PPCG(PWFDEigensolver):
                     1, min(128, vram_budget // max(1, 5 * band_bytes_one)))
                 if isinstance(self.wf_grid, PWDesc):
                     S = self.wf_grid.comm.size
-                    if 1 < S <= 16:
+                    if 1 < S <= 64:
                         if cap >= S:
                             cap = (cap // S) * S
                         elif 5 * S * band_bytes_one <= 512 * 1024**2:
@@ -163,7 +163,7 @@ class PPCG(PWFDEigensolver):
                 self.max_blocksize = cap
         elif isinstance(self.wf_grid, PWDesc):
             S = self.wf_grid.comm.size
-            if 1 < S <= 16:
+            if 1 < S <= 64:
                 self.max_blocksize = int(np.ceil(self.max_blocksize / S)) * S
 
         super()._initialize(ibzwfs)

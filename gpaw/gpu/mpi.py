@@ -105,10 +105,16 @@ class CuPyMPI:
     def alltoallv(self,
                   fro, ssizes, soffsets,
                   to, rsizes, roffsets):
-        a = np.empty(to.shape, to.dtype)
-        self.comm.alltoallv(fro.get(), ssizes, soffsets,
-                            a, rsizes, roffsets)
-        to.set(a)
+        if isinstance(fro, np.ndarray) and isinstance(to, np.ndarray):
+            self.comm.alltoallv(fro, ssizes, soffsets, to, rsizes, roffsets)
+            return
+        fro_host = fro if isinstance(fro, np.ndarray) else fro.get()
+        to_host = (to if isinstance(to, np.ndarray)
+                   else np.empty(to.shape, to.dtype))
+        self.comm.alltoallv(fro_host, ssizes, soffsets,
+                            to_host, rsizes, roffsets)
+        if not isinstance(to, np.ndarray):
+            to.set(to_host)
 
     def wait(self, request):
         if not isinstance(request, CuPyRequest):

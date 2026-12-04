@@ -218,11 +218,7 @@ PyObject * NewLFCObject(PyObject *obj, PyObject *args)
   assert(ni == 0);
 
 #ifdef _OPENMP
-  int nthreads;
-  #pragma omp parallel
-  {
-    nthreads = omp_get_num_threads();
-  }
+  int nthreads = omp_get_max_threads();
 #else
   int nthreads = 1;
 #endif
@@ -513,7 +509,9 @@ static void walk_lfc_batches(
         if (stamp_W[v->W] != cur_stamp)
           new_NW += v->nm;
       }
-      if (batch_G > 0 && (batch_G >= B_G || (batch_G >= 8 && batch_NW + new_NW > MAX_NW))) {
+      if (batch_G > 0 &&
+          (batch_G >= B_G ||
+           (batch_G >= 8 && new_NW > 0 && batch_NW + new_NW > MAX_NW))) {
         emit_batch(seg_beg, (int)segs.size(), batch_G);
         seg_beg = (int)segs.size();
         batch_G = 0;
@@ -599,6 +597,41 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
     std::vector<LFCSegItem> items;
     std::vector<LFCBatchDesc> batches;
 
+    auto lock_row_range = [](LFCLock* locks, int nl, int M_beg, int nm_len,
+                           bool acquire) {
+      if (!locks || nm_len <= 0 || nl <= 0)
+        return;
+      int b0 = M_beg >> 4;
+      int b1 = (M_beg + nm_len - 1) >> 4;
+      if (b0 == b1) {
+        int idx = ((b0 % nl) + nl) % nl;
+        if (acquire)
+          lfc_lock_set(&locks[idx]);
+        else
+          lfc_lock_unset(&locks[idx]);
+        return;
+      }
+      int n_b = std::min(b1 - b0 + 1, nl);
+      int idxs_s[256];
+      std::vector<int> idxs_v;
+      int* idxs = idxs_s;
+      if (n_b > 256) {
+        idxs_v.resize(n_b);
+        idxs = idxs_v.data();
+      }
+      for (int i = 0; i < n_b; i++)
+        idxs[i] = (((b0 + i) % nl) + nl) % nl;
+      std::sort(idxs, idxs + n_b);
+      int uniq = (int)(std::unique(idxs, idxs + n_b) - idxs);
+      if (acquire) {
+        for (int i = 0; i < uniq; i++)
+          lfc_lock_set(&locks[idxs[i]]);
+      } else {
+        for (int i = uniq - 1; i >= 0; i--)
+          lfc_lock_unset(&locks[idxs[i]]);
+      }
+    };
+
     auto process_pot_batch = [&](const LFCBatchDesc& batch, LFCThreadWS& ws,
                                  void* vt_dst, LFCLock* row_locks, int nlocks) {
       int Nu = 0, Nu1 = 0;
@@ -649,8 +682,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
           int M1 = ws.uniq_M[u1];
           int M1p = ws.uniq_M1p[u1];
           int r1 = ws.uniq_r1[u1];
-          if (row_locks)
-            lfc_lock_set(&row_locks[(M1p >> 4) % nlocks]);
+          lock_row_range(row_locks, nlocks, M1p, nm1p, true);
           for (int u2 = 0; u2 < nu; u2++) {
             int M2 = ws.uniq_M[u2];
             if (M1 >= M2) {
@@ -666,8 +698,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
               }
             }
           }
-          if (row_locks)
-            lfc_lock_unset(&row_locks[(M1p >> 4) % nlocks]);
+          lock_row_range(row_locks, nlocks, M1p, nm1p, false);
         }
       } else {
         pack_A_fold_complex(batch, segs.data(), items.data(), ws, Nu);
@@ -717,8 +748,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
           int M1 = ws.uniq_M[u1];
           int M1p = ws.uniq_M1p[u1];
           int r1 = ws.uniq_r1[u1];
-          if (row_locks)
-            lfc_lock_set(&row_locks[(M1p >> 4) % nlocks]);
+          lock_row_range(row_locks, nlocks, M1p, nm1p, true);
           for (int u2 = 0; u2 < nu; u2++) {
             int M2 = ws.uniq_M[u2];
             if (M1 >= M2) {
@@ -741,8 +771,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
               }
             }
           }
-          if (row_locks)
-            lfc_lock_unset(&row_locks[(M1p >> 4) % nlocks]);
+          lock_row_range(row_locks, nlocks, M1p, nm1p, false);
         }
       }
     };
@@ -1194,7 +1223,26 @@ PyObject* lfcintegrate(LFCObject *lfc, PyObject *args)
   if (!PyArg_ParseTuple(args, "OOi", &a_xG_obj, &c_xM_obj, &q))
     return NULL;
 
+  if (!PyArray_Check(a_xG_obj) || !PyArray_Check(c_xM_obj)) {
+    PyErr_SetString(PyExc_TypeError, "lfcintegrate expects NumPy arrays.");
+    return NULL;
+  }
+  const int expected_type =
+      lfc->bloch_boundary_conditions ? NPY_CDOUBLE : NPY_DOUBLE;
+  if (!PyArray_ISCARRAY_RO(a_xG_obj) || !PyArray_ISCARRAY(c_xM_obj) ||
+      PyArray_TYPE(a_xG_obj) != expected_type ||
+      PyArray_TYPE(c_xM_obj) != expected_type) {
+    PyErr_SetString(
+        PyExc_TypeError,
+        "lfcintegrate requires contiguous float64 (Gamma) or complex128 (k) arrays.");
+    return NULL;
+  }
+
   int nd = PyArray_NDIM(a_xG_obj);
+  if (nd < 3 || PyArray_NDIM(c_xM_obj) < 1) {
+    PyErr_SetString(PyExc_ValueError, "Unexpected array dimensions in lfcintegrate.");
+    return NULL;
+  }
   npy_intp* dims = PyArray_DIMS(a_xG_obj);
   npy_intp nx = PyArray_MultiplyList(dims, nd - 3);
   npy_intp grid_nG = PyArray_MultiplyList(dims + nd - 3, 3);
@@ -2024,7 +2072,26 @@ PyObject* add(LFCObject *lfc, PyObject *args)
   if (!PyArg_ParseTuple(args, "OOi", &c_xM_obj, &a_xG_obj, &q))
     return NULL;
 
+  if (!PyArray_Check(c_xM_obj) || !PyArray_Check(a_xG_obj)) {
+    PyErr_SetString(PyExc_TypeError, "add expects NumPy arrays.");
+    return NULL;
+  }
+  const int expected_type =
+      lfc->bloch_boundary_conditions ? NPY_CDOUBLE : NPY_DOUBLE;
+  if (!PyArray_ISCARRAY_RO(c_xM_obj) || !PyArray_ISCARRAY(a_xG_obj) ||
+      PyArray_TYPE(c_xM_obj) != expected_type ||
+      PyArray_TYPE(a_xG_obj) != expected_type) {
+    PyErr_SetString(
+        PyExc_TypeError,
+        "add requires contiguous float64 (Gamma) or complex128 (k) arrays.");
+    return NULL;
+  }
+
   int nd = PyArray_NDIM(a_xG_obj);
+  if (nd < 3 || PyArray_NDIM(c_xM_obj) < 1) {
+    PyErr_SetString(PyExc_ValueError, "Unexpected array dimensions in add.");
+    return NULL;
+  }
   npy_intp* dims = PyArray_DIMS(a_xG_obj);
   npy_intp nx = PyArray_MultiplyList(dims, nd - 3);
   npy_intp grid_nG = PyArray_MultiplyList(dims + nd - 3, 3);
