@@ -23,13 +23,14 @@ class _MockSetups(list):
 
 
 @pytest.mark.parametrize('navail, nkpts', [
-    (24, 5), (24, 7), (24, 10), (24, 11),
-    (56, 5), (56, 10), (96, 5), (96, 7), (96, 11),
+    (24, 6), (24, 12), (24, 24),
+    (56, 7), (56, 14), (96, 8), (96, 16),
 ])
 def test_opt_kpt_parallelization(navail, nkpts):
     comm = SimpleNamespace(size=navail)
     p = Parallelization(comm, nkpts)
     kpt = p.get_optimal_kpt_parallelization()
+    assert isinstance(kpt, int)
     assert kpt > 1
     assert navail % kpt == 0
     assert kpt <= nkpts

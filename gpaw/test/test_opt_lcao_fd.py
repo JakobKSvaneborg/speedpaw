@@ -262,3 +262,57 @@ def test_fd_uneven_mpi_chunksize(comm):
     assert np.allclose(out_loc, ref_loc, atol=1e-12)
 
 
+def test_lfc_construct_density_periodic_folding():
+    from gpaw.lfc import BasisFunctions
+    from gpaw.mpi import serial_comm
+    # Small periodic cell with extended splines creates many periodic images
+    # per basis orbital (ni >> nu), exercising construct_density folding.
+    gd = GridDescriptor((10, 10, 10), (3.0, 3.0, 3.0),
+                        pbc_c=True, comm=serial_comm)
+    s = Spline.from_data(l=0, rmax=3.2, f_g=np.array([1.0, 0.7, 0.2, 0.0]))
+    p = Spline.from_data(l=1, rmax=3.2, f_g=np.array([1.0, 0.7, 0.2, 0.0]))
+    spos_ac = np.array([[0.15, 0.25, 0.35], [0.65, 0.7, 0.5]])
+
+    rng = np.random.default_rng(77)
+    for dtype, kpts in ((float, None), (complex, [(0.15, 0.25, 0.35)])):
+        kd = KPointDescriptor(kpts) if kpts is not None else None
+        basis = BasisFunctions(gd, [[s, p], [s, p]], kd=kd, dtype=dtype)
+        basis.set_positions(spos_ac)
+        lfc = LFC(gd, [[s, p], [s, p]], kd=kd, dtype=dtype)
+        lfc.set_positions(spos_ac)
+        Mmax = basis.Mmax
+        rho = rng.normal(size=(Mmax, Mmax))
+        if dtype is complex:
+            rho = rho + 1j * rng.normal(size=(Mmax, Mmax))
+        rho = 0.5 * (rho + rho.T.conj())
+
+        c_ani = {a: np.zeros((Mmax, sp.Mmax), dtype=dtype)
+                 for a, sp in enumerate(basis.sphere_a)}
+        for a, sp in enumerate(basis.sphere_a):
+            m0 = basis.M_a[a]
+            c_ani[a][m0:m0 + sp.Mmax] = np.eye(sp.Mmax, dtype=dtype)
+        phi_MG = gd.zeros(Mmax, dtype=dtype)
+        q_arg = -1 if dtype is float else 0
+        lfc.add(phi_MG, c_ani, q=q_arg)
+        phi_flat = phi_MG.reshape(Mmax, -1)
+        nt_ref = np.einsum(
+            'mg,mn,ng->g', phi_flat.conj(), rho, phi_flat,
+        ).real.reshape(gd.n_c)
+
+        nt_out = gd.zeros()
+        basis.construct_density(rho, nt_out, q=q_arg)
+        assert np.allclose(nt_out, nt_ref, rtol=1e-11, atol=1e-12)
+
+        # Also exercise row-distributed [Mstart:Mstop] path (e.g. band split)
+        mid = basis.sphere_a[0].Mmax
+        nt_split = gd.zeros()
+        basis.set_matrix_distribution(0, mid)
+        basis.construct_density(
+            np.ascontiguousarray(rho[:mid]), nt_split, q=q_arg)
+        basis.set_matrix_distribution(mid, Mmax)
+        basis.construct_density(
+            np.ascontiguousarray(rho[mid:]), nt_split, q=q_arg)
+        assert np.allclose(nt_split, nt_ref, rtol=1e-11, atol=1e-12)
+
+
+

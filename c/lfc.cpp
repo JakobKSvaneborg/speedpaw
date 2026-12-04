@@ -818,6 +818,111 @@ PyObject* lfcintegrate(LFCObject *lfc, PyObject *args)
   Py_RETURN_NONE;
 }
 
+#ifndef GPAW_WITHOUT_BLAS
+static void fold_volumes_by_M(
+    int ni, LFVolume* const* volume_i, int nM, int Mstart, int Mstop,
+    std::vector<int>& M_to_u, std::vector<int>& u_of_i,
+    std::vector<int>& uniq_M, std::vector<int>& uniq_nm,
+    std::vector<int>& uniq_col, std::vector<int>& uniq_M1p,
+    std::vector<int>& uniq_nm1p, std::vector<int>& uniq_r1,
+    int& Nu, int& Nu1, int& N1, int& N2)
+{
+  u_of_i.resize(ni);
+  uniq_M.clear();
+  uniq_nm.clear();
+  uniq_col.clear();
+  uniq_M1p.clear();
+  uniq_nm1p.clear();
+  uniq_r1.clear();
+  Nu = 0;
+  Nu1 = 0;
+  N1 = 0;
+  N2 = 0;
+  for (int i = 0; i < ni; i++) {
+    LFVolume* v = volume_i[i];
+    int M = v->M;
+    int nm = v->nm;
+    N2 += nm;
+    int u = (M >= 0 && M < nM) ? M_to_u[M] : -1;
+    if (u < 0 || uniq_nm[u] != nm) {
+      if (u >= 0) {
+        int found = -1;
+        for (int k_u = 0; k_u < (int)uniq_M.size(); k_u++) {
+          if (uniq_M[k_u] == M && uniq_nm[k_u] == nm) {
+            found = k_u;
+            break;
+          }
+        }
+        u = found;
+      }
+      if (u < 0) {
+        u = (int)uniq_M.size();
+        if (M >= 0 && M < nM && M_to_u[M] < 0)
+          M_to_u[M] = u;
+        uniq_M.push_back(M);
+        uniq_nm.push_back(nm);
+        uniq_col.push_back(Nu);
+        Nu += nm;
+        int M1p = MAX(M, Mstart);
+        int nm1p = MIN(M + nm, Mstop) - M1p;
+        uniq_M1p.push_back(M1p);
+        uniq_nm1p.push_back(nm1p);
+        uniq_r1.push_back(Nu1);
+        if (nm1p > 0)
+          Nu1 += nm1p;
+      }
+    }
+    if (uniq_nm1p[u] > 0)
+      N1 += uniq_nm1p[u];
+    u_of_i[i] = u;
+  }
+  for (size_t u = 0; u < uniq_M.size(); u++) {
+    int M = uniq_M[u];
+    if (M >= 0 && M < nM)
+      M_to_u[M] = -1;
+  }
+}
+
+static void eval_bilinear_folded(
+    int nG, int rows, int cols,
+    const double* A1_ptr, const double* A_ptr, const double* R_sub,
+    std::vector<double>& W_buf, double* nt_seg)
+{
+  if ((long)nG * rows * cols >= 512) {
+    W_buf.resize((size_t)nG * cols);
+    double one = 1.0, zero = 0.0;
+    int nG_i = nG;
+    dgemm_("N", "N", &cols, &nG_i, &rows, &one,
+           const_cast<double*>(R_sub), &cols,
+           const_cast<double*>(A1_ptr), &rows,
+           &zero, W_buf.data(), &cols);
+    for (int g = 0; g < nG; g++) {
+      const double* w_g = W_buf.data() + (size_t)g * cols;
+      const double* a_g = A_ptr + (size_t)g * cols;
+      double nt = 0.0;
+      for (int c = 0; c < cols; c++)
+        nt += w_g[c] * a_g[c];
+      nt_seg[g] += nt;
+    }
+  } else {
+    for (int g = 0; g < nG; g++) {
+      const double* a1_g = A1_ptr + (size_t)g * rows;
+      const double* a_g = A_ptr + (size_t)g * cols;
+      double nt = 0.0;
+      for (int r = 0; r < rows; r++) {
+        double a1 = a1_g[r];
+        const double* r_row = R_sub + (size_t)r * cols;
+        double acc = 0.0;
+        for (int c = 0; c < cols; c++)
+          acc += r_row[c] * a_g[c];
+        nt += a1 * acc;
+      }
+      nt_seg[g] += nt;
+    }
+  }
+}
+#endif
+
 PyObject* construct_density(LFCObject *lfc, PyObject *args)
 {
   PyArrayObject* rho_MM_obj;
@@ -835,7 +940,11 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
 
   double* work_gm = lfc->work_gm;
 #ifndef GPAW_WITHOUT_BLAS
-  std::vector<double> A1_buf, A2_buf, R_buf, W_buf;
+  std::vector<int> M_to_u(nM, -1);
+  std::vector<int> uniq_M, uniq_nm, uniq_col, uniq_M1p, uniq_nm1p, uniq_r1;
+  std::vector<int> u_of_i;
+  std::vector<double> A_fold, A1_fold, R_sub, W_buf;
+  std::vector<double> A1_buf, A2_buf, R_buf;
   std::vector<int> off1_v, off2_v, M1p_v, nm1p_v;
 #endif
 
@@ -850,85 +959,65 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
     const double* rho_MM = (const double*)PyArray_DATA(rho_MM_obj);
     GRID_LOOP_START(lfc, -1, 0) {
 #ifndef GPAW_WITHOUT_BLAS
-      int N1 = 0, N2 = 0;
-      for (int i = 0; i < ni; i++) {
-        LFVolume* v = volume_i[i];
-        int M1 = v->M;
-        int nm = v->nm;
-        int M1p = MAX(M1, Mstart);
-        int nm1p = MIN(M1 + nm, Mstop) - M1p;
-        if (nm1p > 0)
-          N1 += nm1p;
-        N2 += nm;
-      }
-      if (N1 > 0 && N2 > 0 && (long)nG * N1 * N2 >= 256) {
-        A1_buf.resize((size_t)nG * N1);
-        A2_buf.resize((size_t)nG * N2);
-        R_buf.assign((size_t)N1 * N2, 0.0);
-        W_buf.resize((size_t)nG * N2);
-        off1_v.resize(ni);
-        off2_v.resize(ni);
-        M1p_v.resize(ni);
-        nm1p_v.resize(ni);
-        int c1 = 0, c2 = 0;
+      int Nu = 0, Nu1 = 0, N1 = 0, N2 = 0;
+      fold_volumes_by_M(ni, volume_i, nM, Mstart, Mstop,
+                        M_to_u, u_of_i, uniq_M, uniq_nm, uniq_col,
+                        uniq_M1p, uniq_nm1p, uniq_r1, Nu, Nu1, N1, N2);
+      int nu = (int)uniq_M.size();
+      if (Nu1 > 0 && Nu > 0 && (ni > nu || (long)nG * Nu * Nu >= 512)) {
+        A_fold.assign((size_t)nG * Nu, 0.0);
         for (int i = 0; i < ni; i++) {
-          LFVolume* v = volume_i[i];
-          int M1 = v->M;
-          int nm = v->nm;
-          int M1p = MAX(M1, Mstart);
-          int nm1p = MIN(M1 + nm, Mstop) - M1p;
-          M1p_v[i] = M1p;
-          nm1p_v[i] = nm1p;
-          off2_v[i] = c2;
-          const double* A_gm = v->A_gm;
+          int u = u_of_i[i];
+          int col = uniq_col[u];
+          int nm = uniq_nm[u];
+          const double* A_gm = volume_i[i]->A_gm;
           for (int g = 0; g < nG; g++) {
-            std::memcpy(A2_buf.data() + (size_t)g * N2 + c2,
-                        A_gm + (size_t)g * nm, nm * sizeof(double));
-          }
-          c2 += nm;
-          if (nm1p > 0) {
-            off1_v[i] = c1;
-            int m1s = M1p - M1;
-            for (int g = 0; g < nG; g++) {
-              std::memcpy(A1_buf.data() + (size_t)g * N1 + c1,
-                          A_gm + (size_t)g * nm + m1s, nm1p * sizeof(double));
-            }
-            c1 += nm1p;
+            double* dst = A_fold.data() + (size_t)g * Nu + col;
+            const double* src = A_gm + (size_t)g * nm;
+            for (int m = 0; m < nm; m++)
+              dst[m] += src[m];
           }
         }
-        for (int i1 = 0; i1 < ni; i1++) {
-          int nm1p = nm1p_v[i1];
+        const double* A1_ptr = A_fold.data();
+        if (Nu1 != Nu) {
+          A1_fold.resize((size_t)nG * Nu1);
+          for (int u = 0; u < nu; u++) {
+            int nm1p = uniq_nm1p[u];
+            if (nm1p <= 0)
+              continue;
+            int col = uniq_col[u];
+            int r1 = uniq_r1[u];
+            int m1s = uniq_M1p[u] - uniq_M[u];
+            for (int g = 0; g < nG; g++) {
+              std::memcpy(A1_fold.data() + (size_t)g * Nu1 + r1,
+                          A_fold.data() + (size_t)g * Nu + col + m1s,
+                          nm1p * sizeof(double));
+            }
+          }
+          A1_ptr = A1_fold.data();
+        }
+        R_sub.resize((size_t)Nu1 * Nu);
+        for (int u1 = 0; u1 < nu; u1++) {
+          int nm1p = uniq_nm1p[u1];
           if (nm1p <= 0)
             continue;
-          int M1p = M1p_v[i1];
-          int r1 = off1_v[i1];
-          for (int i2 = i1; i2 < ni; i2++) {
-            double factor = (i2 == i1) ? 1.0 : 2.0;
-            int M2 = volume_i[i2]->M;
-            int nm2 = volume_i[i2]->nm;
-            int c2_off = off2_v[i2];
-            const double* rho_mm = rho_MM + (M1p - Mstart) * nM + M2;
-            double* R_mm = R_buf.data() + (size_t)r1 * N2 + c2_off;
+          int M1p = uniq_M1p[u1];
+          int r1 = uniq_r1[u1];
+          for (int u2 = 0; u2 < nu; u2++) {
+            int M2 = uniq_M[u2];
+            int nm2 = uniq_nm[u2];
+            int c2 = uniq_col[u2];
+            const double* rho_mm = rho_MM + (size_t)(M1p - Mstart) * nM + M2;
+            double* R_mm = R_sub.data() + (size_t)r1 * Nu + c2;
             for (int m1 = 0; m1 < nm1p; m1++) {
-              const double* src = rho_mm + m1 * nM;
-              double* dst = R_mm + m1 * N2;
-              for (int m2 = 0; m2 < nm2; m2++)
-                dst[m2] = factor * src[m2];
+              std::memcpy(R_mm + (size_t)m1 * Nu,
+                          rho_mm + (size_t)m1 * nM,
+                          nm2 * sizeof(double));
             }
           }
         }
-        double one = 1.0, zero = 0.0;
-        int nG_i = nG;
-        dgemm_("N", "N", &N2, &nG_i, &N1, &one, R_buf.data(), &N2,
-               A1_buf.data(), &N1, &zero, W_buf.data(), &N2);
-        for (int g = 0; g < nG; g++) {
-          const double* w_g = W_buf.data() + (size_t)g * N2;
-          const double* a2_g = A2_buf.data() + (size_t)g * N2;
-          double nt = 0.0;
-          for (int c = 0; c < N2; c++)
-            nt += w_g[c] * a2_g[c];
-          nt_G[Ga + g] += nt;
-        }
+        eval_bilinear_folded(nG, Nu1, Nu, A1_ptr, A_fold.data(),
+                             R_sub.data(), W_buf, nt_G + Ga);
       } else
 #endif
       for (int i1 = 0; i1 < ni; i1++) {
@@ -986,18 +1075,87 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
     const double_complex* rho_MM = (const double_complex*)PyArray_DATA(rho_MM_obj);
     GRID_LOOP_START(lfc, k, 0) {
 #ifndef GPAW_WITHOUT_BLAS
-      int N1 = 0, N2 = 0;
-      for (int i = 0; i < ni; i++) {
-        LFVolume* v = volume_i[i];
-        int M1 = v->M;
-        int nm = v->nm;
-        int M1p = MAX(M1, Mstart);
-        int nm1p = MIN(M1 + nm, Mstop) - M1p;
-        if (nm1p > 0)
-          N1 += nm1p;
-        N2 += nm;
-      }
-      if (N1 > 0 && N2 > 0 && (long)nG * N1 * N2 >= 256) {
+      int Nu = 0, Nu1 = 0, N1 = 0, N2 = 0;
+      fold_volumes_by_M(ni, volume_i, nM, Mstart, Mstop,
+                        M_to_u, u_of_i, uniq_M, uniq_nm, uniq_col,
+                        uniq_M1p, uniq_nm1p, uniq_r1, Nu, Nu1, N1, N2);
+      int nu = (int)uniq_M.size();
+      if (Nu1 > 0 && Nu > 0 && N2 > 2 * Nu) {
+        int TwoNu = 2 * Nu;
+        int TwoNu1 = 2 * Nu1;
+        A_fold.assign((size_t)nG * TwoNu, 0.0);
+        for (int i = 0; i < ni; i++) {
+          int u = u_of_i[i];
+          int col = uniq_col[u];
+          int nm = uniq_nm[u];
+          double pr = creal(phase_i[i]);
+          double pi = cimag(phase_i[i]);
+          const double* A_gm = volume_i[i]->A_gm;
+          for (int g = 0; g < nG; g++) {
+            double* dr = A_fold.data() + (size_t)g * TwoNu + col;
+            double* di = dr + Nu;
+            const double* src = A_gm + (size_t)g * nm;
+            for (int m = 0; m < nm; m++) {
+              double a = src[m];
+              dr[m] += pr * a;
+              di[m] += pi * a;
+            }
+          }
+        }
+        const double* A1_ptr = A_fold.data();
+        if (Nu1 != Nu) {
+          A1_fold.resize((size_t)nG * TwoNu1);
+          for (int u = 0; u < nu; u++) {
+            int nm1p = uniq_nm1p[u];
+            if (nm1p <= 0)
+              continue;
+            int col = uniq_col[u];
+            int r1 = uniq_r1[u];
+            int m1s = uniq_M1p[u] - uniq_M[u];
+            for (int g = 0; g < nG; g++) {
+              const double* sr = A_fold.data() + (size_t)g * TwoNu + col + m1s;
+              const double* si = sr + Nu;
+              double* dr1 = A1_fold.data() + (size_t)g * TwoNu1 + r1;
+              double* di1 = dr1 + Nu1;
+              std::memcpy(dr1, sr, nm1p * sizeof(double));
+              std::memcpy(di1, si, nm1p * sizeof(double));
+            }
+          }
+          A1_ptr = A1_fold.data();
+        }
+        R_sub.resize((size_t)TwoNu1 * TwoNu);
+        for (int u1 = 0; u1 < nu; u1++) {
+          int nm1p = uniq_nm1p[u1];
+          if (nm1p <= 0)
+            continue;
+          int M1p = uniq_M1p[u1];
+          int r1 = uniq_r1[u1];
+          for (int u2 = 0; u2 < nu; u2++) {
+            int M2 = uniq_M[u2];
+            int nm2 = uniq_nm[u2];
+            int c2 = uniq_col[u2];
+            const double_complex* rho_mm = rho_MM + (size_t)(M1p - Mstart) * nM + M2;
+            for (int m1 = 0; m1 < nm1p; m1++) {
+              const double_complex* src = rho_mm + (size_t)m1 * nM;
+              double* rtl = R_sub.data() + (size_t)(r1 + m1) * TwoNu + c2;
+              double* rtr = rtl + Nu;
+              double* rbl = R_sub.data() + (size_t)(Nu1 + r1 + m1) * TwoNu + c2;
+              double* rbr = rbl + Nu;
+              for (int m2 = 0; m2 < nm2; m2++) {
+                double_complex rho = src[m2];
+                double rr = creal(rho);
+                double ri = cimag(rho);
+                rtl[m2] = rr;
+                rtr[m2] = ri;
+                rbl[m2] = -ri;
+                rbr[m2] = rr;
+              }
+            }
+          }
+        }
+        eval_bilinear_folded(nG, TwoNu1, TwoNu, A1_ptr, A_fold.data(),
+                             R_sub.data(), W_buf, nt_G + Ga);
+      } else if (N1 > 0 && N2 > 0 && (long)nG * N1 * N2 >= 2048) {
         A1_buf.resize((size_t)nG * N1);
         A2_buf.resize((size_t)nG * N2);
         R_buf.assign((size_t)N1 * N2, 0.0);
