@@ -356,3 +356,39 @@ def test_eigensolver_band_comm_distributed_c_mn():
     atoms_ser.calc = calc_ser
     e_dom = atoms_ser.get_potential_energy()
     assert abs(e_band - e_dom) < 1e-10
+
+
+def test_fd_noncollinear_vt_sr_no_hartree_pollution():
+    # Regression test: scalar Hartree+vbar must only be added to
+    # vt_sr.data[:density.ndensities], leaving B_x/B_y/B_z zero for
+    # non-collinear H2 with zero magnetic moments (matching PW).
+    atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.74]],
+                  cell=[4.5, 4.5, 4.5], pbc=False)
+    atoms.center()
+    calc_lcao = GPAW(mode='lcao', basis='sz(dzp)', h=0.25,
+                     magmoms=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                     symmetry='off', xc='LDA',
+                     communicator=world, txt=None)
+    atoms.calc = calc_lcao
+    e_lcao = atoms.get_potential_energy()
+    vt_data = calc_lcao.dft.potential.vt_sR.data
+    assert vt_data.shape[0] == 4
+    local_max_b = (float(np.max(np.abs(vt_data[1:4])))
+                   if vt_data[1:4].size else 0.0)
+    max_b = world.max_scalar(local_max_b)
+    assert max_b < 1e-10
+
+    # Spin-paired and collinear spin-polarized energies match unpolluted PW/FD
+    atoms_sp = atoms.copy()
+    atoms_sp.calc = GPAW(mode='lcao', basis='sz(dzp)', h=0.25,
+                         symmetry='off', xc='LDA',
+                         communicator=world, txt=None)
+    e_sp = atoms_sp.get_potential_energy()
+    assert abs(e_lcao - e_sp) < 1e-6
+
+    atoms_pol = atoms.copy()
+    atoms_pol.calc = GPAW(mode='lcao', basis='sz(dzp)', h=0.25,
+                          magmoms=[0.0, 0.0], symmetry='off', xc='LDA',
+                          communicator=world, txt=None)
+    e_pol = atoms_pol.get_potential_energy()
+    assert abs(e_pol - e_sp) < 1e-6

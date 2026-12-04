@@ -127,7 +127,7 @@ class FDPotentialCalculator(PotentialCalculator):
         e_coulomb = 0.5 * vHt_r.integrate(charge_r)
 
         vt_sr = vxct_sr
-        vt_sr.data += vHt_r.data + self.vbar_r.data
+        vt_sr.data[:density.ndensities] += vHt_r.data + self.vbar_r.data
 
         for ext in self.extensions:
             ext.update2(nt_r, vHt_r, vt_sr)
