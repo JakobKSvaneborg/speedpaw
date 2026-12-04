@@ -26,7 +26,6 @@ from gpaw.new.logger import Logger
 if TYPE_CHECKING:
     from gpaw.dft import DFT
     from gpaw.new.ase_interface import ASECalculator
-    from gpaw.old.calculator import GPAW as OldGPAW
 
 _L_vlmm: list[list[np.ndarray]] = []  # see get_L_vlmm() below
 
@@ -542,7 +541,7 @@ class KPointData:
             for a, P_msi in self.P_amsi.items()}
 
 
-def soc_eigenstates(dft: DFT | ASECalculator | OldGPAW | str | Path,
+def soc_eigenstates(dft: DFT | ASECalculator | str | Path,
                     n1: int = 0,
                     n2: int = None,
                     scale: float = 1.0,
@@ -557,8 +556,10 @@ def soc_eigenstates(dft: DFT | ASECalculator | OldGPAW | str | Path,
     """Calculate SOC eigenstates.
 
     Parameters:
-        calc: Calculator
-            GPAW calculator or path to gpw-file.
+        dft: DFT, ASECalculator, str or Path
+            DFT object, GPAW calculator or path to gpw-file.  Calculators
+            from the old implementation (selected by ``legacy_gpaw=True`` or
+            by parameters the new one does not support) are not supported.
         n1, n2: int
             Range of bands to include (n1 <= n < n2).  Default is all
             bands available.
@@ -584,7 +585,15 @@ def soc_eigenstates(dft: DFT | ASECalculator | OldGPAW | str | Path,
     Returns a SOCResult object covering the whole BZ.
     """
     from gpaw.dft import DFT
+    from gpaw.old.calculator import GPAW as OldGPAW
 
+    if isinstance(dft, OldGPAW):
+        raise TypeError(
+            'soc_eigenstates() does not support calculators from the '
+            'old GPAW implementation (selected by legacy_gpaw=True or by '
+            'parameters the new one does not support).  If the new '
+            'implementation can read the calculation, pass the path of '
+            'its gpw-file instead.')
     if isinstance(dft, (str, Path)):
         dft = DFT.from_gpw_file(dft)
     elif not isinstance(dft, DFT):
