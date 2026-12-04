@@ -15,7 +15,16 @@ from gpaw.new.c import pw_precond
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.utilities import as_complex_dtype, as_real_dtype
 
-_PW_CACHE_MAXSIZE = 16
+_PW_CACHE_MAXSIZE = 512
+
+
+def _gpu_free_vram_bytes(xp) -> int:
+    """Return available GPU VRAM in bytes (4 GiB fallback if unavailable)."""
+    try:
+        free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
+        return max(256 * 1024**2, int(free_bytes))
+    except Exception:
+        return 4 * 1024**3
 
 
 class PWHamiltonian(Hamiltonian):
@@ -26,7 +35,10 @@ class PWHamiltonian(Hamiltonian):
             else:
                 bytes_per_grid = max(
                     1, int(np.prod(grid.size_c)) * np.dtype(dtype).itemsize)
-                blocksize = max(1, min(16, (256 * 1024**2) // bytes_per_grid))
+                gpu_fft_budget = min(
+                    1024 * 1024**2,
+                    max(256 * 1024**2, _gpu_free_vram_bytes(xp) // 16))
+                blocksize = max(1, min(16, gpu_fft_budget // bytes_per_grid))
         self.blocksize = blocksize
         self.grid = grid
         self.grid_local = grid.new(comm=None, dtype=dtype)
@@ -260,7 +272,10 @@ class SpinorPWHamiltonian(Hamiltonian):
                     1,
                     int(np.prod(self.grid_local.size_c)) *
                     np.dtype(target_dtype).itemsize)
-                cap = max(2, min(16, (256 * 1024**2) // bytes_per_grid))
+                gpu_fft_budget = min(
+                    1024 * 1024**2,
+                    max(256 * 1024**2, _gpu_free_vram_bytes(xp) // 16))
+                cap = max(2, min(16, gpu_fft_budget // bytes_per_grid))
                 self.blocksize = max(2, (cap // 2) * 2)
             self.plan = self.grid_local.fft_plans(
                 xp=xp, blocksize=self.blocksize, flags=MEASURE)

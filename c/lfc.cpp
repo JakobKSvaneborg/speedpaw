@@ -264,6 +264,33 @@ PyObject * NewLFCObject(PyObject *obj, PyObject *args)
 }
 
 #ifndef GPAW_WITHOUT_BLAS
+static void build_unique_shells(
+    int nW, const LFVolume* volume_W, int Mstart, int Mstop,
+    std::vector<int>& shell_M, std::vector<int>& shell_nm,
+    std::vector<int>& shell_M1p, std::vector<int>& shell_nm1p)
+{
+  std::vector<std::pair<int, int>> ms;
+  ms.reserve(nW);
+  for (int W = 0; W < nW; W++)
+    ms.emplace_back(volume_W[W].M, volume_W[W].nm);
+  std::sort(ms.begin(), ms.end());
+  ms.erase(std::unique(ms.begin(), ms.end()), ms.end());
+  shell_M.clear();
+  shell_nm.clear();
+  shell_M1p.clear();
+  shell_nm1p.clear();
+  for (const auto& p : ms) {
+    int M = p.first;
+    int nm = p.second;
+    int M1p = MAX(M, Mstart);
+    int nm1p = MIN(M + nm, Mstop) - M1p;
+    shell_M.push_back(M);
+    shell_nm.push_back(nm);
+    shell_M1p.push_back(M1p);
+    shell_nm1p.push_back(nm1p);
+  }
+}
+
 #ifdef _OPENMP
 typedef omp_lock_t LFCLock;
 static inline void lfc_lock_init(LFCLock* l) { omp_init_lock(l); }
@@ -596,6 +623,170 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
     std::vector<LFCSegRef> segs;
     std::vector<LFCSegItem> items;
     std::vector<LFCBatchDesc> batches;
+
+    if (nM <= 320 && max_threads <= 1) {
+      std::vector<int> shell_M, shell_nm, shell_M1p, shell_nm1p;
+      build_unique_shells(lfc->nW, lfc->volume_W, Mstart, Mstop,
+                          shell_M, shell_nm, shell_M1p, shell_nm1p);
+      int B_G_dense = std::max(32, std::min(128, 16384 / std::max(1, nM_i)));
+      if (!bloch) {
+        double* Vt_MM = (double*)PyArray_DATA(Vt_MM_obj);
+        std::vector<double> Phi_buf((size_t)B_G_dense * nM_i);
+        std::vector<double> W_batch((size_t)B_G_dense * Mloc);
+        std::vector<double> B_MM((size_t)Mloc * nM_i, 0.0);
+        int batch_len = 0;
+        auto flush_pot_real = [&]() {
+          if (batch_len == 0)
+            return;
+          double one = 1.0;
+          int K = batch_len;
+          dgemm_("N", "T", &nM_i, &Mloc, &K, &one,
+                 Phi_buf.data(), &nM_i,
+                 W_batch.data(), &Mloc,
+                 &one, B_MM.data(), &nM_i);
+          batch_len = 0;
+        };
+        GRID_LOOP_START(lfc, -1, 0) {
+          int g_off = 0;
+          while (g_off < nG) {
+            if (batch_len == B_G_dense)
+              flush_pot_real();
+            int chunk = std::min(nG - g_off, B_G_dense - batch_len);
+            std::memset(Phi_buf.data() + (size_t)batch_len * nM_i, 0,
+                        (size_t)chunk * nM_i * sizeof(double));
+            for (int i = 0; i < ni; i++) {
+              LFVolume* v = volume_i[i];
+              int M = v->M;
+              int nm = v->nm;
+              const double* A_gm = v->A_gm + (size_t)g_off * nm;
+              for (int g = 0; g < chunk; g++) {
+                double* dst = Phi_buf.data() + (size_t)(batch_len + g) * nM_i + M;
+                const double* src = A_gm + (size_t)g * nm;
+                for (int m = 0; m < nm; m++)
+                  dst[m] += src[m];
+              }
+            }
+            for (int g = 0; g < chunk; g++) {
+              double vtdv = vt_G[Ga + g_off + g] * dv;
+              const double* src = Phi_buf.data() + (size_t)(batch_len + g) * nM_i + Mstart;
+              double* dst = W_batch.data() + (size_t)(batch_len + g) * Mloc;
+              for (int m = 0; m < Mloc; m++)
+                dst[m] = vtdv * src[m];
+            }
+            batch_len += chunk;
+            g_off += chunk;
+          }
+        }
+        GRID_LOOP_STOP(lfc, -1, 0);
+        flush_pot_real();
+        size_t ns = shell_M.size();
+        for (size_t s1 = 0; s1 < ns; s1++) {
+          int nm1p = shell_nm1p[s1];
+          if (nm1p <= 0)
+            continue;
+          int M1 = shell_M[s1];
+          int M1p = shell_M1p[s1];
+          for (size_t s2 = 0; s2 < ns; s2++) {
+            int M2 = shell_M[s2];
+            if (M1 >= M2) {
+              int nm2 = shell_nm[s2];
+              double* Vt_mm = Vt_MM + (ptrdiff_t)(M1p - Mstart) * nM + M2;
+              const double* B_mm = B_MM.data() + (size_t)(M1p - Mstart) * nM_i + M2;
+              for (int m1 = 0; m1 < nm1p; m1++) {
+                double* dst = Vt_mm + (ptrdiff_t)m1 * nM;
+                const double* src = B_mm + (size_t)m1 * nM_i;
+                for (int m2 = 0; m2 < nm2; m2++)
+                  dst[m2] += src[m2];
+              }
+            }
+          }
+        }
+      } else {
+        double_complex* Vt_MM = (double_complex*)PyArray_DATA(Vt_MM_obj);
+        std::vector<double_complex> Phi_c((size_t)B_G_dense * nM_i);
+        std::vector<double_complex> W_c((size_t)B_G_dense * Mloc);
+        std::vector<double_complex> B_MM((size_t)Mloc * nM_i, double_complex(0.0, 0.0));
+        int batch_len = 0;
+        auto flush_pot_complex = [&]() {
+          if (batch_len == 0)
+            return;
+          double_complex one(1.0, 0.0);
+          int K = batch_len;
+          myzgemm("N", "T", &nM_i, &Mloc, &K, &one,
+                  Phi_c.data(), &nM_i,
+                  W_c.data(), &Mloc,
+                  &one, B_MM.data(), &nM_i);
+          batch_len = 0;
+        };
+        GRID_LOOP_START(lfc, k, 0) {
+          int g_off = 0;
+          while (g_off < nG) {
+            if (batch_len == B_G_dense)
+              flush_pot_complex();
+            int chunk = std::min(nG - g_off, B_G_dense - batch_len);
+            std::memset(reinterpret_cast<double*>(Phi_c.data() + (size_t)batch_len * nM_i), 0,
+                        2 * (size_t)chunk * nM_i * sizeof(double));
+            for (int i = 0; i < ni; i++) {
+              LFVolume* v = volume_i[i];
+              int M = v->M;
+              int nm = v->nm;
+              double pr = creal(phase_i[i]);
+              double pi = cimag(phase_i[i]);
+              const double* A_gm = v->A_gm + (size_t)g_off * nm;
+              for (int g = 0; g < chunk; g++) {
+                double* dst = reinterpret_cast<double*>(
+                    Phi_c.data() + (size_t)(batch_len + g) * nM_i + M);
+                const double* src = A_gm + (size_t)g * nm;
+                for (int m = 0; m < nm; m++) {
+                  double a = src[m];
+                  dst[2 * m] += pr * a;
+                  dst[2 * m + 1] += pi * a;
+                }
+              }
+            }
+            for (int g = 0; g < chunk; g++) {
+              double vtdv = vt_G[Ga + g_off + g] * dv;
+              const double* src = reinterpret_cast<const double*>(
+                  Phi_c.data() + (size_t)(batch_len + g) * nM_i + Mstart);
+              double* dst = reinterpret_cast<double*>(
+                  W_c.data() + (size_t)(batch_len + g) * Mloc);
+              for (int m = 0; m < Mloc; m++) {
+                dst[2 * m] = vtdv * src[2 * m];
+                dst[2 * m + 1] = -vtdv * src[2 * m + 1];
+              }
+            }
+            batch_len += chunk;
+            g_off += chunk;
+          }
+        }
+        GRID_LOOP_STOP(lfc, k, 0);
+        flush_pot_complex();
+        size_t ns = shell_M.size();
+        for (size_t s1 = 0; s1 < ns; s1++) {
+          int nm1p = shell_nm1p[s1];
+          if (nm1p <= 0)
+            continue;
+          int M1 = shell_M[s1];
+          int M1p = shell_M1p[s1];
+          for (size_t s2 = 0; s2 < ns; s2++) {
+            int M2 = shell_M[s2];
+            if (M1 >= M2) {
+              int nm2 = shell_nm[s2];
+              double_complex* Vt_mm = Vt_MM + (ptrdiff_t)(M1p - Mstart) * nM + M2;
+              const double_complex* B_mm = B_MM.data() + (size_t)(M1p - Mstart) * nM_i + M2;
+              for (int m1 = 0; m1 < nm1p; m1++) {
+                double_complex* dst = Vt_mm + (ptrdiff_t)m1 * nM;
+                const double_complex* src = B_mm + (size_t)m1 * nM_i;
+                for (int m2 = 0; m2 < nm2; m2++)
+                  dst[m2] += src[m2];
+              }
+            }
+          }
+        }
+      }
+      (void)work_gm;
+      Py_RETURN_NONE;
+    }
 
     auto lock_row_range = [](LFCLock* locks, int nl, int M_beg, int nm_len,
                            bool acquire) {
@@ -1479,6 +1670,146 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
     std::vector<LFCSegItem> items;
     std::vector<LFCBatchDesc> batches;
 
+    if (nM <= 320 && max_threads <= 1) {
+      int Mloc = Mstop - Mstart;
+      int B_G_dense = std::max(32, std::min(128, 16384 / std::max(1, nM_i)));
+      std::vector<int> batch_Ga(B_G_dense);
+      if (!bloch) {
+        const double* rho_MM = (const double*)PyArray_DATA(rho_MM_obj);
+        std::vector<double> Phi_buf((size_t)B_G_dense * nM_i);
+        std::vector<double> W_batch((size_t)B_G_dense * nM_i);
+        int batch_len = 0;
+        auto flush_dense_real = [&]() {
+          if (batch_len == 0)
+            return;
+          double one = 1.0, zero = 0.0;
+          int K = batch_len;
+          dgemm_("N", "N", &nM_i, &K, &Mloc, &one,
+                 const_cast<double*>(rho_MM), &nM_i,
+                 Phi_buf.data() + Mstart, &nM_i,
+                 &zero, W_batch.data(), &nM_i);
+          for (int b = 0; b < K; b++) {
+            const double* w = W_batch.data() + (size_t)b * nM_i;
+            const double* p = Phi_buf.data() + (size_t)b * nM_i;
+            double nt = 0.0;
+            for (int m = 0; m < nM_i; m++)
+              nt += w[m] * p[m];
+            nt_G[batch_Ga[b]] += nt;
+          }
+          batch_len = 0;
+        };
+        GRID_LOOP_START(lfc, -1, 0) {
+          bool any_row = false;
+          for (int i = 0; i < ni; i++) {
+            if (has_row_W[volume_i[i]->W]) {
+              any_row = true;
+              break;
+            }
+          }
+          if (any_row) {
+            int g_off = 0;
+            while (g_off < nG) {
+              if (batch_len == B_G_dense)
+                flush_dense_real();
+              int chunk = std::min(nG - g_off, B_G_dense - batch_len);
+              std::memset(Phi_buf.data() + (size_t)batch_len * nM_i, 0,
+                          (size_t)chunk * nM_i * sizeof(double));
+              for (int g = 0; g < chunk; g++)
+                batch_Ga[batch_len + g] = Ga + g_off + g;
+              for (int i = 0; i < ni; i++) {
+                LFVolume* v = volume_i[i];
+                int M = v->M;
+                int nm = v->nm;
+                const double* A_gm = v->A_gm + (size_t)g_off * nm;
+                for (int g = 0; g < chunk; g++) {
+                  double* dst = Phi_buf.data() + (size_t)(batch_len + g) * nM_i + M;
+                  const double* src = A_gm + (size_t)g * nm;
+                  for (int m = 0; m < nm; m++)
+                    dst[m] += src[m];
+                }
+              }
+              batch_len += chunk;
+              g_off += chunk;
+            }
+          }
+        }
+        GRID_LOOP_STOP(lfc, -1, 0);
+        flush_dense_real();
+      } else {
+        const double_complex* rho_MM = (const double_complex*)PyArray_DATA(rho_MM_obj);
+        std::vector<double_complex> Phi_c((size_t)B_G_dense * nM_i);
+        std::vector<double_complex> W_c((size_t)B_G_dense * nM_i);
+        int batch_len = 0;
+        auto flush_dense_complex = [&]() {
+          if (batch_len == 0)
+            return;
+          double_complex one(1.0, 0.0), zero(0.0, 0.0);
+          int K = batch_len;
+          myzgemm("N", "N", &nM_i, &K, &Mloc, &one,
+                  const_cast<double_complex*>(rho_MM), &nM_i,
+                  Phi_c.data() + Mstart, &nM_i,
+                  &zero, W_c.data(), &nM_i);
+          const int two_nM = 2 * nM_i;
+          for (int b = 0; b < K; b++) {
+            const double* w = reinterpret_cast<const double*>(
+                W_c.data() + (size_t)b * nM_i);
+            const double* p = reinterpret_cast<const double*>(
+                Phi_c.data() + (size_t)b * nM_i);
+            double nt = 0.0;
+            for (int m = 0; m < two_nM; m++)
+              nt += w[m] * p[m];
+            nt_G[batch_Ga[b]] += nt;
+          }
+          batch_len = 0;
+        };
+        GRID_LOOP_START(lfc, k, 0) {
+          bool any_row = false;
+          for (int i = 0; i < ni; i++) {
+            if (has_row_W[volume_i[i]->W]) {
+              any_row = true;
+              break;
+            }
+          }
+          if (any_row) {
+            int g_off = 0;
+            while (g_off < nG) {
+              if (batch_len == B_G_dense)
+                flush_dense_complex();
+              int chunk = std::min(nG - g_off, B_G_dense - batch_len);
+              std::memset(reinterpret_cast<double*>(Phi_c.data() + (size_t)batch_len * nM_i), 0,
+                          2 * (size_t)chunk * nM_i * sizeof(double));
+              for (int g = 0; g < chunk; g++)
+                batch_Ga[batch_len + g] = Ga + g_off + g;
+              for (int i = 0; i < ni; i++) {
+                LFVolume* v = volume_i[i];
+                int M = v->M;
+                int nm = v->nm;
+                double pr = creal(phase_i[i]);
+                double pi = cimag(phase_i[i]);
+                const double* A_gm = v->A_gm + (size_t)g_off * nm;
+                for (int g = 0; g < chunk; g++) {
+                  double* dst = reinterpret_cast<double*>(
+                      Phi_c.data() + (size_t)(batch_len + g) * nM_i + M);
+                  const double* src = A_gm + (size_t)g * nm;
+                  for (int m = 0; m < nm; m++) {
+                    double a = src[m];
+                    dst[2 * m] += pr * a;
+                    dst[2 * m + 1] += pi * a;
+                  }
+                }
+              }
+              batch_len += chunk;
+              g_off += chunk;
+            }
+          }
+        }
+        GRID_LOOP_STOP(lfc, k, 0);
+        flush_dense_complex();
+      }
+      (void)work_gm;
+      Py_RETURN_NONE;
+    }
+
     auto process_density_batch = [&](const LFCBatchDesc& batch, LFCThreadWS& ws) {
       int Nu = 0, Nu1 = 0;
       fold_batch_items(batch, segs.data(), items.data(), vol_W,
@@ -1934,6 +2265,72 @@ PyObject* lcao_to_grid_k(LFCObject *lfc, PyObject *args)
         std::vector<LFCSegRef> segs;
         std::vector<LFCSegItem> items;
         std::vector<LFCBatchDesc> batches;
+
+        if (Mmax <= 320 && max_threads <= 1 &&
+            nx <= INT32_MAX && Gmax <= INT32_MAX) {
+            int nx_i = (int)nx;
+            int Gmax_i = (int)Gmax;
+            int Mcur = Mmax_i;
+            int B_G_dense = std::max(32, std::min(192, 16384 / std::max(1, Mcur)));
+            std::vector<double_complex> tmp_GM((size_t)B_G_dense * Mcur);
+            bool chunk_active = false;
+            int G0 = 0;
+            int G_hi = 0;
+            auto flush_lcao = [&]() {
+                if (!chunk_active)
+                    return;
+                int cnt = G_hi - G0;
+                if (cnt > 0) {
+                    double_complex one(1.0, 0.0);
+                    myzgemm("C", "N", &cnt, &nx_i, &Mcur, &one,
+                            tmp_GM.data(), &Mcur,
+                            const_cast<double_complex*>(c_xM), &Mmax_i,
+                            &one, psit_xG + G0, &Gmax_i);
+                }
+                chunk_active = false;
+            };
+            GRID_LOOP_START(lfc, k, 0) {
+                int g_pos = Ga;
+                while (g_pos < Gb) {
+                    if (chunk_active && g_pos >= G0 + B_G_dense)
+                        flush_lcao();
+                    if (!chunk_active) {
+                        G0 = g_pos;
+                        G_hi = g_pos;
+                        int zlen = std::min(B_G_dense, Gmax_i - G0);
+                        std::memset(reinterpret_cast<double*>(tmp_GM.data()), 0,
+                                    2 * (size_t)zlen * Mcur * sizeof(double));
+                        chunk_active = true;
+                    }
+                    int g_end = std::min(Gb, G0 + B_G_dense);
+                    int cnt = g_end - g_pos;
+                    G_hi = std::max(G_hi, g_end);
+                    double* dst_base = reinterpret_cast<double*>(tmp_GM.data());
+                    for (int i = 0; i < ni; i++) {
+                        LFVolume* v = volume_i[i];
+                        int M1 = v->M;
+                        int nm = v->nm;
+                        double pr = creal(phase_i[i]);
+                        double pi = cimag(phase_i[i]);
+                        const double* A_gm = v->A_gm + (size_t)(g_pos - Ga) * nm;
+                        for (int g = 0; g < cnt; g++) {
+                            double* dst = dst_base + 2 * ((size_t)(g_pos - G0 + g) * Mcur + M1);
+                            const double* src = A_gm + (size_t)g * nm;
+                            for (int m = 0; m < nm; m++) {
+                                double a = src[m];
+                                dst[2 * m] += pr * a;
+                                dst[2 * m + 1] += pi * a;
+                            }
+                        }
+                    }
+                    g_pos = g_end;
+                }
+            }
+            GRID_LOOP_STOP(lfc, k, 0);
+            flush_lcao();
+            (void)Mblock;
+            Py_RETURN_NONE;
+        }
 
         auto process_lcao_k_batch = [&](const LFCBatchDesc& batch, LFCThreadWS& ws) {
             int Nu = 0, Nu1 = 0;
@@ -2847,6 +3244,209 @@ PyObject* calculate_potential_matrix_force_contribution(LFCObject *lfc, PyObject
     std::vector<LFCSegRef> segs;
     std::vector<LFCSegItem> items;
     std::vector<LFCBatchDesc> batches;
+
+    if (nM <= 320 && max_threads <= 1) {
+      int B_G_dense = std::max(32, std::min(128, 16384 / std::max(1, nM_i)));
+      struct ForceSegRec {
+        int Ga;
+        int nG;
+        int g_off_batch;
+        double xG0, yG0, zG0;
+        int item_off;
+        int ni;
+      };
+      struct ForceSegItem {
+        const LFVolume* v;
+        double_complex phase;
+      };
+      std::vector<ForceSegRec> batch_segs;
+      std::vector<ForceSegItem> batch_items;
+      int batch_len = 0;
+
+      if (!bloch) {
+        const double* rho_MM = (const double*)PyArray_DATA(rho_MM_obj);
+        std::vector<double> Phi_buf((size_t)B_G_dense * nM_i);
+        std::vector<double> W_buf((size_t)B_G_dense * Mloc);
+        auto flush_force_real = [&]() {
+          if (batch_len == 0)
+            return;
+          double one = 1.0, zero = 0.0;
+          int K = batch_len;
+          dgemm_("T", "N", &Mloc, &K, &nM_i, &one,
+                 const_cast<double*>(rho_MM), &nM_i,
+                 Phi_buf.data(), &nM_i,
+                 &zero, W_buf.data(), &Mloc);
+          for (const auto& seg : batch_segs) {
+            const double* W_seg = W_buf.data() + (size_t)seg.g_off_batch * Mloc;
+            for (int i1 = 0; i1 < seg.ni; i1++) {
+              const LFVolume* v1 = batch_items[seg.item_off + i1].v;
+              if (!has_row_W[v1->W])
+                continue;
+              int M1p = MAX(v1->M, Mstart);
+              if (c == -1) {
+                force_eval_fused_v1<false>(
+                    v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv,
+                    seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
+                    Mstart, Mstop, M1p - Mstart, Mloc, W_seg, 1.0,
+                    F0, F1, F2);
+              } else {
+                force_eval_comp_v1<false>(
+                    v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv, c,
+                    seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
+                    Mstart, Mstop, M1p - Mstart, Mloc, W_seg, 1.0,
+                    F_M);
+              }
+            }
+          }
+          batch_len = 0;
+          batch_segs.clear();
+          batch_items.clear();
+        };
+
+        GRID_LOOP_START(lfc, k_arg, 0) {
+          bool any_row = false;
+          for (int i = 0; i < ni; i++) {
+            if (has_row_W[volume_i[i]->W]) {
+              any_row = true;
+              break;
+            }
+          }
+          if (any_row) {
+            int iza = Ga % n_c[2] + beg_c[2];
+            int iy = (Ga / n_c[2]) % n_c[1] + beg_c[1];
+            int ix = Ga / (n_c[2] * n_c[1]) + beg_c[0];
+            double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
+            double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
+            double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
+            int g_off = 0;
+            while (g_off < nG) {
+              if (batch_len == B_G_dense)
+                flush_force_real();
+              int chunk = std::min(nG - g_off, B_G_dense - batch_len);
+              std::memset(Phi_buf.data() + (size_t)batch_len * nM_i, 0,
+                          (size_t)chunk * nM_i * sizeof(double));
+              int item_off = (int)batch_items.size();
+              for (int i = 0; i < ni; i++) {
+                LFVolume* v = volume_i[i];
+                int M = v->M;
+                int nm = v->nm;
+                const double* A_gm = v->A_gm + (size_t)g_off * nm;
+                for (int g = 0; g < chunk; g++) {
+                  double* dst = Phi_buf.data() + (size_t)(batch_len + g) * nM_i + M;
+                  const double* src = A_gm + (size_t)g * nm;
+                  for (int m = 0; m < nm; m++)
+                    dst[m] += src[m];
+                }
+                batch_items.push_back({v, 1.0});
+              }
+              batch_segs.push_back({
+                  Ga + g_off, chunk, batch_len,
+                  xG0 + g_off * h_cv[6], yG0 + g_off * h_cv[7], zG0 + g_off * h_cv[8],
+                  item_off, ni});
+              batch_len += chunk;
+              g_off += chunk;
+            }
+          }
+        }
+        GRID_LOOP_STOP(lfc, k_arg, 0);
+        flush_force_real();
+      } else {
+        const double_complex* rho_MM = (const double_complex*)PyArray_DATA(rho_MM_obj);
+        std::vector<double_complex> Phi_c((size_t)B_G_dense * nM_i);
+        std::vector<double_complex> W_c((size_t)B_G_dense * Mloc);
+        auto flush_force_complex = [&]() {
+          if (batch_len == 0)
+            return;
+          double_complex one(1.0, 0.0), zero(0.0, 0.0);
+          int K = batch_len;
+          myzgemm("T", "N", &Mloc, &K, &nM_i, &one,
+                  const_cast<double_complex*>(rho_MM), &nM_i,
+                  Phi_c.data(), &nM_i,
+                  &zero, W_c.data(), &Mloc);
+          for (const auto& seg : batch_segs) {
+            const double_complex* W_seg = W_c.data() + (size_t)seg.g_off_batch * Mloc;
+            for (int i1 = 0; i1 < seg.ni; i1++) {
+              const ForceSegItem& it = batch_items[seg.item_off + i1];
+              const LFVolume* v1 = it.v;
+              if (!has_row_W[v1->W])
+                continue;
+              int M1p = MAX(v1->M, Mstart);
+              if (c == -1) {
+                force_eval_fused_v1<true>(
+                    v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv,
+                    seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
+                    Mstart, Mstop, M1p - Mstart, Mloc, W_seg, it.phase,
+                    F0, F1, F2);
+              } else {
+                force_eval_comp_v1<true>(
+                    v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv, c,
+                    seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
+                    Mstart, Mstop, M1p - Mstart, Mloc, W_seg, it.phase,
+                    F_M);
+              }
+            }
+          }
+          batch_len = 0;
+          batch_segs.clear();
+          batch_items.clear();
+        };
+
+        GRID_LOOP_START(lfc, k_arg, 0) {
+          bool any_row = false;
+          for (int i = 0; i < ni; i++) {
+            if (has_row_W[volume_i[i]->W]) {
+              any_row = true;
+              break;
+            }
+          }
+          if (any_row) {
+            int iza = Ga % n_c[2] + beg_c[2];
+            int iy = (Ga / n_c[2]) % n_c[1] + beg_c[1];
+            int ix = Ga / (n_c[2] * n_c[1]) + beg_c[0];
+            double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
+            double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
+            double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
+            int g_off = 0;
+            while (g_off < nG) {
+              if (batch_len == B_G_dense)
+                flush_force_complex();
+              int chunk = std::min(nG - g_off, B_G_dense - batch_len);
+              std::memset(reinterpret_cast<double*>(Phi_c.data() + (size_t)batch_len * nM_i), 0,
+                          2 * (size_t)chunk * nM_i * sizeof(double));
+              int item_off = (int)batch_items.size();
+              for (int i = 0; i < ni; i++) {
+                LFVolume* v = volume_i[i];
+                int M = v->M;
+                int nm = v->nm;
+                double pr = creal(phase_i[i]);
+                double pi = cimag(phase_i[i]);
+                const double* A_gm = v->A_gm + (size_t)g_off * nm;
+                for (int g = 0; g < chunk; g++) {
+                  double* dst = reinterpret_cast<double*>(
+                      Phi_c.data() + (size_t)(batch_len + g) * nM_i + M);
+                  const double* src = A_gm + (size_t)g * nm;
+                  for (int m = 0; m < nm; m++) {
+                    double a = src[m];
+                    dst[2 * m] += pr * a;
+                    dst[2 * m + 1] += pi * a;
+                  }
+                }
+                batch_items.push_back({v, phase_i[i]});
+              }
+              batch_segs.push_back({
+                  Ga + g_off, chunk, batch_len,
+                  xG0 + g_off * h_cv[6], yG0 + g_off * h_cv[7], zG0 + g_off * h_cv[8],
+                  item_off, ni});
+              batch_len += chunk;
+              g_off += chunk;
+            }
+          }
+        }
+        GRID_LOOP_STOP(lfc, k_arg, 0);
+        flush_force_complex();
+      }
+      Py_RETURN_NONE;
+    }
 
     struct ActiveVolInfo {
       const LFVolume* v;

@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pytest
 from ase.build import bulk
@@ -419,6 +421,8 @@ def test_caches_and_integrated_kernel():
 def test_make_derivative_bse_tetrahedron_mpi_parity(in_tmp_dir, mpi):
     """Test make_derivative, TetrahedronIntegrator, BSE get_chi_wGG, and
     PW matrix-element PAW chunking in both serial and MPI-4."""
+    if os.environ.get('GPAW_USE_GPUS'):
+        pytest.skip('ResponseGroundStateAdapter is CPU-only')
     comm = mpi.comm
     atoms = bulk('Si', 'diamond', a=5.431)
     calc = mpi.GPAW(mode={'name': 'pw', 'ecut': 200},

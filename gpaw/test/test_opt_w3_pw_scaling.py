@@ -11,11 +11,13 @@ from gpaw import GPAW, fftw
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomArraysLayout, AtomDistribution
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import cpupy, cupy_is_fake
+from gpaw.gpu import cupy as cp, cpupy, cupy_is_fake
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm, world
 from gpaw.new.builder import _choose_band_parallelization
 from gpaw.new.c import GPU_AWARE_MPI
+import gpaw.new.pw.hamiltonian as pw_ham_mod
+import gpaw.new.pwfd.ppcg as ppcg_mod
 from gpaw.new.pw.hamiltonian import PWHamiltonian, SpinorPWHamiltonian
 from gpaw.new.pwfd.eigensolver import slparams
 from gpaw.new.pwfd.move_wfs import move_wave_functions
@@ -79,7 +81,10 @@ def test_fftw_total_bytes_and_no_cross_flag_aliasing(monkeypatch):
     assert len(fftw._plan_cache) == 0
 
 
-def test_pw_hamiltonian_cache_bounds_and_gpu_blocksize():
+def test_pw_hamiltonian_cache_bounds_and_gpu_blocksize(monkeypatch):
+    assert pw_ham_mod._PW_CACHE_MAXSIZE >= 512
+    monkeypatch.setattr(pw_ham_mod, '_PW_CACHE_MAXSIZE', 16)
+
     grid = UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8])
     ham = PWHamiltonian(grid, complex)
     vt_R = grid.zeros()
@@ -293,19 +298,19 @@ def test_cupy_mpi_ugarray_mask_and_gpu_aware_flag():
 
     # CuPyMPI.max and CuPyMPI.all_gather host staging
     c_mpi = CuPyMPI(world)
-    arr = cpupy.array([float(world.rank + 1), float(world.rank + 10)])
+    arr = cp.array([float(world.rank + 1), float(world.rank + 10)])
     c_mpi.max(arr)
     assert np.allclose(arr.get(), [float(world.size), float(world.size + 9)])
 
-    send_buf = cpupy.array([float(world.rank + 1)])
-    recv_buf = cpupy.zeros(world.size, dtype=float)
+    send_buf = cp.array([float(world.rank + 1)])
+    recv_buf = cp.zeros(world.size, dtype=float)
     c_mpi.all_gather(send_buf, recv_buf)
     assert np.allclose(recv_buf.get(), np.arange(1, world.size + 1,
                                                  dtype=float))
 
-    # UGArray.__getitem__ with numpy boolean mask on cpupy
+    # UGArray.__getitem__ with numpy boolean mask on GPU array backend
     grid = UGDesc(cell=[4.0, 4.0, 4.0], size=[4, 4, 4])
-    ug = grid.zeros(3, xp=cpupy)
+    ug = grid.zeros(3, xp=cp)
     ug.data[0] = 1.0
     ug.data[2] = 3.0
     mask = np.array([True, False, True])
@@ -415,7 +420,9 @@ def test_ppcg_blocksize_maintain_hp_and_parity(monkeypatch):
         txt=None)
     si.calc = calc_ppcg
     e_ppcg = si.get_potential_energy()
-    if fftw.have_fftw() and calc_ppcg.dft.pot_calc.fine_grid.comm.rank == 0:
+    if (fftw.have_fftw() and
+            calc_ppcg.dft.pot_calc.fine_grid.comm.rank == 0 and
+            isinstance(calc_ppcg.dft.pot_calc.fftplan2, fftw.FFTWPlans)):
         assert calc_ppcg.dft.pot_calc.fftplan2._flags == fftw.ESTIMATE
     monkeypatch.undo()
 
@@ -492,3 +499,107 @@ def test_pw_precond_complex64_and_ppcg_s24_blocksize(monkeypatch):
     monkeypatch.setattr(pw_24, 'comm', SimpleNamespace(size=24))
     ppcg24._initialize(fake_ibz)
     assert ppcg24.max_blocksize == 48
+
+
+def test_ppcg_gpu_vram_aware_blocksize_and_maintain_hp(monkeypatch):
+    pw = PWDesc(ecut=10.0, cell=[4.0, 4.0, 4.0])
+    setups = Setups([1], 'paw', {}, 'LDA')
+    atomdist = AtomDistribution([0], serial_comm)
+    psit = pw.empty(8)
+    psit.randomize(seed=11)
+    real_wfs = PWFDWaveFunctions(
+        psit, spin=0, q=0, k=0, setups=setups,
+        relpos_ac=np.array([[0.5, 0.5, 0.5]]),
+        atomdist=atomdist, domain_band_comm=serial_comm)
+    ham = PWHamiltonian(UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8]), float)
+
+    def _make_fake_ibz(max_elems: int):
+        class _FakeGPUIBZ:
+            xp = cpupy
+            _wfs_u = [real_wfs]
+            comm = serial_comm
+            band_comm = serial_comm
+            domain_comm = serial_comm
+            nbands = 8
+
+            def get_max_shape(self):
+                return (max_elems,)
+
+            def __iter__(self):
+                return iter(self._wfs_u)
+
+        return _FakeGPUIBZ()
+
+    # 1. 40 GiB GPU + ~1 MiB per band -> blocksize=512
+    #    Default max_buffer_mem (200 MiB) must NOT disable maintain_hp for
+    #    band_bytes = 8 * 32 MiB = 256 MiB (> 200 MiB) on a 40 GiB GPU.
+    monkeypatch.setattr(ppcg_mod, '_gpu_free_vram_bytes',
+                        lambda xp: 40 * 1024**3)
+    ppcg_big = PPCG(
+        nbands=8,
+        wf_grid=pw,
+        band_comm=serial_comm,
+        hamiltonian=ham,
+        convergence={'eigenstates': 1e-8},
+        domain_band_comm=serial_comm,
+        niter=2)
+    monkeypatch.setattr(
+        ppcg_big, '_allocate_work_arrays', lambda *a, **k: None)
+    monkeypatch.setattr(ppcg_big, '_allocate_buffer_arrays',
+                        lambda *a, **k: None)
+    ppcg_big._initialize(_make_fake_ibz(64 * 1024))
+    assert ppcg_big.max_blocksize == 512
+    assert ppcg_big.maintain_hp is True
+
+    ppcg_big_256 = PPCG(
+        nbands=8,
+        wf_grid=pw,
+        band_comm=serial_comm,
+        hamiltonian=ham,
+        convergence={'eigenstates': 1e-8},
+        domain_band_comm=serial_comm,
+        niter=2)
+    monkeypatch.setattr(ppcg_big_256, '_allocate_work_arrays',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(ppcg_big_256, '_allocate_buffer_arrays',
+                        lambda *a, **k: None)
+    ppcg_big_256._initialize(_make_fake_ibz(2 * 1024 * 1024))
+    assert ppcg_big_256.max_blocksize >= 16
+    assert ppcg_big_256.maintain_hp is True
+
+    # Explicit max_buffer_mem=0 on 40 GiB GPU is honored
+    ppcg_explicit_zero = PPCG(
+        nbands=8,
+        wf_grid=pw,
+        band_comm=serial_comm,
+        hamiltonian=ham,
+        convergence={'eigenstates': 1e-8},
+        domain_band_comm=serial_comm,
+        niter=2,
+        max_buffer_mem=0)
+    monkeypatch.setattr(ppcg_explicit_zero, '_allocate_work_arrays',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(ppcg_explicit_zero, '_allocate_buffer_arrays',
+                        lambda *a, **k: None)
+    ppcg_explicit_zero._initialize(_make_fake_ibz(64 * 1024))
+    assert ppcg_explicit_zero.maintain_hp is False
+
+    # 2. 512 MiB GPU + default max_buffer_mem + ~128 MiB per band ->
+    #    throttled blocksize & maintain_hp=False
+    monkeypatch.setattr(ppcg_mod, '_gpu_free_vram_bytes',
+                        lambda xp: 512 * 1024**2)
+    ppcg_small = PPCG(
+        nbands=8,
+        wf_grid=pw,
+        band_comm=serial_comm,
+        hamiltonian=ham,
+        convergence={'eigenstates': 1e-8},
+        domain_band_comm=serial_comm,
+        niter=2)
+    monkeypatch.setattr(ppcg_small, '_allocate_work_arrays',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(ppcg_small, '_allocate_buffer_arrays',
+                        lambda *a, **k: None)
+    ppcg_small._initialize(_make_fake_ibz(16 * 1024 * 1024))
+    assert ppcg_small.max_blocksize < 512
+    assert ppcg_small.maintain_hp is False

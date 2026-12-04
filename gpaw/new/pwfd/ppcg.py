@@ -35,6 +35,18 @@ def _resolve_block_slice(active_indicies, s0: int, s1: int):
 # from gpaw.utilities import as_real_dtype
 
 
+_DEFAULT_MAX_BUFFER_MEM = 200 * 1024 ** 2
+
+
+def _gpu_free_vram_bytes(xp) -> int:
+    """Return available GPU VRAM in bytes (4 GiB fallback if unavailable)."""
+    try:
+        free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
+        return max(256 * 1024**2, int(free_bytes))
+    except Exception:
+        return 4 * 1024**3
+
+
 class PPCG(PWFDEigensolver):
     def __init__(self,
                  nbands: int,
@@ -141,6 +153,10 @@ class PPCG(PWFDEigensolver):
         dtype_size = wfs.psit_nX.data.dtype.itemsize
         band_bytes_one = max(1, prod(ibzwfs.get_max_shape())) * dtype_size
 
+        free_vram = (
+            int(ibzwfs.comm.min_scalar(float(_gpu_free_vram_bytes(xp))))
+            if xp is not np else 0)
+
         if self.max_blocksize is None:
             if xp is np:
                 self.max_blocksize = 32
@@ -150,15 +166,16 @@ class PPCG(PWFDEigensolver):
                         self.max_blocksize = int(
                             np.ceil(self.max_blocksize / S)) * S
             else:
-                vram_budget = 256 * 1024**2
+                vram_budget = min(
+                    4 * 1024**3, max(256 * 1024**2, free_vram // 4))
                 cap = max(
-                    1, min(128, vram_budget // max(1, 5 * band_bytes_one)))
+                    1, min(512, vram_budget // max(1, 5 * band_bytes_one)))
                 if isinstance(self.wf_grid, PWDesc):
                     S = self.wf_grid.comm.size
                     if 1 < S <= 64:
                         if cap >= S:
                             cap = (cap // S) * S
-                        elif 5 * S * band_bytes_one <= 512 * 1024**2:
+                        elif 5 * S * band_bytes_one <= vram_budget:
                             cap = S
                 self.max_blocksize = cap
         elif isinstance(self.wf_grid, PWDesc):
@@ -169,13 +186,21 @@ class PPCG(PWFDEigensolver):
         super()._initialize(ibzwfs)
         band_bytes = float(b) * band_bytes_one
         band_bytes = int(ibzwfs.comm.max_scalar(float(band_bytes)))
-        hp_budget = (self.max_buffer_mem if self.max_buffer_mem is not None
-                     else (self._raw_max_buffer_mem
-                           if self._raw_max_buffer_mem is not None
-                           else 512 * 1024**2))
-        self.maintain_hp = (
-            self.include_cg and self.niter > 1 and
-            3 * band_bytes <= hp_budget)
+        raw_mem = (self.max_buffer_mem if self.max_buffer_mem is not None
+                   else self._raw_max_buffer_mem)
+        if xp is np:
+            if raw_mem is None:
+                hp_ok = 3 * band_bytes <= 512 * 1024**2
+            else:
+                hp_ok = band_bytes <= raw_mem
+        else:
+            if raw_mem is None or raw_mem == _DEFAULT_MAX_BUFFER_MEM:
+                vram_hp_budget = min(
+                    4 * 1024**3, max(512 * 1024**2, free_vram // 3))
+                hp_ok = 3 * band_bytes <= vram_hp_budget
+            else:
+                hp_ok = band_bytes <= raw_mem
+        self.maintain_hp = self.include_cg and self.niter > 1 and hp_ok
         if self.maintain_hp:
             self._allocate_work_arrays(ibzwfs, shape=(3,))
         elif self.include_cg:

@@ -1010,7 +1010,7 @@ class BSEBackend:
 
         rho_nnG = np.empty((n1_len, n2_len, nG), dtype=complex)
         bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
-        max_pairs = max(1, min(64, (64 * 1024 * 1024) // bytes_per_pair))
+        max_pairs = max(1, min(16, (4 * 1024 * 1024) // bytes_per_pair))
         n_chunk = max(1, max_pairs // n2_len)
 
         with self.context.timer('Calculate pair-densities'):

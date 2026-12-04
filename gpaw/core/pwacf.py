@@ -105,7 +105,19 @@ class PWAtomCenteredFunctions(AtomCenteredFunctions):
 
 _F_GI_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _F_GI_GLOBAL_MAX_BYTES = 256 * 1024 * 1024
+_F_GI_GPU_GLOBAL_MAX_BYTES = 2 * 1024**3
 _F_GI_SAVE_MEMORY_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _pwlfc_global_cap_bytes(xp) -> int:
+    if xp is np:
+        return _F_GI_GLOBAL_MAX_BYTES
+    try:
+        free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
+        return min(_F_GI_GPU_GLOBAL_MAX_BYTES,
+                   max(_F_GI_GLOBAL_MAX_BYTES, int(free_bytes) // 8))
+    except Exception:
+        return _F_GI_GLOBAL_MAX_BYTES
 
 
 def _init_f_gi_registry():
@@ -135,9 +147,10 @@ def _touch_f_gi_lru(cache_id: int, cc_bool: bool) -> None:
 
 def _register_f_gi_lru(lfc: 'PWLFC', cc_bool: bool, nbytes: int) -> bool:
     global _f_GI_global_bytes
-    if nbytes > _F_GI_GLOBAL_MAX_BYTES:
+    cap = _pwlfc_global_cap_bytes(lfc.xp)
+    if nbytes > cap:
         return False
-    while _f_GI_lru and _f_GI_global_bytes + nbytes > _F_GI_GLOBAL_MAX_BYTES:
+    while _f_GI_lru and _f_GI_global_bytes + nbytes > cap:
         (old_id, old_cc), (inst_ref, old_bytes) = _f_GI_lru.popitem(last=False)
         _f_GI_global_bytes = max(0, _f_GI_global_bytes - old_bytes)
         inst = inst_ref()
