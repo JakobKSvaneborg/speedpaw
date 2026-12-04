@@ -37,9 +37,10 @@ def test_opt_kpt_parallelization(navail, nkpts):
 
 
 def test_opt_band_domain_split_heuristic():
-    # PW large domain + large nbands splits off band <= 8
-    assert _choose_band_parallelization(24, 128, None, 'pw') == 8
-    assert _choose_band_parallelization(96, 256, None, 'pw') == 8
+    # PW keeps domain-only at moderate scale; splits band <= 8 at large scale
+    assert _choose_band_parallelization(24, 128, None, 'pw') == 1
+    assert _choose_band_parallelization(64, 512, None, 'pw') == 8
+    assert _choose_band_parallelization(96, 512, None, 'pw') == 8
     assert _choose_band_parallelization(16, 128, None, 'pw') == 1
     assert _choose_band_parallelization(24, 32, None, 'pw') == 1
     # FD small subdomain avoids RealSpaceGridTooSmallError
