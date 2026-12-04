@@ -47,10 +47,19 @@ class AtomPairRegistry:
                 if a1 != a2 or offset.any():
                     add(a2, a1, -R_c, -offset)
         self.r_and_offset_aao = r_and_offset_aao
+        neighbors_a: dict[int, list[int]] = {}
+        for a1, a2 in r_and_offset_aao:
+            neighbors_a.setdefault(a1, []).append(a2)
+        for a2_list in neighbors_a.values():
+            a2_list.sort()
+        self.neighbors_a = neighbors_a
 
     def get(self, a1, a2):
         R_c_and_offset_a = self.r_and_offset_aao.get((a1, a2))
         return R_c_and_offset_a
+
+    def get_neighbors(self, a1):
+        return self.neighbors_a.get(a1, ())
 
     def get_atompairs(self):
         return list(sorted(self.r_and_offset_aao))
@@ -161,11 +170,11 @@ class TCICalculator:
         self.dPdR = self._tci_shortcut(True, True)
 
     def _tci_shortcut(self, P, derivative):
-        def calculate(a1, a2):
-            return self._calculate(a1, a2, P, derivative)
+        def calculate(a1, a2, q=None):
+            return self._calculate(a1, a2, P, derivative, q=q)
         return calculate
 
-    def _calculate(self, a1, a2, P=False, derivative=False):
+    def _calculate(self, a1, a2, P=False, derivative=False, q=None):
         """Calculate overlap of functions between atoms a1 and a2."""
 
         # We want to see quickly if there is no overlap because distance
@@ -191,7 +200,7 @@ class TCICalculator:
         displacement = (DerivativeAtomicDisplacement
                         if derivative
                         else AtomicDisplacement)
-        ibzk_qc = self.ibzk_qc
+        ibzk_qc = self.ibzk_qc if q is None else self.ibzk_qc[q:q + 1]
         nq = len(ibzk_qc)
         phit_rcmax_a = self.phit_rcmax_a
         pt_rcmax_a = self.pt_rcmax_a
@@ -247,27 +256,25 @@ class ManyTCICalculator:
         if derivative:
             P = self.tci.dPdR
 
-            def empty(nI):
-                return np.empty((self.nq, 3, self.nao, nI), self.dtype)
+            def zeros(nI):
+                return np.zeros((self.nq, 3, self.nao, nI), self.dtype)
         else:
             P = self.tci.P
 
-            def empty(nI):
-                return np.empty((self.nq, self.nao, nI), self.dtype)
+            def zeros(nI):
+                return np.zeros((self.nq, self.nao, nI), self.dtype)
 
         Mindices = self.Mindices
+        a1a2 = self.tci.a1a2
 
         for a1 in my_atom_indices:
-            P_xMi = empty(self.setups[a1].ni)
+            P_xMi = zeros(self.setups[a1].ni)
 
-            for a2 in range(self.natoms):
-                N1, N2 = Mindices[a2]
-                P_xmi = P_xMi[..., N1:N2, :]
+            for a2 in a1a2.get_neighbors(a1):
                 P_xim = P(a1, a2)
-                if P_xim is None:
-                    P_xmi[:] = 0.0
-                else:
-                    P_xmi[:] = P_xim.swapaxes(-2, -1).conj()
+                if P_xim is not None:
+                    N1, N2 = Mindices[a2]
+                    P_xMi[..., N1:N2, :] = P_xim.swapaxes(-2, -1).conj()
             P_axMi[a1] = P_xMi
 
         if derivative:
@@ -283,12 +290,13 @@ class ManyTCICalculator:
                                    dtype=self.dtype)
                  for _ in range(nq)]
 
+        a1a2 = self.tci.a1a2
         for a1 in my_atom_indices:
             I1, I2 = self.Pindices[a1]
 
             # We can stride a2 over e.g. bd.comm and then do bd.comm.sum().
             # How should we do comm.sum() on a sparse matrix though?
-            for a2 in range(self.natoms):
+            for a2 in a1a2.get_neighbors(a1):
                 M1, M2 = self.Mindices[a2]
                 P_qim = P(a1, a2)
                 if P_qim is not None:
@@ -313,7 +321,8 @@ class ManyTCICalculator:
         O_xMM = np.zeros(shape, self.dtype)
         T_xMM = np.zeros(shape, self.dtype)
 
-        # XXX the a1/a2 loops are not yet well load balanced.
+        a1a2 = self.tci.a1a2
+        pair_idx = 0
         for a1 in range(self.natoms):
             M1, M2 = Mindices[a1]
             if M2 <= Mstart or M1 >= Mstop:
@@ -325,9 +334,14 @@ class ManyTCICalculator:
 
             assert nM > 0, nM
 
-            a2max = a1 + 1  # if not derivative else self.natoms
+            for a2 in a1a2.get_neighbors(a1):
+                if a2 > a1:
+                    break
+                if pair_idx % gdcomm.size != gdcomm.rank:
+                    pair_idx += 1
+                    continue
+                pair_idx += 1
 
-            for a2 in range(gdcomm.rank, a2max, gdcomm.size):
                 O_xmm, T_xmm = O_T(a1, a2)
                 if O_xmm is None:
                     continue

@@ -146,12 +146,13 @@ class Sphere:
             I_M[M:M + len(I_m)] += I_m * dv
 
         requests = []
+        tag = a & 0x7fff
         if len(self.ranks) > 0:
             I_rM = np.empty((len(self.ranks), self.Mmax))
             for r, J_M in zip(self.ranks, I_rM):
-                requests.append(comm.receive(J_M, r, a, False))
+                requests.append(comm.receive(J_M, r, tag, False))
         if self.rank != comm.rank:
-            requests.append(comm.send(I_M, self.rank, a, False))
+            requests.append(comm.send(I_M, self.rank, tag, False))
 
         yield None
 
@@ -162,9 +163,9 @@ class Sphere:
         if len(self.ranks) > 0:
             I_M += I_rM.sum(axis=0)
             for r in self.ranks:
-                requests.append(comm.send(I_M, r, a, False))
+                requests.append(comm.send(I_M, r, tag, False))
         if self.rank != comm.rank:
-            requests.append(comm.receive(I_M, self.rank, a, False))
+            requests.append(comm.receive(I_M, self.rank, tag, False))
 
         yield None
 
@@ -236,7 +237,12 @@ class LocalizedFunctionsCollection(BaseLFC):
         self.kd = kd
         self.sphere_a = [Sphere(spline_j) for spline_j in spline_aj]
         self.cut = cut
-        self.dtype = dtype
+        if np.issubdtype(dtype, np.floating):
+            self.dtype = float
+        elif np.issubdtype(dtype, np.complexfloating):
+            self.dtype = complex
+        else:
+            self.dtype = dtype
         self.Mmax = None
         self.xp = xp
 
@@ -461,13 +467,14 @@ class LocalizedFunctionsCollection(BaseLFC):
             c_xi = c_axi.get(a)
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if c_xi is None:
                 c_xi = self.xp.empty(xshape + (sphere.Mmax,), dtype)
                 b_axi[a] = c_xi
-                requests.append(comm.receive(c_xi, sphere.rank, a, False))
+                requests.append(comm.receive(c_xi, sphere.rank, tag, False))
             else:
                 for r in sphere.ranks:
-                    requests.append(comm.send(c_xi.copy(), r, a, False))
+                    requests.append(comm.send(c_xi.copy(), r, tag, False))
 
             M1 = M2
 
@@ -622,11 +629,12 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_xi = c_xM[..., M1:M2].copy()
                 b_axi[a] = c_xi
                 srequests.append(comm.send(c_xi,
-                                           sphere.rank, a, False))
+                                           sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_rxi = self.xp.empty(
@@ -634,7 +642,7 @@ class LocalizedFunctionsCollection(BaseLFC):
                         dtype)
                     c_arxi[a] = c_rxi
                     for r, b_xi in zip(sphere.ranks, c_rxi):
-                        rrequests.append(comm.receive(b_xi, r, a, False))
+                        rrequests.append(comm.receive(b_xi, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -717,18 +725,19 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_xiv = c_xMv[..., M1:M2, :].copy()
                 b_axiv[a] = c_xiv
                 srequests.append(comm.send(c_xiv,
-                                           sphere.rank, a, False))
+                                           sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_rxiv = np.empty(sphere.ranks.shape + xshape +
                                       (M2 - M1, 3), dtype)
                     c_arxiv[a] = c_rxiv
                     for r, b_xiv in zip(sphere.ranks, c_rxiv):
-                        rrequests.append(comm.receive(b_xiv, r, a, False))
+                        rrequests.append(comm.receive(b_xiv, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -821,16 +830,17 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_iv = c_Mv[M1:M2].copy()
                 b_aiv[a] = c_iv
-                srequests.append(comm.send(c_iv, sphere.rank, a, False))
+                srequests.append(comm.send(c_iv, sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_riv = np.empty((len(sphere.ranks), M2 - M1, 7))
                     c_ariv[a] = c_riv
                     for r, b_iv in zip(sphere.ranks, c_riv):
-                        rrequests.append(comm.receive(b_iv, r, a, False))
+                        rrequests.append(comm.receive(b_iv, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -919,16 +929,17 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_vv = c_Mvv[M1:M2].copy()
                 b_avv[a] = c_vv
-                srequests.append(comm.send(c_vv, sphere.rank, a, False))
+                srequests.append(comm.send(c_vv, sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_rvv = np.empty(sphere.ranks.shape + (3, 3), dtype)
                     c_arvv[a] = c_rvv
                     for r, b_vv in zip(sphere.ranks, c_rvv):
-                        rrequests.append(comm.receive(b_vv, r, a, False))
+                        rrequests.append(comm.receive(b_vv, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -996,7 +1007,18 @@ class BasisFunctions(LocalizedFunctionsCollection):
         sdisp_Wc = super()._update(spos_ac)
 
         if not self.gamma or self.dtype == complex:
-            self.x_W, self.sdisp_xc = self.create_displacement_arrays(sdisp_Wc)
+            x_W, sdisp_xc = self.create_displacement_arrays(sdisp_Wc)
+            if (len(sdisp_xc) > 1 and
+                    hasattr(self.lfc, 'active_x_displacements')):
+                mask = self.lfc.active_x_displacements(x_W, len(sdisp_xc))
+                used_idx = np.flatnonzero(mask)
+                self._x_map = np.full(len(sdisp_xc), -1, dtype=np.intc)
+                self._x_map[used_idx] = np.arange(len(used_idx), dtype=np.intc)
+                self.sdisp_xc = np.ascontiguousarray(sdisp_xc[used_idx])
+            else:
+                self._x_map = None
+                self.sdisp_xc = sdisp_xc
+            self.x_W = x_W
         return sdisp_Wc
 
     def create_displacement_arrays(self, sdisp_Wc=None):
@@ -1086,10 +1108,15 @@ class BasisFunctions(LocalizedFunctionsCollection):
         """
         xshape, Gshape = a_xG.shape[:-3], a_xG.shape[-3:]
         Nx = int(np.prod(xshape))
-        a_xG = a_xG.reshape((Nx,) + Gshape)
-        c_xM = c_xM.reshape(Nx, -1)
-        for a_G, c_M in zip(a_xG, c_xM):
-            self.lfc.integrate(a_G, c_M, q)
+        if Nx == 0:
+            return
+        if (a_xG.flags.c_contiguous and c_xM.flags.c_contiguous and
+                c_xM.ndim >= 1 and c_xM.shape[-1] == self.Mmax):
+            self.lfc.integrate(a_xG.reshape((Nx,) + Gshape),
+                               c_xM.reshape(Nx, self.Mmax), q)
+            return
+        for idx in np.ndindex(xshape):
+            self.lfc.integrate(np.ascontiguousarray(a_xG[idx]), c_xM[idx], q)
 
     def calculate_potential_matrices(self, vt_G):
         """Calculate lower part of potential matrix.
@@ -1114,8 +1141,13 @@ class BasisFunctions(LocalizedFunctionsCollection):
             Vt_xMM = np.zeros((len(self.sdisp_xc),
                                self.Mstop - self.Mstart,
                                self.Mmax))
-            self.lfc.calculate_potential_matrices(vt_G, Vt_xMM, self.x_W,
-                                                  self.Mstart, self.Mstop)
+            if getattr(self, '_x_map', None) is not None:
+                self.lfc.calculate_potential_matrices(
+                    vt_G, Vt_xMM, self.x_W,
+                    self.Mstart, self.Mstop, self._x_map)
+            else:
+                self.lfc.calculate_potential_matrices(
+                    vt_G, Vt_xMM, self.x_W, self.Mstart, self.Mstop)
 
         return as_xp(Vt_xMM, self.xp)
 
@@ -1174,15 +1206,19 @@ class BasisFunctions(LocalizedFunctionsCollection):
         C_xM = C_xM.reshape((-1,) + C_xM.shape[-1:])
         psit_xG = psit_xG.reshape((-1,) + psit_xG.shape[-3:])
 
-        if self.gamma or len(C_xM) == 1:
-            for C_M, psit_G in zip(C_xM, psit_xG):
-                self.lfc.lcao_to_grid(C_M, psit_G, q)
-        else:
+        if len(C_xM) == 1:
+            self.lfc.lcao_to_grid(C_xM[0], psit_xG[0], q)
+        elif self.dtype == complex and self.kd is not None:
             # Do sum over unit cells first followed by sum over bands
             # in blocks of block_size orbitals at the time:
             assert C_xM.flags.contiguous
             assert psit_xG.flags.contiguous
-            self.lfc.lcao_to_grid_k(C_xM, psit_xG, q, block_size)
+            self.lfc.lcao_to_grid_k(
+                C_xM, psit_xG, 0 if self.gamma else q, block_size)
+        else:
+            assert C_xM.flags.contiguous
+            assert psit_xG.flags.contiguous
+            self.lfc.lcao_to_grid(C_xM, psit_xG, q)
 
     def calculate_potential_matrix_derivative(self, vt_G, DVt_vMM, q):
         """Calculate derivatives of potential matrix elements.
