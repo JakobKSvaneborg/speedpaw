@@ -223,6 +223,7 @@ class PWLFC:  # (BaseLFC)
             self.integral_a = np.array(integrals)
 
         # Compute emiGR_Ga on the fly?
+        self._user_save_memory = bool(save_memory)
         self.save_memory = save_memory or xp is not np
         self.emiGR_Ga = None
         self._eikR_a_complex = None
@@ -400,7 +401,7 @@ class PWLFC:  # (BaseLFC)
             nbytes = nrows_total * self.nI * np.dtype(fdtype).itemsize
             inst_limit = (
                 min(_F_GI_CACHE_MAX_BYTES, _F_GI_SAVE_MEMORY_MAX_BYTES)
-                if self.save_memory else _F_GI_CACHE_MAX_BYTES)
+                if self._user_save_memory else _F_GI_CACHE_MAX_BYTES)
             used_bytes = sum(arr.nbytes for arr in self._f_GI_cache.values())
             if (used_bytes + nbytes <= inst_limit and
                     _register_f_gi_lru(self, cc_bool, nbytes)):

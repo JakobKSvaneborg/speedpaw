@@ -169,6 +169,15 @@ def test_pwdesc_shares_precomputed_and_pwlfc_global_cap(monkeypatch):
     acf_sm.integrate(a)
     assert len(acf_sm._lfc._f_GI_cache) == 0
 
+    # GPU xp with caller save_memory=False keeps emiGR on-the-fly
+    # (save_memory=True) yet still caches _f_GI under full 64 MiB inst_limit.
+    acf_gpu = pw2.atom_centered_functions([[s]], pos, xp=cp, save_memory=False)
+    acf_gpu._lazy_init()
+    assert acf_gpu._lfc.save_memory is True
+    assert acf_gpu._lfc._user_save_memory is False
+    acf_gpu.integrate(pw2.zeros(2, xp=cp))
+    assert len(acf_gpu._lfc._f_GI_cache) == 1
+
     # Global 256 MiB cap (tested with tiny 8000 B budget) across instances
     monkeypatch.undo()
     monkeypatch.setattr(pwacf_mod, '_F_GI_GLOBAL_MAX_BYTES', 8000)
