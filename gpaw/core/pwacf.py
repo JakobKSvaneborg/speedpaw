@@ -103,6 +103,9 @@ class PWAtomCenteredFunctions(AtomCenteredFunctions):
                          C_nM.data, f_GI, a_nG, 1.0 / self.pw.dv, 0.0)
 
 
+_F_GI_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
 class PWLFC:  # (BaseLFC)
     def __init__(self,
                  functions,
@@ -168,6 +171,7 @@ class PWLFC:  # (BaseLFC)
         self.emiGR_Ga = None
         self._eikR_a_complex = None
         self._f_GI_buf = None
+        self._f_GI_cache: dict[bool, np.ndarray] = {}
         self._deriv_buf = None
 
     @trace
@@ -239,6 +243,7 @@ class PWLFC:  # (BaseLFC)
 
     @trace
     def set_positions(self, spos_ac, atomdist):
+        self._f_GI_cache.clear()
         self.initialize()
 
         xp = self.xp
@@ -292,34 +297,13 @@ class PWLFC:  # (BaseLFC)
     def _expand_buffered(self, G1=0, G2=None, cc=False):
         return self._expand_impl(G1, G2, cc=cc, use_buf=True)
 
-    def _expand_impl(self, G1=0, G2=None, cc=False, *, use_buf=False):
+    def _run_expand(self, G1: int, G2: int, cc: bool, f_GI) -> None:
         xp = self.xp
-
-        if G2 is None:
-            G2 = self.Y_GL.shape[0]
-
         Gk_Gv = self.G_plus_k_Gv[G1:G2]
         pos_av = self.pos_av
         eikR_a = self._eikR_a_complex
-
         f_Gs = self.f_Gs[G1:G2]
         Y_GL = self.Y_GL[G1:G2]
-
-        nrows = (G2 - G1) if not self.real else 2 * (G2 - G1)
-        fdtype = (as_real_dtype(self.dtype) if self.real
-                  else as_complex_dtype(self.dtype))
-        if use_buf:
-            if (self._f_GI_buf is None or
-                    self._f_GI_buf.shape[0] < nrows or
-                    self._f_GI_buf.shape[1] != self.nI or
-                    self._f_GI_buf.dtype != fdtype):
-                max_nrows = (self.blocksize or self.Y_GL.shape[0]) * (
-                    2 if self.real else 1)
-                self._f_GI_buf = xp.empty(
-                    (max(max_nrows, nrows), self.nI), fdtype)
-            f_GI = self._f_GI_buf[:nrows]
-        else:
-            f_GI = xp.empty((nrows, self.nI), fdtype)
 
         if not self.save_memory:
             pwlfc_expand_old(f_Gs, self.emiGR_Ga[G1:G2], Y_GL,
@@ -338,6 +322,48 @@ class PWLFC:  # (BaseLFC)
             pwlfc_expand_gpu(f_Gs, Gk_Gv, pos_av, eikR_a, Y_GL,
                              self.l_s, self.a_J, self.s_J,
                              cc, f_GI, self.I_J)
+
+    def _expand_impl(self, G1=0, G2=None, cc=False, *, use_buf=False):
+        xp = self.xp
+
+        nG_total = self.Y_GL.shape[0]
+        if G2 is None:
+            G2 = nG_total
+
+        fdtype = (as_real_dtype(self.dtype) if self.real
+                  else as_complex_dtype(self.dtype))
+        cc_bool = bool(cc)
+        cached = self._f_GI_cache.get(cc_bool)
+        if cached is None and self.nI > 0 and nG_total > 0:
+            nrows_total = (2 * nG_total) if self.real else nG_total
+            nbytes = nrows_total * self.nI * np.dtype(fdtype).itemsize
+            used_bytes = sum(arr.nbytes for arr in self._f_GI_cache.values())
+            if used_bytes + nbytes <= _F_GI_CACHE_MAX_BYTES:
+                cached = xp.empty((nrows_total, self.nI), fdtype)
+                self._run_expand(0, nG_total, cc_bool, cached)
+                self._f_GI_cache[cc_bool] = cached
+
+        if cached is not None:
+            r1 = (2 * G1) if self.real else G1
+            r2 = (2 * G2) if self.real else G2
+            sub = cached[r1:r2]
+            return sub if use_buf else sub.copy()
+
+        nrows = (G2 - G1) if not self.real else 2 * (G2 - G1)
+        if use_buf:
+            if (self._f_GI_buf is None or
+                    self._f_GI_buf.shape[0] < nrows or
+                    self._f_GI_buf.shape[1] != self.nI or
+                    self._f_GI_buf.dtype != fdtype):
+                max_nrows = (self.blocksize or nG_total) * (
+                    2 if self.real else 1)
+                self._f_GI_buf = xp.empty(
+                    (max(max_nrows, nrows), self.nI), fdtype)
+            f_GI = self._f_GI_buf[:nrows]
+        else:
+            f_GI = xp.empty((nrows, self.nI), fdtype)
+
+        self._run_expand(G1, G2, cc_bool, f_GI)
         return f_GI
 
     def block(self, ensure_same_number_of_blocks=False):
@@ -421,17 +447,24 @@ class PWLFC:  # (BaseLFC)
         x = 0.0
         for G1, G2 in self.block():
             f_GI = self._expand_buffered(G1, G2, cc=not self.real)
+            saved_row0 = None
             if self.real:
-                if G1 == 0 and self.comm.rank == 0:
+                if G1 == 0 and G2 > 0 and self.comm.rank == 0:
+                    if False in self._f_GI_cache:
+                        saved_row0 = f_GI[0].copy()
                     f_GI[0] *= 0.5
                 G1 *= 2
                 G2 *= 2
-            if xp is np:
-                mmm(alpha, a_xG[:, G1:G2], 'N', f_GI, 'N', x, b_xI)
-            else:
-                gpu_gemm('N', 'N',
-                         a_xG[:, G1:G2], f_GI, b_xI,
-                         alpha, x)
+            try:
+                if xp is np:
+                    mmm(alpha, a_xG[:, G1:G2], 'N', f_GI, 'N', x, b_xI)
+                else:
+                    gpu_gemm('N', 'N',
+                             a_xG[:, G1:G2], f_GI, b_xI,
+                             alpha, x)
+            finally:
+                if saved_row0 is not None:
+                    f_GI[0] = saved_row0
             x = 1.0
 
         self.comm.sum(b_xI)

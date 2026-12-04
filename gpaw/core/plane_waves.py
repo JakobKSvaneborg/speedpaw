@@ -745,31 +745,70 @@ class PWArray(XArray[PWDesc]):
 
         # Undistributed work arrays:
         blocksize = 1 if self.xp is np else 16
-        desc0 = out.desc.new(comm=None, dtype=pw.dtype)
-        pw0 = pw.new(comm=None)
-        plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
-        a_yR = desc0.empty(blocksize, xp=xp)
+        if domain_comm.size == 1 and out.desc.comm.size == 1:
+            pw0 = pw
+            plan = out.desc.fft_plans(blocksize=blocksize, xp=xp,
+                                      dtype=pw.dtype)
+            if (xp is np and isinstance(plan, fftw.FFTWPlans) and
+                    a_nG.data.ndim == 2 and
+                    a_nG.data.dtype == np.complex128 and
+                    out.data.dtype == np.float64 and
+                    a_nG.data.flags.c_contiguous and
+                    out.data.flags.c_contiguous):
+                if a_nG.data.shape[0] > 0:
+                    weights_arr = np.ascontiguousarray(weights,
+                                                       dtype=np.float64)
+                    if weights_arr.any():
+                        is_real = bool(np.issubdtype(pw.dtype, np.floating))
+                        Q_G = pw0.indices(plan.tmp_Q.shape[-3:])
+                        plan.abs_square(a_nG.data, Q_G, weights_arr,
+                                        out.data, is_real, batched=False)
+                return
+            desc0 = out.desc.new(comm=None, dtype=pw.dtype)
+        else:
+            desc0 = out.desc.new(comm=None, dtype=pw.dtype)
+            pw0 = pw.new(comm=None)
+            plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
+
         a_yG = pw0.empty(blocksize, xp=xp)
         b1_R = out.desc.new(comm=None).zeros(xp=xp)
-        weights = xp.asarray(weights)
 
-        for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
-            # TODO: Vectorize
-            if len(n_x) == 0:
-                # This rank has no data.
-                continue
-            weight_x = weights[n_x].copy()
-            a_xR = a_yR[:len(n_x)]
-            if (weight_x == 0.0).all():
-                continue
+        if (xp is np and isinstance(plan, fftw.FFTWPlans) and
+                a_nG.data.dtype == np.complex128 and
+                out.data.dtype == np.float64):
+            is_real = bool(np.issubdtype(pw.dtype, np.floating))
+            Q_G = pw0.indices(plan.tmp_Q.shape[-3:])
+            weights_arr = np.ascontiguousarray(weights, dtype=np.float64)
+            for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
+                if len(n_x) == 0:
+                    continue
+                weight_x = np.ascontiguousarray(weights_arr[n_x],
+                                                dtype=np.float64)
+                if not weight_x.any():
+                    continue
+                plan.abs_square(a_xG.data, Q_G, weight_x, b1_R.data,
+                                is_real, batched=(len(n_x) > 1))
+        else:
+            a_yR = desc0.empty(blocksize, xp=xp)
+            weights = xp.asarray(weights)
 
-            plan.ifft_sphere(a_xG.data, pw0, a_xR)
-            if xp is np:
-                for weight, a_R in zip(weight_x, a_xR.data):
-                    add_to_density(weight, a_R, b1_R.data)
-            else:
-                add_to_density_gpu(weight_x, a_xR.data,
-                                   b1_R.data)
+            for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
+                # TODO: Vectorize
+                if len(n_x) == 0:
+                    # This rank has no data.
+                    continue
+                weight_x = weights[n_x].copy()
+                a_xR = a_yR[:len(n_x)]
+                if (weight_x == 0.0).all():
+                    continue
+
+                plan.ifft_sphere(a_xG.data, pw0, a_xR)
+                if xp is np:
+                    for weight, a_R in zip(weight_x, a_xR.data):
+                        add_to_density(weight, a_R, b1_R.data)
+                else:
+                    add_to_density_gpu(weight_x, a_xR.data,
+                                       b1_R.data)
 
         domain_comm.sum(b1_R.data)
         b_R = out.new()

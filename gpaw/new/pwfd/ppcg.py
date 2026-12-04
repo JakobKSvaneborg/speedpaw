@@ -16,6 +16,21 @@ from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
 from gpaw.new.pwfd.eigensolver import PWFDEigensolver, calculate_residuals
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
+from gpaw.utilities import blas
+
+
+def _resolve_block_slice(active_indicies, s0: int, s1: int):
+    block = s1 - s0
+    if active_indicies is None:
+        return block, slice(s0, s1)
+    if block == 0:
+        return 0, slice(0, 0)
+    sub = active_indicies[s0:s1]
+    start = int(sub[0])
+    stop = int(sub[-1]) + 1
+    if stop - start == block:
+        return block, slice(start, stop)
+    return block, sub
 
 # from gpaw.utilities import as_real_dtype
 
@@ -136,7 +151,8 @@ class PPCG(PWFDEigensolver):
         assert isinstance(wfs, PWFDWaveFunctions)
         b = wfs.psit_nX.mydims[0]
         dtype_size = wfs.psit_nX.data.dtype.itemsize
-        band_bytes = float(b) * max(1, prod(ibzwfs.get_max_shape())) * dtype_size
+        band_bytes = (
+            float(b) * max(1, prod(ibzwfs.get_max_shape())) * dtype_size)
         band_bytes = int(ibzwfs.comm.max_scalar(float(band_bytes)))
         self.maintain_hp = (
             self.include_cg and self.niter > 1 and
@@ -158,6 +174,7 @@ class PPCG(PWFDEigensolver):
         self._HPbuf_abi = None
         self._buff_bX_buf = None
         self._Hbuff_bX_buf = None
+        self._block_matrices: dict[tuple[int, int], tuple] = {}
 
         band_comm = ibzwfs.band_comm
         B = ibzwfs.nbands
@@ -213,6 +230,40 @@ class PPCG(PWFDEigensolver):
                              dtype=inner_dtype)
         self.S_bb = xp.zeros((self.nblocksizes, self.nblocksizes),
                              dtype=inner_dtype)
+
+    def _get_block_matrices(self, block: int, nblocks: int, xp):
+        key = (block, nblocks)
+        cached = self._block_matrices.get(key)
+        if cached is not None:
+            return cached
+        H_bb = self.H_bb.ravel()[:nblocks**2].reshape((nblocks, nblocks))
+        S_bb = self.S_bb.ravel()[:nblocks**2].reshape((nblocks, nblocks))
+        MH_bb = Matrix(M=nblocks, N=nblocks, data=H_bb, xp=xp)
+        MS_bb = Matrix(M=nblocks, N=nblocks, data=S_bb, xp=xp)
+        m = nblocks - block
+        if self.promote_inner_dtype:
+            buffer_bb = self.buffer_bb.ravel()[:nblocks**2].reshape(
+                (nblocks, nblocks))
+            MBuf_S_off = Matrix(M=m, N=block,
+                                data=buffer_bb[block:nblocks, :block], xp=xp)
+            MBuf_S_diag = Matrix(M=m, N=m,
+                                 data=buffer_bb[block:nblocks, block:nblocks],
+                                 xp=xp)
+            MBuf_H_bb = Matrix(M=m, N=nblocks,
+                               data=buffer_bb[block:nblocks], xp=xp)
+        else:
+            buffer_bb = S_bb
+            MBuf_S_off = Matrix(M=m, N=block,
+                                data=S_bb[block:nblocks, :block], xp=xp)
+            MBuf_S_diag = Matrix(M=m, N=m,
+                                 data=S_bb[block:nblocks, block:nblocks],
+                                 xp=xp)
+            MBuf_H_bb = Matrix(M=m, N=nblocks,
+                               data=H_bb[block:nblocks], xp=xp)
+        cached = (H_bb, S_bb, buffer_bb, MH_bb, MS_bb,
+                  MBuf_S_off, MBuf_S_diag, MBuf_H_bb)
+        self._block_matrices[key] = cached
+        return cached
 
     def iterate1(self,
                  wfs: PWFDWaveFunctions,
@@ -296,26 +347,65 @@ class PPCG(PWFDEigensolver):
             error_n = as_np(residual_nX.norm2())
             if len(error_n.shape) > 1:
                 error_n = error_n.sum(axis=1)
-            if self.allow_dynamic_breakout and \
-                    (self.tol_factor or self.tolerance):
-                active_indicies = np.logical_or(
+            dynamic_freeze = (self.allow_dynamic_breakout and
+                              bool(self.tol_factor or self.tolerance))
+            if dynamic_freeze:
+                active_mask = np.logical_or(
                     np.greater(error_n, self.tolerance),
                     np.greater(error_n,
                                np.max(error_n, initial=0) * self.tol_factor))
-                active_indicies = np.where(active_indicies)[0]
+                active_indicies = np.flatnonzero(active_mask)
+                if len(active_indicies) == b:
+                    active_indicies = None
+                    active_bands = b
+                else:
+                    active_bands = len(active_indicies)
             else:
-                active_indicies = np.arange(b)
-            error = weight_n @ error_n
-            b_error = band_comm.sum_scalar(error) / \
-                max(band_comm.sum_scalar(weight_n.sum()), 0.5)
-            if band_comm.sum_scalar(len(active_indicies)) == 0  \
-                    or b_error < self.breakout_tolerance and \
-                    self.min_niter <= 1:
+                active_indicies = None
+                active_bands = b
+            error = float(weight_n @ error_n)
+            weight_sum = float(weight_n.sum())
+            if band_comm.size > 1:
+                stats = np.array([error, weight_sum, float(active_bands)],
+                                 dtype=float)
+                band_comm.sum(stats)
+                b_error = float(stats[0]) / max(float(stats[1]), 0.5)
+                total_weight = max(float(stats[1]), 0.5)
+                n_active_global = int(round(stats[2]))
+            else:
+                total_weight = max(weight_sum, 0.5)
+                b_error = error / total_weight
+                n_active_global = active_bands
+            if n_active_global == 0 or (
+                    b_error < self.breakout_tolerance and
+                    self.min_niter <= 1):
                 if debug:
                     psit_nX.sanity_check()
                 break_after_update = True
             else:
                 break_after_update = False
+
+        buff_mat = buff_bX.matrix.data
+        Pbuf_mat = Pbuf_abi.matrix.data
+        Hbuff_mat = Hbuff_bX.matrix.data
+        psit_mat = psit_nX.matrix.data
+        res_mat = residual_nX.matrix.data
+        P_mat = P_ani.matrix.data
+        P2_mat = P2_ani.matrix.data
+        if self.include_cg:
+            Pn_mat = P_nX.matrix.data
+            P3_mat = P3_ani.matrix.data
+            if self.maintain_hp:
+                HP_mat = HP_nX.matrix.data
+        has_P = P_mat.shape[1] > 0
+        has_X = psit_mat.shape[1] > 0
+        use_direct_mmm = (
+            xp is np and
+            (blas.no_c_blas or psit_mat.dtype in (np.float64, np.complex128)))
+        is_real_inner = np.issubdtype(self.H_bb.dtype, np.floating)
+        is_complex_inner = np.issubdtype(self.H_bb.dtype, np.complexfloating)
+        buff_views: dict[tuple[int, int], tuple] = {}
+        Pbuf_views: dict[tuple[int, int], tuple] = {}
 
         for i in range(self.niter):
             with tracectx('Residual'):
@@ -328,81 +418,96 @@ class PPCG(PWFDEigensolver):
                                             symmetric=False)
                 P2_ani.matrix.multiply(Ptemp_ani, opb='C', symmetric=False,
                                        beta=1, out=M_nn)
-                domain_comm.sum(M_nn.data)
+                if domain_comm.size > 1:
+                    domain_comm.sum(M_nn.data)
 
                 M_nn.multiply(psit_nX, out=residual_nX, beta=1.0, alpha=-1.0)
                 M_nn.multiply(P_ani, out=P2_ani, beta=1.0, alpha=-1.0)
 
-            loop_limit = len(active_indicies) if self.allow_dynamic_breakout \
+            loop_limit = active_bands if self.allow_dynamic_breakout \
                 else (psit_nX.dims[0] + band_comm.size - 1) // band_comm.size
-            active_bands = len(active_indicies)
 
             with tracectx('Block-diagonal Update'):
                 new_eigs_n = np.zeros_like(wfs.myeig_n)  # New eigenvalues
                 for j in range(0, loop_limit, self.max_blocksize):
-                    block_slice_base = \
-                        slice(min(j, active_bands),
-                              min(j + self.max_blocksize, active_bands))
-                    block = \
-                        block_slice_base.stop - block_slice_base.start
-                    block_slice = active_indicies[block_slice_base]
+                    s0 = min(j, active_bands)
+                    s1 = min(j + self.max_blocksize, active_bands)
+                    block, block_slice = _resolve_block_slice(
+                        active_indicies, s0, s1)
 
-                    buff_bX.matrix.data[:block] = \
-                        psit_nX.matrix.data[block_slice]
-                    Pbuf_abi.matrix.data[:block] = \
-                        P_ani.matrix.data[block_slice]
-                    buff_bX.matrix.data[block:2 * block] = \
-                        residual_nX.matrix.data[block_slice]
-                    Pbuf_abi.matrix.data[block:2 * block] = \
-                        P2_ani.matrix.data[block_slice]
+                    if block == 0:
+                        Ht(buff_bX[:0], out=Hbuff_bX[:0])
+                        continue
+
+                    buff_mat[:block] = psit_mat[block_slice]
+                    Pbuf_mat[:block] = P_mat[block_slice]
+                    buff_mat[block:2 * block] = res_mat[block_slice]
+                    Pbuf_mat[block:2 * block] = P2_mat[block_slice]
 
                     if i > 0 and self.include_cg:
                         nblocks = 3 * block
-                        buff_bX.matrix.data[2 * block:3 * block] = \
-                            P_nX.matrix.data[block_slice]
-                        Pbuf_abi.matrix.data[2 * block:3 * block] = \
-                            P3_ani.matrix.data[block_slice]
+                        buff_mat[2 * block:3 * block] = Pn_mat[block_slice]
+                        Pbuf_mat[2 * block:3 * block] = P3_mat[block_slice]
                     else:
                         nblocks = 2 * block
 
-                    H_bb = self.H_bb.ravel()[:nblocks**2].reshape(
-                        (nblocks, nblocks))
-                    S_bb = self.S_bb.ravel()[:nblocks**2].reshape(
-                        (nblocks, nblocks))
+                    m = nblocks - block
+                    (H_bb, S_bb, buffer_bb, MH_bb, MS_bb,
+                     MBuf_S_off, MBuf_S_diag, MBuf_H_bb) = \
+                        self._get_block_matrices(block, nblocks, xp)
 
-                    MH_bb = Matrix(M=nblocks, N=nblocks,
-                                   data=H_bb,
-                                   xp=xp)
-                    MS_bb = Matrix(M=nblocks, N=nblocks,
-                                   data=S_bb,
-                                   xp=xp)
+                    bkey = (block, nblocks)
+                    bv = buff_views.get(bkey)
+                    if bv is None:
+                        bv = (buff_bX[:block],
+                              buff_bX[:nblocks],
+                              buff_bX[block:nblocks],
+                              buff_bX[block:2 * block],
+                              Hbuff_bX[:block],
+                              Hbuff_bX[:m])
+                        buff_views[bkey] = bv
+                    buff_b, buff_n, buff_bn, buff_b2, Hbuff_b, Hbuff_m = bv
 
-                    if self.promote_inner_dtype:
-                        buffer_bb = \
-                            self.buffer_bb.ravel()[:nblocks**2].reshape(
-                                (nblocks, nblocks))
-                    else:
-                        buffer_bb = \
-                            S_bb
+                    pv = Pbuf_views.get(bkey)
+                    if pv is None:
+                        pv = (Pbuf_abi[:, :block],
+                              Pbuf_abi[:, :nblocks],
+                              Pbuf_abi[:, block:nblocks],
+                              HPbuf_abi[:, :m])
+                        Pbuf_views[bkey] = pv
+                    Pbuf_b, Pbuf_n, Pbuf_bn, HPbuf_m = pv
 
-                    MBuf_bb = Matrix(M=nblocks - block, N=nblocks,
-                                     data=buffer_bb[block:nblocks],
-                                     xp=xp)
-
-                    Pbuf_abi[:, block:nblocks].block_diag_multiply(
-                        dS_aii, out_ani=HPbuf_abi[:, :nblocks - block])
-                    buff_bX[block:nblocks].matrix_elements(
-                        buff_bX[:nblocks], cc=True, out=MBuf_bb,
+                    Pbuf_bn.block_diag_multiply(dS_aii, out_ani=HPbuf_m)
+                    buff_bn.matrix_elements(
+                        buff_b, cc=True, out=MBuf_S_off,
                         domain_sum=False, symmetric=False)
                     if self.promote_inner_dtype:
-                        S_bb[block:nblocks] = buffer_bb[block:nblocks]
-                        buffer_bb[block:nblocks] = 0
-                    HPbuf_abi[:, :nblocks - block].matrix.multiply(
-                        Pbuf_abi[:, :nblocks], out=MBuf_bb,
+                        S_bb[block:nblocks, :block] = \
+                            buffer_bb[block:nblocks, :block]
+                        buffer_bb[block:nblocks, :block] = 0
+                    HPbuf_m.matrix.multiply(
+                        Pbuf_b, out=MBuf_S_off,
                         symmetric=False, beta=1, opb='C')
                     if self.promote_inner_dtype:
-                        S_bb[block:nblocks] += buffer_bb[block:nblocks]
-                    domain_comm.sum(S_bb[block:nblocks])
+                        S_bb[block:nblocks, :block] += \
+                            buffer_bb[block:nblocks, :block]
+
+                    buff_bn.matrix_elements(
+                        buff_bn, cc=True, out=MBuf_S_diag,
+                        domain_sum=False, symmetric=True)
+                    if self.promote_inner_dtype:
+                        S_bb[block:nblocks, block:nblocks] = \
+                            buffer_bb[block:nblocks, block:nblocks]
+                        buffer_bb[block:nblocks, block:nblocks] = 0
+                    HPbuf_m.matrix.multiply(
+                        Pbuf_bn, out=MBuf_S_diag,
+                        symmetric=True, beta=1, opb='C')
+                    if self.promote_inner_dtype:
+                        S_bb[block:nblocks, block:nblocks] += \
+                            buffer_bb[block:nblocks, block:nblocks]
+
+                    if domain_comm.size > 1:
+                        domain_comm.sum(S_bb[block:nblocks])
 
                     # Scale the diagonal elements, to improve numerical
                     # stability. Here, we use the expontent -0.25, which
@@ -411,41 +516,37 @@ class PPCG(PWFDEigensolver):
                     # This value performed best of the ones attempted.
                     diag_scale_b = xp.diag(S_bb)[block:]**(-0.25)
                     S_bb[block:, :] *= diag_scale_b[:, None]
-                    S_bb[:, block:] *= diag_scale_b[None, :]
-                    buff_bX.matrix.data[block:nblocks, :] \
-                        *= diag_scale_b[:, None]
-                    Pbuf_abi.matrix.data[block:nblocks, :] \
-                        *= diag_scale_b[:, None]
-
-                    if not self.promote_inner_dtype:
-                        MBuf_bb.data = H_bb[block:nblocks]
+                    S_bb[block:, block:] *= diag_scale_b[None, :]
+                    buff_mat[block:nblocks, :] *= diag_scale_b[:, None]
+                    Pbuf_mat[block:nblocks, :] *= diag_scale_b[:, None]
 
                     if i > 0 and self.include_cg and self.maintain_hp:
-                        Ht(buff_bX[block:2 * block], out=Hbuff_bX[:block])
-                        Hbuff_bX.matrix.data[block:nblocks - block] = (
-                            HP_nX.matrix.data[block_slice] *
-                            diag_scale_b[block:, None])
+                        Ht(buff_b2, out=Hbuff_b)
+                        Hbuff_mat[block:m] = (
+                            HP_mat[block_slice] * diag_scale_b[block:, None])
                     else:
-                        Ht(buff_bX[block:nblocks],
-                           out=Hbuff_bX[:nblocks - block])
-                    dH(Pbuf_abi[:, block:nblocks],
-                       out_ani=HPbuf_abi[:, :nblocks - block])
-                    Hbuff_bX[:nblocks - block].matrix_elements(
-                        buff_bX[:nblocks],
-                        cc=True, out=MBuf_bb,
+                        Ht(buff_bn, out=Hbuff_m)
+                    dH(Pbuf_bn, out_ani=HPbuf_m)
+                    Hbuff_m.matrix_elements(
+                        buff_n,
+                        cc=True, out=MBuf_H_bb,
                         domain_sum=False, symmetric=False)
                     if self.promote_inner_dtype:
                         H_bb[block:nblocks] = buffer_bb[block:nblocks]
                         buffer_bb[block:nblocks] = 0
-                    HPbuf_abi[:, :nblocks - block].matrix.multiply(
-                        Pbuf_abi[:, :nblocks], out=MBuf_bb,
+                    HPbuf_m.matrix.multiply(
+                        Pbuf_n, out=MBuf_H_bb,
                         symmetric=False, beta=1, opb='C')
                     if self.promote_inner_dtype:
                         H_bb[block:nblocks] += buffer_bb[block:nblocks]
-                    domain_comm.sum(H_bb[block:nblocks])
+                    if domain_comm.size > 1:
+                        domain_comm.sum(H_bb[block:nblocks])
 
-                    H_bb[:block, :block] = xp.diag(wfs.myeig_n[block_slice])
-                    S_bb[:block, :block] = xp.eye(block)
+                    H_bb[:block, :block] = 0
+                    H_bb.ravel()[:block * nblocks:nblocks + 1] = xp.asarray(
+                        wfs.myeig_n[block_slice])
+                    S_bb[:block, :block] = 0
+                    S_bb.ravel()[:block * nblocks:nblocks + 1] = 1.0
                     MS_bb.tril2full()
 
                     if nblocks > 2 * block:
@@ -482,14 +583,20 @@ class PPCG(PWFDEigensolver):
                                                      :nblocks],
                                            xp=xp)
                             eig_b = MH_bb.eigh(MS_bb)
+                        elif xp is np and is_complex_inner:
+                            eig_b = MH_bb.eigh(MS_bb, limit=block)
                         else:
                             # Do the full PPCG update
                             eig_b = MH_bb.eigh(MS_bb)
                     else:
                         eig_b = MH_bb.eigh(MS_bb)
                     if self.promote_inner_dtype:
-                        buffer_bb[:] = H_bb.conj()
+                        buffer_bb[:block, :nblocks] = (
+                            H_bb[:block, :nblocks] if is_real_inner
+                            else H_bb[:block, :nblocks].conj())
                         cmin = buffer_bb[:block, :nblocks]
+                    elif is_real_inner:
+                        cmin = H_bb[:block, :nblocks]
                     else:
                         cmin = H_bb[:block, :nblocks].conj()
                     if not xp.isfinite(H_bb).all():
@@ -499,40 +606,80 @@ class PPCG(PWFDEigensolver):
                     new_eigs_n[block_slice] = as_np(eig_b[:block])
 
                     with tracectx('rotations', gpu=xp is not np):
-                        # Ye olde updates
-                        buff_bX.matrix.data[:block] = \
-                            cmin[:, :block] @ buff_bX.matrix.data[:block]
-                        Pbuf_abi.matrix.data[:block] = \
-                            cmin[:, :block] @ Pbuf_abi.matrix.data[:block]
-                        buff_bX.matrix.data[block:2 * block] = \
-                            cmin[:, block:] @ buff_bX.matrix.data[
-                                block:nblocks]
-                        Pbuf_abi.matrix.data[block:2 * block] = \
-                            cmin[:, block:] @ Pbuf_abi.matrix.data[
-                                block:nblocks]
+                        is_slice = isinstance(block_slice, slice)
+                        if is_slice and use_direct_mmm:
+                            cmin_l = cmin[:, :block]
+                            cmin_r = cmin[:, block:]
+                            if self.include_cg:
+                                if has_X:
+                                    blas.mmm(1.0, cmin_r, 'N',
+                                             buff_mat[block:nblocks], 'N',
+                                             0.0, Pn_mat[block_slice])
+                                    psit_mat[block_slice] = Pn_mat[block_slice]
+                                    blas.mmm(1.0, cmin_l, 'N',
+                                             buff_mat[:block], 'N',
+                                             1.0, psit_mat[block_slice])
+                                if has_P:
+                                    blas.mmm(1.0, cmin_r, 'N',
+                                             Pbuf_mat[block:nblocks], 'N',
+                                             0.0, P3_mat[block_slice])
+                                    P_mat[block_slice] = P3_mat[block_slice]
+                                    blas.mmm(1.0, cmin_l, 'N',
+                                             Pbuf_mat[:block], 'N',
+                                             1.0, P_mat[block_slice])
+                                if self.maintain_hp and has_X:
+                                    blas.mmm(1.0, cmin_r, 'N',
+                                             Hbuff_mat[:nblocks - block], 'N',
+                                             0.0, HP_mat[block_slice])
+                            else:
+                                if has_X:
+                                    blas.mmm(1.0, cmin, 'N',
+                                             buff_mat[:nblocks], 'N',
+                                             0.0, psit_mat[block_slice])
+                                if has_P:
+                                    blas.mmm(1.0, cmin, 'N',
+                                             Pbuf_mat[:nblocks], 'N',
+                                             0.0, P_mat[block_slice])
+                        else:
+                            buff_mat[:block] = (
+                                cmin[:, :block] @ buff_mat[:block])
+                            Pbuf_mat[:block] = (
+                                cmin[:, :block] @ Pbuf_mat[:block])
+                            buff_mat[block:2 * block] = \
+                                cmin[:, block:] @ buff_mat[block:nblocks]
+                            Pbuf_mat[block:2 * block] = \
+                                cmin[:, block:] @ Pbuf_mat[block:nblocks]
 
-                        if self.include_cg:
-                            P_nX.matrix.data[block_slice] = \
-                                buff_bX.matrix.data[block:2 * block]
-                            P3_ani.matrix.data[block_slice] = \
-                                Pbuf_abi.matrix.data[block:2 * block]
-                            if self.maintain_hp:
-                                Hbuff_bX.matrix.data[:block] = \
-                                    cmin[:, block:] @ Hbuff_bX.matrix.data[
-                                        :nblocks - block]
-                                HP_nX.matrix.data[block_slice] = \
-                                    Hbuff_bX.matrix.data[:block]
+                            if self.include_cg:
+                                Pn_mat[block_slice] = buff_mat[block:2 * block]
+                                P3_mat[block_slice] = Pbuf_mat[block:2 * block]
+                                if self.maintain_hp:
+                                    Hbuff_mat[:block] = \
+                                        cmin[:, block:] @ Hbuff_mat[
+                                            :nblocks - block]
+                                    HP_mat[block_slice] = Hbuff_mat[:block]
 
-                        psit_nX.matrix.data[block_slice] = \
-                            buff_bX.matrix.data[:block] \
-                            + buff_bX.matrix.data[block:2 * block]
-                        P_ani.matrix.data[block_slice] = \
-                            Pbuf_abi.matrix.data[:block] \
-                            + Pbuf_abi.matrix.data[block:2 * block]
+                            if is_slice:
+                                psit_mat[block_slice] = buff_mat[:block]
+                                psit_mat[block_slice] += \
+                                    buff_mat[block:2 * block]
+                                P_mat[block_slice] = Pbuf_mat[:block]
+                                P_mat[block_slice] += \
+                                    Pbuf_mat[block:2 * block]
+                            else:
+                                psit_mat[block_slice] = (
+                                    buff_mat[:block] +
+                                    buff_mat[block:2 * block])
+                                P_mat[block_slice] = (
+                                    Pbuf_mat[:block] +
+                                    Pbuf_mat[block:2 * block])
 
-            wfs.eig_n[:] = 0
-            wfs.myeig_n[:] = new_eigs_n
-            band_comm.sum(wfs._eig_n)
+            if band_comm.size > 1:
+                wfs.eig_n[:] = 0
+                wfs.myeig_n[:] = new_eigs_n
+                band_comm.sum(wfs._eig_n)
+            else:
+                wfs.myeig_n[:] = new_eigs_n
             wfs.orthonormalized = False
             if (self.allow_dynamic_breakout and break_after_update) or \
                     i >= self.niter - 1:
@@ -560,7 +707,8 @@ class PPCG(PWFDEigensolver):
                         P3_ani.matrix.multiply(Ptemp_ani, opb='C',
                                                symmetric=False,
                                                beta=1, out=M_nn)
-                        domain_comm.sum(M_nn.data)
+                        if domain_comm.size > 1:
+                            domain_comm.sum(M_nn.data)
                         M_nn.multiply(psit_nX, out=P_nX, beta=1.0, alpha=-1.0)
                         M_nn.multiply(P_ani, out=P3_ani, beta=1.0, alpha=-1.0)
                         M_nn.multiply(residual_nX, out=HP_nX,
@@ -577,18 +725,28 @@ class PPCG(PWFDEigensolver):
                 if len(error_n.shape) > 1:
                     error_n = error_n.sum(axis=1)
 
-                if self.allow_dynamic_breakout and \
-                        (self.tol_factor or self.tolerance):
-                    active_indicies = np.logical_or(
+                if dynamic_freeze:
+                    active_mask = np.logical_or(
                         np.greater(error_n, self.tolerance),
                         np.greater(error_n, np.max(error_n, initial=0) *
                                    self.tol_factor))
-                    active_indicies = np.where(active_indicies)[0]
-                error = weight_n @ error_n
-                b_error = band_comm.sum_scalar(error) / \
-                    max(band_comm.sum_scalar(weight_n.sum()), 0.5)
+                    active_indicies = np.flatnonzero(active_mask)
+                    if len(active_indicies) == b:
+                        active_indicies = None
+                        active_bands = b
+                    else:
+                        active_bands = len(active_indicies)
+                error = float(weight_n @ error_n)
+                if band_comm.size > 1:
+                    stats = np.array([error, float(active_bands)], dtype=float)
+                    band_comm.sum(stats)
+                    b_error = float(stats[0]) / total_weight
+                    n_active_global = int(round(stats[1]))
+                else:
+                    b_error = error / total_weight
+                    n_active_global = active_bands
 
-                if band_comm.sum_scalar(len(active_indicies)) == 0 \
+                if n_active_global == 0 \
                         or (b_error < self.breakout_tolerance
                             and i + 2 >= self.min_niter):
                     # Set 'break_after_update = True', causing the
@@ -606,7 +764,8 @@ class PPCG(PWFDEigensolver):
                     P3_ani.matrix.multiply(Ptemp_ani, opb='C',
                                            symmetric=False,
                                            beta=1, out=M_nn)
-                    domain_comm.sum(M_nn.data)
+                    if domain_comm.size > 1:
+                        domain_comm.sum(M_nn.data)
                     M_nn.multiply(psit_nX, out=P_nX, beta=1.0, alpha=-1.0)
                     M_nn.multiply(P_ani, out=P3_ani, beta=1.0, alpha=-1.0)
 

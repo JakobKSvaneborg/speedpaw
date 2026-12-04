@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from gpaw.fftw import PATIENT
+from gpaw.fftw import FFTWPlans, MEASURE
 from gpaw.core.arrays import XArray
 from gpaw.core.plane_waves import PWArray, PWDesc
 from gpaw.core.uniform_grid import UGArray
@@ -21,18 +21,27 @@ class PWHamiltonian(Hamiltonian):
         self.blocksize = blocksize
         self.grid = grid
         self.grid_local = grid.new(comm=None, dtype=dtype)
+        self._xp = xp
+        self._plan = None
 
-        # Generate a fast plan. Patient pays off due how much FFT'ing we'll
-        # be doing.
-        self.plan = self.grid_local.fft_plans(xp=xp,
-                                              blocksize=self.blocksize,
-                                              flags=PATIENT)
         # It's a bit too expensive to create all the local PW-descriptors
         # for all the k-points every time we apply the Hamiltonian, so we
         # cache them:
         self.pw_cache: dict[tuple[float, ...],
                             tuple[PWDesc, object, object]] = {}
         self._psit_xG_buf = None
+
+    @property
+    def plan(self):
+        if self._plan is None:
+            self._plan = self.grid_local.fft_plans(xp=self._xp,
+                                                   blocksize=self.blocksize,
+                                                   flags=MEASURE)
+        return self._plan
+
+    @plan.setter
+    def plan(self, value):
+        self._plan = value
 
     @trace
     def apply_local_potential(self,
@@ -60,6 +69,22 @@ class PWHamiltonian(Hamiltonian):
         else:
             pw_local, e_kin_G, Q_G = cached
 
+        if (xp is np and isinstance(plan, FFTWPlans) and
+                psit_nG.data.dtype == np.complex128 and
+                out_nG.data.dtype == np.complex128 and
+                vt_R.data.dtype in (np.float64, np.complex128)):
+            is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
+            vt_arr = np.ascontiguousarray(vt_R.data)
+            if (pw.comm.size == 1 and self.blocksize == 1 and
+                    psit_nG.data.ndim <= 2 and
+                    psit_nG.data.flags.c_contiguous and
+                    out_nG.data.flags.c_contiguous):
+                if psit_nG.data.ndim == 1 or psit_nG.data.shape[0] > 0:
+                    plan.apply_local_potential(
+                        psit_nG.data, out_nG.data, Q_G, e_kin_G, vt_arr,
+                        is_real, batched=False)
+                return
+
         needed = self.blocksize * pw_local.myshape[0]
         if (self._psit_xG_buf is None or
                 self._psit_xG_buf.size < needed or
@@ -68,6 +93,23 @@ class PWHamiltonian(Hamiltonian):
         psit_xG = pw_local.from_data(
             self._psit_xG_buf[:needed].reshape(
                 (self.blocksize, pw_local.myshape[0])))
+
+        if (xp is np and isinstance(plan, FFTWPlans) and
+                psit_nG.data.ndim == 2 and
+                psit_nG.data.dtype == np.complex128 and
+                out_nG.data.dtype == np.complex128 and
+                vt_R.data.dtype in (np.float64, np.complex128) and
+                (pw.comm.size > 1 or out_nG.data.flags.c_contiguous)):
+            is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
+            vt_arr = np.ascontiguousarray(vt_R.data)
+            for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
+                ny = len(y)
+                if ny == 0:
+                    continue
+                plan.apply_local_potential(
+                    psit_yG.data, psit_yG.data, Q_G, e_kin_G, vt_arr,
+                    is_real, batched=(ny > 1))
+            return
 
         # Apply the potential
         for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
@@ -195,7 +237,7 @@ class SpinorPWHamiltonian(Hamiltonian):
             self.grid_local = grid.new(comm=None, dtype=complex)
             self.blocksize = 2 if xp is np else 16
             self.plan = self.grid_local.fft_plans(
-                xp=xp, blocksize=self.blocksize, flags=PATIENT)
+                xp=xp, blocksize=self.blocksize, flags=MEASURE)
             self._ab_buf = xp.empty(
                 (self.blocksize, *self.grid_local.size_c), dtype=complex)
             self.pw_cache.clear()

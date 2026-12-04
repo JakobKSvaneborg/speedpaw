@@ -329,20 +329,36 @@ class Symmetries:
 
     def group_check(self) -> None:
         """Sanity check."""
-        for U1_cc, t1_c in zip(self.rotation_scc, self.translation_sc):
-            for U2_cc, t2_c in zip(self.rotation_scc, self.translation_sc):
-                U_cc = U1_cc @ U2_cc
-                t_c = t1_c @ U2_cc + t2_c
-                for U3_cc, t3_c in zip(self.rotation_scc, self.translation_sc):
-                    dt_c = t_c - t3_c
-                    if abs(dt_c - dt_c.round()).max() > 1e-10:
-                        continue
-                    if (U_cc != U3_cc).any():
-                        continue
-                    break
-                else:  # no break
+        R = np.ascontiguousarray(self.rotation_scc)
+        if len(R) == 0:
+            return
+        T = self.translation_sc
+        U_ss = np.matmul(R[:, None, :, :], R[None, :, :, :]).reshape(-1, 3, 3)
+
+        if not T.any():
+            rot_set = {U.tobytes() for U in R}
+            for U_cc in U_ss:
+                if U_cc.tobytes() not in rot_set:
                     raise SymmetryAnalysisBug(
                         'Sorry!  Try using spglib.standardize_cell(...)')
+            return
+
+        by_rot: dict[bytes, list[np.ndarray]] = defaultdict(list)
+        for U_cc, t_c in zip(R, T):
+            by_rot[U_cc.tobytes()].append(t_c)
+        t_ss = (np.einsum('ni,mij->nmj', T, R) + T[None, :, :]).reshape(-1, 3)
+        for U_cc, t_c in zip(U_ss, t_ss):
+            t_list = by_rot.get(U_cc.tobytes())
+            if t_list is None:
+                raise SymmetryAnalysisBug(
+                    'Sorry!  Try using spglib.standardize_cell(...)')
+            for t3_c in t_list:
+                dt_c = t_c - t3_c
+                if abs(dt_c - dt_c.round()).max() <= 1e-10:
+                    break
+            else:  # no break
+                raise SymmetryAnalysisBug(
+                    'Sorry!  Try using spglib.standardize_cell(...)')
 
 
 def symmetry_symbol(M_cc: np.ndarray) -> str:

@@ -33,6 +33,32 @@ PyObject* Operator_apply_gpu(OperatorObject *self, PyObject *args);
 
 #include <stdlib.h>
 
+void bmgs_fd_vt(const bmgsstencil* s, const double* a, const double* vt,
+                double* b);
+void bmgs_fd_vtz(const bmgsstencil* s, const double_complex* a, const double* vt,
+                 double_complex* b);
+
+static inline void eval_fd_stencil(const bmgsstencil* stencil,
+                                   const double* buf_m,
+                                   const double* vt,
+                                   double* out_m,
+                                   bool real)
+{
+  if (real) {
+    if (vt)
+      bmgs_fd_vt(stencil, buf_m, vt, out_m);
+    else
+      bmgs_fd(stencil, buf_m, out_m);
+  } else {
+    if (vt)
+      bmgs_fd_vtz(stencil, (const double_complex*)buf_m, vt,
+                  (double_complex*)out_m);
+    else
+      bmgs_fdz(stencil, (const double_complex*)buf_m,
+               (double_complex*)out_m);
+  }
+}
+
 static void Operator_dealloc(OperatorObject *self)
 {
 
@@ -95,10 +121,11 @@ static PyObject * Operator_relax(OperatorObject *self,
 // The actual computation routine for simple finite difference operation
 // Separating this routine helps using the same code in
 // C-preconditioner
-void apply_worker(OperatorObject *self, int chunksize, int start,
-		  int end, int thread_id, int nthreads,
-		  const double* in, double* out,
-		  bool real, const double_complex* ph)
+static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
+                              int end, int thread_id, int nthreads,
+                              const double* in, double* out,
+                              bool real, const double_complex* ph,
+                              const double* vt)
 {
   if (start >= end)
     return;
@@ -138,20 +165,26 @@ void apply_worker(OperatorObject *self, int chunksize, int start,
           bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
         }
       for (int m = 0; m < chunksize; m++)
-        if (real)
-          bmgs_fd(&self->stencil, buf + m * ng2, my_out + m * ng);
-        else
-          bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2),
-                                         (double_complex*) (my_out + m * ng));
+        eval_fd_stencil(&self->stencil, buf + m * ng2, vt, my_out + m * ng, real);
     }
+}
+
+void apply_worker(OperatorObject *self, int chunksize, int start,
+                  int end, int thread_id, int nthreads,
+                  const double* in, double* out,
+                  bool real, const double_complex* ph)
+{
+  apply_worker_impl(self, chunksize, start, end, thread_id, nthreads,
+                    in, out, real, ph, NULL);
 }
 
 // Double buffering async worker for central difference stencils
 // based on original code by Mads R. B. Kristensen - madsbk@diku.dk
-void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
-      int start, int end, int thread_id, int nthreads,
-		  const double* in, double* out,
-		  bool real, const double_complex* ph)
+static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunkinc,
+                                  int start, int end, int thread_id, int nthreads,
+                                  const double* in, double* out,
+                                  bool real, const double_complex* ph,
+                                  const double* vt)
 {
   if (start >= end)
     return;
@@ -217,12 +250,9 @@ void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
                      recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2, chunk);
         }
       for (int m = 0; m < chunk; m++)
-        if (real)
-          bmgs_fd(&self->stencil, buf + m * ng2 + odd * ng2 * chunksize,
-                                        my_out + m * ng);
-        else
-          bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2 + odd * ng2 * chunksize),
-                                         (double_complex*) (my_out + m * ng));
+        eval_fd_stencil(&self->stencil,
+                        buf + m * ng2 + odd * ng2 * chunksize,
+                        vt, my_out + m * ng, real);
       chunk = last_chunk;
     }
 
@@ -235,12 +265,9 @@ void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
                  recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2, last_chunk);
     }
   for (int m = 0; m < last_chunk; m++)
-    if (real)
-      bmgs_fd(&self->stencil, buf + m * ng2 + odd * ng2 * chunksize,
-                                    my_out + m * ng);
-    else
-      bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2 + odd * ng2 * chunksize),
-                                     (double_complex*) (my_out + m * ng));
+    eval_fd_stencil(&self->stencil,
+                    buf + m * ng2 + odd * ng2 * chunksize,
+                    vt, my_out + m * ng, real);
 }
 
 static PyObject * Operator_apply(OperatorObject *self,
@@ -248,26 +275,102 @@ static PyObject * Operator_apply(OperatorObject *self,
 {
   PyArrayObject* input;
   PyArrayObject* output;
-  PyArrayObject* phases = 0;
-  if (!PyArg_ParseTuple(args, "OO|O", &input, &output, &phases))
+  PyObject* phases_obj = Py_None;
+  PyObject* vt_obj = Py_None;
+  if (!PyArg_ParseTuple(args, "OO|OO", &input, &output, &phases_obj, &vt_obj))
     return NULL;
 
-  int nin = 1;
-  if (PyArray_NDIM(input) == 4)
-    nin = PyArray_DIMS(input)[0];
+  if (!PyArray_Check((PyObject*)input) || !PyArray_Check((PyObject*)output)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input and output must be numpy arrays.");
+    return NULL;
+  }
 
   boundary_conditions* bc = self->bc;
+  const int expected_type = (bc->ndouble == 1) ? NPY_DOUBLE : NPY_CDOUBLE;
+
+  if (!PyArray_ISCARRAY_RO(input) || !PyArray_ISCARRAY(output)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input and output must be contiguous arrays.");
+    return NULL;
+  }
+  if (PyArray_TYPE(input) != expected_type ||
+      PyArray_TYPE(output) != expected_type) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input/output dtype does not match operator precision.");
+    return NULL;
+  }
+
+  const int ndim = PyArray_NDIM(input);
+  if ((ndim != 3 && ndim != 4) || PyArray_NDIM(output) != ndim) {
+    PyErr_SetString(PyExc_ValueError,
+                    "input and output must be matching 3D or 4D arrays.");
+    return NULL;
+  }
+  for (int d = 0; d < ndim; d++) {
+    if (PyArray_DIM(input, d) != PyArray_DIM(output, d)) {
+      PyErr_SetString(PyExc_ValueError,
+                      "input and output shapes do not match.");
+      return NULL;
+    }
+  }
+  const int g_off = ndim - 3;
+  if (PyArray_DIM(input, g_off + 0) != bc->size1[0] ||
+      PyArray_DIM(input, g_off + 1) != bc->size1[1] ||
+      PyArray_DIM(input, g_off + 2) != bc->size1[2]) {
+    PyErr_SetString(PyExc_ValueError,
+                    "input/output grid shape does not match operator grid.");
+    return NULL;
+  }
+
+  int nin = (ndim == 4) ? (int)PyArray_DIM(input, 0) : 1;
+  bool real = (bc->ndouble == 1);
 
   const double* in = DOUBLEP(input);
   double* out = DOUBLEP(output);
   const double_complex* ph;
 
-  bool real = (PyArray_DESCR(input)->type_num == NPY_DOUBLE);
-
   if (real)
     ph = 0;
-  else
-    ph = COMPLEXP(phases);
+  else {
+    if (phases_obj == NULL || phases_obj == Py_None ||
+        !PyArray_Check(phases_obj)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "phases must be a numpy array for complex inputs.");
+      return NULL;
+    }
+    PyArrayObject* ph_arr = (PyArrayObject*)phases_obj;
+    if (PyArray_TYPE(ph_arr) != NPY_CDOUBLE ||
+        !PyArray_ISCARRAY_RO(ph_arr) ||
+        PyArray_SIZE(ph_arr) != 6) {
+      PyErr_SetString(PyExc_ValueError,
+                      "phases must be a contiguous complex128 array of size 6.");
+      return NULL;
+    }
+    ph = COMPLEXP(ph_arr);
+  }
+
+  const double* vt = NULL;
+  if (vt_obj != NULL && vt_obj != Py_None) {
+    if (!PyArray_Check(vt_obj)) {
+      PyErr_SetString(PyExc_TypeError, "vt must be a numpy array.");
+      return NULL;
+    }
+    PyArrayObject* vt_arr = (PyArrayObject*)vt_obj;
+    const npy_intp expected =
+        (npy_intp)bc->size1[0] * bc->size1[1] * bc->size1[2];
+    if (PyArray_DESCR(vt_arr)->type_num != NPY_DOUBLE ||
+        !PyArray_IS_C_CONTIGUOUS(vt_arr) ||
+        PyArray_SIZE(vt_arr) != expected) {
+      PyErr_SetString(PyExc_ValueError,
+                      "vt must be a contiguous float64 grid array.");
+      return NULL;
+    }
+    vt = DOUBLEP(vt_arr);
+  }
+
+  if (nin <= 0)
+    Py_RETURN_NONE;
 
   // Chunk size must depend only on domain-invariant inputs so all MPI domain
   // ranks agree on message sizes and tag counts.
@@ -311,14 +414,13 @@ static PyObject * Operator_apply(OperatorObject *self,
   if (bc->cfd == 0)
 #endif
     {
-      apply_worker(self, chunksize, start, end, thread_id, nthreads,
-	       in, out, real, ph);
+      apply_worker_impl(self, chunksize, start, end, thread_id, nthreads,
+                        in, out, real, ph, vt);
     }
   else
     {
-
-      apply_worker_cfd(self, chunksize, chunkinc, start, end, thread_id, nthreads,
-	      in, out, real, ph);
+      apply_worker_cfd_impl(self, chunksize, chunkinc, start, end,
+                            thread_id, nthreads, in, out, real, ph, vt);
     }
 }
   Py_RETURN_NONE;

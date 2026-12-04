@@ -26,9 +26,26 @@ class FDHamiltonian(Hamiltonian):
                               out: XArray) -> None:
         assert isinstance(psit_nR, UGArray)
         assert isinstance(out, UGArray)
+        vt_data = vt_R.data
+        psit_data = psit_nR.data
+        out_data = out.data
+        if (hasattr(self.kin, 'operator') and self.kin.xp is np
+                and psit_data.ndim in (3, 4)
+                and psit_data.dtype == self.kin.dtype
+                and psit_data.dtype in (np.float64, np.complex128)
+                and out_data.dtype == psit_data.dtype
+                and psit_data.shape == out_data.shape
+                and vt_data.shape == tuple(self._gd.n_c)
+                and psit_data.shape[-3:] == vt_data.shape
+                and vt_data.dtype == np.float64 and vt_data.flags.c_contiguous
+                and psit_data.flags.c_contiguous
+                and out_data.flags.c_contiguous):
+            self.kin.operator.apply(psit_data, out_data,
+                                    psit_nR.desc.phase_factor_cd, vt_data)
+            return
         self.kin(psit_nR, out)
-        for p, o in zips(psit_nR.data, out.data):
-            o += p * vt_R.data
+        for p, o in zips(psit_data, out_data):
+            o += p * vt_data
 
     def apply_mgga(self,
                    dedtaut_R: UGArray,
@@ -50,14 +67,11 @@ class FDHamiltonian(Hamiltonian):
                 out_R.data -= tmp_R.data
 
     def create_preconditioner(self, blocksize, xp=np):
-        from types import SimpleNamespace
-
         from gpaw.preconditioner import Preconditioner as PC
         pc = PC(self._gd, self.kin, self.grid.dtype, blocksize, xp=xp)
 
         def apply(psit, residuals, out, ekin_n=None):
-            kpt = SimpleNamespace(phase_cd=psit.desc.phase_factor_cd)
-            pc(residuals.data, kpt, out=out.data)
+            pc(residuals.data, out=out.data, phases=psit.desc.phase_factor_cd)
 
         return apply
 

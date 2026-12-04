@@ -20,7 +20,7 @@ from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.pw.hamiltonian import PWHamiltonian
 from gpaw.new.pw.hybrids import PWHybridHamiltonian
 from gpaw.utilities import as_real_dtype
-from gpaw.utilities.blas import axpy
+from gpaw.utilities.blas import axpy, which_axpy
 
 
 def slparams(nbands: int,
@@ -191,9 +191,12 @@ class PWFDEigensolver(Eigensolver):
             if eig_error < temp_eig_error:
                 eig_error = temp_eig_error
 
-        wfs_error = ibzwfs.kpt_band_comm.sum_scalar(
-            float(wfs_error)) * ibzwfs.spin_degeneracy
-        eig_error = ibzwfs.kpt_band_comm.max_scalar(eig_error)
+        if ibzwfs.kpt_band_comm.size > 1:
+            wfs_error = ibzwfs.kpt_band_comm.sum_scalar(
+                float(wfs_error)) * ibzwfs.spin_degeneracy
+            eig_error = ibzwfs.kpt_band_comm.max_scalar(eig_error)
+        else:
+            wfs_error = float(wfs_error) * ibzwfs.spin_degeneracy
 
         return eig_error, wfs_error, energies
 
@@ -230,8 +233,21 @@ def calculate_residuals(psit_nX,
     """
     xp = residual_nX.xp
     if xp is np:
-        for r, e, p in zips(residual_nX.data, eig_n, psit_nX.data):
-            axpy(-e, p, r)
+        r_data = residual_nX.data
+        p_data = psit_nX.data
+        nb = len(eig_n)
+        if (nb > 0 and r_data.size > 0 and
+                r_data.flags.c_contiguous and p_data.flags.c_contiguous and
+                r_data.dtype == p_data.dtype and
+                r_data.dtype.type in which_axpy):
+            axpy_fn = which_axpy[r_data.dtype.type]
+            r2d = r_data.reshape(nb, -1)
+            p2d = p_data.reshape(nb, -1)
+            for idx in range(nb):
+                axpy_fn(p2d[idx], r2d[idx], a=-float(eig_n[idx]))
+        else:
+            for r, e, p in zips(r_data, eig_n, p_data):
+                axpy(-e, p, r)
     else:
         eig_n = xp.asarray(eig_n, dtype=as_real_dtype(residual_nX.data.dtype))
         calculate_residuals_gpu(residual_nX.data, eig_n, psit_nX.data)
@@ -239,7 +255,7 @@ def calculate_residuals(psit_nX,
     dH(P_ani, P1_ani)
     P_ani.block_diag_multiply(dS_aii, out_ani=P2_ani)
 
-    P2_ani.matrix.data *= eig_n[:, np.newaxis]
-
-    P1_ani.data -= P2_ani.data
+    if P2_ani.data.size > 0:
+        P2_ani.matrix.data *= eig_n[:, np.newaxis]
+        P1_ani.data -= P2_ani.data
     pt_aiX.add_to(residual_nX, P1_ani)

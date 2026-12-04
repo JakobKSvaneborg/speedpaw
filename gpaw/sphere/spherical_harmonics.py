@@ -81,14 +81,17 @@ g = [1.0]
 for l in range(11):
     g.append(g[-1] * (l + 0.5))
 
+_gam_2pi = 2.0 * pi
+_inv_g = tuple(1.0 / val for val in g)
+
 
 def gam(n0, n1, n2):
-    h0 = n0 // 2
-    h1 = n1 // 2
-    h2 = n2 // 2
-    if 2 * h0 != n0 or 2 * h1 != n1 or 2 * h2 != n2:
+    if (n0 | n1 | n2) & 1 or n0 < 0 or n1 < 0 or n2 < 0:
         return 0.0
-    return 2.0 * pi * g[h0] * g[h1] * g[h2] / g[1 + h0 + h1 + h2]
+    h0 = n0 >> 1
+    h1 = n1 >> 1
+    h2 = n2 >> 1
+    return _gam_2pi * g[h0] * g[h1] * g[h2] * _inv_g[1 + h0 + h1 + h2]
 
 
 def Y0(l, m):

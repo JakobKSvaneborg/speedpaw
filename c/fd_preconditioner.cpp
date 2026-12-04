@@ -12,6 +12,7 @@
 #endif
 
 #include "extensions.h"
+#include "gpaw_utils.h"
 #include "operators.h"
 #include "transformers.h"
 #include "threading.h"
@@ -26,132 +27,83 @@
                                 PyArray_NDIM(a) * sizeof(PyArray_DIMS(a)[0])) == 0)
 
 /*
- * Array operations for the preconditioner. BLAS routines are not sensible
- * here since those might be multithreaded. Nested multithreading is not
- * a smart move performance-wise in general unless you really know what
- * you are doing.
- *
- * With a decent compiler there should be no need for optimization by hand.
- */
-
-#define ARRAY_NEGATE(name, type)                                        \
-static void                                                             \
-name(type *x, int start, int end, int size)                             \
-{                                                                       \
-    int i;                                                              \
-                                                                        \
-    x += start * size;                                                  \
-    for (i = 0; i < (end - start) * size; i++)                          \
-        x[i] = -x[i];                                                   \
-}
-
-ARRAY_NEGATE(array_negate,  double)
-ARRAY_NEGATE(array_negatez, double_complex)
-
-#define ARRAY_SUB(name, type)                                           \
-static void                                                             \
-name(type *x, const type *y, int start, int end, int size)              \
-{                                                                       \
-    int i;                                                              \
-                                                                        \
-    x += start * size;                                                  \
-    y += start * size;                                                  \
-    for (i = 0; i < (end - start) * size; i++)                          \
-        x[i] -= y[i];                                                   \
-}
-
-ARRAY_SUB(array_sub,  double)
-ARRAY_SUB(array_subz, double_complex)
-
-#define ARRAY_SUB_MULT(name, type)                                      \
-static void                                                             \
-name(type *x, const type *y, double a, int start, int end, int size)    \
-{                                                                       \
-    int i;                                                              \
-                                                                        \
-    x += start * size;                                                  \
-    y += start * size;                                                  \
-    for (i = 0; i < (end - start) * size; i++)                          \
-        x[i] -= a * y[i];                                               \
-}
-
-ARRAY_SUB_MULT(array_sub_mult,  double)
-ARRAY_SUB_MULT(array_sub_multz, double_complex)
-
-#define ARRAY_MULTO(name, type)                                         \
-static void                                                             \
-name(type *x, const type *y, double a, int start, int end, int size)    \
-{                                                                       \
-    int i;                                                              \
-                                                                        \
-    x += start * size;                                                  \
-    y += start * size;                                                  \
-    for (i = 0; i < (end - start) * size; i++)                          \
-        x[i] = a * y[i];                                                \
-}
-
-ARRAY_MULTO(array_multo,  double)
-ARRAY_MULTO(array_multoz, double_complex)
-
-/*
- * Implements the computational part of the preconditioner in C. In overall,
- * it is at least somewhat faster than the original Python code. There is less
- * overhead. The performance is even better with multiple threads since
- * synchronizations are largely eliminated and threads can be kept running
- * throughout the computation.
- *
- * This code is a drop-in replacement for the computational Python code.
- * However, this code does not do administrative tasks, such as buffer
- * allocation. Those things are done reliably a lot easier in Python.
+ * Implements the computational part of the preconditioner in C.
+ * Component-wise operations on complex arrays are performed on the underlying
+ * real/imaginary double streams of length 2 * size, enabling uniform SIMD
+ * vectorization and fused passes across fine and coarse grids.
  */
 
 PyObject *fd_precond(PyObject *self, PyObject *args)
 {
     PyArrayObject *d0, *q0, *r1, *d1, *q1, *r2, *d2, *q2;
-    PyArrayObject *residuals, *nresiduals, *phases;
+    PyArrayObject *residuals;
+    PyObject *nresiduals_obj, *phases_obj = Py_None;
     TransformerObject *rest0, *rest1, *intp1, *intp2;
     OperatorObject *kin0, *kin1, *kin2;
     double step;
-    int size0, size1, size2;  /* Grid sizes on different levels */
+    size_t size0, size1, size2;  /* Grid sizes on different levels */
     int nin;
 
     if (PyArg_ParseTuple(args, "OOOOOOOOOOOOOOOOOd|O",
                 &rest0, &rest1, &intp1, &intp2, &kin0, &kin1, &kin2,
                 &d0, &q0, &r1, &d1, &q1, &r2, &d2, &q2,
-                &residuals, &nresiduals, &step, &phases) == 0)
+                &residuals, &nresiduals_obj, &step, &phases_obj) == 0)
         return NULL;
 
-    /* Input and output buffers */
-    const double* in;
-    double* out;
+    if (!PyArray_Check((PyObject*)residuals) ||
+        !PyArray_Check((PyObject*)d0) || !PyArray_Check((PyObject*)q0) ||
+        !PyArray_Check((PyObject*)r1) || !PyArray_Check((PyObject*)d1) ||
+        !PyArray_Check((PyObject*)q1) || !PyArray_Check((PyObject*)r2) ||
+        !PyArray_Check((PyObject*)d2) || !PyArray_Check((PyObject*)q2)) {
+        PyErr_SetString(PyExc_TypeError, "All array arguments must be numpy arrays.");
+        return NULL;
+    }
 
-    /*
-     * Check parameters. Sometimes it tends to save time... It is anything
-     * but foolproof, however.
-     */
+    const int ndouble = kin0->bc->ndouble;
+    if (rest0->bc->ndouble != ndouble || rest1->bc->ndouble != ndouble ||
+        intp1->bc->ndouble != ndouble || intp2->bc->ndouble != ndouble ||
+        kin1->bc->ndouble != ndouble || kin2->bc->ndouble != ndouble) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Inconsistent real/complex precision across operators.");
+        return NULL;
+    }
+    const int expected_type = (ndouble == 1) ? NPY_DOUBLE : NPY_CDOUBLE;
 
-    /*
-     * Resolve the number of input grids. Array residuals can contain
-     * either a single or multiple grids.
-     */
+    if (!PyArray_ISCARRAY_RO(residuals) ||
+        !PyArray_ISCARRAY(d0) || !PyArray_ISCARRAY(q0) ||
+        !PyArray_ISCARRAY(r1) || !PyArray_ISCARRAY(d1) ||
+        !PyArray_ISCARRAY(q1) || !PyArray_ISCARRAY(r2) ||
+        !PyArray_ISCARRAY(d2) || !PyArray_ISCARRAY(q2)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "residuals and work arrays must be C-contiguous.");
+        return NULL;
+    }
+    if (PyArray_TYPE(residuals) != expected_type ||
+        PyArray_TYPE(d0) != expected_type || PyArray_TYPE(q0) != expected_type ||
+        PyArray_TYPE(r1) != expected_type || PyArray_TYPE(d1) != expected_type ||
+        PyArray_TYPE(q1) != expected_type || PyArray_TYPE(r2) != expected_type ||
+        PyArray_TYPE(d2) != expected_type || PyArray_TYPE(q2) != expected_type) {
+        PyErr_SetString(PyExc_TypeError,
+                        "residuals and work arrays must match operator dtype.");
+        return NULL;
+    }
+    if (PyArray_DATA(d0) == PyArray_DATA(residuals)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Output d0 must not alias residuals.");
+        return NULL;
+    }
+
+    /* Resolve the number of input grids. Array residuals can contain
+     * either a single or multiple grids. */
     nin = 1;
     if (PyArray_NDIM(residuals) == 4)
-        nin = PyArray_DIMS(residuals)[0];
+        nin = (int)PyArray_DIMS(residuals)[0];
     else if (PyArray_NDIM(residuals) != 3) {
         PyErr_SetString(PyExc_TypeError, "Bad array dimension.");
         return NULL;
     }
-    assert(nin >= 0);  /* Paranoia. */
+    assert(nin >= 0);
 
-    /* Calculate the size of a single grid on every level of coarseness. */
-    size0 = PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
-    size1 = PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
-    size2 = PyArray_DIMS(d2)[1] * PyArray_DIMS(d2)[2] * PyArray_DIMS(d2)[3];
-
-    /*
-     * Scrutinize the array shapes since the correctness of upcoming
-     * computatons depends heavily on them.
-     */
     if (PyArray_NDIM(d0) != 4 || PyArray_NDIM(q0) != 4 ||
         PyArray_NDIM(r1) != 4 || PyArray_NDIM(d1) != 4 || PyArray_NDIM(q1) != 4 ||
         PyArray_NDIM(r2) != 4 || PyArray_NDIM(d2) != 4 || PyArray_NDIM(q2) != 4) {
@@ -159,11 +111,33 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 "Work arrays do not have 4 dimensions.");
         return NULL;
     }
-    if (!DIMS_SAME(residuals, nresiduals)) {
-        PyErr_SetString(PyExc_TypeError,
-          "Arrays residuals and nresiduals do not have the same shape.");
-        return NULL;
+
+    /* Calculate the size of a single grid on every level of coarseness. */
+    size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
+    size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
+    size2 = (size_t)PyArray_DIMS(d2)[1] * PyArray_DIMS(d2)[2] * PyArray_DIMS(d2)[3];
+
+    PyArrayObject* nresiduals = NULL;
+    if (nresiduals_obj != NULL && nresiduals_obj != Py_None) {
+        if (!PyArray_Check(nresiduals_obj)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "nresiduals must be a numpy array or None.");
+            return NULL;
+        }
+        nresiduals = (PyArrayObject*)nresiduals_obj;
+        if (!PyArray_ISCARRAY_RO(nresiduals) ||
+            PyArray_TYPE(nresiduals) != expected_type) {
+            PyErr_SetString(PyExc_TypeError,
+                            "nresiduals must be contiguous and match operator dtype.");
+            return NULL;
+        }
+        if (!DIMS_SAME(residuals, nresiduals)) {
+            PyErr_SetString(PyExc_TypeError,
+              "Arrays residuals and nresiduals do not have the same shape.");
+            return NULL;
+        }
     }
+
     if (!DIMS_SAME(d0, q0)) {
         PyErr_SetString(PyExc_TypeError,
           "Arrays d0 and q0 do not have the same shape.");
@@ -195,12 +169,29 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    /* Checks for non-strided arrays and contiguous data would be nice. */
+    bool real = (ndouble == 1);
 
-    bool real = (PyArray_DESCR(residuals)->type_num == NPY_DOUBLE);
+    const double_complex* ph = NULL;
+    if (!real) {
+        if (phases_obj == NULL || phases_obj == Py_None ||
+            !PyArray_Check(phases_obj)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "phases must be a numpy array for complex inputs.");
+            return NULL;
+        }
+        PyArrayObject* ph_arr = (PyArrayObject*)phases_obj;
+        if (PyArray_TYPE(ph_arr) != NPY_CDOUBLE ||
+            !PyArray_ISCARRAY_RO(ph_arr) ||
+            PyArray_SIZE(ph_arr) != 6) {
+            PyErr_SetString(PyExc_ValueError,
+                            "phases must be a contiguous complex128 array of size 6.");
+            return NULL;
+        }
+        ph = COMPLEXP(ph_arr);
+    }
 
-    const double_complex* ph;
-    ph = (real != 0) ? NULL : COMPLEXP(phases);
+    if (nin == 0)
+        Py_RETURN_NONE;
 
     // Chunk size must depend only on domain-invariant inputs across MPI ranks.
     int chunksize = (nin >= 4) ? 4 : ((nin > 0) ? nin : 1);
@@ -217,6 +208,25 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     bc_ensure_threads(kin1->bc, max_threads);
     bc_ensure_threads(kin2->bc, max_threads);
 
+    const size_t nd = real ? 1 : 2;
+    const size_t n0 = size0 * nd;
+    const size_t n1 = size1 * nd;
+    const size_t n2 = size2 * nd;
+
+    const double* const res_base = DOUBLEP(residuals);
+    const double* const nres_base = nresiduals ? DOUBLEP(nresiduals) : NULL;
+    double* const d0_base = DOUBLEP(d0);
+    double* const q0_base = DOUBLEP(q0);
+    double* const r1_base = DOUBLEP(r1);
+    double* const d1_base = DOUBLEP(d1);
+    double* const q1_base = DOUBLEP(q1);
+    double* const r2_base = DOUBLEP(r2);
+    double* const d2_base = DOUBLEP(d2);
+    double* const q2_base = DOUBLEP(q2);
+
+    const double step4 = 4.0 * step;
+    const double step16 = 16.0 * step;
+
     #pragma omp parallel
     {
         int nthreads, thread_id;
@@ -224,139 +234,127 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 
 #ifdef _OPENMP
         nthreads = omp_get_num_threads();
-        thread_id    = omp_get_thread_num();
+        thread_id = omp_get_thread_num();
 #else
         nthreads = 1;
-        thread_id    = 0;
+        thread_id = 0;
 #endif
 
         /* Partition the grids among threads. */
         SHARE_WORK(nin, nthreads, thread_id, &start, &end);
 
-        /* Restrict (-residuals) -> r1. */
-        in   = DOUBLEP(nresiduals);
-        out  = DOUBLEP(r1);
-        transapply_worker(rest0, chunksize, start, end, thread_id, nthreads,
-			  in, out, real, ph );
+        for (int b0 = start; b0 < end; b0 += chunksize) {
+            int b1 = (b0 + chunksize < end) ? (b0 + chunksize) : end;
+            int nb = b1 - b0;
+            const size_t off0 = (size_t)b0 * n0;
+            const size_t off1 = (size_t)b0 * n1;
+            const size_t off2 = (size_t)b0 * n2;
+            const size_t len0 = (size_t)nb * n0;
+            const size_t len1 = (size_t)nb * n1;
+            const size_t len2 = (size_t)nb * n2;
 
-        /* d1 <- 4 * step * r1 */
-        if (real != 0)
-            array_multo(DOUBLEP(d1), DOUBLEP(r1), 4 * step, start, end, size1);
-        else
-            array_multoz(COMPLEXP(d1), COMPLEXP(r1), 4 * step,
-                    start, end, size1);
+            const double* GPAW_RESTRICT resp = res_base + off0;
+            double* GPAW_RESTRICT d0p = d0_base + off0;
+            double* GPAW_RESTRICT q0p = q0_base + off0;
+            double* GPAW_RESTRICT r1p = r1_base + off1;
+            double* GPAW_RESTRICT d1p = d1_base + off1;
+            double* GPAW_RESTRICT q1p = q1_base + off1;
+            double* GPAW_RESTRICT r2p = r2_base + off2;
+            double* GPAW_RESTRICT d2p = d2_base + off2;
+            double* GPAW_RESTRICT q2p = q2_base + off2;
 
-        /* Apply d1 --kin1--> q1. */
-        in   = DOUBLEP(d1);
-        out  = DOUBLEP(q1);
-        apply_worker(kin1, chunksize, start, end, thread_id, nthreads,
-		     in, out, real, ph);
+            /* Restrict (-residuals) -> r1. If nresiduals is omitted (None),
+             * restrict residuals directly and negate on the 8x smaller grid r1. */
+            if (nres_base) {
+                transapply_worker(rest0, nb, b0, b1, thread_id, nthreads,
+                                  nres_base, r1_base, real, ph);
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len1; i++)
+                    d1p[i] = step4 * r1p[i];
+            } else {
+                transapply_worker(rest0, nb, b0, b1, thread_id, nthreads,
+                                  res_base, r1_base, real, ph);
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len1; i++) {
+                    double v = -r1p[i];
+                    r1p[i] = v;
+                    d1p[i] = step4 * v;
+                }
+            }
 
-        /* q1 -= r1 */
-        if (real != 0)
-            array_sub(DOUBLEP(q1), DOUBLEP(r1), start, end, size1);
-        else
-            array_subz(COMPLEXP(q1), COMPLEXP(r1), start, end, size1);
+            /* Apply d1 --kin1--> q1. */
+            apply_worker(kin1, nb, b0, b1, thread_id, nthreads,
+                         d1_base, q1_base, real, ph);
 
-        /* Restrict q1 -> r2. */
-        in   = DOUBLEP(q1);
-        out  = DOUBLEP(r2);
-        transapply_worker(rest1, chunksize, start, end, thread_id, nthreads,
-			  in, out, real, ph);
+            /* q1 -= r1 */
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (size_t i = 0; i < len1; i++)
+                q1p[i] -= r1p[i];
 
-        /* d2 <- 16 * step * r2 */
-        if (real != 0)
-            array_multo(DOUBLEP(d2), DOUBLEP(r2), 16 * step,
-                    start, end, size2);
-        else
-            array_multoz(COMPLEXP(d2), COMPLEXP(r2), 16 * step,
-                    start, end, size2);
+            /* Restrict q1 -> r2. */
+            transapply_worker(rest1, nb, b0, b1, thread_id, nthreads,
+                              q1_base, r2_base, real, ph);
 
-        /* Apply d2 --kin2--> q2. */
-        in   = DOUBLEP(d2);
-        out  = DOUBLEP(q2);
-        apply_worker(kin2, chunksize, start, end, thread_id, nthreads,
-		 in, out, real, ph);
+            /* d2 <- 16 * step * r2 */
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (size_t i = 0; i < len2; i++)
+                d2p[i] = step16 * r2p[i];
 
-        /*
-         * q2 -= r2
-         * d2 -= 16 * step * q2
-         */
-        if (real != 0) {
-            array_sub(DOUBLEP(q2), DOUBLEP(r2), start, end, size2);
-            array_sub_mult(DOUBLEP(d2), DOUBLEP(q2), 16 * step,
-                    start, end, size2);
-        }
-        else {
-            array_subz(COMPLEXP(q2), COMPLEXP(r2), start, end, size2);
-            array_sub_multz(COMPLEXP(d2), COMPLEXP(q2), 16 * step,
-                    start, end, size2);
-        }
+            /* Apply d2 --kin2--> q2. */
+            apply_worker(kin2, nb, b0, b1, thread_id, nthreads,
+                         d2_base, q2_base, real, ph);
 
-        /* Interpolate d2 -> q1. */
-        in   = DOUBLEP(d2);
-        out  = DOUBLEP(q1);
-        transapply_worker(intp2, chunksize, start, end, thread_id, nthreads,
-			  in, out, real, ph);
+            /* q2 -= r2; d2 -= 16 * step * q2 (fused, q2 is dead afterwards). */
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (size_t i = 0; i < len2; i++)
+                d2p[i] -= step16 * (q2p[i] - r2p[i]);
 
-        /* d1 -= q1 */
-        if (real != 0)
-            array_sub(DOUBLEP(d1), DOUBLEP(q1), start, end, size1);
-        else
-            array_subz(COMPLEXP(d1), COMPLEXP(q1), start, end, size1);
+            /* Interpolate d2 -> q1. */
+            transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
+                              d2_base, q1_base, real, ph);
 
-        /* Apply d1 --kin1--> q1. */
-        in   = DOUBLEP(d1);
-        out  = DOUBLEP(q1);
-        apply_worker(kin1, chunksize, start, end, thread_id, nthreads,
-		 in, out, real, ph);
+            /* d1 -= q1 */
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (size_t i = 0; i < len1; i++)
+                d1p[i] -= q1p[i];
 
-        /*
-         * q1 -= r1
-         * d1 -= 4 * step * q1
-         */
-        if (real != 0) {
-            array_sub(DOUBLEP(q1), DOUBLEP(r1), start, end, size1);
-            array_sub_mult(DOUBLEP(d1), DOUBLEP(q1), 4 * step,
-                    start, end, size1);
-        }
-        else {
-            array_subz(COMPLEXP(q1), COMPLEXP(r1), start, end, size1);
-            array_sub_multz(COMPLEXP(d1), COMPLEXP(q1), 4 * step,
-                    start, end, size1);
-        }
+            /* Apply d1 --kin1--> q1. */
+            apply_worker(kin1, nb, b0, b1, thread_id, nthreads,
+                         d1_base, q1_base, real, ph);
 
-        /* Interpolate (-d1) -> d0. Do negation in place. */
-        if (real != 0)
-            array_negate(DOUBLEP(d1), start, end, size1);
-        else
-            array_negatez(COMPLEXP(d1), start, end, size1);
-        in   = DOUBLEP(d1);
-        out  = DOUBLEP(d0);
-        transapply_worker(intp1, chunksize, start, end, thread_id, nthreads,
-			  in, out, real, ph);
+            /* q1 -= r1; d1 -= 4 * step * q1; d1 = -d1 (fused, q1 is dead). */
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (size_t i = 0; i < len1; i++)
+                d1p[i] = step4 * (q1p[i] - r1p[i]) - d1p[i];
 
-        /* Apply d0 --kin0--> q0. */
-        in   = DOUBLEP(d0);
-        out  = DOUBLEP(q0);
-        apply_worker(kin0, chunksize, start, end, thread_id, nthreads,
-		 in, out, real, ph);
+            /* Interpolate d1 -> d0. */
+            transapply_worker(intp1, nb, b0, b1, thread_id, nthreads,
+                              d1_base, d0_base, real, ph);
 
-        /*
-         * q0 -= residuals
-         * d0 -= step * q0
-         * d0 *= -1
-         */
-        if (real != 0) {
-            array_sub(DOUBLEP(q0), DOUBLEP(residuals), start, end, size0);
-            array_sub_mult(DOUBLEP(d0), DOUBLEP(q0), step, start, end, size0);
-            array_negate(DOUBLEP(d0), start, end, size0);
-        }
-        else {
-            array_subz(COMPLEXP(q0), COMPLEXP(residuals), start, end, size0);
-            array_sub_multz(COMPLEXP(d0), COMPLEXP(q0),
-                    step, start, end, size0);
-            array_negatez(COMPLEXP(d0), start, end, size0);
+            /* Apply d0 --kin0--> q0. */
+            apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
+                         d0_base, q0_base, real, ph);
+
+            /* q0 -= residuals; d0 -= step * q0; d0 = -d0 (fused, q0 is dead). */
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (size_t i = 0; i < len0; i++)
+                d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
         }
     }
 
