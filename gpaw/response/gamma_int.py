@@ -13,7 +13,6 @@ class GammaIntegral(Sequence):
         self._cached_items = []
         for qweight, qf_v in self.integral_domain:
             sqrtV_G = self.coulomb.sqrtV(qpd=self.qpd, q_v=qf_v)
-            V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
 
             def chi0_mapping(chi0_GG, chi0_vv, chi0_xvG, out_GG=None,
                              _qf_v=qf_v):
@@ -27,14 +26,13 @@ class GammaIntegral(Sequence):
                 return out_GG
 
             self._cached_items.append(
-                (qweight, sqrtV_G, chi0_mapping, V_GG))
+                (qweight, sqrtV_G, chi0_mapping))
 
     def __len__(self):
         return len(self.integral_domain)
 
     def __getitem__(self, q):
-        qweight, sqrtV_G, chi0_mapping, _ = self._cached_items[q]
-        return qweight, sqrtV_G, chi0_mapping
+        return self._cached_items[q]
 
 
 class GammaIntegralDomain(Sequence):

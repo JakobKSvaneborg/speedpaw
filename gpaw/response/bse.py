@@ -717,7 +717,7 @@ class BSEBackend:
                     else:
                         ut_ik_nR = gs.gd.empty(0, gs.dtype)
                 nbytes = ut_ik_nR.nbytes
-                while ibz_bytes + nbytes > max_cache_bytes and ibz_ut_cache:
+                while ibz_bytes + bz_bytes + nbytes > max_cache_bytes and ibz_ut_cache:
                     _, (_, old_bytes) = ibz_ut_cache.popitem(last=False)
                     ibz_bytes -= old_bytes
                 ibz_ut_cache[ibz_key] = (ut_ik_nR, nbytes)
@@ -738,8 +738,8 @@ class BSEBackend:
             kpt_obj = KPoint(s, K, n1, n2, n2 - n1, n1, n2,
                              ut_nR, eps_n, f_n, P_ani, k_c)
             kpt_bytes = ut_nR.nbytes + sum(P.nbytes for P in P_ani)
-            while (bz_bytes + kpt_bytes > max_cache_bytes
-                   and len(bz_kpt_cache) >= 8):
+            while (ibz_bytes + bz_bytes + kpt_bytes > max_cache_bytes
+                   and len(bz_kpt_cache) > 4 * self.gs.nspins):
                 _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
                 bz_bytes -= old_bytes
             bz_kpt_cache[key] = (kpt_obj, kpt_bytes)

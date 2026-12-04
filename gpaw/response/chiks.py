@@ -308,20 +308,22 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         nt, nZ = x_tZ.shape
         nG = chiks_ZgG.shape[2]
         ng = chiks_ZgG.shape[1]
-        if nt == 0 or nZ == 0 or ng == 0 or nG == 0:
+        if nt == 0 or nZ == 0 or nG == 0:
             return
 
         with self.context.timer('Set up gcc and xf'):
-            # Multiply the temporal part with the k-point integration weight
-            x_Zt = np.ascontiguousarray(weight * x_tZ.T)
-
-            # Set up f_kt(G+q) and g_kt^*(G'+q)
+            # Set up f_kt(G+q) and g_kt^*(G'+q) collectively on blockcomm
             f_tG = matrix_element1.get_global_array()
             if matrix_element2 is matrix_element1:
                 g_tG = f_tG
             else:
                 g_tG = matrix_element2.get_global_array()
 
+            if ng == 0:
+                return
+
+            # Multiply the temporal part with the k-point integration weight
+            x_Zt = np.ascontiguousarray(weight * x_tZ.T)
             f_gt = np.ascontiguousarray(f_tG[:, myslice].T)
 
         tchunk = max(16, min(256, (64 * 1024 * 1024) // (nZ * ng * 16)))
@@ -353,19 +355,22 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         nt, nZ = x_tZ.shape
         nG = chiks_GZg.shape[0]
         ng = chiks_GZg.shape[2]
-        if nt == 0 or nZ == 0 or ng == 0 or nG == 0:
+        if nt == 0 or nZ == 0 or nG == 0:
             return
 
         with self.context.timer('Set up gcc and xf'):
-            # Multiply the temporal part with the k-point integration weight
-            x_tZ *= weight
-
-            # Set up f_kt(G+q) and g_kt^*(G'+q)
+            # Set up f_kt(G+q) and g_kt^*(G'+q) collectively on blockcomm
             f_tG = matrix_element1.get_global_array()
             if matrix_element2 is matrix_element1:
                 g_tG = f_tG
             else:
                 g_tG = matrix_element2.get_global_array()
+
+            if ng == 0:
+                return
+
+            # Multiply the temporal part with the k-point integration weight
+            x_tZ *= weight
             f_tg = f_tG[:, myslice]
 
         tchunk = max(16, min(256, (64 * 1024 * 1024) // (nZ * ng * 16)))

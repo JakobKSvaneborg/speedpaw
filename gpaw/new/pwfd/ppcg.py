@@ -137,6 +137,7 @@ class PPCG(PWFDEigensolver):
         b = wfs.psit_nX.mydims[0]
         dtype_size = wfs.psit_nX.data.dtype.itemsize
         band_bytes = b * max(1, prod(ibzwfs.get_max_shape())) * dtype_size
+        band_bytes = int(ibzwfs.comm.max_scalar(band_bytes))
         self.maintain_hp = (
             self.include_cg and self.niter > 1 and
             (self.max_buffer_mem is None or band_bytes <= self.max_buffer_mem))

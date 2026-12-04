@@ -38,7 +38,9 @@ class LCAODFTComponentsBuilder(DFTComponentsBuilder):
 
         try:
             mode = params.mode
-            params.mode = mode.from_param(mode_dict)
+            inner_mode = mode.from_param(mode_dict)
+            inner_mode._from_lcao = True
+            params.mode = inner_mode
             self.builder = params.mode.dft_components_builder(
                 atoms, params, log=log, comm=comm)
         finally:

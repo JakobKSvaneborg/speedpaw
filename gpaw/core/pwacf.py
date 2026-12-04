@@ -92,7 +92,7 @@ class PWAtomCenteredFunctions(AtomCenteredFunctions):
         lfc = self._lfc
         assert lfc is not None
         for G1, G2 in lfc.block():
-            f_GI = lfc.expand(G1, G2, cc=False)
+            f_GI = lfc._expand_buffered(G1, G2, cc=False)
             a_nG = out_nG.data[:, G1:G2]
             if lfc.real:
                 a_nG = a_nG.view(f_GI.dtype)
@@ -287,6 +287,12 @@ class PWLFC:  # (BaseLFC)
         cc: bool
             Complex conjugate.
         """
+        return self._expand_impl(G1, G2, cc=cc, use_buf=False)
+
+    def _expand_buffered(self, G1=0, G2=None, cc=False):
+        return self._expand_impl(G1, G2, cc=cc, use_buf=True)
+
+    def _expand_impl(self, G1=0, G2=None, cc=False, *, use_buf=False):
         xp = self.xp
 
         if G2 is None:
@@ -302,14 +308,18 @@ class PWLFC:  # (BaseLFC)
         nrows = (G2 - G1) if not self.real else 2 * (G2 - G1)
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
-        if (self._f_GI_buf is None or
-                self._f_GI_buf.shape[0] < nrows or
-                self._f_GI_buf.shape[1] != self.nI or
-                self._f_GI_buf.dtype != fdtype):
-            max_nrows = (self.blocksize or self.Y_GL.shape[0]) * (
-                2 if self.real else 1)
-            self._f_GI_buf = xp.empty((max(max_nrows, nrows), self.nI), fdtype)
-        f_GI = self._f_GI_buf[:nrows]
+        if use_buf:
+            if (self._f_GI_buf is None or
+                    self._f_GI_buf.shape[0] < nrows or
+                    self._f_GI_buf.shape[1] != self.nI or
+                    self._f_GI_buf.dtype != fdtype):
+                max_nrows = (self.blocksize or self.Y_GL.shape[0]) * (
+                    2 if self.real else 1)
+                self._f_GI_buf = xp.empty(
+                    (max(max_nrows, nrows), self.nI), fdtype)
+            f_GI = self._f_GI_buf[:nrows]
+        else:
+            f_GI = xp.empty((nrows, self.nI), fdtype)
 
         if not self.save_memory:
             pwlfc_expand_old(f_Gs, self.emiGR_Ga[G1:G2], Y_GL,
@@ -371,7 +381,7 @@ class PWLFC:  # (BaseLFC)
         a_xG = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
 
         for G1, G2 in self.block():
-            f_GI = self.expand(G1, G2, cc=False)
+            f_GI = self._expand_buffered(G1, G2, cc=False)
 
             if self.real:
                 # f_IG = f_IG.view(float)
@@ -410,7 +420,7 @@ class PWLFC:  # (BaseLFC)
 
         x = 0.0
         for G1, G2 in self.block():
-            f_GI = self.expand(G1, G2, cc=not self.real)
+            f_GI = self._expand_buffered(G1, G2, cc=not self.real)
             if self.real:
                 if G1 == 0 and self.comm.rank == 0:
                     f_GI[0] *= 0.5
@@ -458,7 +468,7 @@ class PWLFC:  # (BaseLFC)
             nG_blk = G2 - G1
             if nG_blk == 0:
                 continue
-            f_GI = self.expand(G1, G2, cc=True)
+            f_GI = self._expand_buffered(G1, G2, cc=True)
             G_Gv = self.G_plus_k_Gv[G1:G2]
             if self.real:
                 needed = 3 * nx * 2 * nG_blk

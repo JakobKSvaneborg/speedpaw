@@ -135,10 +135,8 @@ static PyObject* Transformer_apply(TransformerObject *self, PyObject *args)
   bool real = (PyArray_DESCR(input)->type_num == NPY_DOUBLE);
   const double_complex* ph = (real ? 0 : COMPLEXP(phases));
 
-  int ng2 = bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
-  int chunksize = (ng2 > 262144) ? 4 : 8;
-  if (chunksize > nin)
-    chunksize = (nin > 0) ? nin : 1;
+  // Chunk size must depend only on domain-invariant inputs across MPI ranks.
+  int chunksize = (nin >= 4) ? 4 : ((nin > 0) ? nin : 1);
   if (getenv("GPAW_MPI_OPTIMAL_MSG_SIZE") != NULL)
     {
       int opt_msg_size = atoi(getenv("GPAW_MPI_OPTIMAL_MSG_SIZE"));

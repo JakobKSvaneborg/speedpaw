@@ -271,16 +271,9 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
             with self.context.timer('Initialize PAW corrections'):
                 self._F_aGii = self.gs.matrix_element_paw_corrections(
                     qpd, self.rshe_a, comm=self.context.comm)
-                self._F_aiGj = [
-                    np.ascontiguousarray(
-                        F_Gii.transpose(1, 0, 2), dtype=complex).reshape(
-                            (F_Gii.shape[1], F_Gii.shape[0] * F_Gii.shape[2]))
-                    for F_Gii in self._F_aGii]
-                self._F_ajGi = [
-                    np.ascontiguousarray(
-                        F_Gii.transpose(2, 0, 1), dtype=complex).reshape(
-                            (F_Gii.shape[2], F_Gii.shape[0] * F_Gii.shape[1]))
-                    for F_Gii in self._F_aGii]
+                na = len(self._F_aGii)
+                self._F_aiGj = [None] * na
+                self._F_ajGi = [None] * na
                 self._currentq_c = qpd.q_c
         return self._F_aGii
 
@@ -379,9 +372,7 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
         if nt == 0:
             return
         F_aGii = self.get_paw_corrections(matrix_element.qpd)
-        tchunk = 256
-        for a, (F_Gii, F_iGj, F_jGi) in enumerate(
-                zip(F_aGii, self._F_aiGj, self._F_ajGi)):
+        for a, F_Gii in enumerate(F_aGii):
             P1_h1i = np.ascontiguousarray(P1h[a], dtype=complex)
             P2_h2i = np.ascontiguousarray(P2h[a], dtype=complex)
             nh1, ni = P1_h1i.shape
@@ -389,7 +380,14 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
             nG = F_Gii.shape[0]
             if ni == 0 or nG == 0:
                 continue
+            tchunk = max(16, min(256, (64 * 1024 * 1024) // (nG * ni * 16)))
             if nh1 <= nh2:
+                F_iGj = self._F_aiGj[a]
+                if F_iGj is None:
+                    F_iGj = np.ascontiguousarray(
+                        F_Gii.transpose(1, 0, 2), dtype=complex).reshape(
+                            (F_Gii.shape[1], nG * F_Gii.shape[2]))
+                    self._F_aiGj[a] = F_iGj
                 PF_h1Gj = np.empty((nh1, nG * ni), dtype=complex)
                 mmm(1.0, P1_h1i.conj(), 'N', F_iGj, 'N', 0.0, PF_h1Gj)
                 PF_h1Gj = PF_h1Gj.reshape((nh1, nG, ni))
@@ -399,6 +397,12 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
                         PF_h1Gj[h1_myt[t0:t1]],
                         P2_h2i[h2_myt[t0:t1]][..., np.newaxis])[..., 0]
             else:
+                F_jGi = self._F_ajGi[a]
+                if F_jGi is None:
+                    F_jGi = np.ascontiguousarray(
+                        F_Gii.transpose(2, 0, 1), dtype=complex).reshape(
+                            (F_Gii.shape[2], nG * F_Gii.shape[1]))
+                    self._F_ajGi[a] = F_jGi
                 PF_h2Gi = np.empty((nh2, nG * ni), dtype=complex)
                 mmm(1.0, P2_h2i, 'N', F_jGi, 'N', 0.0, PF_h2Gi)
                 PF_h2Gi = PF_h2Gi.reshape((nh2, nG, ni))

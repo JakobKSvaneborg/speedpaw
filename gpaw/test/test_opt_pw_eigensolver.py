@@ -210,3 +210,34 @@ def test_matrix_invcholesky_large(comm):
         if comm.rank == 0:
             err = np.abs(S_out.data @ S_full @ S_out.data.T - np.eye(M)).max()
             assert err < 1e-10
+
+
+def test_fftw_subplan_preserves_data():
+    from gpaw.fftw import FFTWPlans, MEASURE, have_fftw
+    if not have_fftw():
+        pytest.skip('FFTW not compiled')
+    size_c = (8, 8, 8)
+    plan = FFTWPlans(size_c, float, flags=MEASURE, blocksize=5)
+    rng = np.random.default_rng(123)
+    in_R = rng.normal(size=(3, *size_c))
+    in_Q = np.fft.rfftn(in_R, axes=(1, 2, 3))
+    plan.tmp_Q[:3] = in_Q
+    plan.ifft(3)
+    ref_R = np.fft.irfftn(in_Q, s=size_c, axes=(1, 2, 3)) * np.prod(size_c)
+    assert np.allclose(plan.tmp_R[:3], ref_R, atol=1e-12)
+
+
+def test_pwacf_expand_does_not_alias():
+    pw = PWDesc(ecut=25.0, cell=[4.0, 4.0, 4.0], dtype=float)
+    spline = Spline.from_data(0, 1.5, [1.0, 0.5, 0.1, 0.0])
+    lfc = pw.atom_centered_functions(
+        [[spline]], np.array([[0.25, 0.25, 0.25]]), save_memory=True)
+    lfc._lazy_init()
+    f1 = lfc._lfc.expand(0, None, cc=False)
+    f1_orig = f1.copy()
+    arr = pw.empty(2)
+    arr.data[:] = 0.5
+    lfc.integrate(arr)
+    lfc.derivative(arr)
+    assert np.array_equal(f1, f1_orig)
+

@@ -192,33 +192,44 @@ void bc_get_buffers(boundary_conditions* bc, int thread_id,
 
   if (sendbuf) {
     if (nsend > tb->sendbuf_cap) {
+      size_t alloc_n = nsend > 0 ? nsend : 1;
+      double* p = (double*)malloc(alloc_n * sizeof(double));
+      assert(p != NULL);
       free(tb->sendbuf);
-      tb->sendbuf = GPAW_MALLOC(double, nsend);
+      tb->sendbuf = p;
       tb->sendbuf_cap = nsend;
     }
     *sendbuf = tb->sendbuf;
   }
   if (recvbuf) {
     if (nrecv > tb->recvbuf_cap) {
+      size_t alloc_n = nrecv > 0 ? nrecv : 1;
+      double* p = (double*)malloc(alloc_n * sizeof(double));
+      assert(p != NULL);
       free(tb->recvbuf);
-      tb->recvbuf = GPAW_MALLOC(double, nrecv);
+      tb->recvbuf = p;
       tb->recvbuf_cap = nrecv;
     }
     *recvbuf = tb->recvbuf;
   }
   if (buf) {
     if (nbuf > tb->buf_cap) {
+      size_t alloc_n = nbuf > 0 ? nbuf : 1;
+      double* p = (double*)calloc(alloc_n, sizeof(double));
+      assert(p != NULL);
       free(tb->buf);
-      tb->buf = (double*)calloc(nbuf, sizeof(double));
-      assert(tb->buf != NULL);
+      tb->buf = p;
       tb->buf_cap = nbuf;
     }
     *buf = tb->buf;
   }
   if (buf2) {
     if (nbuf2 > tb->buf2_cap) {
+      size_t alloc_n = nbuf2 > 0 ? nbuf2 : 1;
+      double* p = (double*)malloc(alloc_n * sizeof(double));
+      assert(p != NULL);
       free(tb->buf2);
-      tb->buf2 = GPAW_MALLOC(double, nbuf2);
+      tb->buf2 = p;
       tb->buf2_cap = nbuf2;
     }
     *buf2 = tb->buf2;

@@ -215,15 +215,24 @@ class FFTWPlans(FFTPlans):
         assert self.tmp_R.dtype != np.float32
         self._fftplan = cgpaw.FFTWPlan(self.tmp_R, self.tmp_Q, -1, flags)
         self._ifftplan = cgpaw.FFTWPlan(self.tmp_Q, self.tmp_R, 1, flags)
+        # Pre-plan small partial-batch sub-plans while buffers are empty so
+        # lazy MEASURE/PATIENT planning never overwrites live caller data.
+        if self.blocksize is not None and self.blocksize > 1:
+            for n in range(1, min(self.blocksize, 16)):
+                self._get_subplan(n)
 
     def _get_subplan(self, n: int) -> tuple[int, int]:
         plans = self._subplans.get(n)
         if plans is None:
             assert self.blocksize is not None and 0 < n < self.blocksize
+            saved_R = self.tmp_R[:n].copy()
+            saved_Q = self.tmp_Q[:n].copy()
             fftplan = cgpaw.FFTWPlan(self.tmp_R[:n], self.tmp_Q[:n],
                                      -1, self._flags)
             ifftplan = cgpaw.FFTWPlan(self.tmp_Q[:n], self.tmp_R[:n],
                                       1, self._flags)
+            self.tmp_R[:n] = saved_R
+            self.tmp_Q[:n] = saved_Q
             plans = (fftplan, ifftplan)
             self._subplans[n] = plans
         return plans

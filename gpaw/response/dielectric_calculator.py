@@ -86,12 +86,18 @@ class _DielectricFunctionCalculator:
     def __init__(self, sqrtV_G, chi0_GG, mode, fxc_GG=None,
                  *, I_GG=None, V_GG=None, chiVV_buf=None):
         self.sqrtV_G = sqrtV_G
-        if V_GG is None:
-            V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
         if chiVV_buf is None:
-            self.chiVV_GG = chi0_GG * V_GG
+            if V_GG is None:
+                self.chiVV_GG = chi0_GG * sqrtV_G[:, np.newaxis]
+                self.chiVV_GG *= sqrtV_G
+            else:
+                self.chiVV_GG = chi0_GG * V_GG
         else:
-            np.multiply(chi0_GG, V_GG, out=chiVV_buf)
+            if V_GG is None:
+                np.multiply(chi0_GG, sqrtV_G[:, np.newaxis], out=chiVV_buf)
+                chiVV_buf *= sqrtV_G
+            else:
+                np.multiply(chi0_GG, V_GG, out=chiVV_buf)
             self.chiVV_GG = chiVV_buf
 
         self.I_GG = np.eye(len(sqrtV_G)) if I_GG is None else I_GG
@@ -168,11 +174,11 @@ class _GammaDielectricFunctionCalculator:
             chi0p_buf = np.empty_like(self.chi0_GG)
         items = getattr(self.gamma_int, '_cached_items', None)
         if items is None:
-            items = [(qw, sV, mp, None) for qw, sV, mp in self.gamma_int]
-        for qweight, sqrtV_G, chi0_mapping, V_GG in items:
+            items = self.gamma_int
+        for qweight, sqrtV_G, chi0_mapping in items:
             chi0p_GG = chi0_mapping(self.chi0_GG, self.chi0_vv, self.chi0_xvG,
                                     out_GG=chi0p_buf)
             _dfc = self._dfc.new_with(
-                sqrtV_G=sqrtV_G, chi0_GG=chi0p_GG, V_GG=V_GG)
+                sqrtV_G=sqrtV_G, chi0_GG=chi0p_GG, V_GG=None)
             epsinv_GG += qweight * _dfc.get_epsinv_GG()
         return epsinv_GG

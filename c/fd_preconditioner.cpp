@@ -202,9 +202,8 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const double_complex* ph;
     ph = (real != 0) ? NULL : COMPLEXP(phases);
 
-    int chunksize = (size0 > 262144) ? 4 : 8;
-    if (chunksize > nin)
-        chunksize = (nin > 0) ? nin : 1;
+    // Chunk size must depend only on domain-invariant inputs across MPI ranks.
+    int chunksize = (nin >= 4) ? 4 : ((nin > 0) ? nin : 1);
 
     int max_threads = 1;
 #ifdef _OPENMP

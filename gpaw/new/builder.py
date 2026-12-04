@@ -177,8 +177,13 @@ class DFTComponentsBuilder:
             self.communicators = self.builder.communicators
         else:
             es_name = getattr(params.eigensolver, 'name', None)
+            is_lcao = (
+                self.mode == 'lcao'
+                or getattr(params.mode, '_from_lcao', False)
+            )
             allow_band = (
-                es_name not in ('etdm-fdpw', 'lcao', 'hybrid-lcao', 'scissors')
+                not is_lcao
+                and es_name not in ('etdm-fdpw', 'lcao', 'hybrid-lcao', 'scissors')
                 and self.ncomponents < 4
             )
             self.communicators = create_communicators(
