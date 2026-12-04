@@ -100,14 +100,8 @@ class PointIntegrator(Integrator):
             il = np.tril_indices(nx, -1)
             iu = il[::-1]
 
-            if isinstance(task, Hilbert):
-                # XXX special hack since one of them wants the other
-                # triangle.
-                for out_xx in out_wxx:
-                    out_xx[il] = out_xx[iu].conj()
-            else:
-                for out_xx in out_wxx:
-                    out_xx[iu] = out_xx[il].conj()
+            for out_xx in out_wxx:
+                out_xx[iu] = out_xx[il].conj()
 
         out_wxx *= prefactor
 
@@ -213,31 +207,22 @@ class Hilbert(IntegralTask):
         sortedw_m = w_m[argsw_m]
         sortedn_mG = n_mG[argsw_m]
 
-        index = 0
-        while 1:
-            if index == len(sortedw_m):
+        unique_w, starts = np.unique(sortedw_m, return_index=True)
+        ends = np.append(starts[1:], len(sortedw_m))
+
+        for w, startindex, endindex in zip(unique_w, starts, ends):
+            if w + 1 >= wd.wmax:
                 break
-
-            w = sortedw_m[index]
-            startindex = index
-            while 1:
-                index += 1
-                if index == len(sortedw_m):
-                    break
-                if w != sortedw_m[index]:
-                    break
-
-            endindex = index
 
             # Here, we have same frequency range w, for set of
             # electron-hole excitations from startindex to endindex.
             o1 = wd.omega_w[w]
             o2 = wd.omega_w[w + 1]
             p = np.abs(1 / (o2 - o1)**2)
-            p1_m = np.array(p * (o2 - sortedo_m[startindex:endindex]))
-            p2_m = np.array(p * (sortedo_m[startindex:endindex] - o1))
+            p1_m = p * (o2 - sortedo_m[startindex:endindex])
+            p2_m = p * (sortedo_m[startindex:endindex] - o1)
 
-            if blocks1d.blockcomm.size > 1 and w + 1 < wd.wmax:
+            if blocks1d.blockcomm.size > 1:
                 x_mG = sortedn_mG[startindex:endindex, blocks1d.myslice]
                 mmm(1.0,
                     np.concatenate((p1_m[:, None] * x_mG,
@@ -249,14 +234,22 @@ class Hilbert(IntegralTask):
                     1.0,
                     chi0_wGG[w:w + 2].reshape((2 * blocks1d.nlocal,
                                                blocks1d.N)))
-
-            if blocks1d.blockcomm.size <= 1 and w + 1 < wd.wmax:
+            else:
                 x_mG = sortedn_mG[startindex:endindex]
-                l_Gm = (p1_m[:, None] * x_mG).T.copy()
-                r_Gm = x_mG.T.copy()
-                mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w])
-                l_Gm = (p2_m[:, None] * x_mG).T.copy()
-                mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w + 1])
+                if np.all(p1_m >= 0):
+                    rk(1.0, x_mG.conj() * np.sqrt(p1_m)[:, np.newaxis],
+                       1.0, chi0_wGG[w], 'n')
+                else:
+                    r_Gm = np.ascontiguousarray(x_mG.T)
+                    l_Gm = np.ascontiguousarray((p1_m[:, None] * x_mG).T)
+                    mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w])
+                if np.all(p2_m >= 0):
+                    rk(1.0, x_mG.conj() * np.sqrt(p2_m)[:, np.newaxis],
+                       1.0, chi0_wGG[w + 1], 'n')
+                else:
+                    r_Gm = np.ascontiguousarray(x_mG.T)
+                    l_Gm = np.ascontiguousarray((p2_m[:, None] * x_mG).T)
+                    mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w + 1])
 
 
 class Intraband(IntegralTask):
@@ -324,27 +317,53 @@ class HilbertOpticalLimit(IntegralTask):
     def run(self, wd, n_mG, deps_m, chi0_wxvG):
         """Optical limit update of chi-head and -wings."""
         deps_m += self.eshift * np.sign(deps_m)
+        if len(deps_m) == 0:
+            return
 
-        for deps, n_G in zip(deps_m, n_mG):
-            o = abs(deps)
-            w = wd.get_floor_index(o)
-            if w + 1 >= wd.wmax:
-                continue
-            o1, o2 = wd.omega_w[w:w + 2]
-            if o > o2:
-                continue
-            else:
-                assert o1 <= o <= o2, (o1, o, o2)
+        o_m = abs(deps_m)
+        w_m = wd.get_floor_index(o_m)
+        valid = w_m + 1 < wd.wmax
+        if not np.any(valid):
+            return
+        o_m = o_m[valid]
+        w_m = w_m[valid]
+        n_mG = n_mG[valid]
 
-            p = 1 / (o2 - o1)**2
-            p1 = p * (o2 - o)
-            p2 = p * (o - o1)
-            x_vG = np.outer(n_G[:3], n_G.conj())
-            xc_vG = x_vG.conj()
-            chi0_wxvG[w, 0, :, :] += p1 * x_vG
-            chi0_wxvG[w + 1, 0, :, :] += p2 * x_vG
-            chi0_wxvG[w, 1, :, :] += p1 * xc_vG
-            chi0_wxvG[w + 1, 1, :, :] += p2 * xc_vG
+        o1_m = wd.omega_w[w_m]
+        o2_m = wd.omega_w[w_m + 1]
+        in_range = o_m <= o2_m
+        if not np.all(in_range):
+            o_m = o_m[in_range]
+            w_m = w_m[in_range]
+            n_mG = n_mG[in_range]
+            o1_m = o1_m[in_range]
+            o2_m = o2_m[in_range]
+        if len(w_m) == 0:
+            return
+        assert np.all(o1_m <= o_m)
+
+        p_m = 1.0 / (o2_m - o1_m)**2
+        p1_m = p_m * (o2_m - o_m)
+        p2_m = p_m * (o_m - o1_m)
+
+        order = np.argsort(w_m)
+        sorted_w = w_m[order]
+        sorted_n = n_mG[order]
+        sorted_p1 = p1_m[order]
+        sorted_p2 = p2_m[order]
+
+        unique_w, starts = np.unique(sorted_w, return_index=True)
+        ends = np.append(starts[1:], len(sorted_w))
+        for w, s, e in zip(unique_w, starts, ends):
+            n_sub = sorted_n[s:e]
+            n_sub_c = n_sub.conj()
+            n_v = n_sub[:, :3]
+            x1_vG = (sorted_p1[s:e, np.newaxis] * n_v).T @ n_sub_c
+            x2_vG = (sorted_p2[s:e, np.newaxis] * n_v).T @ n_sub_c
+            chi0_wxvG[w, 0] += x1_vG
+            chi0_wxvG[w + 1, 0] += x2_vG
+            chi0_wxvG[w, 1] += x1_vG.conj()
+            chi0_wxvG[w + 1, 1] += x2_vG.conj()
 
 
 class Point:
@@ -390,14 +409,13 @@ class KPointTesselation:
         return self._td.points
 
     @cached_property
+    def _simplex_dets(self):
+        k_skc = self._td.points[self._td.simplices]
+        return np.linalg.det(k_skc[:, 1:] - k_skc[:, :1])
+
+    @cached_property
     def simplex_volumes(self):
-        volumes_s = np.zeros(self._td.nsimplex, float)
-        for s in range(self._td.nsimplex):
-            K_k = self._td.simplices[s]
-            k_kc = self._td.points[K_k]
-            volume = np.abs(np.linalg.det(k_kc[1:] - k_kc[0])) / 6.
-            volumes_s[s] = volume
-        return volumes_s
+        return np.abs(self._simplex_dets) / 6.
 
     def tetrahedron_weight(self, K, deps_k, omega_w):
         simplices_s = self.pts_k[K]
@@ -409,22 +427,17 @@ class KPointTesselation:
 
     @cached_property
     def pts_k(self):
-        pts_k = [[] for n in range(self.nkpts)]
-        for s, K_k in enumerate(self._td.simplices):
-            A_kv = np.append(self._td.points[K_k],
-                             np.ones(4)[:, np.newaxis], axis=1)
-
-            D_kv = np.append((A_kv[:, :-1]**2).sum(1)[:, np.newaxis],
-                             A_kv, axis=1)
-            a = np.linalg.det(D_kv[:, np.arange(5) != 0])
-
-            if np.abs(a) < 1e-10:
-                continue
-
-            for K in K_k:
-                pts_k[K].append(s)
-
-        return [np.array(pts_k[k], int) for k in range(self.nkpts)]
+        if self.nkpts == 0:
+            return []
+        valid_s = np.flatnonzero(np.abs(self._simplex_dets) >= 1e-10)
+        valid_simplices = self._td.simplices[valid_s]
+        flat_K = valid_simplices.ravel()
+        flat_s = np.repeat(valid_s, 4)
+        order = np.argsort(flat_K, kind='stable')
+        sorted_K = flat_K[order]
+        sorted_s = flat_s[order]
+        counts = np.bincount(sorted_K, minlength=self.nkpts)
+        return np.split(sorted_s, np.cumsum(counts[:-1]))
 
     @property
     def nkpts(self):
@@ -491,7 +504,27 @@ class TetrahedronIntegrator(Integrator):
             il = np.tril_indices(nx, -1)
             iu = il[::-1]
             for out_xx in out_wxx:
-                out_xx[il] = out_xx[iu].conj()
+                out_xx[iu] = out_xx[il].conj()
+
+
+def _iter_tetrahedron_frequency_batches(W_Mw, i0_M, i1_M):
+    """Yield (w, m_idx, weights) grouped by frequency index w."""
+    active_m = np.flatnonzero(i0_M < i1_M)
+    if len(active_m) == 0:
+        return
+    w_min = int(i0_M[active_m].min())
+    w_max = int(i1_M[active_m].max())
+    nw_act = w_max - w_min
+    W_wM = np.zeros((nw_act, len(active_m)), dtype=float)
+    for col, m in enumerate(active_m):
+        i0 = int(i0_M[m]) - w_min
+        i1 = int(i1_M[m]) - w_min
+        W_wM[i0:i1, col] = W_Mw[m]
+    for iw in range(nw_act):
+        row = W_wM[iw]
+        nz = np.flatnonzero(row)
+        if len(nz) > 0:
+            yield w_min + iw, active_m[nz], row[nz]
 
 
 class HilbertTetrahedron:
@@ -505,20 +538,22 @@ class HilbertTetrahedron:
         """Update output array with dissipative part."""
         blocks1d = Blocks1D(self.blockcomm, out_wxx.shape[2])
 
-        for n_G, deps_k, W_w, i0, i1 in zip(n_MG, deps_Mk, W_Mw,
-                                            i0_M, i1_M):
-            if i0 == i1:
-                continue
-
-            for iw, weight in enumerate(W_w):
-                if blocks1d.blockcomm.size > 1:
-                    myn_G = n_G[blocks1d.myslice].reshape((-1, 1))
-                    # gemm(weight, n_G.reshape((-1, 1)), myn_G,
-                    #      1.0, out_wxx[i0 + iw], 'c')
-                    mmm(weight, myn_G, 'N', n_G.reshape((-1, 1)), 'C',
-                        1.0, out_wxx[i0 + iw])
-                else:
-                    czher(weight, n_G.conj(), out_wxx[i0 + iw])
+        for w, m_idx, weights in _iter_tetrahedron_frequency_batches(
+                W_Mw, i0_M, i1_M):
+            n_sub = n_MG[m_idx]
+            if blocks1d.blockcomm.size > 1:
+                wn_Gm = np.ascontiguousarray(
+                    (n_sub[:, blocks1d.myslice] * weights[:, np.newaxis]).T)
+                n_Gm = np.ascontiguousarray(n_sub.T)
+                mmm(1.0, wn_Gm, 'N', n_Gm, 'C', 1.0, out_wxx[w])
+            elif np.all(weights >= 0):
+                rk(1.0, n_sub.conj() * np.sqrt(weights)[:, np.newaxis],
+                   1.0, out_wxx[w], 'n')
+            else:
+                wn_Gm = np.ascontiguousarray(
+                    (n_sub * weights[:, np.newaxis]).T)
+                n_Gm = np.ascontiguousarray(n_sub.T)
+                mmm(1.0, wn_Gm, 'N', n_Gm, 'C', 1.0, out_wxx[w])
 
 
 class HilbertOpticalLimitTetrahedron:
@@ -528,12 +563,10 @@ class HilbertOpticalLimitTetrahedron:
     def run(self, n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxvG):
         """Update optical limit output array with dissipative part of the head
         and wings."""
-        for n_G, deps_k, W_w, i0, i1 in zip(n_MG, deps_Mk, W_Mw,
-                                            i0_M, i1_M):
-            if i0 == i1:
-                continue
-            x_vG = np.outer(n_G[:3], n_G.conj())
-            xc_vG = x_vG.conj()
-            for iw, weight in enumerate(W_w):
-                out_wxvG[i0 + iw, 0, :, :] += weight * x_vG
-                out_wxvG[i0 + iw, 1, :, :] += weight * xc_vG
+        for w, m_idx, weights in _iter_tetrahedron_frequency_batches(
+                W_Mw, i0_M, i1_M):
+            n_sub = n_MG[m_idx]
+            wn_mv = n_sub[:, :3] * weights[:, np.newaxis]
+            x_vG = wn_mv.T @ n_sub.conj()
+            out_wxvG[w, 0] += x_vG
+            out_wxvG[w, 1] += x_vG.conj()

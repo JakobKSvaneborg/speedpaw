@@ -132,6 +132,12 @@ class PlaneWaveBlockDistributor:
         self.world = world
         self.blockcomm = blockcomm
         self.intrablockcomm = intrablockcomm
+        self._bg1 = None
+        self._bg2 = None
+        self._redist_cache = {}
+        self._freq_bg1 = None
+        self._freq_bg2 = None
+        self._freq_redist_cache = {}
 
     @property
     def fully_block_distributed(self):
@@ -166,19 +172,24 @@ class PlaneWaveBlockDistributor:
         nG = in_wGG.shape[2]
         mynG = (nG + comm.size - 1) // comm.size
 
-        bg1 = BlacsGrid(comm, comm.size, 1)
-        bg2 = BlacsGrid(comm, 1, comm.size)
-        md1 = BlacsDescriptor(bg1, nw, nG**2, mynw, nG**2)
-        md2 = BlacsDescriptor(bg2, nw, nG**2, nw, mynG * nG)
-
-        if len(in_wGG) == nw:
-            mdin = md2
-            mdout = md1
+        to_freq = (len(in_wGG) == nw)
+        key = (nw, nG, to_freq)
+        cached = self._redist_cache.get(key)
+        if cached is None:
+            if self._bg1 is None:
+                self._bg1 = BlacsGrid(comm, comm.size, 1)
+                self._bg2 = BlacsGrid(comm, 1, comm.size)
+            md1 = BlacsDescriptor(self._bg1, nw, nG**2, mynw, nG**2)
+            md2 = BlacsDescriptor(self._bg2, nw, nG**2, nw, mynG * nG)
+            if to_freq:
+                mdin, mdout = md2, md1
+            else:
+                mdin, mdout = md1, md2
+            r = Redistributor(comm, mdin, mdout)
+            cached = (mdin, mdout, r)
+            self._redist_cache[key] = cached
         else:
-            mdin = md1
-            mdout = md2
-
-        r = Redistributor(comm, mdin, mdout)
+            mdin, mdout, r = cached
 
         # mdout.shape[1] is always divisible by nG because
         # every block starts at a multiple of nG, and the last block
@@ -263,18 +274,23 @@ class PlaneWaveBlockDistributor:
             return in_wGG[wa:wb].copy()
 
         if self.intrablockcomm.rank == 0:
-            bg1 = BlacsGrid(comm, 1, comm.size)
             in_wGG = in_wGG.reshape((nw, -1))
         else:
-            bg1 = BlacsGrid(None, 1, 1)
-            # bg1 = DryRunBlacsGrid(mpi.serial_comm, 1, 1)
             in_wGG = np.zeros((0, 0), complex)
-        md1 = BlacsDescriptor(bg1, nw, nG**2, nw, mynG * nG)
 
-        bg2 = BlacsGrid(world, world.size, 1)
-        md2 = BlacsDescriptor(bg2, nw, nG**2, mynw, nG**2)
-
-        r = Redistributor(world, md1, md2)
+        key = (nw, nG)
+        r = self._freq_redist_cache.get(key)
+        if r is None:
+            if self._freq_bg1 is None:
+                if self.intrablockcomm.rank == 0:
+                    self._freq_bg1 = BlacsGrid(comm, 1, comm.size)
+                else:
+                    self._freq_bg1 = BlacsGrid(None, 1, 1)
+                self._freq_bg2 = BlacsGrid(world, world.size, 1)
+            md1 = BlacsDescriptor(self._freq_bg1, nw, nG**2, nw, mynG * nG)
+            md2 = BlacsDescriptor(self._freq_bg2, nw, nG**2, mynw, nG**2)
+            r = Redistributor(world, md1, md2)
+            self._freq_redist_cache[key] = r
         shape = (wb - wa, nG, nG)
         out_wGG = np.empty(shape, complex)
         r.redistribute(in_wGG, out_wGG.reshape((wb - wa, nG**2)))

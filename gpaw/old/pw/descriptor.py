@@ -56,6 +56,7 @@ class PWDescriptor:
         self.fftplans = fftw.create_plans(N_c, dtype=dtype, flags=fftwflags,
                                           blocksize=blocksize)
         self.blocksize = blocksize
+        self._batch_fftplans = {}
         self.tmp_R = self.fftplans.tmp_R
         self.tmp_Q = self.fftplans.tmp_Q
 
@@ -268,6 +269,115 @@ class PWDescriptor:
                 return self.tmp_R.copy()
             return self.tmp_R
         return self.gd.distribute(self.tmp_R)
+
+    def _get_batch_fftplans(self, blocksize):
+        if blocksize == 1 and self.blocksize is None:
+            return self.fftplans
+        plans_cache = getattr(self, '_batch_fftplans', None)
+        if plans_cache is None:
+            plans_cache = {}
+            self._batch_fftplans = plans_cache
+        plans = plans_cache.get(blocksize)
+        if plans is None:
+            plans = fftw.create_plans(self.gd.N_c, dtype=self.dtype,
+                                      flags=self.fftwflags,
+                                      blocksize=blocksize)
+            plans_cache[blocksize] = plans
+        return plans
+
+    def fft_many(self, f_nR, q=None, Q_G=None, local=False):
+        """Batched fast Fourier transform for an array of real-space grids."""
+        n = len(f_nR)
+        if Q_G is None:
+            q = q or 0
+            Q_G = self.Q_qG[q]
+        nG = len(Q_G)
+        if n == 0:
+            return np.empty((0, nG), dtype=complex)
+        comm = self.gd.comm
+        if comm.size > 1 and not local:
+            out_nG = np.empty((n, nG), dtype=complex)
+            for i in range(n):
+                out_nG[i] = self.fft(f_nR[i], q=q, Q_G=Q_G, local=local)
+            return out_nG
+
+        out_nG = np.empty((n, nG), dtype=complex)
+        max_batch = max(1, min(16, (128 * 1024**2) // max(
+            1, int(np.prod(self.gd.N_c)) * 16)))
+        pos = 0
+        while pos < n:
+            rem = n - pos
+            b = 1
+            while b * 2 <= rem and b * 2 <= max_batch:
+                b *= 2
+            if b == 1 and self.blocksize is None:
+                self.tmp_R[:] = f_nR[pos]
+                self.fftplans.fft()
+                out_nG[pos] = self.tmp_Q.ravel()[Q_G]
+            else:
+                plans = self._get_batch_fftplans(b)
+                plans.tmp_R[:] = f_nR[pos:pos + b]
+                plans.fft()
+                out_nG[pos:pos + b] = plans.tmp_Q.reshape(b, -1)[:, Q_G]
+            pos += b
+        return out_nG
+
+    def ifft_many(self, c_nG, q=None, local=False):
+        """Batched inverse fast Fourier transform for an array of bands."""
+        assert q is not None or self.only_one_k_point
+        q = q or 0
+        n = len(c_nG)
+        if n == 0:
+            return np.empty((0, *self.gd.N_c), dtype=self.dtype)
+        comm = self.gd.comm
+        if comm.size > 1 and not local:
+            out_nR = np.empty((n, *self.gd.N_c), dtype=self.dtype)
+            for i in range(n):
+                out_nR[i] = self.ifft(c_nG[i], q=q, local=local)
+            return out_nR
+
+        out_nR = np.empty((n, *self.gd.N_c), dtype=self.dtype)
+        Q_G = self.Q_qG[q]
+        scale = 1.0 / int(np.prod(self.gd.N_c))
+        max_batch = max(1, min(16, (128 * 1024**2) // max(
+            1, int(np.prod(self.gd.N_c)) * 16)))
+        pos = 0
+        while pos < n:
+            rem = n - pos
+            b = 1
+            while b * 2 <= rem and b * 2 <= max_batch:
+                b *= 2
+            if b == 1 and self.blocksize is None:
+                c_G = np.ascontiguousarray(c_nG[pos])
+                assert len(c_G) == len(Q_G), (len(c_G), len(Q_G))
+                cgpaw.pw_insert(c_G, Q_G, scale, self.tmp_Q)
+                if self.dtype == float:
+                    t = self.tmp_Q[:, :, 0]
+                    ni, mi = self.gd.N_c[:2] // 2 - 1
+                    t[0, -mi:] = t[0, mi:0:-1].conj()
+                    t[ni:0:-1, -mi:] = t[-ni:, mi:0:-1].conj()
+                    t[-ni:, -mi:] = t[ni:0:-1, mi:0:-1].conj()
+                    t[-ni:, 0] = t[ni:0:-1, 0].conj()
+                self.fftplans.ifft()
+                out_nR[pos] = self.tmp_R
+            else:
+                plans = self._get_batch_fftplans(b)
+                tmp_Q = plans.tmp_Q
+                for j in range(b):
+                    c_G = np.ascontiguousarray(c_nG[pos + j])
+                    assert len(c_G) == len(Q_G), (len(c_G), len(Q_G))
+                    cgpaw.pw_insert(c_G, Q_G, scale, tmp_Q[j])
+                if self.dtype == float:
+                    t = tmp_Q[..., 0]
+                    ni, mi = self.gd.N_c[:2] // 2 - 1
+                    t[:, 0, -mi:] = t[:, 0, mi:0:-1].conj()
+                    t[:, ni:0:-1, -mi:] = t[:, -ni:, mi:0:-1].conj()
+                    t[:, -ni:, -mi:] = t[:, ni:0:-1, mi:0:-1].conj()
+                    t[:, -ni:, 0] = t[:, ni:0:-1, 0].conj()
+                plans.ifft()
+                out_nR[pos:pos + b] = plans.tmp_R
+            pos += b
+        return out_nR
 
     def scatter(self, a_G, q=None):
         """Scatter coefficients from master to all cores."""

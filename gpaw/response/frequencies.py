@@ -112,6 +112,18 @@ class FrequencyGridDescriptor(FrequencyDescriptor):
 
     def get_index_range(self, lim1_m, lim2_m):
         """Get index range. """
+        lim1_m = np.asarray(lim1_m)
+        lim2_m = np.asarray(lim2_m)
+        if len(self.omega_w) == 0:
+            return np.zeros(len(lim1_m), int), np.zeros(len(lim2_m), int)
+
+        if np.all(self.omega_w[:-1] <= self.omega_w[1:]):
+            i0_m = np.searchsorted(self.omega_w, lim1_m, side='left')
+            i1_m = np.searchsorted(self.omega_w, lim2_m, side='right')
+            empty = i0_m >= i1_m
+            i0_m[empty] = 0
+            i1_m[empty] = 0
+            return i0_m, i1_m
 
         i0_m = np.zeros(len(lim1_m), int)
         i1_m = np.zeros(len(lim2_m), int)

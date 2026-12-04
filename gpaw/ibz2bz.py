@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from functools import cached_property
 
 import numpy as np
 
@@ -32,6 +33,8 @@ class IBZ2BZMaps(Sequence):
         # Scaled coordinates of the real-space grid
         self.r_cR = np.array(np.meshgrid(*[np.linspace(0, 1, N, endpoint=False)
                                            for N in N_c], indexing='ij'))
+        self._maps = {}
+        self._perm_cache = {}
 
     @classmethod
     def from_calculator(cls, calc):
@@ -42,13 +45,20 @@ class IBZ2BZMaps(Sequence):
         return len(self.kd.bzk_kc)
 
     def __getitem__(self, K):
-        kd = self.kd
-        return IBZ2BZMap(kd.ibzk_kc[kd.bz2ibz_k[K]],
-                         *self.get_symmetry_transformations(kd.sym_k[K]),
-                         kd.time_reversal_k[K],
-                         self.spos_ac,
-                         self.kd.bzk_kc[K],
-                         self.r_cR)
+        K_int = int(K)
+        if K_int not in self._maps:
+            kd = self.kd
+            s = int(kd.sym_k[K_int])
+            self._maps[K_int] = IBZ2BZMap(
+                kd.ibzk_kc[kd.bz2ibz_k[K_int]],
+                *self.get_symmetry_transformations(s),
+                kd.time_reversal_k[K_int],
+                self.spos_ac,
+                self.kd.bzk_kc[K_int],
+                self.r_cR,
+                perm_cache=self._perm_cache,
+                sym_idx=s)
+        return self._maps[K_int]
 
     def get_symmetry_transformations(self, s):
         return (self.get_rotation_matrix(s),
@@ -75,7 +85,8 @@ class IBZ2BZMap:
     """Functionality to map orbitals from the IBZ to a specific k-point K."""
 
     def __init__(self, ik_c, U_cc, b_a, R_aii,
-                 time_reversal, spos_ac, k_c, r_cR):
+                 time_reversal, spos_ac, k_c, r_cR,
+                 perm_cache=None, sym_idx=None):
         """Construct the IBZ2BZMap."""
         self.ik_c = ik_c
         self.k_c = k_c  # k_c in 1:st BZ that IBZ-kpoint is mapped to
@@ -86,6 +97,18 @@ class IBZ2BZMap:
         self.time_reversal = time_reversal
 
         self.spos_ac = spos_ac
+        self._is_identity = bool((self.U_cc == np.eye(3)).all())
+        self._perm_cache = perm_cache if perm_cache is not None else {}
+        self._sym_idx = sym_idx
+
+    def _get_grid_permutation(self, N_c):
+        key = (self._sym_idx, tuple(N_c))
+        perm = self._perm_cache.get(key)
+        if perm is None:
+            i_cr = np.dot(self.U_cc.T, np.indices(N_c).reshape((3, -1)))
+            perm = np.ravel_multi_index(i_cr, N_c, 'wrap')
+            self._perm_cache[key] = perm
+        return perm
 
     def map_kpoint(self):
         """Get the relative k-point coordinates after the IBZ -> K mapping.
@@ -110,10 +133,9 @@ class IBZ2BZMap:
         The mapping takes place on the coarse real-space grid.
         """
         # Apply symmetry operations to the periodic part of the pseudo wave
-        if not (self.U_cc == np.eye(3)).all():
+        if not self._is_identity:
             N_c = ut_R.shape
-            i_cr = np.dot(self.U_cc.T, np.indices(N_c).reshape((3, -1)))
-            i = np.ravel_multi_index(i_cr, N_c, 'wrap')
+            i = self._get_grid_permutation(N_c)
             utout_R = ut_R.ravel()[i].reshape(N_c)
         else:
             utout_R = ut_R.copy()
@@ -124,6 +146,21 @@ class IBZ2BZMap:
             "We don't want the output array to point back at the input array"
 
         return utout_R
+
+    def map_pseudo_waves(self, ut_nR):
+        """Batch-map periodic parts of pseudo waves from IBZ -> K."""
+        if len(ut_nR) == 0:
+            return ut_nR.copy()
+        if not self._is_identity:
+            N_c = ut_nR.shape[1:]
+            i = self._get_grid_permutation(N_c)
+            utout_nR = ut_nR.reshape((ut_nR.shape[0], -1))[:, i].reshape(
+                ut_nR.shape)
+        else:
+            utout_nR = ut_nR.copy()
+        if self.time_reversal:
+            np.conj(utout_nR, out=utout_nR)
+        return utout_nR
 
     def map_pseudo_wave_to_BZ(self, ut_R):
         """Map the periodic part of wave function from IBZ -> k in BZ.
@@ -180,7 +217,7 @@ class IBZ2BZMap:
 
         return mapped_projections
 
-    @property
+    @cached_property
     def U_aii(self):
         """Phase corrected rotation matrices for the PAW projections."""
         U_aii = []
