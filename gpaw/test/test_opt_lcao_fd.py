@@ -242,25 +242,23 @@ def test_fd_uneven_mpi_chunksize(comm):
     # Odd non-periodic grid splits produce different local ng2 across domains;
     # MPI chunksize must agree across all domain ranks.
     from gpaw.mpi import serial_comm
-    g_c = (23, 21, 19)
+    g_c = (24, 22, 20)
     cell = (7.0, 6.5, 6.0)
     gd_par = GridDescriptor(g_c, cell, pbc_c=(False, False, False), comm=comm)
     gd_ser = GridDescriptor(
         g_c, cell, pbc_c=(False, False, False), comm=serial_comm)
     rng = np.random.default_rng(11)
-    a_full = rng.normal(size=(7,) + g_c)
-    a_loc = np.ascontiguousarray(a_full[:, gd_par.beg_c[0]:gd_par.end_c[0],
-                                        gd_par.beg_c[1]:gd_par.end_c[1],
-                                        gd_par.beg_c[2]:gd_par.end_c[2]])
+    a_full = rng.normal(size=(7,) + tuple(gd_ser.n_c))
+    s0 = gd_par.beg_c - gd_ser.beg_c
+    s1 = gd_par.end_c - gd_ser.beg_c
+    a_loc = np.ascontiguousarray(a_full[:, s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]])
     lap_par = Laplace(gd_par, -0.5, 3, float)
     lap_ser = Laplace(gd_ser, -0.5, 3, float)
     out_loc = np.empty_like(a_loc)
     out_ser = np.empty_like(a_full)
     lap_par.apply(a_loc, out_loc)
     lap_ser.apply(a_full, out_ser)
-    ref_loc = out_ser[:, gd_par.beg_c[0]:gd_par.end_c[0],
-                      gd_par.beg_c[1]:gd_par.end_c[1],
-                      gd_par.beg_c[2]:gd_par.end_c[2]]
+    ref_loc = out_ser[:, s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]]
     assert np.allclose(out_loc, ref_loc, atol=1e-12)
 
 
