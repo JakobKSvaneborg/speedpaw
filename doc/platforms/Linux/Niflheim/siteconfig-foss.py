@@ -11,6 +11,7 @@ use_cpp = True
 libraries = ['openblas', 'fftw3', 'readline', 'gfortran']
 include_dirs = []
 undef_macros = []
+extra_compile_args += ['-O3', '-march=native', '-fno-math-errno']  # noqa: F821
 
 # Use EasyBuild scalapack from the active toolchain
 libraries += ['scalapack']
