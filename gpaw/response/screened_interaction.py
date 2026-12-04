@@ -265,14 +265,17 @@ class WCalculator(WBaseCalculator):
             V0, sqrtV0 = self.get_V0sqrtV0(chi0)
 
         einv_wGG = dfc.get_epsinv_wGG(only_correlation=False)
-        W_wGG = np.empty_like(einv_wGG)
+        V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
+        if only_correlation and self.q0_corrector is None:
+            W_wGG = einv_wGG
+        else:
+            W_wGG = np.empty_like(einv_wGG)
         for iw, (einv_GG, W_GG) in enumerate(zip(einv_wGG, W_wGG)):
             # If only_correlation = True function spits out
             # W^c = sqrt(V)(epsinv - delta_GG')sqrt(V). However, full epsinv
             # is still needed for q0_corrector.
             einvt_GG = (einv_GG - dfc.I_GG) if only_correlation else einv_GG
-            W_GG[:] = einvt_GG * (sqrtV_G *
-                                  sqrtV_G[:, np.newaxis])
+            W_GG[:] = einvt_GG * V_GG
             if self.q0_corrector is not None and chi0.optical_limit:
                 W = dfc.wblocks.a + iw
                 self.q0_corrector.add_q0_correction(chi0.qpd, W_GG,
@@ -471,18 +474,36 @@ class FullFrequencyHWModel(HWModel):
 
 class MPAHWModel(HWModel):
     def __init__(self, W_nGG, omegat_nGG, eta, factor):
-        self.W_nGG = np.ascontiguousarray(W_nGG)
-        self.omegat_nGG = np.ascontiguousarray(omegat_nGG)
-        self.eta = eta
-        self.factor = factor
+        self.W_GGp = np.ascontiguousarray(
+            np.moveaxis(np.asarray(W_nGG, dtype=complex), 0, -1))
+        self.omegat_GGp = np.ascontiguousarray(
+            np.moveaxis(np.asarray(omegat_nGG, dtype=complex), 0, -1))
+        self.eta = float(eta)
+        self.factor = float(factor)
 
     def get_HW(self, omega, occ):
-        x_GG = np.empty(self.omegat_nGG.shape[1:], dtype=complex)
-        dx_GG = np.empty(self.omegat_nGG.shape[1:], dtype=complex)
-        evaluate_mpa_poly(x_GG, dx_GG, omega, occ, self.omegat_nGG, self.W_nGG,
-                          self.eta, self.factor)
+        x_GG = np.empty(self.omegat_GGp.shape[:2], dtype=complex)
+        dx_GG = np.empty(self.omegat_GGp.shape[:2], dtype=complex)
+        evaluate_mpa_poly(x_GG, dx_GG, float(omega), float(occ),
+                          self.omegat_GGp, self.W_GGp,
+                          self.eta, self.factor, 1)
 
         return x_GG.conj(), dx_GG.conj()  # Why do we have to do a conjugate
+
+    def contract_HW(self, deps_m, occ_m, n_mG, myslice):
+        M = len(deps_m)
+        sigma_m = np.empty(M, dtype=complex)
+        dsigma_m = np.empty(M, dtype=complex)
+        if M == 0:
+            return sigma_m, dsigma_m
+        deps_arr = np.ascontiguousarray(deps_m, dtype=float)
+        occ_arr = np.ascontiguousarray(occ_m, dtype=float)
+        myn_gm = np.ascontiguousarray(n_mG[:, myslice].T, dtype=complex)
+        n_Gm = np.ascontiguousarray(n_mG.T, dtype=complex)
+        evaluate_mpa_poly(sigma_m, dsigma_m, deps_arr, occ_arr,
+                          myn_gm, n_Gm, self.omegat_GGp, self.W_GGp,
+                          self.eta, self.factor)
+        return sigma_m, dsigma_m
 
 
 class MPACalculator(WBaseCalculator):

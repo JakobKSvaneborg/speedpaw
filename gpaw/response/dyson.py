@@ -201,5 +201,6 @@ class DysonEquation:
         """
         if lambd is None:
             lambd = 1.  # no rescaling
-        leftside_GG = np.eye(self.nG) - lambd * self.xi_GG
+        leftside_GG = -lambd * self.xi_GG
+        leftside_GG.ravel()[::self.nG + 1] += 1.0
         return np.linalg.solve(leftside_GG, self.chiks_GG)

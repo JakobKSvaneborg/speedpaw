@@ -30,6 +30,10 @@ class DielectricFunctionCalculator:
         return np.eye(self.qpd.ngmax)
 
     @cached_property
+    def V_GG(self):
+        return self.sqrtV_G * self.sqrtV_G[:, np.newaxis]
+
+    @cached_property
     def fxc_GG(self):
         if self.mode == 'GW':
             return self.I_GG
@@ -46,43 +50,60 @@ class DielectricFunctionCalculator:
         # chi0_wGG cannot be a cached property since some cores do not have
         # any frequency points. Therefore we get it here.
         chi0_wGG = self.chi0.body.array_with_distribution('wGG')
+        nG = self.qpd.ngmax
+        work_buf = (np.empty((nG, nG), dtype=complex),
+                    np.empty((nG, nG), dtype=complex))
 
         for w, epsinv_GG in enumerate(epsinv_wGG):
-            epsinv_GG[:] = self.single_frequency_epsinv_GG(w, chi0_wGG)
+            epsinv_GG[:] = self.single_frequency_epsinv_GG(
+                w, chi0_wGG, _work_buf=work_buf)
             if only_correlation:
                 epsinv_GG -= self.I_GG
         return epsinv_wGG
 
-    def single_frequency_epsinv_GG(self, w, chi0_wGG):
+    def single_frequency_epsinv_GG(self, w, chi0_wGG, *, _work_buf=None):
         """
         Calculates inverse dielectric matrix for single frequency
         """
-        _dfc = _DielectricFunctionCalculator(self.sqrtV_G,
-                                             chi0_wGG[w],
-                                             self.mode,
-                                             self.fxc_GG)
+        _dfc = _DielectricFunctionCalculator(
+            self.sqrtV_G,
+            chi0_wGG[w],
+            self.mode,
+            self.fxc_GG,
+            I_GG=self.I_GG,
+            V_GG=self.V_GG,
+            chiVV_buf=_work_buf[0] if _work_buf else None)
         if self.optical_limit:
             W = self.wblocks.a + w
             _dfc = _GammaDielectricFunctionCalculator(
                 _dfc, self.gamma_int,
-                self.chi0.chi0_Wvv[W], self.chi0.chi0_WxvG[W])
+                self.chi0.chi0_Wvv[W], self.chi0.chi0_WxvG[W],
+                chi0p_buf=_work_buf[1] if _work_buf else None)
         return _dfc.get_epsinv_GG()
 
 
 class _DielectricFunctionCalculator:
-    def __init__(self, sqrtV_G, chi0_GG, mode, fxc_GG=None):
+    def __init__(self, sqrtV_G, chi0_GG, mode, fxc_GG=None,
+                 *, I_GG=None, V_GG=None, chiVV_buf=None):
         self.sqrtV_G = sqrtV_G
-        self.chiVV_GG = chi0_GG * sqrtV_G * sqrtV_G[:, np.newaxis]
+        if V_GG is None:
+            V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
+        if chiVV_buf is None:
+            self.chiVV_GG = chi0_GG * V_GG
+        else:
+            np.multiply(chi0_GG, V_GG, out=chiVV_buf)
+            self.chiVV_GG = chiVV_buf
 
-        self.I_GG = np.eye(len(sqrtV_G))
+        self.I_GG = np.eye(len(sqrtV_G)) if I_GG is None else I_GG
 
         self.fxc_GG = fxc_GG
         self.chi0_GG = chi0_GG
         self.mode = mode
 
-    def new_with(self, *, sqrtV_G, chi0_GG):
+    def new_with(self, *, sqrtV_G, chi0_GG, V_GG=None):
         return _DielectricFunctionCalculator(
-            sqrtV_G, chi0_GG, self.mode, fxc_GG=self.fxc_GG)
+            sqrtV_G, chi0_GG, self.mode, fxc_GG=self.fxc_GG,
+            I_GG=self.I_GG, V_GG=V_GG, chiVV_buf=self.chiVV_GG)
 
     def _chiVVfxc_GG(self):
         assert self.mode != 'GW'
@@ -126,12 +147,14 @@ class _DielectricFunctionCalculator:
 
 class _GammaDielectricFunctionCalculator:
 
-    def __init__(self, _dfc, gamma_int, chi0_vv, chi0_xvG):
+    def __init__(self, _dfc, gamma_int, chi0_vv, chi0_xvG, *,
+                 chi0p_buf=None):
         self._dfc = _dfc
         self.gamma_int = gamma_int
 
         self.chi0_vv = chi0_vv
         self.chi0_xvG = chi0_xvG
+        self.chi0p_buf = chi0p_buf
 
     @property
     def chi0_GG(self):
@@ -140,8 +163,16 @@ class _GammaDielectricFunctionCalculator:
     def get_epsinv_GG(self):
         # Get average epsinv over small region around Gamma
         epsinv_GG = np.zeros(self.chi0_GG.shape, complex)
-        for qweight, sqrtV_G, chi0_mapping in self.gamma_int:
-            chi0p_GG = chi0_mapping(self.chi0_GG, self.chi0_vv, self.chi0_xvG)
-            _dfc = self._dfc.new_with(sqrtV_G=sqrtV_G, chi0_GG=chi0p_GG)
+        chi0p_buf = self.chi0p_buf
+        if chi0p_buf is None:
+            chi0p_buf = np.empty_like(self.chi0_GG)
+        items = getattr(self.gamma_int, '_cached_items', None)
+        if items is None:
+            items = [(qw, sV, mp, None) for qw, sV, mp in self.gamma_int]
+        for qweight, sqrtV_G, chi0_mapping, V_GG in items:
+            chi0p_GG = chi0_mapping(self.chi0_GG, self.chi0_vv, self.chi0_xvG,
+                                    out_GG=chi0p_buf)
+            _dfc = self._dfc.new_with(
+                sqrtV_G=sqrtV_G, chi0_GG=chi0p_GG, V_GG=V_GG)
             epsinv_GG += qweight * _dfc.get_epsinv_GG()
         return epsinv_GG

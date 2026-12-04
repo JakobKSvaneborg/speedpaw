@@ -157,34 +157,31 @@ class G0W0Outputs:
             self.dsigr2_skn = None
             return
 
-        from scipy.stats import linregress
-
-        # Do linear fit of selfenergy vs. inverse of number of plane waves
-        # to extrapolate to infinite number of plane waves
-
         context.print('', flush=False)
         context.print('Extrapolating selfenergy to infinite energy cutoff:',
                       flush=False)
         context.print('  Performing linear fit to %d points' % len(ecut_e))
-        self.sigr2_skn = np.zeros(shape)
-        self.dsigr2_skn = np.zeros(shape)
-        self.sigma_skn = np.zeros(shape)
-        self.dsigma_skn = np.zeros(shape)
         invN_i = ecut_e**(-3. / 2)
-        for m in range(np.prod(shape)):
-            s, k, n = np.unravel_index(m, shape)
+        dx = invN_i - invN_i.mean()
+        ss_xx = np.dot(dx, dx)
+        x_mean = invN_i.mean()
 
-            slope, intercept, r_value, p_value, std_err = \
-                linregress(invN_i, sigma_eskn[:, s, k, n])
+        def _vec_linregress(arr_eskn):
+            y_em = arr_eskn.reshape(len(ecut_e), -1)
+            y_mean = y_em.mean(axis=0)
+            dy = y_em - y_mean
+            ss_xy = dx @ dy
+            ss_yy = np.sum(dy * dy, axis=0)
+            slope = ss_xy / ss_xx
+            intercept = y_mean - slope * x_mean
+            denom = ss_xx * ss_yy
+            r2 = np.zeros_like(ss_xy)
+            nz = denom > 0
+            r2[nz] = (ss_xy[nz] ** 2) / denom[nz]
+            return intercept.reshape(shape), r2.reshape(shape)
 
-            self.sigr2_skn[s, k, n] = r_value**2
-            self.sigma_skn[s, k, n] = intercept
-
-            slope, intercept, r_value, p_value, std_err = \
-                linregress(invN_i, dsigma_eskn[:, s, k, n])
-
-            self.dsigr2_skn[s, k, n] = r_value**2
-            self.dsigma_skn[s, k, n] = intercept
+        self.sigma_skn, self.sigr2_skn = _vec_linregress(sigma_eskn)
+        self.dsigma_skn, self.dsigr2_skn = _vec_linregress(dsigma_eskn)
 
         if np.any(self.sigr2_skn < 0.9) or np.any(self.dsigr2_skn < 0.9):
             context.print('  Warning: Bad quality of linear fit for some ('
@@ -980,6 +977,8 @@ class G0W0Calculator:
                 chi0calc, q_c, chi0,
                 m1, m2, ecut, iq)
             m1 = m2
+            if ie == len(self.ecut_e) - 1:
+                chi0 = None
 
             self.context.timer.stop('W')
 
@@ -997,6 +996,7 @@ class G0W0Calculator:
                                      sigmas=sigmas,
                                      blocks1d=blocks1d,
                                      pawcorr=pawcorr)
+            del Wdict
 
         for sigma in sigmas.values():
             sigma.sum(self.context.comm)
@@ -1024,9 +1024,14 @@ class G0W0Calculator:
 
         Wdict = {}
 
-        for fxc_mode in self.fxc_modes:
+        if ecut == chi0.qpd.ecut:
+            rqpd = chi0.qpd
+            rchi0 = chi0
+        else:
             rqpd = chi0.qpd.copy_with(ecut=ecut)  # reduced qpd
             rchi0 = chi0.copy_with_reduced_pd(rqpd)
+
+        for fxc_mode in self.fxc_modes:
             Wdict[fxc_mode] = self.wcalc.get_HW_model(rchi0,
                                                       fxc_mode=fxc_mode)
             if (chi0calc.chi0_body_calc.pawcorr is not None and
@@ -1038,6 +1043,7 @@ class G0W0Calculator:
                    Chi0BodyCalculator! Change in the future! XXX"""
                 chi0calc.chi0_body_calc.pawcorr = \
                     chi0calc.chi0_body_calc.pawcorr.reduce_ecut(pw_map.G2_G1)
+        del rchi0
 
         # Create a blocks1d for the reduced plane-wave description
         blocks1d = Blocks1D(chi0.body.blockdist.blockcomm, rqpd.ngmax)
