@@ -48,6 +48,7 @@ class Davidson(PWFDEigensolver):
         band_bytes = float(b) * max(1, prod(ibzwfs.get_max_shape())) * dtype_size
         band_bytes = int(ibzwfs.comm.max_scalar(float(band_bytes)))
         self.maintain_hp = (
+            wfs.xp is not np and
             self.niter > 1 and
             (self.max_buffer_mem is None or
              2 * band_bytes <= self.max_buffer_mem))

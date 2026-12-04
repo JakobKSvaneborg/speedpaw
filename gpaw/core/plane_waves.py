@@ -744,15 +744,7 @@ class PWArray(XArray[PWDesc]):
         a_nG = self
 
         # Undistributed work arrays:
-        (N,) = self.mydims
-        if self.xp is np:
-            nbytes_1 = max(1, int(np.prod(out.desc.size_c))) * np.dtype(
-                self.complex_dtype).itemsize
-            max_block = min(8, max(1, (32 * 1024 * 1024) // nbytes_1))
-            nb_rank = max(1, (N + domain_comm.size - 1) // domain_comm.size)
-            blocksize = min(max_block, nb_rank)
-        else:
-            blocksize = 16
+        blocksize = 1 if self.xp is np else 16
         desc0 = out.desc.new(comm=None, dtype=pw.dtype)
         pw0 = pw.new(comm=None)
         plan = desc0.fft_plans(blocksize=blocksize, xp=xp)

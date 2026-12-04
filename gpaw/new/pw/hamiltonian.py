@@ -4,7 +4,6 @@ from collections.abc import Callable
 
 import numpy as np
 
-from gpaw.utilities import as_complex_dtype
 from gpaw.fftw import PATIENT
 from gpaw.core.arrays import XArray
 from gpaw.core.plane_waves import PWArray, PWDesc
@@ -15,18 +14,10 @@ from gpaw.new.c import pw_precond
 from gpaw.new.hamiltonian import Hamiltonian
 
 
-def _default_cpu_blocksize(grid, dtype, factor: int = 1,
-                           max_block: int = 8) -> int:
-    nbytes_1 = max(1, int(np.prod(grid.size_c))) * np.dtype(
-        as_complex_dtype(dtype)).itemsize * factor
-    return min(max_block, max(1, (32 * 1024 * 1024) // nbytes_1))
-
-
 class PWHamiltonian(Hamiltonian):
     def __init__(self, grid, dtype, xp=np, blocksize: None | int = None):
         if blocksize is None:
-            blocksize = (_default_cpu_blocksize(grid, dtype)
-                         if xp is np else 16)
+            blocksize = 1 if xp is np else 16
         self.blocksize = blocksize
         self.grid = grid
         self.grid_local = grid.new(comm=None, dtype=dtype)
@@ -202,12 +193,7 @@ class SpinorPWHamiltonian(Hamiltonian):
                 self.plan.xp is not xp or
                 not np.array_equal(self.grid_local.size_c, grid.size_c)):
             self.grid_local = grid.new(comm=None, dtype=complex)
-            if xp is np:
-                n_bands = _default_cpu_blocksize(
-                    self.grid_local, complex, factor=4, max_block=4)
-                self.blocksize = 2 * n_bands
-            else:
-                self.blocksize = 16
+            self.blocksize = 2 if xp is np else 16
             self.plan = self.grid_local.fft_plans(
                 xp=xp, blocksize=self.blocksize, flags=PATIENT)
             self._ab_buf = xp.empty(

@@ -45,7 +45,7 @@ def test_pw_hamiltonian_and_spinor_batch():
     grid = UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8])
     pw = PWDesc(ecut=15.0, cell=grid.cell_cv, kpt=[0.1, 0.2, 0.0])
     ham = PWHamiltonian(grid, complex)
-    assert ham.blocksize == 8
+    assert ham.blocksize == 1
 
     vt_R = grid.empty()
     vt_R.data[:] = 0.3
@@ -55,6 +55,12 @@ def test_pw_hamiltonian_and_spinor_batch():
     ham.apply_local_potential(vt_R, psit_nG, out_nG)
     expected = psit_nG.data * (pw.ekin_G + 0.3)
     assert np.allclose(out_nG.data, expected, atol=1e-12)
+
+    ham_batched = PWHamiltonian(grid, complex, blocksize=4)
+    assert ham_batched.blocksize == 4
+    out_batched = pw.empty(5)
+    ham_batched.apply_local_potential(vt_R, psit_nG, out_batched)
+    assert np.allclose(out_batched.data, expected, atol=1e-12)
 
     # SpinorPWHamiltonian with constant diagonal potential
     sham = SpinorPWHamiltonian(qspiral_v=None)
