@@ -8,16 +8,25 @@ from gpaw.old.pw.descriptor import PWDescriptor
 
 
 class SingleQPWDescriptor(PWDescriptor):
+    def __init__(self, ecut, gd, dtype=None, kd=None,
+                 fftwflags=fftw.ESTIMATE, gammacentered=False,
+                 _new=False, blocksize=None):
+        super().__init__(ecut, gd, dtype=dtype, kd=kd,
+                         fftwflags=fftwflags, gammacentered=gammacentered,
+                         _new=_new, blocksize=blocksize)
+
     @staticmethod
-    def from_q(q_c, ecut, gd, gammacentered=False):
+    def from_q(q_c, ecut, gd, gammacentered=False, fftwflags=fftw.ESTIMATE):
         """Construct a plane wave descriptor for q_c with a given cutoff."""
         qd = KPointDescriptor([q_c])
         if not isinstance(ecut, dict):
             return SingleQPWDescriptor(ecut, gd, complex, qd,
+                                       fftwflags=fftwflags,
                                        gammacentered=gammacentered)
         elif ecut['class'] is SingleCylQPWDescriptor:
             return SingleCylQPWDescriptor(gd=gd,
                                           kd=qd,
+                                          fftwflags=fftwflags,
                                           gammacentered=gammacentered,
                                           dtype=complex,
                                           **ecut['kwargs'])
@@ -45,12 +54,13 @@ class SingleQPWDescriptor(PWDescriptor):
             gammacentered = self.gammacentered
 
         return SingleQPWDescriptor.from_q(
-            self.q_c, ecut, gd, gammacentered=gammacentered)
+            self.q_c, ecut, gd, gammacentered=gammacentered,
+            fftwflags=self.fftwflags)
 
 
 class SingleCylQPWDescriptor(SingleQPWDescriptor):
     def __init__(self, ecut_xy, ecut_z, gd, dtype=None, kd=None,
-                 fftwflags=fftw.MEASURE, gammacentered=False):
+                 fftwflags=fftw.ESTIMATE, gammacentered=False):
 
         ecut0 = 0.5 * pi**2 / (gd.h_cv**2).sum(1).max()
         if ecut_xy is None:
@@ -106,4 +116,4 @@ class SingleCylQPWDescriptor(SingleQPWDescriptor):
 
         return SingleCylQPWDescriptor.from_q(
             self.q_c, ecut_xy=ecut, ecut_z=self.ecut_z,
-            gd=gd, gammacentered=gammacentered)
+            gd=gd, gammacentered=gammacentered, fftwflags=self.fftwflags)

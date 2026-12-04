@@ -1,6 +1,305 @@
 #include "python_utils.h"
 #include "extensions.h"
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+
+static PyObject* aberth_roots_impl(PyObject* args)
+{
+    PyArrayObject* b_GGm_obj;
+    PyArrayObject* E_GGp_obj;
+    PyArrayObject* fallback_GG_obj;
+
+    if (!PyArg_ParseTuple(args, "OOO",
+                          &b_GGm_obj, &E_GGp_obj, &fallback_GG_obj))
+        return NULL;
+
+    if (PyArray_NDIM(b_GGm_obj) != 3 || PyArray_NDIM(E_GGp_obj) != 3 ||
+        PyArray_NDIM(fallback_GG_obj) != 2)
+    {
+        PyErr_SetString(PyExc_TypeError, "Unexpected ndim in aberth_roots.");
+        return NULL;
+    }
+
+    npy_intp nG1 = PyArray_DIMS(b_GGm_obj)[0];
+    npy_intp nG2 = PyArray_DIMS(b_GGm_obj)[1];
+    npy_intp nm = PyArray_DIMS(b_GGm_obj)[2];
+    npy_intp np = nm - 1;
+
+    if (np < 1 || np > 16 ||
+        PyArray_DIMS(E_GGp_obj)[0] != nG1 ||
+        PyArray_DIMS(E_GGp_obj)[1] != nG2 ||
+        PyArray_DIMS(E_GGp_obj)[2] != np ||
+        PyArray_DIMS(fallback_GG_obj)[0] != nG1 ||
+        PyArray_DIMS(fallback_GG_obj)[1] != nG2)
+    {
+        PyErr_SetString(PyExc_ValueError, "Dimension mismatch in aberth_roots.");
+        return NULL;
+    }
+
+    if (PyArray_TYPE(b_GGm_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(E_GGp_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(fallback_GG_obj) != NPY_UINT8)
+    {
+        PyErr_SetString(PyExc_TypeError, "Unexpected dtype in aberth_roots.");
+        return NULL;
+    }
+
+    if (!PyArray_IS_C_CONTIGUOUS(b_GGm_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(E_GGp_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(fallback_GG_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "Arrays must be C-contiguous.");
+        return NULL;
+    }
+
+    const double* b_data = (const double*)PyArray_DATA(b_GGm_obj);
+    double* E_data = (double*)PyArray_DATA(E_GGp_obj);
+    unsigned char* fb_data = (unsigned char*)PyArray_DATA(fallback_GG_obj);
+    const npy_intp ntot = nG1 * nG2;
+    constexpr double TWO_PI = 6.283185307179586476925286766559;
+
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (npy_intp idx = 0; idx < ntot; idx++)
+    {
+        const double* b = b_data + idx * nm * 2;
+        double* out = E_data + idx * np * 2;
+
+        double br[16], bi[16];
+        bool ok = true;
+        double r_max = 0.0;
+        for (npy_intp k = 0; k < np; k++)
+        {
+            br[k] = b[2 * k];
+            bi[k] = b[2 * k + 1];
+            if (!std::isfinite(br[k]) || !std::isfinite(bi[k]))
+            {
+                ok = false;
+                break;
+            }
+            double mag = std::hypot(br[k], bi[k]);
+            if (mag > 0.0)
+            {
+                double r_k = std::pow(mag, 1.0 / double(np - k));
+                if (r_k > r_max)
+                    r_max = r_k;
+            }
+        }
+        if (!ok)
+        {
+            fb_data[idx] = 1;
+            continue;
+        }
+        if (r_max == 0.0)
+        {
+            for (npy_intp j = 0; j < np; j++)
+            {
+                out[2 * j] = 0.0;
+                out[2 * j + 1] = 0.0;
+            }
+            fb_data[idx] = 0;
+            continue;
+        }
+
+        double cr = -br[np - 1] / double(np);
+        double ci = -bi[np - 1] / double(np);
+        double rad = std::max(1e-6, 0.9 * r_max);
+        double zr[16], zi[16];
+        for (npy_intp j = 0; j < np; j++)
+        {
+            double ang = TWO_PI * double(j) / double(np) + 0.123456789;
+            zr[j] = cr + rad * std::cos(ang);
+            zi[j] = ci + rad * std::sin(ang);
+        }
+
+        bool converged = false;
+        for (int iter = 0; iter < 80; iter++)
+        {
+            double max_step = 0.0;
+            bool step_ok = true;
+            for (npy_intp j = 0; j < np; j++)
+            {
+                double xr = zr[j], xi = zi[j];
+                double az2 = xr * xr + xi * xi;
+                double wr, wi;
+                if (az2 <= 1.0)
+                {
+                    double pr = 1.0, pi = 0.0;
+                    double dpr = 0.0, dpi = 0.0;
+                    for (npy_intp k = np - 1; k >= 0; k--)
+                    {
+                        double ndpr = dpr * xr - dpi * xi + pr;
+                        double ndpi = dpr * xi + dpi * xr + pi;
+                        dpr = ndpr;
+                        dpi = ndpi;
+                        double npr = pr * xr - pi * xi + br[k];
+                        double npi = pr * xi + pi * xr + bi[k];
+                        pr = npr;
+                        pi = npi;
+                    }
+                    double d2 = dpr * dpr + dpi * dpi;
+                    if (d2 < 1e-300 || !std::isfinite(d2))
+                    {
+                        step_ok = false;
+                        break;
+                    }
+                    wr = (pr * dpr + pi * dpi) / d2;
+                    wi = (pi * dpr - pr * dpi) / d2;
+                }
+                else
+                {
+                    double inv_z = 1.0 / az2;
+                    double ur = xr * inv_z, ui = -xi * inv_z;
+                    double qr = br[0], qi = bi[0];
+                    double dqr = 0.0, dqi = 0.0;
+                    for (npy_intp k = 1; k < np; k++)
+                    {
+                        double ndqr = dqr * ur - dqi * ui + qr;
+                        double ndqi = dqr * ui + dqi * ur + qi;
+                        dqr = ndqr;
+                        dqi = ndqi;
+                        double nqr = qr * ur - qi * ui + br[k];
+                        double nqi = qr * ui + qi * ur + bi[k];
+                        qr = nqr;
+                        qi = nqi;
+                    }
+                    double ndqr = dqr * ur - dqi * ui + qr;
+                    double ndqi = dqr * ui + dqi * ur + qi;
+                    dqr = ndqr;
+                    dqi = ndqi;
+                    double nqr = qr * ur - qi * ui + 1.0;
+                    double nqi = qr * ui + qi * ur;
+                    qr = nqr;
+                    qi = nqi;
+
+                    double dr = double(np) * qr - (ur * dqr - ui * dqi);
+                    double di = double(np) * qi - (ur * dqi + ui * dqr);
+                    double d2 = dr * dr + di * di;
+                    if (d2 < 1e-300 || !std::isfinite(d2))
+                    {
+                        step_ok = false;
+                        break;
+                    }
+                    double num_r = xr * qr - xi * qi;
+                    double num_i = xr * qi + xi * qr;
+                    wr = (num_r * dr + num_i * di) / d2;
+                    wi = (num_i * dr - num_r * di) / d2;
+                }
+
+                double sr = 0.0, si = 0.0;
+                for (npy_intp k = 0; k < np; k++)
+                {
+                    if (k == j)
+                        continue;
+                    double dxr = xr - zr[k];
+                    double dxi = xi - zi[k];
+                    double dd = dxr * dxr + dxi * dxi;
+                    if (dd < 1e-300)
+                    {
+                        step_ok = false;
+                        break;
+                    }
+                    sr += dxr / dd;
+                    si -= dxi / dd;
+                }
+                if (!step_ok)
+                    break;
+
+                double den_r = 1.0 - (wr * sr - wi * si);
+                double den_i = -(wr * si + wi * sr);
+                double dd2 = den_r * den_r + den_i * den_i;
+                if (dd2 < 1e-300 || !std::isfinite(dd2))
+                {
+                    step_ok = false;
+                    break;
+                }
+                double dzr = (wr * den_r + wi * den_i) / dd2;
+                double dzi = (wi * den_r - wr * den_i) / dd2;
+                zr[j] -= dzr;
+                zi[j] -= dzi;
+                if (!std::isfinite(zr[j]) || !std::isfinite(zi[j]))
+                {
+                    step_ok = false;
+                    break;
+                }
+                double step = std::hypot(dzr, dzi) /
+                    std::max(1.0, std::hypot(zr[j], zi[j]));
+                if (step > max_step)
+                    max_step = step;
+            }
+            if (!step_ok)
+                break;
+            if (max_step <= 1e-13)
+            {
+                converged = true;
+                break;
+            }
+        }
+
+        if (!converged)
+        {
+            fb_data[idx] = 1;
+            continue;
+        }
+
+        bool res_ok = true;
+        for (npy_intp j = 0; j < np; j++)
+        {
+            double xr = zr[j], xi = zi[j];
+            double az = std::hypot(xr, xi);
+            double rel_res;
+            if (az <= 1.0)
+            {
+                double pr = 1.0, pi = 0.0;
+                double norm = 1.0;
+                for (npy_intp k = np - 1; k >= 0; k--)
+                {
+                    double npr = pr * xr - pi * xi + br[k];
+                    double npi = pr * xi + pi * xr + bi[k];
+                    pr = npr;
+                    pi = npi;
+                    norm = norm * az + std::hypot(br[k], bi[k]);
+                }
+                rel_res = std::hypot(pr, pi) / std::max(1.0, norm);
+            }
+            else
+            {
+                double inv_z = 1.0 / (az * az);
+                double ur = xr * inv_z, ui = -xi * inv_z;
+                double au = 1.0 / az;
+                double qr = br[0], qi = bi[0];
+                double norm = std::hypot(br[0], bi[0]);
+                for (npy_intp k = 1; k < np; k++)
+                {
+                    double nqr = qr * ur - qi * ui + br[k];
+                    double nqi = qr * ui + qi * ur + bi[k];
+                    qr = nqr;
+                    qi = nqi;
+                    norm = norm * au + std::hypot(br[k], bi[k]);
+                }
+                double nqr = qr * ur - qi * ui + 1.0;
+                double nqi = qr * ui + qi * ur;
+                norm = norm * au + 1.0;
+                rel_res = std::hypot(nqr, nqi) / std::max(1.0, norm);
+            }
+            if (!std::isfinite(rel_res) || rel_res > 1e-11)
+            {
+                res_ok = false;
+                break;
+            }
+            out[2 * j] = xr;
+            out[2 * j + 1] = xi;
+        }
+        fb_data[idx] = res_ok ? 0 : 1;
+    }
+
+    Py_RETURN_NONE;
+}
 
 
 static PyObject* contract_mpa_hw_impl(PyObject* args)
@@ -115,17 +414,15 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
     }
 
     const double scale = 2.0 * factor;
-    const double_complex ieta(0.0, eta);
     constexpr npy_intp MB = 64;
+    constexpr npy_intp M_TILE = 512;
+    const npy_intp nchunks = (M + MB - 1) / MB;
 
-    double_complex omega_m_minus[MB];
-    double_complex omega_m_plus[MB];
-    double_complex prod_m[MB];
-    double_complex res_m[MB];
-    double_complex dres_m[MB];
-
-    for (npy_intp m0 = 0; m0 < M; m0 += MB)
+    // Classify each m0 chunk once: 0 = all_occ, 1 = all_unocc, 2 = mixed.
+    std::vector<unsigned char> chunk_type(nchunks);
+    for (npy_intp c = 0; c < nchunks; c++)
     {
+        npy_intp m0 = c * MB;
         npy_intp mc = (m0 + MB <= M) ? MB : (M - m0);
         bool all_occ = true;
         bool all_unocc = true;
@@ -136,96 +433,260 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
                 all_occ = false;
             if (f >= 1e-10)
                 all_unocc = false;
-            double om = deps_m[m0 + k];
-            omega_m_minus[k] = om - ieta;
-            omega_m_plus[k] = om + ieta;
+        }
+        chunk_type[c] = all_occ ? 0 : (all_unocc ? 1 : 2);
+    }
+
+    const double* myn_d = (const double*)myn_gm;
+    const double* n_d = (const double*)n_Gm;
+    const double* ot_d = (const double*)omegat_GGp;
+    const double* W_d = (const double*)W_GGp;
+    double* sigma_d = (double*)sigma_m;
+    double* dsigma_d = (double*)dsigma_m;
+
+    #pragma omp parallel
+    {
+        #ifdef _OPENMP
+        std::vector<double> s_re(M, 0.0), s_im(M, 0.0);
+        std::vector<double> ds_re(M, 0.0), ds_im(M, 0.0);
+        double* loc_sr = s_re.data();
+        double* loc_si = s_im.data();
+        double* loc_dsr = ds_re.data();
+        double* loc_dsi = ds_im.data();
+        #else
+        double* loc_sr = sigma_d;
+        double* loc_si = nullptr;
+        double* loc_dsr = dsigma_d;
+        double* loc_dsi = nullptr;
+        #endif
+
+        double ot_re_s[32], ot_im_s[32], w_re_s[32], w_im_s[32];
+        std::vector<double> ot_re_v, ot_im_v, w_re_v, w_im_v;
+        double* ot_re = ot_re_s;
+        double* ot_im = ot_im_s;
+        double* w_re = w_re_s;
+        double* w_im = w_im_s;
+        if (np > 32)
+        {
+            ot_re_v.resize(np);
+            ot_im_v.resize(np);
+            w_re_v.resize(np);
+            w_im_v.resize(np);
+            ot_re = ot_re_v.data();
+            ot_im = ot_im_v.data();
+            w_re = w_re_v.data();
+            w_im = w_im_v.data();
         }
 
-        for (npy_intp G1 = 0; G1 < nG1; G1++)
+        for (npy_intp mt0 = 0; mt0 < M; mt0 += M_TILE)
         {
-            const double_complex* myn_row = myn_gm + G1 * M + m0;
-            for (npy_intp G2 = 0; G2 < nG2; G2++)
+            npy_intp mt1 = (mt0 + M_TILE <= M) ? (mt0 + M_TILE) : M;
+
+            #pragma omp for collapse(2) schedule(static) nowait
+            for (npy_intp G1 = 0; G1 < nG1; G1++)
             {
-                const double_complex* n_row = n_Gm + G2 * M + m0;
-                for (npy_intp k = 0; k < mc; k++)
+                for (npy_intp G2 = 0; G2 < nG2; G2++)
                 {
-                    prod_m[k] = myn_row[k] * std::conj(n_row[k]);
-                    res_m[k] = 0.0;
-                    dres_m[k] = 0.0;
-                }
-
-                const npy_intp base = (G1 * nG2 + G2) * np;
-                const double_complex* ot_p = omegat_GGp + base;
-                const double_complex* W_p = W_GGp + base;
-
-                if (all_occ)
-                {
+                    const npy_intp base = (G1 * nG2 + G2) * np * 2;
                     for (npy_intp p = 0; p < np; p++)
                     {
-                        double_complex ot = ot_p[p];
-                        double_complex Wp = W_p[p];
-                        for (npy_intp k = 0; k < mc; k++)
-                        {
-                            double_complex x1 = 1.0 / (omega_m_minus[k] + ot);
-                            res_m[k] += x1 * Wp;
-                            dres_m[k] -= x1 * x1 * Wp;
-                        }
+                        ot_re[p] = ot_d[base + 2 * p];
+                        ot_im[p] = ot_d[base + 2 * p + 1];
+                        w_re[p] = W_d[base + 2 * p];
+                        w_im[p] = W_d[base + 2 * p + 1];
                     }
-                }
-                else if (all_unocc)
-                {
-                    for (npy_intp p = 0; p < np; p++)
-                    {
-                        double_complex ot = ot_p[p];
-                        double_complex Wp = W_p[p];
-                        for (npy_intp k = 0; k < mc; k++)
-                        {
-                            double_complex x2 = 1.0 / (omega_m_plus[k] - ot);
-                            res_m[k] += x2 * Wp;
-                            dres_m[k] -= x2 * x2 * Wp;
-                        }
-                    }
-                }
-                else
-                {
-                    for (npy_intp p = 0; p < np; p++)
-                    {
-                        double_complex ot = ot_p[p];
-                        double_complex Wp = W_p[p];
-                        for (npy_intp k = 0; k < mc; k++)
-                        {
-                            double f = occ_m[m0 + k];
-                            if (f > 1.0 - 1e-10)
-                            {
-                                double_complex x1 = 1.0 / (omega_m_minus[k] + ot);
-                                res_m[k] += x1 * Wp;
-                                dres_m[k] -= x1 * x1 * Wp;
-                            }
-                            else if (f < 1e-10)
-                            {
-                                double_complex x2 = 1.0 / (omega_m_plus[k] - ot);
-                                res_m[k] += x2 * Wp;
-                                dres_m[k] -= x2 * x2 * Wp;
-                            }
-                            else
-                            {
-                                double_complex inv1 = 1.0 / (omega_m_minus[k] + ot);
-                                double_complex inv2 = 1.0 / (omega_m_plus[k] - ot);
-                                double omf = 1.0 - f;
-                                res_m[k] += (f * inv1 + omf * inv2) * Wp;
-                                dres_m[k] -= (f * inv1 * inv1 + omf * inv2 * inv2) * Wp;
-                            }
-                        }
-                    }
-                }
 
-                for (npy_intp k = 0; k < mc; k++)
-                {
-                    sigma_m[m0 + k] += prod_m[k] * std::conj(res_m[k]) * scale;
-                    dsigma_m[m0 + k] += prod_m[k] * std::conj(dres_m[k]) * scale;
+                    const double* myn_row = myn_d + G1 * M * 2;
+                    const double* n_row = n_d + G2 * M * 2;
+
+                    for (npy_intp m0 = mt0; m0 < mt1; m0 += MB)
+                    {
+                        npy_intp mc = (m0 + MB <= mt1) ? MB : (mt1 - m0);
+                        unsigned char ctype = chunk_type[m0 / MB];
+
+                        double prod_re[MB], prod_im[MB];
+                        double res_re[MB], res_im[MB];
+                        double dres_re[MB], dres_im[MB];
+                        double deps_k[MB];
+
+                        for (npy_intp k = 0; k < mc; k++)
+                        {
+                            npy_intp idx2 = 2 * (m0 + k);
+                            double ar = myn_row[idx2];
+                            double ai = myn_row[idx2 + 1];
+                            double br = n_row[idx2];
+                            double bi = n_row[idx2 + 1];
+                            // prod = a * conj(b)
+                            prod_re[k] = ar * br + ai * bi;
+                            prod_im[k] = ai * br - ar * bi;
+                            deps_k[k] = deps_m[m0 + k];
+                            res_re[k] = 0.0;
+                            res_im[k] = 0.0;
+                            dres_re[k] = 0.0;
+                            dres_im[k] = 0.0;
+                        }
+
+                        if (ctype == 0)
+                        {
+                            for (npy_intp p = 0; p < np; p++)
+                            {
+                                double otr = ot_re[p];
+                                double oti = ot_im[p] - eta;
+                                double wr = w_re[p];
+                                double wi = w_im[p];
+                                #pragma omp simd
+                                for (npy_intp k = 0; k < mc; k++)
+                                {
+                                    double ar = deps_k[k] + otr;
+                                    double ai = oti;
+                                    double inv = 1.0 / (ar * ar + ai * ai);
+                                    double x1r = ar * inv;
+                                    double x1i = -ai * inv;
+                                    double x2r = x1r * x1r - x1i * x1i;
+                                    double x2i = 2.0 * x1r * x1i;
+                                    res_re[k] += x1r * wr - x1i * wi;
+                                    res_im[k] += x1r * wi + x1i * wr;
+                                    dres_re[k] -= x2r * wr - x2i * wi;
+                                    dres_im[k] -= x2r * wi + x2i * wr;
+                                }
+                            }
+                        }
+                        else if (ctype == 1)
+                        {
+                            for (npy_intp p = 0; p < np; p++)
+                            {
+                                double otr = ot_re[p];
+                                double oti = eta - ot_im[p];
+                                double wr = w_re[p];
+                                double wi = w_im[p];
+                                #pragma omp simd
+                                for (npy_intp k = 0; k < mc; k++)
+                                {
+                                    double br = deps_k[k] - otr;
+                                    double bi = oti;
+                                    double inv = 1.0 / (br * br + bi * bi);
+                                    double x2r = br * inv;
+                                    double x2i = -bi * inv;
+                                    double x22r = x2r * x2r - x2i * x2i;
+                                    double x22i = 2.0 * x2r * x2i;
+                                    res_re[k] += x2r * wr - x2i * wi;
+                                    res_im[k] += x2r * wi + x2i * wr;
+                                    dres_re[k] -= x22r * wr - x22i * wi;
+                                    dres_im[k] -= x22r * wi + x22i * wr;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (npy_intp p = 0; p < np; p++)
+                            {
+                                double otr = ot_re[p];
+                                double oti_m = ot_im[p] - eta;
+                                double oti_p = eta - ot_im[p];
+                                double wr = w_re[p];
+                                double wi = w_im[p];
+                                for (npy_intp k = 0; k < mc; k++)
+                                {
+                                    double f = occ_m[m0 + k];
+                                    if (f > 1.0 - 1e-10)
+                                    {
+                                        double ar = deps_k[k] + otr;
+                                        double ai = oti_m;
+                                        double inv = 1.0 / (ar * ar + ai * ai);
+                                        double x1r = ar * inv;
+                                        double x1i = -ai * inv;
+                                        double x2r = x1r * x1r - x1i * x1i;
+                                        double x2i = 2.0 * x1r * x1i;
+                                        res_re[k] += x1r * wr - x1i * wi;
+                                        res_im[k] += x1r * wi + x1i * wr;
+                                        dres_re[k] -= x2r * wr - x2i * wi;
+                                        dres_im[k] -= x2r * wi + x2i * wr;
+                                    }
+                                    else if (f < 1e-10)
+                                    {
+                                        double br = deps_k[k] - otr;
+                                        double bi = oti_p;
+                                        double inv = 1.0 / (br * br + bi * bi);
+                                        double x2r = br * inv;
+                                        double x2i = -bi * inv;
+                                        double x22r = x2r * x2r - x2i * x2i;
+                                        double x22i = 2.0 * x2r * x2i;
+                                        res_re[k] += x2r * wr - x2i * wi;
+                                        res_im[k] += x2r * wi + x2i * wr;
+                                        dres_re[k] -= x22r * wr - x22i * wi;
+                                        dres_im[k] -= x22r * wi + x22i * wr;
+                                    }
+                                    else
+                                    {
+                                        double ar = deps_k[k] + otr;
+                                        double ai = oti_m;
+                                        double inv1 = 1.0 / (ar * ar + ai * ai);
+                                        double x1r = ar * inv1;
+                                        double x1i = -ai * inv1;
+                                        double x12r = x1r * x1r - x1i * x1i;
+                                        double x12i = 2.0 * x1r * x1i;
+
+                                        double br = deps_k[k] - otr;
+                                        double bi = oti_p;
+                                        double inv2 = 1.0 / (br * br + bi * bi);
+                                        double x2r = br * inv2;
+                                        double x2i = -bi * inv2;
+                                        double x22r = x2r * x2r - x2i * x2i;
+                                        double x22i = 2.0 * x2r * x2i;
+
+                                        double omf = 1.0 - f;
+                                        double tr = f * x1r + omf * x2r;
+                                        double ti = f * x1i + omf * x2i;
+                                        double dtr = f * x12r + omf * x22r;
+                                        double dti = f * x12i + omf * x22i;
+
+                                        res_re[k] += tr * wr - ti * wi;
+                                        res_im[k] += tr * wi + ti * wr;
+                                        dres_re[k] -= dtr * wr - dti * wi;
+                                        dres_im[k] -= dtr * wi + dti * wr;
+                                    }
+                                }
+                            }
+                        }
+
+                        for (npy_intp k = 0; k < mc; k++)
+                        {
+                            npy_intp m = m0 + k;
+                            double pr = prod_re[k];
+                            double pi = prod_im[k];
+                            double sr = (pr * res_re[k] + pi * res_im[k]) * scale;
+                            double si = (pi * res_re[k] - pr * res_im[k]) * scale;
+                            double dsr = (pr * dres_re[k] + pi * dres_im[k]) * scale;
+                            double dsi = (pi * dres_re[k] - pr * dres_im[k]) * scale;
+                            #ifdef _OPENMP
+                            loc_sr[m] += sr;
+                            loc_si[m] += si;
+                            loc_dsr[m] += dsr;
+                            loc_dsi[m] += dsi;
+                            #else
+                            loc_sr[2 * m] += sr;
+                            loc_sr[2 * m + 1] += si;
+                            loc_dsr[2 * m] += dsr;
+                            loc_dsr[2 * m + 1] += dsi;
+                            #endif
+                        }
+                    }
                 }
             }
         }
+
+        #ifdef _OPENMP
+        #pragma omp critical
+        {
+            for (npy_intp m = 0; m < M; m++)
+            {
+                sigma_d[2 * m] += loc_sr[m];
+                sigma_d[2 * m + 1] += loc_si[m];
+                dsigma_d[2 * m] += loc_dsr[m];
+                dsigma_d[2 * m + 1] += loc_dsi[m];
+            }
+        }
+        #endif
     }
 
     Py_RETURN_NONE;
@@ -234,6 +695,7 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
 
 // Evaluate the multipole expansion
 // Supports:
+//  - 3 args: Aberth-Ehrlich polynomial roots (b_GGm, E_GGp, fallback_GG)
 //  - 8 args: (x_GG, dx_GG, omega, f, omegat_nGG, W_nGG, eta, factor)
 //  - 9 args: (x_GG, dx_GG, omega, f, omegat, W, eta, factor, trailing)
 //  - 10 args: band-batched contraction (sigma_m, dsigma_m, deps_m, occ_m,
@@ -241,6 +703,8 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
 __attribute__((optimize("fast-math")))
 PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
 {
+    if (PyTuple_GET_SIZE(args) == 3)
+        return aberth_roots_impl(args);
     if (PyTuple_GET_SIZE(args) == 10)
         return contract_mpa_hw_impl(args);
 

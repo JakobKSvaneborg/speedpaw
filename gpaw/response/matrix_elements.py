@@ -237,8 +237,6 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
         # PAW correction tensor for a given q_c
         self._currentq_c = None
         self._F_aGii = None
-        self._F_aiGj = None
-        self._F_ajGi = None
 
     _is_unity_f = False
 
@@ -271,9 +269,6 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
             with self.context.timer('Initialize PAW corrections'):
                 self._F_aGii = self.gs.matrix_element_paw_corrections(
                     qpd, self.rshe_a, comm=self.context.comm)
-                na = len(self._F_aGii)
-                self._F_aiGj = [None] * na
-                self._F_ajGi = [None] * na
                 self._currentq_c = qpd.q_c
         return self._F_aGii
 
@@ -381,36 +376,70 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
             if ni == 0 or nG == 0:
                 continue
             tchunk = max(16, min(256, (64 * 1024 * 1024) // (nG * ni * 16)))
+            hchunk = max(16, (64 * 1024 * 1024) // (nG * ni * 16))
             if nh1 <= nh2:
-                F_iGj = self._F_aiGj[a]
-                if F_iGj is None:
-                    F_iGj = np.ascontiguousarray(
-                        F_Gii.transpose(1, 0, 2), dtype=complex).reshape(
-                            (F_Gii.shape[1], nG * F_Gii.shape[2]))
-                    self._F_aiGj[a] = F_iGj
-                PF_h1Gj = np.empty((nh1, nG * ni), dtype=complex)
-                mmm(1.0, P1_h1i.conj(), 'N', F_iGj, 'N', 0.0, PF_h1Gj)
-                PF_h1Gj = PF_h1Gj.reshape((nh1, nG, ni))
-                for t0 in range(0, nt, tchunk):
-                    t1 = min(t0 + tchunk, nt)
-                    f_mytG[t0:t1] += np.matmul(
-                        PF_h1Gj[h1_myt[t0:t1]],
-                        P2_h2i[h2_myt[t0:t1]][..., np.newaxis])[..., 0]
+                F_iGj = np.ascontiguousarray(
+                    F_Gii.transpose(1, 0, 2), dtype=complex).reshape(
+                        (ni, nG * ni))
+                if nh1 <= hchunk:
+                    PF_h1Gj = np.empty((nh1, nG * ni), dtype=complex)
+                    mmm(1.0, np.ascontiguousarray(P1_h1i.conj()), 'N',
+                        F_iGj, 'N', 0.0, PF_h1Gj)
+                    PF_h1Gj = PF_h1Gj.reshape((nh1, nG, ni))
+                    for t0 in range(0, nt, tchunk):
+                        t1 = min(t0 + tchunk, nt)
+                        f_mytG[t0:t1] += np.matmul(
+                            PF_h1Gj[h1_myt[t0:t1]],
+                            P2_h2i[h2_myt[t0:t1]][..., np.newaxis])[..., 0]
+                else:
+                    PF_buf = np.empty((hchunk, nG * ni), dtype=complex)
+                    for h0 in range(0, nh1, hchunk):
+                        h1 = min(h0 + hchunk, nh1)
+                        hc = h1 - h0
+                        idx = np.flatnonzero((h1_myt >= h0) & (h1_myt < h1))
+                        if len(idx) == 0:
+                            continue
+                        PF_hcGj = PF_buf[:hc]
+                        mmm(1.0, np.ascontiguousarray(P1_h1i[h0:h1].conj()),
+                            'N', F_iGj, 'N', 0.0, PF_hcGj)
+                        PF_hcGj = PF_hcGj.reshape((hc, nG, ni))
+                        for i0 in range(0, len(idx), tchunk):
+                            sub = idx[i0:i0 + tchunk]
+                            f_mytG[sub] += np.matmul(
+                                PF_hcGj[h1_myt[sub] - h0],
+                                P2_h2i[h2_myt[sub]][..., np.newaxis])[..., 0]
             else:
-                F_jGi = self._F_ajGi[a]
-                if F_jGi is None:
-                    F_jGi = np.ascontiguousarray(
-                        F_Gii.transpose(2, 0, 1), dtype=complex).reshape(
-                            (F_Gii.shape[2], nG * F_Gii.shape[1]))
-                    self._F_ajGi[a] = F_jGi
-                PF_h2Gi = np.empty((nh2, nG * ni), dtype=complex)
-                mmm(1.0, P2_h2i, 'N', F_jGi, 'N', 0.0, PF_h2Gi)
-                PF_h2Gi = PF_h2Gi.reshape((nh2, nG, ni))
-                for t0 in range(0, nt, tchunk):
-                    t1 = min(t0 + tchunk, nt)
-                    f_mytG[t0:t1] += np.matmul(
-                        PF_h2Gi[h2_myt[t0:t1]],
-                        P1_h1i[h1_myt[t0:t1]].conj()[..., np.newaxis])[..., 0]
+                F_jGi = np.ascontiguousarray(
+                    F_Gii.transpose(2, 0, 1), dtype=complex).reshape(
+                        (ni, nG * ni))
+                if nh2 <= hchunk:
+                    PF_h2Gi = np.empty((nh2, nG * ni), dtype=complex)
+                    mmm(1.0, P2_h2i, 'N', F_jGi, 'N', 0.0, PF_h2Gi)
+                    PF_h2Gi = PF_h2Gi.reshape((nh2, nG, ni))
+                    for t0 in range(0, nt, tchunk):
+                        t1 = min(t0 + tchunk, nt)
+                        f_mytG[t0:t1] += np.matmul(
+                            PF_h2Gi[h2_myt[t0:t1]],
+                            P1_h1i[h1_myt[t0:t1]].conj()[..., np.newaxis]
+                        )[..., 0]
+                else:
+                    PF_buf = np.empty((hchunk, nG * ni), dtype=complex)
+                    for h0 in range(0, nh2, hchunk):
+                        h1 = min(h0 + hchunk, nh2)
+                        hc = h1 - h0
+                        idx = np.flatnonzero((h2_myt >= h0) & (h2_myt < h1))
+                        if len(idx) == 0:
+                            continue
+                        PF_hcGi = PF_buf[:hc]
+                        mmm(1.0, np.ascontiguousarray(P2_h2i[h0:h1]),
+                            'N', F_jGi, 'N', 0.0, PF_hcGi)
+                        PF_hcGi = PF_hcGi.reshape((hc, nG, ni))
+                        for i0 in range(0, len(idx), tchunk):
+                            sub = idx[i0:i0 + tchunk]
+                            f_mytG[sub] += np.matmul(
+                                PF_hcGi[h2_myt[sub] - h0],
+                                P1_h1i[h1_myt[sub]].conj()[..., np.newaxis]
+                            )[..., 0]
 
 
 class NewPairDensityCalculator(PlaneWaveMatrixElementCalculator):

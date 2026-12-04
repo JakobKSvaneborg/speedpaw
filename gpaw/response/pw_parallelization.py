@@ -1,3 +1,5 @@
+from collections import OrderedDict
+
 import numpy as np
 
 from gpaw.blacs import BlacsDescriptor, BlacsGrid, Redistributor
@@ -134,10 +136,10 @@ class PlaneWaveBlockDistributor:
         self.intrablockcomm = intrablockcomm
         self._bg1 = None
         self._bg2 = None
-        self._redist_cache = {}
+        self._redist_cache = OrderedDict()
         self._freq_bg1 = None
         self._freq_bg2 = None
-        self._freq_redist_cache = {}
+        self._freq_redist_cache = OrderedDict()
 
     @property
     def fully_block_distributed(self):
@@ -188,8 +190,11 @@ class PlaneWaveBlockDistributor:
                 mdin, mdout = md1, md2
             r = Redistributor(comm, mdin, mdout)
             cached = (mdin, mdout, r)
+            if len(self._redist_cache) >= 16:
+                self._redist_cache.popitem(last=False)
             self._redist_cache[key] = cached
         else:
+            self._redist_cache.move_to_end(key)
             mdin, mdout, r = cached
 
         # mdout.shape[1] is always divisible by nG because
@@ -292,7 +297,11 @@ class PlaneWaveBlockDistributor:
             md1 = BlacsDescriptor(self._freq_bg1, nw, nG**2, nw, mynG * nG)
             md2 = BlacsDescriptor(self._freq_bg2, nw, nG**2, mynw, nG**2)
             r = Redistributor(world, md1, md2)
+            if len(self._freq_redist_cache) >= 16:
+                self._freq_redist_cache.popitem(last=False)
             self._freq_redist_cache[key] = r
+        else:
+            self._freq_redist_cache.move_to_end(key)
         shape = (wb - wa, nG, nG)
         out_wGG = np.empty(shape, complex)
         r.redistribute(in_wGG, out_wGG.reshape((wb - wa, nG**2)))

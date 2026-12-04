@@ -100,15 +100,44 @@ class GWHilbertTransforms:
         self._stacked_H_nww = np.array([htp.H_ww, htm.H_ww])
         self.blocksize = blocksize
 
+    def _transform_columns(self, A_wy, H_xw, xchunk, out_p, out_m):
+        nw, nx = A_wy.shape
+        b_buf = np.empty(nw * xchunk, dtype=complex)
+        c_buf = np.empty(2 * nw * xchunk, dtype=complex)
+        for x in range(0, nx, xchunk):
+            xc = min(xchunk, nx - x)
+            b_wy = b_buf[:nw * xc].reshape(nw, xc)
+            b_wy[:] = A_wy[:, x:x + xc]
+            c_xy = c_buf[:2 * nw * xc].reshape(2 * nw, xc)
+            mmm(1.0, H_xw, 'N', b_wy, 'N', 0.0, c_xy)
+            out_p[:, x:x + xc] = c_xy[:nw]
+            out_m[:, x:x + xc] = c_xy[nw:]
+
     def __call__(self, A_wGG):
         # (Note: This effectively duplicates the Hilbert call)
         nw = len(A_wGG)
+        if nw == 0 or A_wGG.size == 0:
+            return np.empty((2, *A_wGG.shape), dtype=complex)
         H_xw = np.ascontiguousarray(self._stacked_H_nww.reshape(-1, nw))
         A_wy = A_wGG.reshape(nw, -1)
         nx = A_wy.shape[1]
-        tmp_xy = np.empty((H_xw.shape[0], nx), complex)
-        for x in range(0, nx, self.blocksize):
-            b_wy = np.ascontiguousarray(A_wy[:, x:x + self.blocksize])
-            c_xy = tmp_xy[:, x:x + self.blocksize]
-            mmm(1.0, H_xw, 'N', b_wy, 'N', 0.0, c_xy)
-        return tmp_xy.reshape((2, *A_wGG.shape))
+        xchunk = max(1, min(self.blocksize, nx,
+                            (64 * 1024 * 1024) // max(1, 3 * nw * 16)))
+        out = np.empty((2, nw, nx), dtype=complex)
+        self._transform_columns(A_wy, H_xw, xchunk, out[0], out[1])
+        return out.reshape((2, *A_wGG.shape))
+
+    def transform_inplace_pair(self, W_WgG):
+        """Transform W_WgG into (H_plus(W), H_minus(W)) reusing W_WgG."""
+        nw = len(W_WgG)
+        if nw == 0 or W_WgG.size == 0:
+            return W_WgG, np.empty_like(W_WgG)
+        H_xw = np.ascontiguousarray(self._stacked_H_nww.reshape(-1, nw))
+        W_wy = W_WgG.reshape(nw, -1)
+        nx = W_wy.shape[1]
+        xchunk = max(1, min(self.blocksize, nx,
+                            (64 * 1024 * 1024) // max(1, 3 * nw * 16)))
+        Hm_WgG = np.empty_like(W_WgG)
+        Hm_wy = Hm_WgG.reshape(nw, -1)
+        self._transform_columns(W_wy, H_xw, xchunk, W_wy, Hm_wy)
+        return W_WgG, Hm_WgG

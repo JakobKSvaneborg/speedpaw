@@ -1,6 +1,7 @@
 """Functionality to calculate the all-electron Fourier components of local
 functions of the electon (spin-)density."""
 
+import hashlib
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -513,7 +514,17 @@ class LocalPAWFTEngine:
             jl_cache = {}
 
         unique_l, inv_l = np.unique(l_M, return_inverse=True)
-        r_key = (len(r_g), float(r_g[0]), float(r_g[-1])) if len(r_g) else (0,)
+        if len(r_g):
+            r_arr = np.ascontiguousarray(r_g, dtype=np.float64)
+            r_key = (
+                len(r_g),
+                float(r_g[0]),
+                float(r_g[1]) if len(r_g) > 1 else 0.0,
+                float(r_g[-1]),
+                hashlib.blake2b(r_arr.tobytes(), digest_size=16).digest(),
+            )
+        else:
+            r_key = (0,)
 
         with self.context.timer('Compute spherical bessel functions'):
             j_ugmyG = np.empty((len(unique_l), len(r_g), nmyG), dtype=float)

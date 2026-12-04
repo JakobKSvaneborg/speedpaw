@@ -152,6 +152,7 @@ class ActualPairDensityCalculator:
         self.context = kptpair_factory.context
         self.blockcomm = blockcomm
         self.ut_sKnvR = None  # gradient of wave functions for optical limit
+        self._deriv_range = None
 
     def get_optical_pair_density(self, qpd, kptpair, n_n, m_m, *,
                                  pawcorr, block=False):
@@ -278,13 +279,22 @@ class ActualPairDensityCalculator:
         # by the caller providing the right thing.
         #
         # See https://gitlab.com/gpaw/gpaw/-/issues/625
-        if self.ut_sKnvR is None or kpt1.K not in self.ut_sKnvR[kpt1.s]:
-            self.ut_sKnvR = self.calculate_derivatives(kpt1)
+        bytes_per_band = max(1, int(np.prod(self.gs.gd.N_c)) * 3 * 16)
+        bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
+        if (self.ut_sKnvR is None
+                or self._deriv_range is None
+                or self._deriv_range[0] != kpt1.s
+                or self._deriv_range[1] != kpt1.K
+                or not (self._deriv_range[2] <= n < self._deriv_range[3])):
+            c0 = kpt1.n1 + ((n - kpt1.n1) // bchunk) * bchunk
+            c1 = min(c0 + bchunk, kpt1.n2)
+            self.ut_sKnvR = self.calculate_derivatives(kpt1, n1=c0, n2=c1)
+            self._deriv_range = (kpt1.s, kpt1.K, c0, c1)
 
         gd = self.gs.gd
         k_v = 2 * np.pi * np.dot(kpt1.k_c, np.linalg.inv(gd.cell_cv).T)
 
-        ut_vR = self.ut_sKnvR[kpt1.s][kpt1.K][n - kpt1.n1]
+        ut_vR = self.ut_sKnvR[kpt1.s][kpt1.K][n - self._deriv_range[2]]
         atomdata_a = self.gs.pawdatasets.by_atom
         C_avi = [np.dot(atomdata.nabla_iiv.T, P_ni[n - kpt1.na])
                  for atomdata, P_ni in zip(atomdata_a, kpt1.P_ani)]
@@ -399,9 +409,13 @@ class ActualPairDensityCalculator:
 
         return vel_nv[n_n - na]
 
-    def calculate_derivatives(self, kpt):
+    def calculate_derivatives(self, kpt, n1=None, n2=None):
         ut_sKnvR = [{}, {}]
-        ut_nvR = self.make_derivative(kpt.s, kpt.K, kpt.n1, kpt.n2)
+        if n1 is None:
+            n1 = kpt.n1
+        if n2 is None:
+            n2 = kpt.n2
+        ut_nvR = self.make_derivative(kpt.s, kpt.K, n1, n2)
         ut_sKnvR[kpt.s][kpt.K] = ut_nvR
 
         return ut_sKnvR
@@ -409,7 +423,8 @@ class ActualPairDensityCalculator:
     @timer('Derivatives')
     def make_derivative(self, s, K, n1, n2):
         gs = self.gs
-        U_cc = gs.ibz2bz[K].U_cc
+        ibz2bz = gs.ibz2bz[K]
+        U_cc = ibz2bz.U_cc
         A_cv = gs.gd.cell_cv
         M_vv = np.dot(np.dot(A_cv.T, U_cc.T), np.linalg.inv(A_cv).T)
         ik = gs.kd.bz2ibz_k[K]
@@ -417,13 +432,21 @@ class ActualPairDensityCalculator:
         kpt = gs.kpt_ks[ik][s]
         psit_nG = kpt.psit_nG
         iG_Gv = 1j * gs.pd.get_reciprocal_vectors(q=ik, add_q=False)
+        iGM_vG = np.ascontiguousarray((iG_Gv @ M_vv).T)
         ut_nvR = gs.gd.zeros((n2 - n1, 3), complex)
-        for n in range(n1, n2):
-            for v in range(3):
-                ut_R = gs.ibz2bz[K].map_pseudo_wave(
-                    gs.pd.ifft(iG_Gv[:, v] * psit_nG[n], ik))
-                for v2 in range(3):
-                    ut_nvR[n - n1, v2] += ut_R * M_vv[v, v2]
+        if n2 <= n1:
+            return ut_nvR
+        bytes_per_band = max(1, int(np.prod(gs.gd.N_c)) * 3 * 16)
+        bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
+        for b0 in range(n1, n2, bchunk):
+            b1 = min(b0 + bchunk, n2)
+            bc = b1 - b0
+            psit_bG = np.asarray(psit_nG[b0:b1], dtype=complex)
+            dpsit_bvG = (psit_bG[:, np.newaxis, :]
+                         * iGM_vG[np.newaxis, :, :]).reshape((bc * 3, -1))
+            ut_bR = gs.pd.ifft_many(dpsit_bvG, ik)
+            ut_nvR[b0 - n1:b1 - n1] = ibz2bz.map_pseudo_waves(
+                ut_bR).reshape((bc, 3, *gs.gd.N_c))
 
         return ut_nvR
 

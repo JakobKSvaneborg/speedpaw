@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -378,7 +379,14 @@ def calculate_matrix_element_correction(qG_Gv, pawdata,
     jl_w_cache = _shared_cache['jl_w']
     w_g_cache = _shared_cache['w_g']
 
-    r_key = (rgd.N, float(rgd.r_g[0]), float(rgd.r_g[-1]))
+    r_arr = np.ascontiguousarray(rgd.r_g, dtype=np.float64)
+    r_key = (
+        rgd.N,
+        float(r_arr[0]),
+        float(r_arr[1]) if len(r_arr) > 1 else 0.0,
+        float(r_arr[-1]),
+        hashlib.blake2b(r_arr.tobytes(), digest_size=16).digest(),
+    )
     if r_key not in w_g_cache:
         w_g_cache[r_key] = _radial_trapz_weights(rgd.r_g)
     w_g = w_g_cache[r_key]
@@ -615,13 +623,27 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
 
     F_aGii = []
     shared_cache = {}
-    for pawdata, rshe, spos_c in zip(pawdata_a.by_atom, rshe_a, spos_ac):
-        # Calculate atom-centered PAW correction
-        Fbar_Gii = calculate_matrix_element_correction(
-            qG_Gv, pawdata, rshe, comm=comm, _shared_cache=shared_cache)
-
-        # XXX Can time be saved by doing some of the processing per species
-        # rather than per atom?
+    Fbar_by_species = {}
+    id_by_atom = getattr(pawdata_a, 'id_by_atom', None)
+    for a, (pawdata, rshe, spos_c) in enumerate(
+            zip(pawdata_a.by_atom, rshe_a, spos_ac)):
+        # Deduplicate atom-centered PAW correction across atoms of the same
+        # species when their RSHE expansion coefficients match.
+        species_id = id_by_atom[a] if id_by_atom is not None else id(pawdata)
+        rshe_key = (
+            species_id,
+            id(pawdata),
+            tuple(int(L) for L in rshe.L_M),
+            hashlib.blake2b(
+                np.ascontiguousarray(rshe.f_gM, dtype=np.float64).tobytes(),
+                digest_size=16,
+            ).digest(),
+        )
+        Fbar_Gii = Fbar_by_species.get(rshe_key)
+        if Fbar_Gii is None:
+            Fbar_Gii = calculate_matrix_element_correction(
+                qG_Gv, pawdata, rshe, comm=comm, _shared_cache=shared_cache)
+            Fbar_by_species[rshe_key] = Fbar_Gii
 
         # Add dependency on the atomic position (phase factor)
         pos_v = spos_c @ qpd.gd.cell_cv
