@@ -2,15 +2,15 @@ RULES
 
 1. The repository at https://github.com/JakobKSvaneborg/speedpaw is your repo, to modify and play around with as you want. NEVER modify, commit or push to any repositories outside of this one.
 
-2.  Heavy test scripts should not be run locally, but on Niflheim. Connect via ssh (host fjorm). Do not run calculations on the Niflheim login node, but submit jobs to SLURM. Use your judgement to select the most appropriate partition for any given test. Do not use more than 200 CPU cores at once.
+2. Heavy test scripts should not be run locally, but on Niflheim. Connect via ssh (host fjorm). Do not run calculations on the Niflheim login node, but submit jobs to SLURM. Compiling C/C++ extensions on Niflheim login nodes is acceptable when needed. Use your judgement to select the most appropriate partition for any given test. Do not use more than 200 CPU cores at once for concurrently active agent-submitted jobs (user's unrelated jobs are excluded). GPU partitions (e.g. sm3090el9_devel, a100el9, h200el9) are in-scope if available.
 
 3. The folder ~/agy_gpaw on fjorm is yours to use and play around with. Do not modify any files outside of that folder. Inside that folder, you can do as you please.
 
-4. For testing, use the venv at ~/agy_gpaw/venv_agy. You can install any pip package you need into that venv, e.g. for profiling.
+4. For testing, use the venv at ~/agy_gpaw/venv_agy as the base Python environment. You can install any pip package you need into that venv, e.g. for profiling. For parallel branch testing, isolated git worktrees inside ~/agy_gpaw/worktrees/<branch> may be used via PYTHONPATH (with per-worktree compiled _gpaw.*.so files), keeping all pip and tool caches inside ~/agy_gpaw.
 
-5. Your main goal is to improve memory efficiency and speed of the GPAW code. This is measured by already-established performance index benchmarks. Sub-parts of the code, such as the response module, are not part of these established benchmarks, but should also be optimized. You can create your own benchmarks to demonstrate and prove your improvements. Both code speed and memory efficiency are desired.
+5. Your main goal is to improve memory efficiency and speed of the GPAW code. This is measured by already-established performance index benchmarks. Sub-parts of the code, such as the response module, are not part of these established benchmarks, but should also be optimized. You can create your own benchmarks to demonstrate and prove your improvements. Both code speed and memory efficiency are desired. Accuracy guardrail: optimizations must not weaken physical accuracy or default convergence criteria (e.g. convergence tolerances, cutoffs, grid spacing). Performance index energies and energy differences must remain well within eps=0.001 eV and preserve force/stress accuracy.
 
-6. All existing tests must pass. Do not modify tests. 
+6. All existing tests must pass. Do not modify existing test files. Adding new test or benchmark files is allowed.
 
 7. Report any bugs you discover.
 
