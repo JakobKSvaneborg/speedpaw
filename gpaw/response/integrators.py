@@ -137,20 +137,21 @@ class GenericUpdate(IntegralTask):
     # @timer('CHI_0 update')
     def run(self, wd, n_mG, deps_m, chi0_wGG):
         """Update chi."""
-
-        deps_m += self.eshift * np.sign(deps_m)
+        if len(deps_m) == 0:
+            return
+        if self.eshift:
+            deps_m += self.eshift * np.sign(deps_m)
         deps1_m = deps_m + 1j * self.eta
         deps2_m = deps_m - 1j * self.eta
 
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
         n_Gm = np.ascontiguousarray(n_mG.T)
+        n_sub = (n_mG[:, blocks1d.myslice]
+                 if blocks1d.blockcomm.size > 1 else n_mG)
+        nx_mG = np.empty_like(n_sub)
         for omega, chi0_GG in zip(wd.omega_w, chi0_wGG):
             x_m = (1 / (omega + deps1_m) - 1 / (omega - deps2_m))
-            if blocks1d.blockcomm.size > 1:
-                nx_mG = n_mG[:, blocks1d.myslice] * x_m[:, np.newaxis]
-            else:
-                nx_mG = n_mG * x_m[:, np.newaxis]
-
+            np.multiply(n_sub, x_m[:, np.newaxis], out=nx_mG)
             mmm(1.0, nx_mG, 'T', n_Gm, 'C', 1.0, chi0_GG)
 
 
@@ -165,19 +166,28 @@ class Hermitian(IntegralTask):
     # @timer('CHI_0 hermetian update')
     def run(self, wd, n_mG, deps_m, chi0_wGG):
         """If eta=0 use hermitian update."""
-        deps_m += self.eshift * np.sign(deps_m)
+        if len(deps_m) == 0:
+            return
+        if self.eshift:
+            deps_m += self.eshift * np.sign(deps_m)
 
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
         nc_mG = n_mG.conj()
-        for w, omega in enumerate(wd.omega_w):
-            if blocks1d.blockcomm.size == 1:
-                x_m = np.abs(2 * deps_m / (omega.imag**2 + deps_m**2))**0.5
-                nx_mG = nc_mG * x_m[:, np.newaxis]
+        deps2_m = deps_m**2
+        abs2deps_m = 2.0 * np.abs(deps_m)
+        if blocks1d.blockcomm.size == 1:
+            nx_mG = np.empty_like(nc_mG)
+            for w, omega in enumerate(wd.omega_w):
+                x_m = np.sqrt(abs2deps_m / (omega.imag**2 + deps2_m))
+                np.multiply(nc_mG, x_m[:, np.newaxis], out=nx_mG)
                 rk(-1.0, nx_mG, 1.0, chi0_wGG[w], 'n')
-            else:
-                x_m = np.abs(2 * deps_m / (omega.imag**2 + deps_m**2))
-                mynx_mG = n_mG[:, blocks1d.myslice] * x_m[:, np.newaxis]
-                mmm(-1.0, mynx_mG, 'T', nc_mG, 'N', 1.0, chi0_wGG[w])
+        else:
+            n_sub = n_mG[:, blocks1d.myslice]
+            nx_mG = np.empty_like(n_sub)
+            for w, omega in enumerate(wd.omega_w):
+                x_m = abs2deps_m / (omega.imag**2 + deps2_m)
+                np.multiply(n_sub, x_m[:, np.newaxis], out=nx_mG)
+                mmm(-1.0, nx_mG, 'T', nc_mG, 'N', 1.0, chi0_wGG[w])
 
 
 class Hilbert(IntegralTask):
@@ -194,10 +204,20 @@ class Hilbert(IntegralTask):
 
         Updates spectral function A_wGG and saves it to chi0_wGG for
         later hilbert-transform."""
-
-        deps_m += self.eshift * np.sign(deps_m)
+        if len(deps_m) == 0:
+            return
+        if self.eshift:
+            deps_m += self.eshift * np.sign(deps_m)
         o_m = abs(deps_m)
         w_m = wd.get_floor_index(o_m)
+
+        valid = (w_m >= 0) & (w_m + 1 < wd.wmax)
+        if not np.any(valid):
+            return
+        if not np.all(valid):
+            o_m = o_m[valid]
+            w_m = w_m[valid]
+            n_mG = n_mG[valid]
 
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
 
@@ -211,9 +231,6 @@ class Hilbert(IntegralTask):
         ends = np.append(starts[1:], len(sortedw_m))
 
         for w, startindex, endindex in zip(unique_w, starts, ends):
-            if w + 1 >= wd.wmax:
-                break
-
             # Here, we have same frequency range w, for set of
             # electron-hole excitations from startindex to endindex.
             o1 = wd.omega_w[w]
@@ -236,18 +253,24 @@ class Hilbert(IntegralTask):
                                                blocks1d.N)))
             else:
                 x_mG = sortedn_mG[startindex:endindex]
+                xc_mG = None
+                r_Gm = None
                 if np.all(p1_m >= 0):
-                    rk(1.0, x_mG.conj() * np.sqrt(p1_m)[:, np.newaxis],
+                    xc_mG = x_mG.conj()
+                    rk(1.0, xc_mG * np.sqrt(p1_m)[:, np.newaxis],
                        1.0, chi0_wGG[w], 'n')
                 else:
                     r_Gm = np.ascontiguousarray(x_mG.T)
                     l_Gm = np.ascontiguousarray((p1_m[:, None] * x_mG).T)
                     mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w])
                 if np.all(p2_m >= 0):
-                    rk(1.0, x_mG.conj() * np.sqrt(p2_m)[:, np.newaxis],
+                    if xc_mG is None:
+                        xc_mG = x_mG.conj()
+                    rk(1.0, xc_mG * np.sqrt(p2_m)[:, np.newaxis],
                        1.0, chi0_wGG[w + 1], 'n')
                 else:
-                    r_Gm = np.ascontiguousarray(x_mG.T)
+                    if r_Gm is None:
+                        r_Gm = np.ascontiguousarray(x_mG.T)
                     l_Gm = np.ascontiguousarray((p2_m[:, None] * x_mG).T)
                     mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w + 1])
 
@@ -277,15 +300,20 @@ class OpticalLimit(IntegralTask):
     # @timer('CHI_0 optical limit update')
     def run(self, wd, n_mG, deps_m, chi0_wxvG):
         """Optical limit update of chi."""
-        deps_m += self.eshift * np.sign(deps_m)
+        if len(deps_m) == 0:
+            return
+        if self.eshift:
+            deps_m += self.eshift * np.sign(deps_m)
 
         deps1_m = deps_m + 1j * self.eta
         deps2_m = deps_m - 1j * self.eta
         nc_mG = n_mG.conj()
+        n_vT = np.ascontiguousarray(n_mG[:, :3].T)
+        nc_vT = n_vT.conj()
         for w, omega in enumerate(wd.omega_w):
             x_m = (1 / (omega + deps1_m) - 1 / (omega - deps2_m))
-            chi0_wxvG[w, 0] += np.dot(x_m * n_mG[:, :3].T, nc_mG)
-            chi0_wxvG[w, 1] += np.dot(x_m * nc_mG[:, :3].T, n_mG)
+            chi0_wxvG[w, 0] += (x_m * n_vT) @ nc_mG
+            chi0_wxvG[w, 1] += (x_m * nc_vT) @ n_mG
 
 
 class HermitianOpticalLimit(IntegralTask):
@@ -298,12 +326,19 @@ class HermitianOpticalLimit(IntegralTask):
     # @timer('CHI_0 hermitian optical limit update')
     def run(self, wd, n_mG, deps_m, chi0_wxvG):
         """Optical limit update of hermitian chi."""
-        deps_m += self.eshift * np.sign(deps_m)
+        if len(deps_m) == 0:
+            return
+        if self.eshift:
+            deps_m += self.eshift * np.sign(deps_m)
         nc_mG = n_mG.conj()
+        n_vT = np.ascontiguousarray(n_mG[:, :3].T)
+        deps2_m = deps_m**2
+        abs2deps_m = 2.0 * np.abs(deps_m)
         for w, omega in enumerate(wd.omega_w):
-            x_m = - np.abs(2 * deps_m / (omega.imag**2 + deps_m**2))
-            chi0_wxvG[w, 0] += np.dot(x_m * n_mG[:, :3].T, nc_mG)
-            chi0_wxvG[w, 1] += np.dot(x_m * nc_mG[:, :3].T, n_mG)
+            x_m = -(abs2deps_m / (omega.imag**2 + deps2_m))
+            tmp_vG = (x_m * n_vT) @ nc_mG
+            chi0_wxvG[w, 0] += tmp_vG
+            chi0_wxvG[w, 1] += tmp_vG.conj()
 
 
 class HilbertOpticalLimit(IntegralTask):
@@ -417,10 +452,15 @@ class KPointTesselation:
     def simplex_volumes(self):
         return np.abs(self._simplex_dets) / 6.
 
-    def tetrahedron_weight(self, K, deps_k, omega_w):
-        simplices_s = self.pts_k[K]
+    def tetrahedron_weight(self, K, deps_k, omega_w, _cached=None):
+        if len(omega_w) == 0:
+            return np.empty(0, float)
+        if _cached is None:
+            simplices_s = self.pts_k[K]
+            vol_s = self.simplex_volumes[simplices_s]
+        else:
+            simplices_s, vol_s = _cached
         W_w = np.zeros(len(omega_w), float)
-        vol_s = self.simplex_volumes[simplices_s]
         cgpaw.tetrahedron_weight(
             deps_k, self._td.simplices, K, simplices_s, W_w, omega_w, vol_s)
         return W_w
@@ -488,11 +528,14 @@ class TetrahedronIntegrator(Integrator):
             # Generate frequency weights
             i0_M, i1_M = wd.get_index_range(teteps_Mk.min(1), teteps_Mk.max(1))
             with self.context.timer('tetrahedron weight'):
-                W_Mw = []
-                for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M):
-                    W_w = tesselation.tetrahedron_weight(
-                        point.K, deps_k, wd.omega_w[i0:i1])
-                    W_Mw.append(W_w)
+                simplices_s = tesselation.pts_k[point.K]
+                vol_s = tesselation.simplex_volumes[simplices_s]
+                cached = (simplices_s, vol_s)
+                W_Mw = [
+                    tesselation.tetrahedron_weight(
+                        point.K, deps_k, wd.omega_w[i0:i1], _cached=cached)
+                    for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M)
+                ]
 
             task.run(n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx)
 

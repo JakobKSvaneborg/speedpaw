@@ -5,6 +5,7 @@ from functools import partial
 from math import pi
 
 import numpy as np
+from scipy.linalg.blas import dtrmm
 
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
@@ -221,8 +222,6 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         P_ani = self.P_ani
 
         P2_ani = P_ani.new()
-        if psit2_nX is None:
-            psit2_nX = psit_nX.new()
         dS_aii = self.setups.get_overlap_corrections(
             P_ani.layout.atomdist,
             self.xp,
@@ -232,17 +231,43 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         S = psit_nX.matrix_elements(psit_nX, domain_sum=False, cc=True)
         P_ani.block_diag_multiply(dS_aii, out_ani=P2_ani)
         P_ani.matrix.multiply(P2_ani, opb='C', symmetric=True, out=S, beta=1.0)
-        domain_comm.sum(S.data, 0)
+        if domain_comm.size > 1:
+            domain_comm.sum(S.data, 0)
 
         if domain_comm.rank == 0:
             S.invcholesky()
-        domain_comm.broadcast(S.data, 0)
+        if domain_comm.size > 1:
+            domain_comm.broadcast(S.data, 0)
         # S now contains L^*
 
-        S.multiply(psit_nX, out=psit2_nX)
-        S.multiply(P_ani, out=P2_ani)
-        psit_nX.data[:] = psit2_nX.data
-        P_ani.data[:] = P2_ani.data
+        if (psit_nX.comm.size == 1 and self.xp is np and
+                S.data.dtype == np.float64 and S.data.flags.c_contiguous):
+            psit_mat = psit_nX.matrix.data
+            if psit_mat.dtype == np.float64 and psit_mat.flags.c_contiguous:
+                if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
+                    dtrmm(1.0, S.data.T, psit_mat.T, side=1, lower=0,
+                          trans_a=0, diag=0, overwrite_b=1)
+            else:
+                if psit2_nX is None:
+                    psit2_nX = psit_nX.new()
+                S.multiply(psit_nX, out=psit2_nX)
+                psit_nX.data[:] = psit2_nX.data
+
+            P_mat = P_ani.matrix.data
+            if P_mat.dtype == np.float64 and P_mat.flags.c_contiguous:
+                if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
+                    dtrmm(1.0, S.data.T, P_mat.T, side=1, lower=0,
+                          trans_a=0, diag=0, overwrite_b=1)
+            elif P_ani.data.size > 0:
+                S.multiply(P_ani, out=P2_ani)
+                P_ani.data[:] = P2_ani.data
+        else:
+            if psit2_nX is None:
+                psit2_nX = psit_nX.new()
+            S.multiply(psit_nX, out=psit2_nX)
+            S.multiply(P_ani, out=P2_ani)
+            psit_nX.data[:] = psit2_nX.data
+            P_ani.data[:] = P2_ani.data
         self.orthonormalized = True
 
     @trace
@@ -308,7 +333,8 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         H0_nn.complex_conjugate()
         # H.data[n, :] now contains the nth eigenvector and eps_n[n]
         # the nth eigenvalue
-        domain_comm.broadcast(H_nn.data, 0)
+        if domain_comm.size > 1:
+            domain_comm.broadcast(H_nn.data, 0)
 
     @trace
     def canonical_transformation(self, H_nm, psit2_nX, data_buffer):

@@ -7,8 +7,8 @@ Python wrapper for FFTW3 library
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import threading
-import weakref
 from types import ModuleType
 
 import gpaw.cgpaw as cgpaw
@@ -23,7 +23,9 @@ MEASURE = 0
 PATIENT = 32
 EXHAUSTIVE = 8
 
-_plan_cache: dict[tuple, weakref.ReferenceType] = {}
+_MAX_PLAN_CACHE = 64
+_plan_cache: OrderedDict[tuple, FFTPlans] = OrderedDict()
+_plan_cache_lock = threading.Lock()
 
 
 def have_fftw() -> bool:
@@ -86,23 +88,60 @@ def create_plans(size_c: IntVector,
                  xp: ModuleType = np,
                  blocksize: int | None = None) -> FFTPlans:
     """Create plan-objects for FFT and inverse FFT."""
-    key = (tuple(size_c), dtype, flags, xp, threading.get_ident(),
-           blocksize)
-    # Look up weakref to plan:
-    if key in _plan_cache:
-        plan = _plan_cache[key]()
-        # Check if plan is still "alive":
-        if plan is not None:
-            return plan
-    # Create new plan:
-    if xp is not np:
-        plan = CuPyFFTPlans(size_c, dtype, blocksize=blocksize)
-    elif have_fftw() and get_dtype_precision(dtype) != 'single':
-        plan = FFTWPlans(size_c, dtype, flags, blocksize=blocksize)
+    norm_size = tuple(int(n) for n in size_c)
+    norm_dtype = np.dtype(dtype)
+    use_fftw = (xp is np and have_fftw() and
+                get_dtype_precision(norm_dtype) != 'single')
+
+    if use_fftw:
+        if FFTWPlans._overwrite_flags is not None:
+            effective_flags = FFTWPlans._overwrite_flags
+        elif (norm_size[0] * norm_size[1] * norm_size[2] <= 4096 and
+              flags == MEASURE):
+            effective_flags = ESTIMATE
+        else:
+            effective_flags = flags
     else:
-        plan = NumpyFFTPlans(size_c, dtype, blocksize=blocksize)
-    _plan_cache[key] = weakref.ref(plan)
-    return plan
+        effective_flags = flags
+
+    tid = threading.get_ident()
+    key = (norm_size, norm_dtype, effective_flags, xp, tid, blocksize)
+
+    with _plan_cache_lock:
+        plan = _plan_cache.get(key)
+        if plan is not None:
+            _plan_cache.move_to_end(key)
+            return plan
+
+        # Reuse an already-cached higher-effort plan for equivalent descriptors
+        if use_fftw and effective_flags != PATIENT:
+            for alt_flags in (PATIENT, MEASURE):
+                if alt_flags == effective_flags:
+                    continue
+                alt_key = (norm_size, norm_dtype, alt_flags, xp, tid,
+                           blocksize)
+                plan = _plan_cache.get(alt_key)
+                if plan is not None:
+                    _plan_cache.move_to_end(alt_key)
+                    return plan
+
+        # Create new plan while holding lock so FFTW planner calls are
+        # serialized:
+        if xp is not np:
+            plan = CuPyFFTPlans(norm_size, norm_dtype, blocksize=blocksize)
+        elif use_fftw:
+            plan = FFTWPlans(norm_size, norm_dtype, effective_flags,
+                             blocksize=blocksize)
+        else:
+            plan = NumpyFFTPlans(norm_size, norm_dtype, blocksize=blocksize)
+
+        _plan_cache[key] = plan
+        if len(_plan_cache) > _MAX_PLAN_CACHE:
+            # Drop only cache's strong reference; callers' references stay
+            # valid and __del__ destroys the FFTW plan when all references are
+            # gone.
+            _plan_cache.popitem(last=False)
+        return plan
 
 
 class FFTPlans:
@@ -243,6 +282,42 @@ class FFTWPlans(FFTPlans):
             cgpaw.FFTWExecute(self._ifftplan)
         else:
             cgpaw.FFTWExecute(self._get_subplan(n)[1])
+
+    def apply_local_potential(self, psit_bG, out_bG, Q_G, ekin_G, vt_R,
+                              is_real: bool, batched: bool = False) -> None:
+        if batched:
+            ny = psit_bG.shape[0]
+            if self.blocksize is None or ny == self.blocksize:
+                fftplan, ifftplan = self._fftplan, self._ifftplan
+            else:
+                fftplan, ifftplan = self._get_subplan(ny)
+            cgpaw.FFTWExecute(ifftplan, fftplan, psit_bG, out_bG, Q_G, ekin_G,
+                              vt_R, self.tmp_Q, int(is_real), 1)
+        else:
+            if self.blocksize is None or self.blocksize == 1:
+                fftplan, ifftplan = self._fftplan, self._ifftplan
+            else:
+                fftplan, ifftplan = self._get_subplan(1)
+            cgpaw.FFTWExecute(ifftplan, fftplan, psit_bG, out_bG, Q_G, ekin_G,
+                              vt_R, self.tmp_Q, int(is_real), 0)
+
+    def abs_square(self, a_bG, Q_G, weights, out_R,
+                   is_real: bool, batched: bool = False) -> None:
+        if batched:
+            ny = a_bG.shape[0]
+            if self.blocksize is None or ny == self.blocksize:
+                ifftplan = self._ifftplan
+            else:
+                ifftplan = self._get_subplan(ny)[1]
+            cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q, out_R,
+                              int(is_real), 1)
+        else:
+            if self.blocksize is None or self.blocksize == 1:
+                ifftplan = self._ifftplan
+            else:
+                ifftplan = self._get_subplan(1)[1]
+            cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q, out_R,
+                              int(is_real), 0)
 
     def __del__(self):
         # Attributes will not exist if execution stops during FFTW planning

@@ -26,50 +26,74 @@ class Preconditioner:
         self.restrictor1 = self.restrictor_object1.apply
         self.interpolator2 = self.interpolator_object2.apply
         self.interpolator1 = self.interpolator_object1.apply
-        self.use_c_precond = True
         self.xp = xp
+
+        kin0_op = getattr(self.kin0, 'operator', None)
+        kin1_op = getattr(self.kin1, 'operator', None)
+        kin2_op = getattr(self.kin2, 'operator', None)
+        t_objs = (self.restrictor_object0,
+                  self.restrictor_object1,
+                  self.interpolator_object1,
+                  self.interpolator_object2)
+        if (xp is np and kin0_op is not None and kin1_op is not None
+                and kin2_op is not None
+                and all(hasattr(t, 'transformer') for t in t_objs)):
+            transformers = tuple(t.transformer for t in t_objs)
+            if debug:
+                transformers = tuple(
+                    getattr(t, 'transformer', t) for t in transformers)
+            self._c_args = transformers + (kin0_op, kin1_op, kin2_op)
+            self.use_c_precond = True
+        else:
+            self._c_args = None
+            self.use_c_precond = False
+        self._scratch_cache = {}
+
+    def _get_scratch_views(self, nb):
+        views = self._scratch_cache.get(nb)
+        if views is None:
+            d0_buf = self.scratch0[0, :nb]
+            q0 = self.scratch0[1, :nb]
+            r1 = self.scratch1[0, :nb]
+            d1 = self.scratch1[1, :nb]
+            q1 = self.scratch1[2, :nb]
+            r2 = self.scratch2[0, :nb]
+            d2 = self.scratch2[1, :nb]
+            q2 = self.scratch2[2, :nb]
+            views = (d0_buf, q0, r1, d1, q1, r2, d2, q2)
+            self._scratch_cache[nb] = views
+        return views
 
     def calculate_kinetic_energy(self, psit_xG, kpt):
         return None
 
-    def __call__(self, residuals, kpt, ekin=None, out=None):
+    def __call__(self, residuals, kpt=None, ekin=None, out=None, phases=None):
         if residuals.ndim == 3:
             if out is None:
-                return self.__call__(residuals[np.newaxis], kpt)[0]
+                return self.__call__(residuals[np.newaxis], kpt,
+                                     phases=phases)[0]
             return self.__call__(residuals[np.newaxis], kpt,
-                                 out=out[np.newaxis])[0]
+                                 out=out[np.newaxis], phases=phases)[0]
+
+        if phases is None:
+            phases = kpt.phase_cd
 
         nb = len(residuals)  # number of bands
         nb0 = self.scratch0.shape[1]
         if nb > nb0:
             assert out is not None
             for n1 in range(0, nb, nb0):
-                self(residuals[n1:n1 + nb0], kpt, out=out[n1:n1 + nb0])
+                self(residuals[n1:n1 + nb0], kpt, out=out[n1:n1 + nb0],
+                     phases=phases)
             return out
 
-        phases = kpt.phase_cd
         step = self.step
-        if out is None:
-            d0, q0 = self.scratch0[:, :nb]
-        else:
-            d0 = out
-            q0 = self.scratch0[0, :nb]
-        r1, d1, q1 = self.scratch1[:, :nb]
-        r2, d2, q2 = self.scratch2[:, :nb]
-        if self.use_c_precond and self.xp is np:
-            transformers = [self.restrictor_object0.transformer,
-                            self.restrictor_object1.transformer,
-                            self.interpolator_object1.transformer,
-                            self.interpolator_object2.transformer]
-            if debug:
-                # Unwrap wrapper:
-                transformers = [getattr(t, 'transformer', t)
-                                for t in transformers]
-            cgpaw.fd_precond(*transformers,
-                             self.kin0.operator, self.kin1.operator,
-                             self.kin2.operator,
+        d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
+        d0 = d0_buf if out is None else out
+        if self.use_c_precond and self.xp is np and self._c_args is not None:
+            cgpaw.fd_precond(*self._c_args,
                              d0, q0, r1, d1, q1, r2, d2, q2,
-                             residuals, -residuals, step, phases)
+                             residuals, None, step, phases)
             return d0
         self.restrictor0(-residuals, r1, phases)
         d1[:] = 4 * step * r1
