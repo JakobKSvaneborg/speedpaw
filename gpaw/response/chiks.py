@@ -19,7 +19,7 @@ from gpaw.response.pw_parallelization import PlaneWaveBlockDistributor
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.symmetrize import BodySymmetryOperators
 from gpaw.response.symmetry import QSymmetryAnalyzer, QSymmetryInput
-from gpaw.utilities.blas import mmmx
+from gpaw.utilities.blas import mmm
 
 
 class RealAxisWarning(UserWarning):
@@ -305,6 +305,11 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         """
         chiks_ZgG = chiks.array
         myslice = chiks.blocks1d.myslice
+        nt, nZ = x_tZ.shape
+        nG = chiks_ZgG.shape[2]
+        ng = chiks_ZgG.shape[1]
+        if nt == 0 or nZ == 0 or ng == 0 or nG == 0:
+            return
 
         with self.context.timer('Set up gcc and xf'):
             # Multiply the temporal part with the k-point integration weight
@@ -316,15 +321,24 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                 g_tG = f_tG
             else:
                 g_tG = matrix_element2.get_global_array()
-            gcc_tG = g_tG.conj()
 
-            # Set up x_t^μν(ħz) f_kt(G+q)
             f_gt = np.ascontiguousarray(f_tG[:, myslice].T)
-            xf_Zgt = x_Zt[:, np.newaxis, :] * f_gt[np.newaxis, :, :]
 
-        with self.context.timer('Perform sum over t-transitions of xf * gcc'):
-            for xf_gt, chiks_gG in zip(xf_Zgt, chiks_ZgG):
-                mmmx(1.0, xf_gt, 'N', gcc_tG, 'N', 1.0, chiks_gG)  # slow step
+        tchunk = max(16, min(256, (64 * 1024 * 1024) // (nZ * ng * 16)))
+        xf_buf = np.empty((nZ, ng, min(tchunk, nt)), dtype=complex)
+        for t0 in range(0, nt, tchunk):
+            t1 = min(t0 + tchunk, nt)
+            tc = t1 - t0
+            with self.context.timer('Set up gcc and xf'):
+                gcc_chunk = np.ascontiguousarray(g_tG[t0:t1].conj())
+                xf_Zgt = xf_buf[:, :, :tc]
+                np.multiply(x_Zt[:, np.newaxis, t0:t1],
+                            f_gt[np.newaxis, :, t0:t1], out=xf_Zgt)
+
+            with self.context.timer(
+                    'Perform sum over t-transitions of xf * gcc'):
+                for xf_gt, chiks_gG in zip(xf_Zgt, chiks_ZgG):
+                    mmm(1.0, xf_gt, 'N', gcc_chunk, 'N', 1.0, chiks_gG)
 
     def _add_integrand_GZg(self, matrix_element1, matrix_element2, x_tZ,
                            weight, chiks):
@@ -336,6 +350,11 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         """
         chiks_GZg = chiks.array
         myslice = chiks.blocks1d.myslice
+        nt, nZ = x_tZ.shape
+        nG = chiks_GZg.shape[0]
+        ng = chiks_GZg.shape[2]
+        if nt == 0 or nZ == 0 or ng == 0 or nG == 0:
+            return
 
         with self.context.timer('Set up gcc and xf'):
             # Multiply the temporal part with the k-point integration weight
@@ -347,15 +366,24 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                 g_tG = f_tG
             else:
                 g_tG = matrix_element2.get_global_array()
-            g_Gt = np.ascontiguousarray(g_tG.T)
-            gcc_Gt = g_Gt.conj()
-
-            # Set up x_t^μν(ħz) f_kt(G+q)
             f_tg = f_tG[:, myslice]
-            xf_tZg = x_tZ[:, :, np.newaxis] * f_tg[:, np.newaxis, :]
 
-        with self.context.timer('Perform sum over t-transitions of gcc * xf'):
-            mmmx(1.0, gcc_Gt, 'N', xf_tZg, 'N', 1.0, chiks_GZg)  # slow step
+        tchunk = max(16, min(256, (64 * 1024 * 1024) // (nZ * ng * 16)))
+        xf_buf = np.empty((min(tchunk, nt), nZ, ng), dtype=complex)
+        chiks_flat = chiks_GZg.reshape((nG, nZ * ng))
+        for t0 in range(0, nt, tchunk):
+            t1 = min(t0 + tchunk, nt)
+            tc = t1 - t0
+            with self.context.timer('Set up gcc and xf'):
+                xf_tZg = xf_buf[:tc]
+                np.multiply(x_tZ[t0:t1, :, np.newaxis],
+                            f_tg[t0:t1, np.newaxis, :], out=xf_tZg)
+
+            with self.context.timer(
+                    'Perform sum over t-transitions of gcc * xf'):
+                g_chunk = np.ascontiguousarray(g_tG[t0:t1])
+                mmm(1.0, g_chunk, 'C', xf_tZg.reshape((tc, nZ * ng)),
+                    'N', 1.0, chiks_flat)
 
     @timer('Symmetrizing chiks')
     def symmetrize(self, chiks, symmetries):
