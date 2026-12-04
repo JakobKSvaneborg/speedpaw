@@ -322,25 +322,36 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
             if ng == 0:
                 return
 
-            # Multiply the temporal part with the k-point integration weight
-            x_Zt = np.ascontiguousarray(weight * x_tZ.T)
-            f_gt = np.ascontiguousarray(f_tG[:, myslice].T)
+            # Filter out zero-weight transitions before building xf / mmm
+            active = np.flatnonzero(np.any(x_tZ, axis=1))
+            if len(active) == 0:
+                return
+            if len(active) < nt:
+                x_Zt = np.ascontiguousarray(weight * x_tZ[active].T)
+                f_gt = np.ascontiguousarray(f_tG[active, myslice].T)
+                g_act = g_tG[active]
+                nt = len(active)
+            else:
+                x_Zt = np.ascontiguousarray(weight * x_tZ.T)
+                f_gt = np.ascontiguousarray(f_tG[:, myslice].T)
+                g_act = g_tG
 
-        tchunk = max(16, min(256, (64 * 1024 * 1024) // (nZ * ng * 16)))
-        xf_buf = np.empty((nZ, ng, min(tchunk, nt)), dtype=complex)
+        tchunk = max(16, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
+        xf_buf = np.empty(nZ * ng * min(tchunk, nt), dtype=complex)
+        chiks_2d = chiks_ZgG.reshape((nZ * ng, nG))
         for t0 in range(0, nt, tchunk):
             t1 = min(t0 + tchunk, nt)
             tc = t1 - t0
             with self.context.timer('Set up gcc and xf'):
-                gcc_chunk = np.ascontiguousarray(g_tG[t0:t1].conj())
-                xf_Zgt = xf_buf[:, :, :tc]
+                gcc_chunk = np.ascontiguousarray(g_act[t0:t1].conj())
+                xf_Zgt = xf_buf[:nZ * ng * tc].reshape((nZ, ng, tc))
                 np.multiply(x_Zt[:, np.newaxis, t0:t1],
                             f_gt[np.newaxis, :, t0:t1], out=xf_Zgt)
 
             with self.context.timer(
                     'Perform sum over t-transitions of xf * gcc'):
-                for xf_gt, chiks_gG in zip(xf_Zgt, chiks_ZgG):
-                    mmm(1.0, xf_gt, 'N', gcc_chunk, 'N', 1.0, chiks_gG)
+                mmm(1.0, xf_Zgt.reshape((nZ * ng, tc)), 'N',
+                    gcc_chunk, 'N', 1.0, chiks_2d)
 
     def _add_integrand_GZg(self, matrix_element1, matrix_element2, x_tZ,
                            weight, chiks):
@@ -369,11 +380,25 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
             if ng == 0:
                 return
 
-            # Multiply the temporal part with the k-point integration weight
-            x_tZ *= weight
-            f_tg = f_tG[:, myslice]
+            # Filter out zero-weight transitions before building xf / mmm
+            active = np.flatnonzero(np.any(x_tZ, axis=1))
+            if len(active) == 0:
+                return
+            if len(active) < nt:
+                x_tZ = x_tZ[active]
+                x_tZ *= weight
+                f_tg = np.ascontiguousarray(f_tG[active, myslice])
+                if g_tG is f_tG and ng == nG:
+                    g_act = f_tg
+                else:
+                    g_act = np.ascontiguousarray(g_tG[active])
+                nt = len(active)
+            else:
+                x_tZ *= weight
+                f_tg = f_tG[:, myslice]
+                g_act = g_tG
 
-        tchunk = max(16, min(256, (64 * 1024 * 1024) // (nZ * ng * 16)))
+        tchunk = max(16, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
         xf_buf = np.empty((min(tchunk, nt), nZ, ng), dtype=complex)
         chiks_flat = chiks_GZg.reshape((nG, nZ * ng))
         for t0 in range(0, nt, tchunk):
@@ -386,13 +411,15 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
             with self.context.timer(
                     'Perform sum over t-transitions of gcc * xf'):
-                g_chunk = np.ascontiguousarray(g_tG[t0:t1])
+                g_chunk = np.ascontiguousarray(g_act[t0:t1])
                 mmm(1.0, g_chunk, 'C', xf_tZg.reshape((tc, nZ * ng)),
                     'N', 1.0, chiks_flat)
 
     @timer('Symmetrizing chiks')
     def symmetrize(self, chiks, symmetries):
         """Symmetrize chiks_zGG."""
+        if len(symmetries) == 1 and symmetries.sign_s[0] == 1:
+            return
         operators = BodySymmetryOperators(symmetries, chiks.qpd)
         # Distribute over frequencies and symmetrize
         nz = len(chiks.zd)
@@ -586,13 +613,18 @@ def get_double_temporal_part(spincomponent, hz_z, kptpair):
     s1_myt, s2_myt = kptpair.get_local_spin_indices()
     scomps_myt = get_smat_components(spincomponent, s1_myt, s2_myt)
     # Calculate nominator
-    nom_myt = - scomps_myt * kptpair.df_myt  # df = (f_n'k's' - f_nks)
-    # Calculate denominator
+    nom_myt = -scomps_myt * kptpair.df_myt  # df = (f_n'k's' - f_nks)
     deps_myt = kptpair.deps_myt  # dε = (ε_n'k's' - ε_nks)
-    denom_mytz = hz_z[np.newaxis] - deps_myt[:, np.newaxis]
-    regularize_intraband_transitions(denom_mytz, kptpair)
-
-    return nom_myt[:, np.newaxis] / denom_mytz
+    x_mytZ = np.zeros((len(deps_myt), len(hz_z)), dtype=complex)
+    active = nom_myt != 0.0
+    if np.any(active):
+        denom = hz_z[np.newaxis] - deps_myt[active, np.newaxis]
+        reg = (kptpair.get_local_intraband_mask()[active]
+               & (np.abs(deps_myt[active]) < 1e-8))
+        if np.any(reg):
+            denom[reg] = 1.0
+        x_mytZ[active] = nom_myt[active, np.newaxis] / denom
+    return x_mytZ
 
 
 def get_pairwise_temporal_part(spincomponent, hz_z, kptpair):
@@ -609,27 +641,36 @@ def get_pairwise_temporal_part(spincomponent, hz_z, kptpair):
                                  ħz + (ε_n'k's' - ε_nks)       |
                                                                /
     """
-    # Kroenecker delta
     n1_myt, n2_myt = kptpair.get_local_band_indices()
-    delta_myt = np.ones(len(n1_myt))
-    delta_myt[n2_myt <= n1_myt] = 0
-    # Calculate σ^μ_ss' σ^ν_s's and σ^μ_s's σ^ν_ss'
     s1_myt, s2_myt = kptpair.get_local_spin_indices()
     scomps1_myt = get_smat_components(spincomponent, s1_myt, s2_myt)
     scomps2_myt = get_smat_components(spincomponent, s2_myt, s1_myt)
-    # Calculate nominators
     df_myt = kptpair.df_myt  # df = (f_n'k's' - f_nks)
-    nom1_myt = - scomps1_myt * df_myt
-    nom2_myt = - delta_myt * scomps2_myt * df_myt
-    # Calculate denominators
-    deps_myt = kptpair.deps_myt  # dε = (ε_n'k's' - ε_nks)
-    denom1_mytz = hz_z[np.newaxis] - deps_myt[:, np.newaxis]
-    denom2_mytz = hz_z[np.newaxis] + deps_myt[:, np.newaxis]
-    regularize_intraband_transitions(denom1_mytz, kptpair)
-    regularize_intraband_transitions(denom2_mytz, kptpair)
+    nom1_myt = -scomps1_myt * df_myt
+    nom2_myt = np.where(n2_myt > n1_myt, -scomps2_myt * df_myt, 0.0)
 
-    return nom1_myt[:, np.newaxis] / denom1_mytz\
-        - nom2_myt[:, np.newaxis] / denom2_mytz
+    deps_myt = kptpair.deps_myt  # dε = (ε_n'k's' - ε_nks)
+    x_mytZ = np.zeros((len(deps_myt), len(hz_z)), dtype=complex)
+    reg_mask = (kptpair.get_local_intraband_mask()
+                & (np.abs(deps_myt) < 1e-8))
+
+    m1 = nom1_myt != 0.0
+    if np.any(m1):
+        denom1 = hz_z[np.newaxis] - deps_myt[m1, np.newaxis]
+        reg1 = reg_mask[m1]
+        if np.any(reg1):
+            denom1[reg1] = 1.0
+        x_mytZ[m1] = nom1_myt[m1, np.newaxis] / denom1
+
+    m2 = nom2_myt != 0.0
+    if np.any(m2):
+        denom2 = hz_z[np.newaxis] + deps_myt[m2, np.newaxis]
+        reg2 = reg_mask[m2]
+        if np.any(reg2):
+            denom2[reg2] = 1.0
+        x_mytZ[m2] -= nom2_myt[m2, np.newaxis] / denom2
+
+    return x_mytZ
 
 
 def regularize_intraband_transitions(denom_mytx, kptpair):
