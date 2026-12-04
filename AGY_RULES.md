@@ -19,3 +19,5 @@ RULES
 9. Task completion: there is no end. You should continue working and looking for improvements until asked to stop. When any of the established performance indices breaks a value of 250, please notify me, but do not stop looking for improvements.
 
 10. Use sub-agents to test different avenues for improvements simultaneously. You can work in parallel git worktrees. You can commit, push, review, and merge code in your repo (https://github.com/JakobKSvaneborg/speedpaw) as you wish. You can consult other agents within the agy harness. You are not restricted by usage limits, and you can start as many tasks as you want.
+
+11. If the remote file system mount drops, you can remount it. If remounting fails, you can connect to the remote directly via ssh.
