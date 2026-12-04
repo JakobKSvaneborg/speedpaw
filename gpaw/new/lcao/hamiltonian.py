@@ -30,6 +30,36 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         self.dH_asii = dH_asii
         self.basis = basis
         self.include_kinetic = include_kinetic
+        self._V_rest_cache: dict[
+            int, tuple[Array3D, tuple[np.ndarray, Array3D]]] = {}
+
+    def _get_V_rest(self, V_xMM: Array3D):
+        key = id(V_xMM)
+        cached = self._V_rest_cache.get(key)
+        if cached is not None and cached[0] is V_xMM:
+            return cached[1]
+
+        sdisp_rest = self.basis.sdisp_xc[1:]
+        V_rest = V_xMM[1:]
+        if len(sdisp_rest) == 0 or V_rest.size == 0:
+            result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
+            self._V_rest_cache[key] = (V_xMM, result)
+            return result
+
+        if isinstance(V_rest, np.ndarray):
+            nz = np.any(V_rest != 0.0, axis=(1, 2))
+            n_nz = int(nz.sum())
+            if n_nz == 0:
+                result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
+            elif n_nz == len(sdisp_rest):
+                result = (sdisp_rest, V_rest.reshape(n_nz, -1))
+            else:
+                result = (sdisp_rest[nz],
+                          np.ascontiguousarray(V_rest[nz]).reshape(n_nz, -1))
+        else:
+            result = (sdisp_rest, V_rest.reshape(len(sdisp_rest), -1))
+        self._V_rest_cache[key] = (V_xMM, result)
+        return result
 
     def calculate_matrix(self,
                          wfs: LCAOWaveFunctions) -> Matrix:
@@ -41,18 +71,30 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                                     wfs: LCAOWaveFunctions,
                                     V_xMM: Array3D) -> Matrix:
         data = V_xMM[0]
-        _, M = data.shape
-        if wfs.dtype == complex:
-            data = data.astype(complex)
-        V_MM = Matrix(M, M, data=data, dist=(wfs.band_comm, -1, 1))
-        if wfs.dtype == complex:
-            phase_x = np.exp(-2j * np.pi *
-                             self.basis.sdisp_xc[1:] @ wfs.kpt_c)
-            xp = V_MM.xp
-            V_MM.data += xp.einsum('x, xMN -> MN',
-                                   xp.asarray(2 * phase_x), V_xMM[1:],
-                                   optimize=True)
-        return V_MM
+        myM, M = data.shape
+        if np.issubdtype(wfs.dtype, np.complexfloating):
+            V_MM = Matrix(M, M, dtype=complex, dist=(wfs.band_comm, -1, 1),
+                          xp=wfs.xp)
+            sdisp_xc, V_xN = self._get_V_rest(V_xMM)
+            if len(sdisp_xc) > 0 and myM > 0 and M > 0:
+                phase_x = np.exp(-2j * np.pi * (sdisp_xc @ wfs.kpt_c))
+                if V_MM.xp is np:
+                    P_2x = np.empty((2, len(phase_x)), dtype=float)
+                    P_2x[0] = 2.0 * phase_x.real
+                    P_2x[1] = 2.0 * phase_x.imag
+                    res_2N = (P_2x @ V_xN).reshape(2, myM, M)
+                    np.add(data, res_2N[0], out=V_MM.data.real)
+                    V_MM.data.imag[:] = res_2N[1]
+                else:
+                    xp = V_MM.xp
+                    V_MM.data[:] = xp.asarray(data)
+                    res_N = xp.asarray(2.0 * phase_x) @ xp.asarray(V_xN)
+                    V_MM.data += res_N.reshape(myM, M)
+            else:
+                V_MM.data.real[:] = V_MM.xp.asarray(data)
+                V_MM.data.imag[:] = 0.0
+            return V_MM
+        return Matrix(M, M, data=data, dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
 
     def _calculate_matrix_without_kinetic(self,
                                           wfs: LCAOWaveFunctions,
@@ -79,7 +121,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         wfs.domain_comm.sum(H_MM.data, 0)
 
         if wfs.domain_comm.rank == 0:
-            if wfs.dtype == complex:
+            if np.issubdtype(wfs.dtype, np.complexfloating):
                 H_MM.add_hermitian_conjugate(scale=0.5)
             else:
                 H_MM.tril2full()
@@ -106,7 +148,7 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             wfs.domain_comm.sum(V_MM.data, 0)
 
             if wfs.domain_comm.rank == 0:
-                if wfs.dtype == complex:
+                if np.issubdtype(wfs.dtype, np.complexfloating):
                     V_MM.add_hermitian_conjugate(scale=0.5)
                 else:
                     V_MM.tril2full()

@@ -92,7 +92,7 @@ class PWAtomCenteredFunctions(AtomCenteredFunctions):
         lfc = self._lfc
         assert lfc is not None
         for G1, G2 in lfc.block():
-            f_GI = lfc.expand(G1, G2, cc=False)
+            f_GI = lfc._expand_buffered(G1, G2, cc=False)
             a_nG = out_nG.data[:, G1:G2]
             if lfc.real:
                 a_nG = a_nG.view(f_GI.dtype)
@@ -166,6 +166,9 @@ class PWLFC:  # (BaseLFC)
         # Compute emiGR_Ga on the fly?
         self.save_memory = save_memory or xp is not np
         self.emiGR_Ga = None
+        self._eikR_a_complex = None
+        self._f_GI_buf = None
+        self._deriv_buf = None
 
     @trace
     def initialize(self) -> None:
@@ -243,10 +246,13 @@ class PWLFC:  # (BaseLFC)
         if self.real:
             self.eikR_a = xp.ones(len(spos_ac),
                                   dtype=as_real_dtype(self.dtype))
+            self._eikR_a_complex = xp.ones(len(spos_ac),
+                                           dtype=as_complex_dtype(self.dtype))
         else:
             self.eikR_a = xp.asarray(
                 np.exp(2j * pi * (spos_ac @ self.pw.kpt_c)),
                 dtype=as_complex_dtype(self.dtype))
+            self._eikR_a_complex = self.eikR_a
         self.pos_av = xp.asarray(np.dot(spos_ac, self.pw.cell),
                                  dtype=as_real_dtype(self.dtype))
 
@@ -281,6 +287,12 @@ class PWLFC:  # (BaseLFC)
         cc: bool
             Complex conjugate.
         """
+        return self._expand_impl(G1, G2, cc=cc, use_buf=False)
+
+    def _expand_buffered(self, G1=0, G2=None, cc=False):
+        return self._expand_impl(G1, G2, cc=cc, use_buf=True)
+
+    def _expand_impl(self, G1=0, G2=None, cc=False, *, use_buf=False):
         xp = self.xp
 
         if G2 is None:
@@ -288,26 +300,26 @@ class PWLFC:  # (BaseLFC)
 
         Gk_Gv = self.G_plus_k_Gv[G1:G2]
         pos_av = self.pos_av
-        eikR_a = xp.asarray(self.eikR_a,
-                            dtype=as_complex_dtype(self.dtype))
+        eikR_a = self._eikR_a_complex
 
         f_Gs = self.f_Gs[G1:G2]
         Y_GL = self.Y_GL[G1:G2]
 
-        if not self.real:
-            f_GI = xp.empty((G2 - G1, self.nI), as_complex_dtype(self.dtype))
+        nrows = (G2 - G1) if not self.real else 2 * (G2 - G1)
+        fdtype = (as_real_dtype(self.dtype) if self.real
+                  else as_complex_dtype(self.dtype))
+        if use_buf:
+            if (self._f_GI_buf is None or
+                    self._f_GI_buf.shape[0] < nrows or
+                    self._f_GI_buf.shape[1] != self.nI or
+                    self._f_GI_buf.dtype != fdtype):
+                max_nrows = (self.blocksize or self.Y_GL.shape[0]) * (
+                    2 if self.real else 1)
+                self._f_GI_buf = xp.empty(
+                    (max(max_nrows, nrows), self.nI), fdtype)
+            f_GI = self._f_GI_buf[:nrows]
         else:
-            # Special layout because BLAS does not have real-complex
-            # multiplications.  f_GI(G,I) layout:
-            #
-            #    real(G1, 0),   real(G1, 1),   ...
-            #    imag(G1, 0),   imag(G1, 1),   ...
-            #    real(G1+1, 0), real(G1+1, 1), ...
-            #    imag(G1+1, 0), imag(G1+1, 1), ...
-            #    ...
-
-            f_GI = xp.empty((2 * (G2 - G1), self.nI),
-                            as_real_dtype(self.dtype))
+            f_GI = xp.empty((nrows, self.nI), fdtype)
 
         if not self.save_memory:
             pwlfc_expand_old(f_Gs, self.emiGR_Ga[G1:G2], Y_GL,
@@ -369,7 +381,7 @@ class PWLFC:  # (BaseLFC)
         a_xG = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
 
         for G1, G2 in self.block():
-            f_GI = self.expand(G1, G2, cc=False)
+            f_GI = self._expand_buffered(G1, G2, cc=False)
 
             if self.real:
                 # f_IG = f_IG.view(float)
@@ -408,7 +420,7 @@ class PWLFC:  # (BaseLFC)
 
         x = 0.0
         for G1, G2 in self.block():
-            f_GI = self.expand(G1, G2, cc=not self.real)
+            f_GI = self._expand_buffered(G1, G2, cc=not self.real)
             if self.real:
                 if G1 == 0 and self.comm.rank == 0:
                     f_GI[0] *= 0.5
@@ -440,7 +452,7 @@ class PWLFC:  # (BaseLFC)
         nx = prod(c_vxI.shape[1:-1])
         if nx == 0:
             return
-        b_vxI = c_vxI.reshape((3, nx, self.nI))
+        b_vxI = c_vxI.reshape((3 * nx, self.nI))
         a_xG = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
 
         alpha = 1.0
@@ -448,40 +460,49 @@ class PWLFC:  # (BaseLFC)
         if c_axiv is None:
             c_axiv = self.dict(a_xG.shape[:-1], derivative=True)
 
+        if self.nI == 0:
+            return c_axiv
+
         x = 0.0
         for G1, G2 in self.block():
-            f_GI = self.expand(G1, G2, cc=True)
-            G_Gv = xp.asarray(self.pw.G_plus_k_Gv[G1:G2],
-                              dtype=as_real_dtype(self.dtype))
+            nG_blk = G2 - G1
+            if nG_blk == 0:
+                continue
+            f_GI = self._expand_buffered(G1, G2, cc=True)
+            G_Gv = self.G_plus_k_Gv[G1:G2]
             if self.real:
-                d_GI = xp.empty_like(f_GI)
-                for v in range(3):
-                    d_GI[::2] = f_GI[1::2] * G_Gv[:, v, np.newaxis]
-                    d_GI[1::2] = f_GI[::2] * G_Gv[:, v, np.newaxis]
-                    if xp is np:
-                        mmm(2 * alpha,
-                            a_xG[:, 2 * G1:2 * G2], 'N',
-                            d_GI, 'N',
-                            x, b_vxI[v])
-                    else:
-                        gpu_gemm('N', 'N',
-                                 a_xG[:, 2 * G1:2 * G2],
-                                 d_GI,
-                                 b_vxI[v],
-                                 2 * alpha, x)
+                needed = 3 * nx * 2 * nG_blk
+                if (self._deriv_buf is None or
+                        self._deriv_buf.size < needed or
+                        self._deriv_buf.dtype != a_xG.dtype):
+                    max_nG = self.blocksize or self.Y_GL.shape[0]
+                    self._deriv_buf = xp.empty(
+                        max(needed, 3 * nx * 2 * max_nG), dtype=a_xG.dtype)
+                a_vxGz = self._deriv_buf[:needed].reshape((3, nx, nG_blk, 2))
+                a_xGz = a_xG[:, 2 * G1:2 * G2].reshape((nx, nG_blk, 2))
+                G_vG = G_Gv.T[:, None, :]
+                a_vxGz[..., 0] = a_xGz[None, :, :, 1] * G_vG
+                a_vxGz[..., 1] = a_xGz[None, :, :, 0] * G_vG
+                a_vxG = a_vxGz.reshape((3 * nx, 2 * nG_blk))
+                if xp is np:
+                    mmm(2 * alpha, a_vxG, 'N', f_GI, 'N', x, b_vxI)
+                else:
+                    gpu_gemm('N', 'N', a_vxG, f_GI, b_vxI, 2 * alpha, x)
             else:
-                for v in range(3):
-                    if xp is np:
-                        mmm(-alpha,
-                            a_xG[:, G1:G2], 'N',
-                            f_GI * G_Gv[:, v, np.newaxis], 'N',
-                            x, b_vxI[v])
-                    else:
-                        gpu_gemm('N', 'N',
-                                 a_xG[:, G1:G2],
-                                 f_GI * G_Gv[:, v, np.newaxis],
-                                 b_vxI[v],
-                                 -alpha, x)
+                needed = 3 * nx * nG_blk
+                if (self._deriv_buf is None or
+                        self._deriv_buf.size < needed or
+                        self._deriv_buf.dtype != a_xG.dtype):
+                    max_nG = self.blocksize or self.Y_GL.shape[0]
+                    self._deriv_buf = xp.empty(
+                        max(needed, 3 * nx * max_nG), dtype=a_xG.dtype)
+                a_vxG = self._deriv_buf[:needed].reshape((3, nx, nG_blk))
+                a_vxG[:] = a_xG[:, G1:G2][None, :, :] * G_Gv.T[:, None, :]
+                a_vxG2 = a_vxG.reshape((3 * nx, nG_blk))
+                if xp is np:
+                    mmm(-alpha, a_vxG2, 'N', f_GI, 'N', x, b_vxI)
+                else:
+                    gpu_gemm('N', 'N', a_vxG2, f_GI, b_vxI, -alpha, x)
             x = 1.0
 
         self.comm.sum(c_vxI)
@@ -500,25 +521,25 @@ class PWLFC:  # (BaseLFC)
     @trace
     def stress_tensor_contribution(self, a_xG, c_axi=1.0):
         xp = self.xp
+        orig_shape = a_xG.shape[:-1]
+        nx = prod(orig_shape)
+        if nx == 0 or self.nI == 0:
+            return xp.zeros((3, 3))
+
         cache = {}
         things = []
         I1 = 0
         lmax = 0
+        G_G = (2 * self.pw.ekin_G)**0.5
+        denom_G = np.where(G_G < 1e-10, 1.0, G_G)
         for a, spline_j in enumerate(self.spline_aj):
             for spline in spline_j:
                 if spline not in cache:
                     s = rescaled_fourier_bessel_transform(spline)
-                    G_G = (2 * self.pw.ekin_G)**0.5
-                    f_G = []
-                    dfdGoG_G = []
-                    for G in G_G:
-                        f, dfdG = s.get_value_and_derivative(G)
-                        if G < 1e-10:
-                            G = 1.0
-                        f_G.append(f)
-                        dfdGoG_G.append(dfdG / G)
-                    f_G = xp.array(f_G)
-                    dfdGoG_G = xp.array(dfdGoG_G)
+                    f_G, dfdGoG_G = _eval_spline_value_and_df_over_g(
+                        s, G_G, denom_G)
+                    f_G = xp.asarray(f_G)
+                    dfdGoG_G = xp.asarray(dfdGoG_G)
                     cache[spline] = (f_G, dfdGoG_G)
                 else:
                     f_G, dfdGoG_G = cache[spline]
@@ -532,63 +553,159 @@ class PWLFC:  # (BaseLFC)
             c_axi = {a: c_axi for a in range(len(self.pos_av))}
 
         G0_Gv = self.pw.G_plus_k_Gv
+        real_dtype = as_real_dtype(self.dtype)
+        complex_dtype = as_complex_dtype(self.dtype)
+        Y_LG = self.Y_GL.T
 
-        stress_vv = xp.zeros((3, 3))
-        for G1, G2 in self.block(ensure_same_number_of_blocks=True):
-            G_Gv = G0_Gv[G1:G2]
-            Z_LvG = xp.array([nablarlYL(L, G_Gv.T)
-                              for L in range((lmax + 1)**2)])
-            G_Gv = xp.asarray(G_Gv)
-            aa_xG = a_xG[..., G1:G2]
-            for v1 in range(3):
-                for v2 in range(3):
-                    stress_vv[v1, v2] += self._stress_tensor_contribution(
-                        v1, v2, things, G1, G2, G_Gv, aa_xG, c_axi, Z_LvG)
+        b1_sxI = xp.zeros((6 * nx, self.nI), dtype=self.pw.dtype)
+        b2_vxvI = xp.zeros((3 * nx, 3 * self.nI), dtype=self.pw.dtype)
 
+        max_nG = self.blocksize or self.Y_GL.shape[0]
+        f1_buf = xp.empty(self.nI * max_nG, dtype=complex_dtype)
+        f2_buf = xp.empty(3 * self.nI * max_nG, dtype=complex_dtype)
+        a_buf_dtype = real_dtype if self.real else complex_dtype
+        a1_buf = xp.empty(6 * nx * max_nG * (2 if self.real else 1),
+                          dtype=a_buf_dtype)
+        a2_buf = a1_buf[:3 * nx * max_nG * (2 if self.real else 1)]
+
+        pairs = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
+        GG_buf = xp.empty(6 * max_nG, dtype=real_dtype)
+
+        beta = 0.0
+        for G1, G2 in self.block():
+            nG_blk = G2 - G1
+            if nG_blk == 0:
+                continue
+            G_Gv_np = G0_Gv[G1:G2]
+            Z_vLG = xp.array(
+                np.array([nablarlYL(L, G_Gv_np.T)
+                          for L in range((lmax + 1)**2)]).transpose(1, 0, 2))
+            G_Gv = self.G_plus_k_Gv[G1:G2]
+            G_vG = xp.ascontiguousarray(G_Gv.T)
+
+            if not self.save_memory:
+                emiGR_Ga = self.emiGR_Ga[G1:G2]
+            else:
+                GkR_Ga = G_Gv @ self.pos_av.T
+                emiGR_Ga = xp.exp(-1j * GkR_Ga) * self.eikR_a
+
+            f1_IG = f1_buf[:self.nI * nG_blk].reshape((self.nI, nG_blk))
+            f2_vIG = f2_buf[:3 * self.nI * nG_blk].reshape(
+                (3, self.nI, nG_blk))
+            for a, l, I1, I2, f_G, dfdGoG_G in things:
+                L1 = l**2
+                L2 = (l + 1)**2
+                emiGR_l = emiGR_Ga[:, a] * (-1.0j)**l
+                f1_IG[I1:I2] = (emiGR_l * dfdGoG_G[G1:G2]) * Y_LG[L1:L2, G1:G2]
+                f2_vIG[:, I1:I2] = (
+                    (emiGR_l * f_G[G1:G2]) * Z_vLG[:, L1:L2])
+
+            GG_sG = GG_buf[:6 * nG_blk].reshape((6, nG_blk))
+            for idx, (v1, v2) in enumerate(pairs):
+                GG_sG[idx] = G_vG[v1] * G_vG[v2]
+            aa_xG = a_xG[..., G1:G2].reshape((nx, nG_blk))
+            if self.real:
+                alpha = 2.0
+                if G1 == 0 and self.pw.comm.rank == 0:
+                    f1_IG[:, 0] *= 0.5
+                    f2_vIG[:, :, 0] *= 0.5
+                a_xGz = xp.ascontiguousarray(aa_xG).view(real_dtype).reshape(
+                    (nx, nG_blk, 2))
+                a1_view = a1_buf[:6 * nx * 2 * nG_blk].reshape(
+                    (6, nx, nG_blk, 2))
+                a1_view[:] = a_xGz[None, :, :, :] * GG_sG[:, None, :, None]
+                a1_mat = a1_view.reshape((6 * nx, 2 * nG_blk))
+                f1_mat = f1_IG.view(real_dtype)
+                if xp is np:
+                    mmm(alpha, a1_mat, 'N', f1_mat, 'C', beta, b1_sxI)
+                else:
+                    gpu_gemm('N', 'H', a1_mat, f1_mat, b1_sxI, alpha, beta)
+                a2_view = a2_buf[:3 * nx * 2 * nG_blk].reshape(
+                    (3, nx, nG_blk, 2))
+                a2_view[:] = a_xGz[None, :, :, :] * G_vG[:, None, :, None]
+                a2_mat = a2_view.reshape((3 * nx, 2 * nG_blk))
+                f2_mat = f2_vIG.reshape((3 * self.nI, nG_blk)).view(real_dtype)
+                if xp is np:
+                    mmm(alpha, a2_mat, 'N', f2_mat, 'C', beta, b2_vxvI)
+                else:
+                    gpu_gemm('N', 'H', a2_mat, f2_mat, b2_vxvI, alpha, beta)
+            else:
+                alpha = 1.0
+                a1_view = a1_buf[:6 * nx * nG_blk].reshape((6, nx, nG_blk))
+                a1_view[:] = aa_xG[None, :, :] * GG_sG[:, None, :]
+                a1_mat = a1_view.reshape((6 * nx, nG_blk))
+                if xp is np:
+                    mmm(alpha, a1_mat, 'N', f1_IG, 'C', beta, b1_sxI)
+                else:
+                    gpu_gemm('N', 'H', a1_mat, f1_IG, b1_sxI, alpha, beta)
+                a2_view = a2_buf[:3 * nx * nG_blk].reshape((3, nx, nG_blk))
+                a2_view[:] = aa_xG[None, :, :] * G_vG[:, None, :]
+                a2_mat = a2_view.reshape((3 * nx, nG_blk))
+                f2_mat = f2_vIG.reshape((3 * self.nI, nG_blk))
+                if xp is np:
+                    mmm(alpha, a2_mat, 'N', f2_mat, 'C', beta, b2_vxvI)
+                else:
+                    gpu_gemm('N', 'H', a2_mat, f2_mat, b2_vxvI, alpha, beta)
+            beta = 1.0
+
+        self.comm.sum(b1_sxI)
+        self.comm.sum(b2_vxvI)
+
+        b1 = b1_sxI.reshape((6,) + orig_shape + (self.nI,))
+        b2 = (xp.moveaxis(b2_vxvI.reshape((3, nx, 3, self.nI)), 2, 1)
+              .reshape((3, 3) + orig_shape + (self.nI,)))
+
+        s1 = xp.zeros(6)
+        s2 = xp.zeros((3, 3))
+        for a, I1, I2 in self.my_indices:
+            ca = c_axi[a]
+            eikR = self.eikR_a[a]
+            s1 -= (eikR * (b1[..., I1:I2] * ca).reshape((6, -1)).sum(1)).real
+            s2 -= (eikR *
+                   (b2[..., I1:I2] * ca).reshape((3, 3, -1)).sum(2)).real
+
+        stress_vv = s2
+        for idx, (v1, v2) in enumerate(pairs):
+            stress_vv[v1, v2] += s1[idx]
+            if v1 != v2:
+                stress_vv[v2, v1] += s1[idx]
         return stress_vv
 
-    @trace
-    def _stress_tensor_contribution(self, v1, v2, things, G1, G2,
-                                    G_Gv, a_xG, c_axi, Z_LvG):
-        xp = self.xp
-        f_IG = xp.empty((self.nI, G2 - G1), as_complex_dtype(self.dtype))
-        if not self.save_memory:
-            emiGR_Ga = self.emiGR_Ga[G1:G2]
-        else:
-            GkR_Ga = self.G_plus_k_Gv[G1:G2] @ self.pos_av.T
-            emiGR_Ga = xp.exp(-1j * GkR_Ga) * self.eikR_a
-        Y_LG = self.Y_GL.T
-        for a, l, I1, I2, f_G, dfdGoG_G in things:
-            L1 = l**2
-            L2 = (l + 1)**2
-            f_IG[I1:I2] = (emiGR_Ga[:, a] * (-1.0j)**l *
-                           (dfdGoG_G[G1:G2] * G_Gv[:, v1] * G_Gv[:, v2] *
-                            Y_LG[L1:L2, G1:G2] +
-                            f_G[G1:G2] * G_Gv[:, v1] * Z_LvG[L1:L2, v2]))
 
-        c_xI = xp.zeros(a_xG.shape[:-1] + (self.nI,), self.pw.dtype)
+def _eval_spline_value_and_df_over_g(
+        s: Spline,
+        G_G: np.ndarray,
+        denom_G: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate spline values and (df/dG)/G in vectorized form."""
+    nbins = s.get_npoints() - 1
+    rmax = s.get_cutoff()
+    dr = rmax / nbins
+    fk = s.map(np.linspace(0.0, rmax, nbins + 1))
 
-        x = prod(c_xI.shape[:-1])
-        if x == 0:
-            return 0.0
-        b_xI = c_xI.reshape((x, self.nI))
-        a_xG = a_xG.reshape((x, a_xG.shape[-1]))
+    c = 3.0 / (dr * dr)
+    f2 = np.empty(nbins + 1)
+    u_arr = np.empty(nbins)
+    f2[0] = -0.5
+    u_arr[0] = (fk[1] - fk[0]) * c
+    for b in range(1, nbins):
+        p = 0.5 * f2[b - 1] + 2.0
+        f2[b] = -0.5 / p
+        u_arr[b] = ((fk[b + 1] - 2.0 * fk[b] + fk[b - 1]) * c -
+                    0.5 * u_arr[b - 1]) / p
+    f2[nbins] = ((fk[nbins - 1] * c - 0.5 * u_arr[nbins - 1]) /
+                 (0.5 * f2[nbins - 1] + 1.0))
+    for b in range(nbins - 1, -1, -1):
+        f2[b] = f2[b] * f2[b + 1] + u_arr[b]
 
-        alpha = 1.0
-        if self.real:
-            alpha = 2.0
-            if G1 == 0 and self.pw.comm.rank == 0:
-                f_IG[:, 0] *= 0.5
-            f_IG = f_IG.view(as_real_dtype(f_IG.dtype))
-            a_xG = a_xG.copy().view(as_real_dtype(f_IG.dtype))
+    c1 = (fk[1:] - fk[:-1]) / dr - (f2[:-1] / 3.0 + f2[1:] / 6.0) * dr
+    c2 = 0.5 * f2[:-1]
+    c3 = (f2[1:] - f2[:-1]) / (6.0 * dr)
 
-        if xp is np:
-            mmm(alpha, a_xG, 'N', f_IG, 'C', 0.0, b_xI)
-        else:
-            gpu_gemm('N', 'H', a_xG, f_IG, b_xI, alpha, 0.0)
-        self.comm.sum(b_xI)
-
-        stress = 0.0
-        for a, I1, I2 in self.my_indices:
-            stress -= self.eikR_a[a] * (c_axi[a] * c_xI[..., I1:I2]).sum()
-        return stress.real
+    f_G = s.map(G_G)
+    b_G = (G_G / dr).astype(int)
+    mask = b_G < nbins
+    b_in = b_G[mask]
+    u_in = G_G[mask] - b_in * dr
+    dfdG_G = np.zeros_like(G_G)
+    dfdG_G[mask] = c1[b_in] + u_in * (2.0 * c2[b_in] + u_in * 3.0 * c3[b_in])
+    return f_G, dfdG_G / denom_G

@@ -170,16 +170,17 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
     # vv_g is a calculation buffer.  Its contents will be corrupted.
     vv_g = sigma_xg[0]
     for v in range(3):
-        for s in range(nspins):
-            grad_v[v](dedsigma_xg[2 * s] * gradn_svg[s, v], vv_g)
+        if nspins == 1:
+            grad_v[v](dedsigma_xg[0] * gradn_svg[0, v], vv_g)
             vv_g *= 2.0
-            v_sg[s] -= vv_g
-            # axpy(-2.0, vv_g, v_sg[s])
-            if nspins == 2:
-                grad_v[v](dedsigma_xg[1] * gradn_svg[s, v], vv_g)
-                v_sg[1 - s] -= vv_g
-                # axpy(-1.0, vv_g, v_sg[1 - s])
-                # TODO: can the number of gradient evaluations be reduced?
+            v_sg[0] -= vv_g
+        else:
+            grad_v[v](2.0 * dedsigma_xg[0] * gradn_svg[0, v] +
+                      dedsigma_xg[1] * gradn_svg[1, v], vv_g)
+            v_sg[0] -= vv_g
+            grad_v[v](2.0 * dedsigma_xg[2] * gradn_svg[1, v] +
+                      dedsigma_xg[1] * gradn_svg[0, v], vv_g)
+            v_sg[1] -= vv_g
 
 
 class GPUGrad:

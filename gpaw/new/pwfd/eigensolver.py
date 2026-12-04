@@ -17,6 +17,7 @@ from gpaw.new.eigensolver import Eigensolver, calculate_weights
 from gpaw.new.energies import DFTEnergies
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.new.ibzwfs import IBZWaveFunctions
+from gpaw.new.pw.hamiltonian import PWHamiltonian
 from gpaw.new.pw.hybrids import PWHybridHamiltonian
 from gpaw.utilities import as_real_dtype
 from gpaw.utilities.blas import axpy
@@ -24,7 +25,7 @@ from gpaw.utilities.blas import axpy
 
 def slparams(nbands: int,
              comm: MPIComm,
-             limit: int = 1000) -> tuple[MPIComm, int, int, int]:
+             limit: int = 400) -> tuple[MPIComm, int, int, int]:
     """Decide on scalapack parameters."""
     if nbands < limit:
         return serial_comm, 1, 1, 0
@@ -150,12 +151,19 @@ class PWFDEigensolver(Eigensolver):
         dS_aii = wfs.setups.get_overlap_corrections(wfs.P_ani.layout.atomdist,
                                                     wfs.xp)
 
-        ibzwfs.orthonormalize()
+        if (not hamiltonian.band_local or
+                type(hamiltonian).update_wave_functions is not
+                Hamiltonian.update_wave_functions):
+            ibzwfs.orthonormalize()
         # ibzwfs = kpad(ibzwfs)
         hamiltonian.update_wave_functions(ibzwfs)
 
+        vt_sR = potential.vt_sR
+        if isinstance(hamiltonian, PWHamiltonian) and vt_sR.desc.comm.size > 1:
+            vt_sR = vt_sR.gather(broadcast=True)
+
         apply = partial(hamiltonian.apply,
-                        potential.vt_sR,
+                        vt_sR,
                         potential.dedtaut_sR,
                         ibzwfs, density.D_asii)  # used by hybrids
 

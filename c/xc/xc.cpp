@@ -4,6 +4,7 @@
 
 #include "python_utils.h"
 #include "xc_gpaw.h"
+#include "pbe_inline.h"
 #include "extensions.h"
 #include <cstddef>
 #include <cmath>
@@ -69,6 +70,170 @@ static void XCFunctional_dealloc(XCFunctionalObject *self)
   PyObject_DEL(self);
 }
 
+template <bool gga, bool spinpol, bool use_pbe_ex, bool use_pbe_corr>
+static void xc_calculate_loop(const XCFunctionalObject* self,
+                              int ng,
+                              const double* n_g,
+                              const double* sigma_g,
+                              double* e_g,
+                              double* v_g,
+                              double* dedsigma_g)
+{
+  const xc_parameters* par = &self->par;
+  const double kappa = use_pbe_ex ? par->kappa : 0.0;
+
+  if constexpr (!spinpol)
+    {
+      for (int g = 0; g < ng; g++)
+        {
+          double n = n_g[g];
+          if (n < NMIN)
+            n = NMIN;
+          double rs = std::cbrt(C0I / n);
+          double dexdrs;
+          double dexda2 = 0.0;
+          double ex;
+          double decdrs;
+          double decda2 = 0.0;
+          double ec;
+          if constexpr (gga)
+            {
+              double a2 = sigma_g[g];
+              if constexpr (use_pbe_ex)
+                ex = pbe_exchange_impl<true>(kappa, n, rs, a2, &dexdrs, &dexda2);
+              else
+                ex = self->exchange(par, n, rs, a2, &dexdrs, &dexda2);
+              if constexpr (use_pbe_corr)
+                ec = pbe_correlation_impl<true, false>(
+                    n, rs, 0.0, a2, &decdrs, 0, &decda2);
+              else
+                ec = self->correlation(
+                    n, rs, 0.0, a2, 1, 0, &decdrs, 0, &decda2);
+              dedsigma_g[g] = n * (dexda2 + decda2);
+            }
+          else
+            {
+              if constexpr (use_pbe_ex)
+                ex = pbe_exchange_impl<false>(kappa, n, rs, 0.0, &dexdrs, 0);
+              else
+                ex = self->exchange(par, n, rs, 0.0, &dexdrs, 0);
+              if constexpr (use_pbe_corr)
+                ec = pbe_correlation_impl<false, false>(
+                    n, rs, 0.0, 0.0, &decdrs, 0, 0);
+              else
+                ec = self->correlation(
+                    n, rs, 0.0, 0.0, 0, 0, &decdrs, 0, 0);
+            }
+          e_g[g] = n * (ex + ec);
+          v_g[g] += ex + ec - rs * (dexdrs + decdrs) / 3.0;
+        }
+    }
+  else
+    {
+      const double* na_g = n_g;
+      double* va_g = v_g;
+      const double* nb_g = na_g + ng;
+      double* vb_g = va_g + ng;
+
+      const double* sigma0_g = 0;
+      const double* sigma1_g = 0;
+      const double* sigma2_g = 0;
+      double* dedsigma0_g = 0;
+      double* dedsigma1_g = 0;
+      double* dedsigma2_g = 0;
+
+      if constexpr (gga)
+        {
+          sigma0_g = sigma_g;
+          sigma1_g = sigma0_g + ng;
+          sigma2_g = sigma1_g + ng;
+          dedsigma0_g = dedsigma_g;
+          dedsigma1_g = dedsigma0_g + ng;
+          dedsigma2_g = dedsigma1_g + ng;
+        }
+
+      for (int g = 0; g < ng; g++)
+        {
+          double na = 2.0 * na_g[g];
+          if (na < NMIN)
+            na = NMIN;
+          double rsa = std::cbrt(C0I / na);
+          double nb = 2.0 * nb_g[g];
+          if (nb < NMIN)
+            nb = NMIN;
+          double rsb = std::cbrt(C0I / nb);
+          double n = 0.5 * (na + nb);
+          double rs = std::cbrt(C0I / n);
+          double zeta = 0.5 * (na - nb) / n;
+          double dexadrs;
+          double dexada2 = 0.0;
+          double exa;
+          double dexbdrs;
+          double dexbda2 = 0.0;
+          double exb;
+          double decdrs;
+          double decdzeta;
+          double decda2 = 0.0;
+          double ec;
+          if constexpr (gga)
+            {
+              if constexpr (use_pbe_ex)
+                {
+                  exa = pbe_exchange_impl<true>(
+                      kappa, na, rsa, 4.0 * sigma0_g[g], &dexadrs, &dexada2);
+                  exb = pbe_exchange_impl<true>(
+                      kappa, nb, rsb, 4.0 * sigma2_g[g], &dexbdrs, &dexbda2);
+                }
+              else
+                {
+                  exa = self->exchange(
+                      par, na, rsa, 4.0 * sigma0_g[g], &dexadrs, &dexada2);
+                  exb = self->exchange(
+                      par, nb, rsb, 4.0 * sigma2_g[g], &dexbdrs, &dexbda2);
+                }
+              double a2 = sigma0_g[g] + 2 * sigma1_g[g] + sigma2_g[g];
+              if constexpr (use_pbe_corr)
+                ec = pbe_correlation_impl<true, true>(
+                    n, rs, zeta, a2, &decdrs, &decdzeta, &decda2);
+              else
+                ec = self->correlation(
+                    n, rs, zeta, a2, 1, 1, &decdrs, &decdzeta, &decda2);
+              dedsigma0_g[g] = 2 * na * dexada2 + n * decda2;
+              dedsigma1_g[g] = 2 * n * decda2;
+              dedsigma2_g[g] = 2 * nb * dexbda2 + n * decda2;
+            }
+          else
+            {
+              if constexpr (use_pbe_ex)
+                {
+                  exa = pbe_exchange_impl<false>(
+                      kappa, na, rsa, 0.0, &dexadrs, 0);
+                  exb = pbe_exchange_impl<false>(
+                      kappa, nb, rsb, 0.0, &dexbdrs, 0);
+                }
+              else
+                {
+                  exa = self->exchange(par, na, rsa, 0.0, &dexadrs, 0);
+                  exb = self->exchange(par, nb, rsb, 0.0, &dexbdrs, 0);
+                }
+              if constexpr (use_pbe_corr)
+                ec = pbe_correlation_impl<false, true>(
+                    n, rs, zeta, 0.0, &decdrs, &decdzeta, 0);
+              else
+                ec = self->correlation(
+                    n, rs, zeta, 0.0, 0, 1, &decdrs, &decdzeta, 0);
+            }
+          e_g[g] = 0.5 * (na * exa + nb * exb) + n * ec;
+          va_g[g] += (exa + ec -
+                      (rsa * dexadrs + rs * decdrs) / 3.0 -
+                      (zeta - 1.0) * decdzeta);
+          vb_g[g] += (exb + ec -
+                      (rsb * dexbdrs + rs * decdrs) / 3.0 -
+                      (zeta + 1.0) * decdzeta);
+        }
+    }
+}
+
 static PyObject*
 XCFunctional_calculate(XCFunctionalObject *self, PyObject *args)
 {
@@ -116,111 +281,57 @@ XCFunctional_calculate(XCFunctionalObject *self, PyObject *args)
     }
 #endif
 
-  if (PyArray_DIM(n_array, 0) == 1)
+  const bool is_gga = par->gga;
+  const bool is_spinpol = (PyArray_DIM(n_array, 0) != 1);
+  const bool is_pbe_ex = (self->exchange == pbe_exchange);
+  const bool is_pbe_corr = (self->correlation == pbe_correlation);
+
+  if (!is_spinpol)
     {
-    for (int g = 0; g < ng; g++)
-      {
-        double n = n_g[g];
-        if (n < NMIN)
-          n = NMIN;
-        double rs = pow(C0I / n, THIRD);
-        double dexdrs;
-        double dexda2;
-        double ex;
-        double decdrs;
-        double decda2;
-        double ec;
-        if (par->gga)
-          {
-            double a2 = sigma_g[g];
-            ex = self->exchange(par, n, rs, a2, &dexdrs, &dexda2);
-            ec = self->correlation(n, rs, 0.0, a2, 1, 0, &decdrs, 0, &decda2);
-            dedsigma_g[g] = n * (dexda2 + decda2);
-          }
-        else
-          {
-            ex = self->exchange(par, n, rs, 0.0, &dexdrs, 0);
-            ec = self->correlation(n, rs, 0.0, 0.0, 0, 0, &decdrs, 0, 0);
-          }
-        e_g[g] = n * (ex + ec);
-        v_g[g] += ex + ec - rs * (dexdrs + decdrs) / 3.0;
-      }
+      if (!is_gga)
+        {
+          if (is_pbe_ex && is_pbe_corr)
+            xc_calculate_loop<false, false, true, true>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+          else
+            xc_calculate_loop<false, false, false, false>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+        }
+      else
+        {
+          if (is_pbe_ex && is_pbe_corr)
+            xc_calculate_loop<true, false, true, true>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+          else if (is_pbe_corr)
+            xc_calculate_loop<true, false, false, true>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+          else
+            xc_calculate_loop<true, false, false, false>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+        }
     }
   else
     {
-      const double* na_g = n_g;
-      double* va_g = v_g;
-      const double* nb_g = na_g + ng;
-      double* vb_g = va_g + ng;
-
-      const double* sigma0_g = 0;
-      const double* sigma1_g = 0;
-      const double* sigma2_g = 0;
-      double* dedsigma0_g = 0;
-      double* dedsigma1_g = 0;
-      double* dedsigma2_g = 0;
-
-      const xc_parameters* par = &self->par;
-      if (par->gga)
+      if (!is_gga)
         {
-          sigma0_g = sigma_g;
-          sigma1_g = sigma0_g + ng;
-          sigma2_g = sigma1_g + ng;
-          dedsigma0_g = dedsigma_g;
-          dedsigma1_g = dedsigma0_g + ng;
-          dedsigma2_g = dedsigma1_g + ng;
-        }
-
-      for (int g = 0; g < ng; g++)
-        {
-          double na = 2.0 * na_g[g];
-          if (na < NMIN)
-            na = NMIN;
-          double rsa = pow(C0I / na, THIRD);
-          double nb = 2.0 * nb_g[g];
-          if (nb < NMIN)
-            nb = NMIN;
-          double rsb = pow(C0I / nb, THIRD);
-          double n = 0.5 * (na + nb);
-          double rs = pow(C0I / n, THIRD);
-          double zeta = 0.5 * (na - nb) / n;
-          double dexadrs;
-          double dexada2;
-          double exa;
-          double dexbdrs;
-          double dexbda2;
-          double exb;
-          double decdrs;
-          double decdzeta;
-          double decda2;
-          double ec;
-          if (par->gga)
-            {
-              exa = self->exchange(par, na, rsa, 4.0 * sigma0_g[g],
-                                   &dexadrs, &dexada2);
-              exb = self->exchange(par, nb, rsb, 4.0 * sigma2_g[g],
-                                   &dexbdrs, &dexbda2);
-              double a2 = sigma0_g[g] + 2 * sigma1_g[g] + sigma2_g[g];
-              ec = self->correlation(n, rs, zeta, a2, 1, 1,
-                                     &decdrs, &decdzeta, &decda2);
-              dedsigma0_g[g] = 2 * na * dexada2 + n * decda2;
-              dedsigma1_g[g] = 2 * n * decda2;
-              dedsigma2_g[g] = 2 * nb * dexbda2 + n * decda2;
-            }
+          if (is_pbe_ex && is_pbe_corr)
+            xc_calculate_loop<false, true, true, true>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
           else
-            {
-              exa = self->exchange(par, na, rsa, 0.0, &dexadrs, 0);
-              exb = self->exchange(par, nb, rsb, 0.0, &dexbdrs, 0);
-              ec = self->correlation(n, rs, zeta, 0.0, 0, 1,
-                                     &decdrs, &decdzeta, 0);
-            }
-          e_g[g] = 0.5 * (na * exa + nb * exb) + n * ec;
-          va_g[g] += (exa + ec -
-                      (rsa * dexadrs + rs * decdrs) / 3.0 -
-                      (zeta - 1.0) * decdzeta);
-          vb_g[g] += (exb + ec -
-                      (rsb * dexbdrs + rs * decdrs) / 3.0 -
-                      (zeta + 1.0) * decdzeta);
+            xc_calculate_loop<false, true, false, false>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+        }
+      else
+        {
+          if (is_pbe_ex && is_pbe_corr)
+            xc_calculate_loop<true, true, true, true>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+          else if (is_pbe_corr)
+            xc_calculate_loop<true, true, false, true>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
+          else
+            xc_calculate_loop<true, true, false, false>(
+                self, ng, n_g, sigma_g, e_g, v_g, dedsigma_g);
         }
     }
   Py_RETURN_NONE;
@@ -261,6 +372,7 @@ PyObject * NewXCFunctionalObject(PyObject *obj, PyObject *args)
   self->mgga = NULL;
 
   self->par.gga = 1;
+  self->par.kappa = 0.0;
 
   self->correlation = pbe_correlation;
   self->exchange = pbe_exchange;

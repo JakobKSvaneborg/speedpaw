@@ -38,7 +38,9 @@ class LCAODFTComponentsBuilder(DFTComponentsBuilder):
 
         try:
             mode = params.mode
-            params.mode = mode.from_param(mode_dict)
+            inner_mode = mode.from_param(mode_dict)
+            inner_mode._from_lcao = True
+            params.mode = inner_mode
             self.builder = params.mode.dft_components_builder(
                 atoms, params, log=log, comm=comm)
         finally:
@@ -183,6 +185,7 @@ def create_lcao_ibzwfs(basis,
         kpt_band_comm=kpt_band_comm,
         comm=communicators['w'])
     ibzwfs.grid = grid  # The TCI-stuff needs cell and pbc from somewhere ...
+    ibzwfs.tciexpansions = tciexpansions
     return ibzwfs, tciexpansions
 
 
@@ -194,12 +197,14 @@ def tci_helper(basis,
                dtype,
                setups,
                xp,
-               nspins):
+               nspins,
+               tciexpansions=None):
     rank_ks = ibz.ranks(kpt_comm, nspins)
     here_k = (rank_ks == kpt_comm.rank).any(axis=1)
     kpt_qc = ibz.kpt_kc[here_k]
 
-    tciexpansions = TCIExpansions.new_from_setups(setups)
+    if tciexpansions is None:
+        tciexpansions = TCIExpansions.new_from_setups(setups)
     manytci = tciexpansions.get_manytci_calculator(
         setups, grid._gd, relpos_ac,
         kpt_qc, dtype, NullTimer())

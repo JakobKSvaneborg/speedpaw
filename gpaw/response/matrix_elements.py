@@ -14,6 +14,7 @@ from gpaw.response.site_data import AtomicSiteData
 from gpaw.response.site_paw import (calculate_nonlocal_hubbard_potential,
                                     calculate_site_matrix_element_correction)
 from gpaw.sphere.integrate import spherical_truncation_function_collection
+from gpaw.utilities.blas import mmm
 
 
 class MatrixElement(ABC):
@@ -156,13 +157,12 @@ class MatrixElementCalculator(ABC):
         P2h = self.gs.ibz2bz[kptpair.K2].map_projections(ikpt2.Ph)
 
         # Fold out the projectors to the transition index
-        P1_amyti = ikpt1.projectors_in_transition_index(P1h)
-        P2_amyti = ikpt2.projectors_in_transition_index(P2h)
-        assert P1_amyti.atom_partition.comm.size == \
-            P2_amyti.atom_partition.comm.size == 1, \
+        assert P1h.atom_partition.comm.size == \
+            P2h.atom_partition.comm.size == 1, \
             'We need access to the projections of all atoms'
 
-        self._add_paw_correction(P1_amyti, P2_amyti, matrix_element)
+        self._add_paw_correction(P1h, P2h, ikpt1.h_myt, ikpt2.h_myt,
+                                 matrix_element)
 
     @abstractmethod
     def _add_pseudo_contribution(self, k1_c, k2_c, ut1_mytR, ut2_mytR,
@@ -170,19 +170,17 @@ class MatrixElementCalculator(ABC):
         """Add pseudo contribution based on the pseudo waves in real space."""
 
     @abstractmethod
-    def _add_paw_correction(self, P1_amyti, P2_amyti,
+    def _add_paw_correction(self, P1h, P2h, h1_myt, h2_myt,
                             matrix_element: MatrixElement):
         """Add paw correction based on the projector overlaps."""
 
     def get_periodic_pseudo_waves(self, K, ikpt):
         """FFT the Kohn-Sham orbitals to real space and map them from the
         irreducible k-point to the k-point in question."""
-        ut_hR = self.gs.gd.empty(ikpt.nh, self.gs.dtype)
-        for h, psit_G in enumerate(ikpt.psit_hG):
-            ut_hR[h] = self.gs.ibz2bz[K].map_pseudo_wave(
-                self.gs.global_pd.ifft(psit_G, ikpt.ik))
-
-        return ut_hR
+        if ikpt.nh == 0:
+            return self.gs.gd.empty(0, self.gs.dtype)
+        return self.gs.ibz2bz[K].map_pseudo_waves(
+            self.gs.global_pd.ifft_many(ikpt.psit_hG, ikpt.ik))
 
 
 class PlaneWaveMatrixElement(MatrixElement):
@@ -239,6 +237,19 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
         # PAW correction tensor for a given q_c
         self._currentq_c = None
         self._F_aGii = None
+        self._F_aiGj = None
+        self._F_ajGi = None
+
+    _is_unity_f = False
+
+    @cached_property
+    def _cached_f_R(self):
+        if self._is_unity_f:
+            return None
+        n_sR, gd = self.gs.get_all_electron_density(gridrefinement=1)
+        f_R = gd.zeros()
+        self.add_f(gd, n_sR, f_R)
+        return f_R
 
     @abstractmethod
     def add_f(gd, n_sx, f_x):
@@ -260,12 +271,26 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
             with self.context.timer('Initialize PAW corrections'):
                 self._F_aGii = self.gs.matrix_element_paw_corrections(
                     qpd, self.rshe_a, comm=self.context.comm)
+                na = len(self._F_aGii)
+                self._F_aiGj = [None] * na
+                self._F_ajGi = [None] * na
                 self._currentq_c = qpd.q_c
         return self._F_aGii
 
     @staticmethod
     def create_matrix_element(tblocks, qpd):
         return PlaneWaveMatrixElement(tblocks, qpd)
+
+    def add_pseudo_contribution(self, kptpair, matrix_element):
+        ikpt1 = kptpair.ikpt1
+        ikpt2 = kptpair.ikpt2
+        k1_c = self.gs.ibz2bz[kptpair.K1].map_kpoint()
+        k2_c = self.gs.ibz2bz[kptpair.K2].map_kpoint()
+        ut1_hR = self.get_periodic_pseudo_waves(kptpair.K1, ikpt1)
+        ut2_hR = self.get_periodic_pseudo_waves(kptpair.K2, ikpt2)
+        self._add_pseudo_contribution_from_h(
+            k1_c, k2_c, ut1_hR, ut2_hR, ikpt1.h_myt, ikpt2.h_myt,
+            matrix_element)
 
     @timer('Calculate pseudo matrix element')
     def _add_pseudo_contribution(self, k1_c, k2_c, ut1_mytR, ut2_mytR,
@@ -284,41 +309,47 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
         where the Kohn-Sham orbitals are normalized to the unit cell and the
         functional f[n](r+R)=f(r) is lattice periodic.
         """
+        self._add_pseudo_contribution_from_h(
+            k1_c, k2_c, ut1_mytR, ut2_mytR, None, None, matrix_element)
+
+    @timer('Calculate pseudo matrix element')
+    def _add_pseudo_contribution_from_h(
+            self, k1_c, k2_c, ut1_R, ut2_R, h1_myt, h2_myt,
+            matrix_element: PlaneWaveMatrixElement):
         qpd = matrix_element.qpd
-        # G: reciprocal space
         f_mytG = matrix_element.local_array_view
-        # R: real space
-        ft_mytR = self._evaluate_pseudo_matrix_element(ut1_mytR, ut2_mytR)
-
-        # Get the FFT indices corresponding to the pair density Fourier
-        # transform             ˷          ˷
-        # FFT_G[e^(-i[k+q-k']r) u_nks^*(r) u_n'k's'(r)]
-        # This includes a (k,k')-dependent phase, since k2_c only is required
-        # to equal k1_c + qpd.q_c modulo a reciprocal lattice vector.
+        nt = len(f_mytG)
+        if nt == 0:
+            return
         Q_G = phase_shifted_fft_indices(k1_c, k2_c, qpd)
-
-        # Add the desired plane-wave components of the FFT'ed pseudo matrix
-        # element to the output array
-        for f_G, ft_R in zip(f_mytG, ft_mytR):
-            f_G[:] += qpd.fft(ft_R, 0, Q_G) * self.gs.gd.dv
+        f_R = self._cached_f_R
+        dv = self.gs.gd.dv
+        tchunk = 64
+        ft_buf = np.empty((min(tchunk, nt), *self.gs.gd.N_c), dtype=complex)
+        for t0 in range(0, nt, tchunk):
+            t1 = min(t0 + tchunk, nt)
+            buf = ft_buf[:t1 - t0]
+            if h1_myt is None:
+                np.conj(ut1_R[t0:t1], out=buf)
+                buf *= ut2_R[t0:t1]
+            else:
+                np.conj(ut1_R[h1_myt[t0:t1]], out=buf)
+                buf *= ut2_R[h2_myt[t0:t1]]
+            if f_R is not None:
+                buf *= f_R[np.newaxis]
+            f_mytG[t0:t1] += qpd.fft_many(buf, 0, Q_G) * dv
 
     @timer('Evaluate pseudo matrix element')
     def _evaluate_pseudo_matrix_element(self, ut1_mytR, ut2_mytR):
         """Evaluate the pseudo matrix element in real-space."""
-        # Evaluate the pseudo pair density      ˷          ˷
-        nt_mytR = ut1_mytR.conj() * ut2_mytR  # u_nks^*(r) u_n'k's'(r)
-
-        # Evaluate the local functional f(n(r)) on the coarse real-space grid
-        # NB: Here we assume that f(r) is sufficiently smooth to be represented
-        # on a regular grid (unlike the wave functions).
-        n_sR, gd = self.gs.get_all_electron_density(gridrefinement=1)
-        f_R = gd.zeros()
-        self.add_f(gd, n_sR, f_R)
-
+        nt_mytR = ut1_mytR.conj() * ut2_mytR
+        f_R = self._cached_f_R
+        if f_R is None:
+            return nt_mytR
         return nt_mytR * f_R[np.newaxis]
 
     @timer('Calculate the matrix-element PAW corrections')
-    def _add_paw_correction(self, P1_amyti, P2_amyti,
+    def _add_paw_correction(self, P1h, P2h, h1_myt, h2_myt,
                             matrix_element: PlaneWaveMatrixElement):
         r"""Add the matrix-element PAW correction to the output array.
 
@@ -337,13 +368,49 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
                                        - φ_ai^*(r-R_a) φ_ai'(r-R_a)] f[n](r)
         """
         f_mytG = matrix_element.local_array_view
+        nt = len(f_mytG)
+        if nt == 0:
+            return
         F_aGii = self.get_paw_corrections(matrix_element.qpd)
         for a, F_Gii in enumerate(F_aGii):
-            # Make outer product of the projector overlaps
-            P1ccP2_mytii = P1_amyti[a].conj()[..., np.newaxis] \
-                * P2_amyti[a][:, np.newaxis]
-            # Sum over partial wave indices and add correction to the output
-            f_mytG[:] += np.einsum('tij, Gij -> tG', P1ccP2_mytii, F_Gii)
+            P1_h1i = np.ascontiguousarray(P1h[a], dtype=complex)
+            P2_h2i = np.ascontiguousarray(P2h[a], dtype=complex)
+            nh1, ni = P1_h1i.shape
+            nh2 = P2_h2i.shape[0]
+            nG = F_Gii.shape[0]
+            if ni == 0 or nG == 0:
+                continue
+            tchunk = max(16, min(256, (64 * 1024 * 1024) // (nG * ni * 16)))
+            if nh1 <= nh2:
+                F_iGj = self._F_aiGj[a]
+                if F_iGj is None:
+                    F_iGj = np.ascontiguousarray(
+                        F_Gii.transpose(1, 0, 2), dtype=complex).reshape(
+                            (F_Gii.shape[1], nG * F_Gii.shape[2]))
+                    self._F_aiGj[a] = F_iGj
+                PF_h1Gj = np.empty((nh1, nG * ni), dtype=complex)
+                mmm(1.0, P1_h1i.conj(), 'N', F_iGj, 'N', 0.0, PF_h1Gj)
+                PF_h1Gj = PF_h1Gj.reshape((nh1, nG, ni))
+                for t0 in range(0, nt, tchunk):
+                    t1 = min(t0 + tchunk, nt)
+                    f_mytG[t0:t1] += np.matmul(
+                        PF_h1Gj[h1_myt[t0:t1]],
+                        P2_h2i[h2_myt[t0:t1]][..., np.newaxis])[..., 0]
+            else:
+                F_jGi = self._F_ajGi[a]
+                if F_jGi is None:
+                    F_jGi = np.ascontiguousarray(
+                        F_Gii.transpose(2, 0, 1), dtype=complex).reshape(
+                            (F_Gii.shape[2], nG * F_Gii.shape[1]))
+                    self._F_ajGi[a] = F_jGi
+                PF_h2Gi = np.empty((nh2, nG * ni), dtype=complex)
+                mmm(1.0, P2_h2i, 'N', F_jGi, 'N', 0.0, PF_h2Gi)
+                PF_h2Gi = PF_h2Gi.reshape((nh2, nG, ni))
+                for t0 in range(0, nt, tchunk):
+                    t1 = min(t0 + tchunk, nt)
+                    f_mytG[t0:t1] += np.matmul(
+                        PF_h2Gi[h2_myt[t0:t1]],
+                        P1_h1i[h1_myt[t0:t1]].conj()[..., np.newaxis])[..., 0]
 
 
 class NewPairDensityCalculator(PlaneWaveMatrixElementCalculator):
@@ -351,6 +418,7 @@ class NewPairDensityCalculator(PlaneWaveMatrixElementCalculator):
 
     n_kt(G+q) = n_(nks,n'k+qs')(G+q) = <ψ_nks| e^-i(G+q)r |ψ_n'k+qs'>
     """
+    _is_unity_f = True
 
     def __init__(self, gs, context):
         super().__init__(gs, context,
@@ -444,6 +512,19 @@ class SiteMatrixElementCalculator(MatrixElementCalculator):
 
         # PAW correction tensor
         self._F_apii = None
+        self._F_aipj = None
+        self._F_ajpi = None
+
+    _is_unity_f = False
+
+    @cached_property
+    def _cached_f_R(self):
+        if self._is_unity_f:
+            return None
+        n_sR, gd = self.gs.get_all_electron_density(gridrefinement=1)
+        f_R = gd.zeros()
+        self.add_f(gd, n_sR, f_R)
+        return f_R
 
     @abstractmethod
     def add_f(self, gd, n_sx, f_x):
@@ -458,6 +539,16 @@ class SiteMatrixElementCalculator(MatrixElementCalculator):
     def get_paw_correction_tensor(self):
         if self._F_apii is None:
             self._F_apii = self.calculate_paw_correction_tensor()
+            self._F_aipj = [
+                np.ascontiguousarray(
+                    F_pii.transpose(1, 0, 2), dtype=complex).reshape(
+                        (F_pii.shape[1], F_pii.shape[0] * F_pii.shape[2]))
+                for F_pii in self._F_apii]
+            self._F_ajpi = [
+                np.ascontiguousarray(
+                    F_pii.transpose(2, 0, 1), dtype=complex).reshape(
+                        (F_pii.shape[2], F_pii.shape[0] * F_pii.shape[1]))
+                for F_pii in self._F_apii]
         return self._F_apii
 
     def calculate_paw_correction_tensor(self):
@@ -500,9 +591,7 @@ class SiteMatrixElementCalculator(MatrixElementCalculator):
         # Evaluate the local functional f(n(r)) on the coarse real-space grid
         # NB: Here we assume that f(r) is sufficiently smooth to be represented
         # on a regular grid (unlike the wave functions).
-        n_sR, gd = self.gs.get_all_electron_density(gridrefinement=1)
-        f_R = gd.zeros()
-        self.add_f(gd, n_sR, f_R)
+        f_R = self._cached_f_R
 
         # Set up spherical truncation function collection on the coarse
         # real-space grid with a KPointDescriptor including only the q-point.
@@ -517,7 +606,8 @@ class SiteMatrixElementCalculator(MatrixElementCalculator):
         ft_amytp = {a: np.empty((ntlocal, self.sites.npartitions),
                                 dtype=complex)
                     for a in range(len(self.sites))}
-        stfc.integrate(nt_mytR * f_R[np.newaxis], ft_amytp, q=0)
+        integrand_mytR = nt_mytR if f_R is None else nt_mytR * f_R[np.newaxis]
+        stfc.integrate(integrand_mytR, ft_amytp, q=0)
 
         # Add integral to output array
         f_mytap = matrix_element.local_array_view
@@ -525,7 +615,7 @@ class SiteMatrixElementCalculator(MatrixElementCalculator):
             f_mytap[:, a] += ft_amytp[a]
 
     @timer('Calculate site matrix element PAW correction')
-    def _add_paw_correction(self, P1_Amyti, P2_Amyti,
+    def _add_paw_correction(self, P1h, P2h, h1_myt, h2_myt,
                             matrix_element: SiteMatrixElement):
         r"""Add the site matrix element PAW correction to the output array.
 
@@ -539,14 +629,38 @@ class SiteMatrixElementCalculator(MatrixElementCalculator):
         where F_apii' is the site matrix element correction tensor.
         """
         f_mytap = matrix_element.local_array_view
+        nt = len(f_mytap)
+        if nt == 0:
+            return
         F_apii = self.get_paw_correction_tensor()
-        for a, (A, F_pii) in enumerate(zip(
-                self.sites.A_a, F_apii)):
-            # Make outer product of the projector overlaps
-            P1ccP2_mytii = P1_Amyti[A].conj()[..., np.newaxis] \
-                * P2_Amyti[A][:, np.newaxis]
-            # Sum over partial wave indices and add correction to the output
-            f_mytap[:, a] += np.einsum('tij, pij -> tp', P1ccP2_mytii, F_pii)
+        tchunk = 256
+        for a, (A, F_pii, F_ipj, F_jpi) in enumerate(
+                zip(self.sites.A_a, F_apii, self._F_aipj, self._F_ajpi)):
+            P1_h1i = np.ascontiguousarray(P1h[A], dtype=complex)
+            P2_h2i = np.ascontiguousarray(P2h[A], dtype=complex)
+            nh1, ni = P1_h1i.shape
+            nh2 = P2_h2i.shape[0]
+            np_ = F_pii.shape[0]
+            if ni == 0 or np_ == 0:
+                continue
+            if nh1 <= nh2:
+                PF_h1pj = np.empty((nh1, np_ * ni), dtype=complex)
+                mmm(1.0, P1_h1i.conj(), 'N', F_ipj, 'N', 0.0, PF_h1pj)
+                PF_h1pj = PF_h1pj.reshape((nh1, np_, ni))
+                for t0 in range(0, nt, tchunk):
+                    t1 = min(t0 + tchunk, nt)
+                    f_mytap[t0:t1, a] += np.matmul(
+                        PF_h1pj[h1_myt[t0:t1]],
+                        P2_h2i[h2_myt[t0:t1]][..., np.newaxis])[..., 0]
+            else:
+                PF_h2pi = np.empty((nh2, np_ * ni), dtype=complex)
+                mmm(1.0, P2_h2i, 'N', F_jpi, 'N', 0.0, PF_h2pi)
+                PF_h2pi = PF_h2pi.reshape((nh2, np_, ni))
+                for t0 in range(0, nt, tchunk):
+                    t1 = min(t0 + tchunk, nt)
+                    f_mytap[t0:t1, a] += np.matmul(
+                        PF_h2pi[h2_myt[t0:t1]],
+                        P1_h1i[h1_myt[t0:t1]].conj()[..., np.newaxis])[..., 0]
 
 
 class SitePairDensityCalculator(SiteMatrixElementCalculator):
@@ -556,6 +670,7 @@ class SitePairDensityCalculator(SiteMatrixElementCalculator):
 
     n^ap_(nks,n'k+qs') = <ψ_nks|Θ(r∊Ω_ap)|ψ_n'k+qs'>
     """
+    _is_unity_f = True
 
     def __init__(self, gs, context, sites):
         super().__init__(gs, context, sites,
@@ -595,14 +710,15 @@ class SiteSpinPairEnergyCalculator(SiteMatrixElementCalculator):
     def add_f(self, gd, n_sx, f_x):
         f_x[:] += - np.abs(calculate_LSDA_Wxc(gd, n_sx, self.gs.xcname))
 
-    def _add_paw_correction(self, P1_Amyti, P2_Amyti, matrix_element):
+    def _add_paw_correction(self, P1h, P2h, h1_myt, h2_myt, matrix_element):
         # Add usual PAW correction to d^(xc,ap)
-        super()._add_paw_correction(P1_Amyti, P2_Amyti, matrix_element)
+        super()._add_paw_correction(P1h, P2h, h1_myt, h2_myt, matrix_element)
         # If relevant, add Hubbard correction to the matrix element
         if self.gs.pawdatasets.includes_hubbard_corrections:
-            self._add_hubbard_correction(P1_Amyti, P2_Amyti, matrix_element)
+            self._add_hubbard_correction(P1h, P2h, h1_myt, h2_myt,
+                                         matrix_element)
 
-    def _add_hubbard_correction(self, P1_Amyti, P2_Amyti,
+    def _add_hubbard_correction(self, P1h, P2h, h1_myt, h2_myt,
                                 matrix_element: SiteMatrixElement):
         r"""Add the correction to the matrix elements required in MFT
         calculations based on DTF+U.
@@ -619,14 +735,13 @@ class SiteSpinPairEnergyCalculator(SiteMatrixElementCalculator):
         magnitude.
         """
         d_mytap = matrix_element.local_array_view
+        if len(d_mytap) == 0:
+            return
         for a, A in enumerate(self.sites.A_a):
             if a in self.WzU_aii:  # Hubbard corrected sites
                 WzU_ii = self.WzU_aii[a]
-                # Make outer product of the projector overlaps
-                P1ccP2_mytii = P1_Amyti[A].conj()[..., np.newaxis] \
-                    * P2_Amyti[A][:, np.newaxis]
-                # Sum over partial wave indices and add correction
-                Ddxc_myt = np.einsum('tij, ij -> t', P1ccP2_mytii, WzU_ii)
+                PW_h1i = P1h[A].conj() @ WzU_ii
+                Ddxc_myt = np.sum(PW_h1i[h1_myt] * P2h[A][h2_myt], axis=1)
                 d_mytap[:, a] += Ddxc_myt[:, np.newaxis]
 
     @cached_property

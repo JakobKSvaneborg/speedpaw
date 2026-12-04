@@ -140,6 +140,20 @@ def ensure_cpp_standard(compile_args: list):
         compile_args.append('-std=c++17')
 
 
+def ensure_optimization_flags(compile_args: list):
+    """Add -O3 and -fno-math-errno if no -O flag is present.
+    Does not override user-specified optimization flags in compile_args or env.
+    """
+    env_flags = (os.environ.get('CFLAGS', '').split() +
+                 os.environ.get('CXXFLAGS', '').split())
+    all_args = list(compile_args) + env_flags
+    if not any(arg.lstrip().startswith('-O') for arg in all_args):
+        compile_args.append('-O3')
+        if ('-fno-math-errno' not in all_args
+                and '-fmath-errno' not in all_args):
+            compile_args.append('-fno-math-errno')
+
+
 # Search and store current git hash if possible
 try:
     from ase.utils import search_current_git_hash
@@ -204,6 +218,7 @@ if _num_build_jobs > 1:
     makefile_build = True
 
 ensure_cpp_standard(extra_compile_args)
+ensure_optimization_flags(extra_compile_args)
 
 # Deprecation check
 if 'mpicompiler' in locals():

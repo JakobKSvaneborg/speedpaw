@@ -62,13 +62,18 @@ class HilbertTransform:
 
         nw = len(o_w)
         H_ij = np.zeros((nw, nw), complex)
+        if nw <= 1:
+            return H_ij
         do_j = o_w[1:] - o_w[:-1]
-        for i, o in enumerate(o_w):
-            d_j = o_w - o * sign
-            y_j = 1j * np.arctan(d_j / eta) + 0.5 * np.log(d_j**2 + eta**2)
-            y_j = (y_j[1:] - y_j[:-1]) / do_j
-            H_ij[i, :-1] = 1 - (d_j[1:] - 1j * eta) * y_j
-            H_ij[i, 1:] -= 1 - (d_j[:-1] - 1j * eta) * y_j
+        rchunk = 256
+        for i0 in range(0, nw, rchunk):
+            i1 = min(i0 + rchunk, nw)
+            d_ij = o_w[np.newaxis, :] - (sign * o_w[i0:i1])[:, np.newaxis]
+            y_ij = (1j * np.arctan(d_ij / eta)
+                    + 0.5 * np.log(d_ij**2 + eta**2))
+            dy_ij = (y_ij[:, 1:] - y_ij[:, :-1]) / do_j[np.newaxis, :]
+            H_ij[i0:i1, :-1] = 1 - (d_ij[:, 1:] - 1j * eta) * dy_ij
+            H_ij[i0:i1, 1:] -= 1 - (d_ij[:, :-1] - 1j * eta) * dy_ij
         return H_ij
 
     def __call__(self, S_wx):
@@ -87,17 +92,23 @@ class GWHilbertTransforms:
     """Helper class which wraps two transforms using contiguous array.
 
     (This slightly speeds up things.)"""
-    def __init__(self, omega_w, eta):
-        self.htp = htp = HilbertTransform(omega_w, eta, gw=True)
-        self.htm = htm = HilbertTransform(omega_w, -eta, gw=True)
+    def __init__(self, omega_w, eta, blocksize=500):
+        self.htp = htp = HilbertTransform(omega_w, eta, gw=True,
+                                          blocksize=blocksize)
+        self.htm = htm = HilbertTransform(omega_w, -eta, gw=True,
+                                          blocksize=blocksize)
         self._stacked_H_nww = np.array([htp.H_ww, htm.H_ww])
+        self.blocksize = blocksize
 
     def __call__(self, A_wGG):
         # (Note: This effectively duplicates the Hilbert call)
         nw = len(A_wGG)
-        H_xw = self._stacked_H_nww.reshape(-1, nw)
+        H_xw = np.ascontiguousarray(self._stacked_H_nww.reshape(-1, nw))
         A_wy = A_wGG.reshape(nw, -1)
-        tmp_xy = np.zeros((H_xw.shape[0], A_wy.shape[1]), complex)
-        # gemm(1.0, A_wy, H_xw, 0.0, tmp_xy)
-        mmm(1.0, H_xw, 'N', A_wy, 'N', 0.0, tmp_xy)
+        nx = A_wy.shape[1]
+        tmp_xy = np.empty((H_xw.shape[0], nx), complex)
+        for x in range(0, nx, self.blocksize):
+            b_wy = np.ascontiguousarray(A_wy[:, x:x + self.blocksize])
+            c_xy = tmp_xy[:, x:x + self.blocksize]
+            mmm(1.0, H_xw, 'N', b_wy, 'N', 0.0, c_xy)
         return tmp_xy.reshape((2, *A_wGG.shape))

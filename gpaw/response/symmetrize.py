@@ -32,8 +32,11 @@ class BodySymmetryOperators:
 
     def symmetrize_wGG(self, A_wGG):
         """Symmetrize an array in GG'."""
+        if len(A_wGG) == 0:
+            return
+        tmp_GG = np.empty_like(A_wGG[0], order='C')
         for A_GG in A_wGG:
-            tmp_GG = np.zeros_like(A_GG, order='C')
+            tmp_GG.fill(0.0)
             for G_G, sign in zip(self.G_sG, self.sign_s):
                 # Numpy:
                 # if sign == 1:
@@ -82,6 +85,10 @@ def initialize_G_maps(symmetries: QSymmetries, qpd: SingleQPWDescriptor):
     G_Gc = np.dot(G_Gv, np.linalg.inv(B_cv))
     Q_G = qpd.Q_qG[0]
 
+    nQ = int(np.prod(qpd.gd.N_c))
+    G_Q = np.full(nQ, -1, dtype=np.int32)
+    G_Q[Q_G] = np.arange(len(Q_G), dtype=np.int32)
+
     G_sG = []
     for U_cc, sign, shift_c in symmetries:
         iU_cc = np.linalg.inv(U_cc).T
@@ -91,13 +98,10 @@ def initialize_G_maps(symmetries: QSymmetries, qpd: SingleQPWDescriptor):
         UQ_G = np.ravel_multi_index(UG_Gc.round().astype(int).T,
                                     qpd.gd.N_c, 'wrap')
 
-        G_G = len(Q_G) * [None]
-        for G, UQ in enumerate(UQ_G):
-            try:
-                G_G[G] = np.argwhere(Q_G == UQ)[0][0]
-            except IndexError as err:
-                raise RuntimeError(
-                    'Something went wrong: a symmetry operation mapped a '
-                    'G-vector outside the plane-wave cutoff sphere') from err
-        G_sG.append(np.array(G_G, dtype=np.int32))
+        G_G = G_Q[UQ_G]
+        if np.any(G_G < 0):
+            raise RuntimeError(
+                'Something went wrong: a symmetry operation mapped a '
+                'G-vector outside the plane-wave cutoff sphere')
+        G_sG.append(G_G)
     return np.array(G_sG)

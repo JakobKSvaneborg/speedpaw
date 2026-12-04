@@ -32,7 +32,9 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
             basis, self.ibz, self.domain_comm, self.band_comm, self.kpt_comm,
             relpos_ac, atomdist,
             self.grid, self.dtype, setups, self.xp,
-            nspins=self.nspins)
+            nspins=self.nspins,
+            tciexpansions=getattr(self, 'tciexpansions', None))
+        self.tciexpansions = tciexpansions
 
         for wfs in self:
             wfs.tci_derivatives = tci_derivatives

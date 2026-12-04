@@ -7,7 +7,7 @@ import numpy as np
 from gpaw import debug
 from gpaw.core.matrix import Matrix
 from gpaw.gpu import as_np
-from gpaw.new import tracectx
+from gpaw.new import prod, tracectx
 from gpaw.new.pwfd.eigensolver import PWFDEigensolver, calculate_residuals
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
@@ -42,7 +42,18 @@ class Davidson(PWFDEigensolver):
 
     def _initialize(self, ibzwfs: PWFDIBZWaveFunctions):
         super()._initialize(ibzwfs)
-        self._allocate_work_arrays(ibzwfs, shape=(1,))
+        wfs = ibzwfs._wfs_u[0]
+        b = wfs.psit_nX.mydims[0]
+        dtype_size = wfs.psit_nX.data.dtype.itemsize
+        band_bytes = float(b) * max(1, prod(ibzwfs.get_max_shape())) * dtype_size
+        band_bytes = int(ibzwfs.comm.max_scalar(float(band_bytes)))
+        self.maintain_hp = (
+            wfs.xp is not np and
+            self.niter > 1 and
+            (self.max_buffer_mem is None or
+             2 * band_bytes <= self.max_buffer_mem))
+        self._allocate_work_arrays(
+            ibzwfs, shape=(3 if self.maintain_hp else 1,))
         self._allocate_buffer_arrays(ibzwfs, shape=(1,))
 
         band_comm = ibzwfs.band_comm
@@ -62,6 +73,11 @@ class Davidson(PWFDEigensolver):
                            dist=(band_comm, band_comm.size),
                            xp=xp)
         self.M2_nn = self.M_nn.new()
+        self.M0_nn = self.M_nn.new(dist=(band_comm, 1, 1))
+        self._cached_layout = None
+        self._cached_P_dims = None
+        self._P2_ani = None
+        self._P3_ani = None
 
     def iterate1(self,
                  wfs: PWFDWaveFunctions,
@@ -81,22 +97,36 @@ class Davidson(PWFDEigensolver):
         b = psit_nX.mydims[0]
 
         psit2_nX = psit_nX.new(data=self.work_arrays[0, :b])
+        if self.maintain_hp:
+            Hpsit_nX = psit_nX.new(data=self.work_arrays[1, :b])
+            Hpsit2_nX = psit_nX.new(data=self.work_arrays[2, :b])
+        else:
+            Hpsit_nX = None
+            Hpsit2_nX = None
         data_buffer = self.data_buffers[0]
         wfs.subspace_diagonalize(
             Ht, dH,
             psit2_nX=psit2_nX,
             data_buffer=data_buffer,
             scalapack_parameters=self.scalapack_parameters)
+        if self.maintain_hp:
+            Hpsit_nX.data[:] = psit2_nX.data
 
         P_ani = wfs.P_ani
-        P2_ani = P_ani.new()
-        P3_ani = P_ani.new()
+        if (self._cached_layout != P_ani.layout or
+                self._cached_P_dims != P_ani.dims):
+            self._P2_ani = P_ani.new()
+            self._P3_ani = P_ani.new()
+            self._cached_layout = P_ani.layout
+            self._cached_P_dims = P_ani.dims
+        P2_ani = self._P2_ani
+        P3_ani = self._P3_ani
 
         domain_comm = psit_nX.desc.comm
         band_comm = psit_nX.comm
         is_domain_band_master = domain_comm.rank == 0 and band_comm.rank == 0
 
-        M0_nn = M_nn.new(dist=(band_comm, 1, 1))
+        M0_nn = self.M0_nn
 
         if domain_comm.rank == 0:
             eig_n[:] = xp.asarray(wfs.eig_n)
@@ -146,7 +176,10 @@ class Davidson(PWFDEigensolver):
                                    buffer_mX=me_buffer_mX,
                                    Ht=Ht,
                                    M1_nn=M_nn,
-                                   M2_nn=M2_nn)
+                                   M2_nn=M2_nn,
+                                   Hpsit2_nX=(Hpsit2_nX
+                                              if i < self.niter - 1
+                                              else None))
 
             # <psi2 | H | psi2>
             dH(P2_ani, out_ani=P3_ani)
@@ -188,6 +221,9 @@ class Davidson(PWFDEigensolver):
                 M_nn.multiply(psit_nX, out=psit_nX,
                               data_buffer=data_buffer)
                 M_nn.multiply(P_ani, out=P3_ani)
+                if self.maintain_hp and i < self.niter - 1:
+                    M_nn.multiply(Hpsit_nX, out=Hpsit_nX,
+                                  data_buffer=data_buffer)
 
                 if domain_comm.rank == 0:
                     if band_comm.rank == 0:
@@ -198,11 +234,17 @@ class Davidson(PWFDEigensolver):
 
                 M_nn.multiply(psit2_nX, beta=1.0, out=psit_nX)
                 M_nn.multiply(P2_ani, beta=1.0, out=P3_ani)
+                if self.maintain_hp and i < self.niter - 1:
+                    M_nn.multiply(Hpsit2_nX, beta=1.0, out=Hpsit_nX)
                 P_ani, P3_ani = P3_ani, P_ani
                 wfs._P_ani = P_ani
+                self._P3_ani = P3_ani
 
             if i < self.niter - 1:
-                Ht(psit_nX, out=psit2_nX)
+                if self.maintain_hp:
+                    psit2_nX.data[:] = Hpsit_nX.data
+                else:
+                    Ht(psit_nX, out=psit2_nX)
                 calculate_residuals(
                     wfs.psit_nX,
                     psit2_nX,
@@ -230,7 +272,8 @@ def sliced_preconditioner(psit_nX, psit2_nX, buffer, precon):
                 = buffer_view.data[:]
 
 
-def sliced_matrix_elements(psit1_nX, psit2_nX, buffer_mX, Ht, M1_nn, M2_nn):
+def sliced_matrix_elements(psit1_nX, psit2_nX, buffer_mX, Ht, M1_nn, M2_nn,
+                           Hpsit2_nX=None):
     """Method for calculating matrix elements in a sliced manner.
 
     <psi2 | H | psi2> -> M2_nn
@@ -267,6 +310,8 @@ def sliced_matrix_elements(psit1_nX, psit2_nX, buffer_mX, Ht, M1_nn, M2_nn):
             data=buffer_mX.data[:n2 - n1],
             dims=(world_N,) + buffer_mX.dims[1:])
         Ht(psit2_nX[n1:n2], out=buffer_view_aX)
+        if Hpsit2_nX is not None:
+            Hpsit2_nX.data[n1:n2] = buffer_view_aX.data
 
         out1 = Matrix(
             M=world_N,
@@ -287,6 +332,7 @@ def sliced_matrix_elements(psit1_nX, psit2_nX, buffer_mX, Ht, M1_nn, M2_nn):
                                        cc=True)
         buffer_view_aX.matrix_elements(psit2_nX,
                                        out=out2,
-                                       symmetric=False,
+                                       symmetric=(comm.size == 1 and
+                                                  n1 == 0 and n2 == b),
                                        domain_sum=False,
                                        cc=True)

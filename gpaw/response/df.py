@@ -210,7 +210,9 @@ class Chi0DysonEquations:
         nG = len(V_GG)
         eps_wGG = P_wGG  # reuse buffer
         for w, P_GG in enumerate(P_wGG):
-            eps_wGG[w] = np.eye(nG) - V_GG @ P_GG
+            eps_GG = -(V_GG @ P_GG)
+            eps_GG.ravel()[::nG + 1] += 1.0
+            eps_wGG[w] = eps_GG
         return CustomizableDielectricFunction.from_chi0_dyson_eqs(
             self, eps_wGG)
 

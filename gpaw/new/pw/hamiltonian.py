@@ -16,7 +16,9 @@ from gpaw.new.hamiltonian import Hamiltonian
 
 class PWHamiltonian(Hamiltonian):
     def __init__(self, grid, dtype, xp=np, blocksize: None | int = None):
-        self.blocksize = blocksize or (1 if xp is np else 16)
+        if blocksize is None:
+            blocksize = 1 if xp is np else 16
+        self.blocksize = blocksize
         self.grid = grid
         self.grid_local = grid.new(comm=None, dtype=dtype)
 
@@ -28,7 +30,9 @@ class PWHamiltonian(Hamiltonian):
         # It's a bit too expensive to create all the local PW-descriptors
         # for all the k-points every time we apply the Hamiltonian, so we
         # cache them:
-        self.pw_cache: dict[tuple[int, ...], PWDesc] = {}
+        self.pw_cache: dict[tuple[float, ...],
+                            tuple[PWDesc, object, object]] = {}
+        self._psit_xG_buf = None
 
     @trace
     def apply_local_potential(self,
@@ -45,35 +49,42 @@ class PWHamiltonian(Hamiltonian):
         plan = self.plan
         tmp_R = plan.tmp_R
         tmp_Q = plan.tmp_Q
-        if pw.comm.size == 1:
-            pw_local = pw
+        key = tuple(float(k) for k in pw.kpt_c)
+        cached = self.pw_cache.get(key)
+        if cached is None:
+            pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
+            e_kin_G = xp.asarray(pw_local.ekin_G)
+            Q_G = pw_local.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
+            cached = (pw_local, e_kin_G, Q_G)
+            self.pw_cache[key] = cached
         else:
-            key = tuple(pw.kpt_c)
-            tmp = self.pw_cache.get(key)
-            if tmp is None:
-                pw_local = pw.new(comm=None)
-                self.pw_cache[key] = pw_local
-            else:
-                pw_local = tmp
-        psit_xG = pw_local.empty(self.blocksize, xp=xp)
-        e_kin_G = xp.asarray(pw_local.ekin_G)
-        Q_G = pw_local.indices(tmp_Q.shape[-3:])
+            pw_local, e_kin_G, Q_G = cached
+
+        needed = self.blocksize * pw_local.myshape[0]
+        if (self._psit_xG_buf is None or
+                self._psit_xG_buf.size < needed or
+                self._psit_xG_buf.dtype != psit_nG.data.dtype):
+            self._psit_xG_buf = xp.empty(needed, dtype=psit_nG.data.dtype)
+        psit_xG = pw_local.from_data(
+            self._psit_xG_buf[:needed].reshape(
+                (self.blocksize, pw_local.myshape[0])))
 
         # Apply the potential
         for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
-            if len(y) == 0:
+            ny = len(y)
+            if ny == 0:
                 # This rank got no data
                 continue
 
-            tmp_yR = tmp_R[:len(y)]
-            tmp_yQ = tmp_Q[:len(y)]
+            tmp_yR = tmp_R[:ny]
+            tmp_yQ = tmp_Q[:ny]
             plan.ifft_sphere(psit_yG.data, pw_local)
 
             tmp_yR *= vt_R.data
 
-            plan.fft()
-            vtpsit_yG = tmp_yQ.reshape((len(y), -1))[:, Q_G]
-            vtpsit_yG *= len(y) / tmp_yR.size
+            plan.fft(ny)
+            vtpsit_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+            vtpsit_yG *= ny / tmp_yR.size
             psit_yG.data *= e_kin_G
             psit_yG.data += vtpsit_yG
 
@@ -169,6 +180,25 @@ class SpinorPWHamiltonian(Hamiltonian):
     def __init__(self, qspiral_v):
         super().__init__()
         self.qspiral_v = qspiral_v
+        self.grid_local = None
+        self.plan = None
+        self.blocksize = 0
+        self.pw_cache: dict[tuple[float, ...], tuple] = {}
+        self._ab_buf = None
+        self._psit_buf = None
+
+    def _ensure_plan(self, grid, xp):
+        if (self.grid_local is None or
+                self.plan is None or
+                self.plan.xp is not xp or
+                not np.array_equal(self.grid_local.size_c, grid.size_c)):
+            self.grid_local = grid.new(comm=None, dtype=complex)
+            self.blocksize = 2 if xp is np else 16
+            self.plan = self.grid_local.fft_plans(
+                xp=xp, blocksize=self.blocksize, flags=PATIENT)
+            self._ab_buf = xp.empty(
+                (self.blocksize, *self.grid_local.size_c), dtype=complex)
+            self.pw_cache.clear()
 
     def apply(self,
               vt_xR: UGArray,
@@ -182,31 +212,134 @@ class SpinorPWHamiltonian(Hamiltonian):
         assert dedtaut_xR is None
         out_nsG = out
         pw = psit_nsG.desc
+        xp = psit_nsG.xp
+        vt_xR = vt_xR.gather(broadcast=True)
 
-        if self.qspiral_v is None:
-            np.multiply(pw.ekin_G, psit_nsG.data, out_nsG.data)
+        self._ensure_plan(vt_xR.desc, xp)
+        plan = self.plan
+        assert plan is not None
+        tmp_R = plan.tmp_R
+        tmp_Q = plan.tmp_Q
+
+        key = tuple(float(k) for k in pw.kpt_c)
+        cached = self.pw_cache.get(key)
+        if cached is None:
+            pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
+            Q_G = pw_local.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
+            if self.qspiral_v is None:
+                ekin0_G = ekin1_G = xp.asarray(pw_local.ekin_G)
+            else:
+                ekin0_G = xp.asarray(
+                    0.5 * ((pw_local.G_plus_k_Gv +
+                            0.5 * self.qspiral_v)**2).sum(1))
+                ekin1_G = xp.asarray(
+                    0.5 * ((pw_local.G_plus_k_Gv -
+                            0.5 * self.qspiral_v)**2).sum(1))
+            cached = (pw_local, Q_G, ekin0_G, ekin1_G)
+            self.pw_cache[key] = cached
         else:
-            for s, sign in enumerate([1, -1]):
-                ekin_G = 0.5 * ((pw.G_plus_k_Gv +
-                                 0.5 * sign * self.qspiral_v)**2).sum(1)
-                np.multiply(ekin_G, psit_nsG.data[:, s], out_nsG.data[:, s])
-
-        grid = vt_xR.desc.new(dtype=complex)
+            pw_local, Q_G, ekin0_G, ekin1_G = cached
 
         v, x, y, z = vt_xR.data
         iy = y * 1j
+        vpz = v + z
+        vmz = v - z
+        xmiy = x - iy
+        xpiy = x + iy
 
-        f_sR = grid.empty(2)
-        g_R = grid.empty()
+        b = psit_nsG.mydims[0]
+        if b == 0:
+            return out_nsG
 
-        for p_sG, o_sG in zips(psit_nsG, out_nsG):
-            p_sG.ifft(out=f_sR)
-            a, b = f_sR.data
-            g_R.data = a * (v + z) + b * (x - iy)
-            o_sG.data[0] += g_R.fft(pw=pw).data
-            g_R.data = a * (x + iy) + b * (v - z)
-            o_sG.data[1] += g_R.fft(pw=pw).data
+        if pw.comm.size == 1:
+            block_bands = self.blocksize // 2
+            nG = pw_local.myshape[0]
+            for n1 in range(0, b, block_bands):
+                n2 = min(n1 + block_bands, b)
+                nb = n2 - n1
+                nb2 = 2 * nb
+                p_yG = psit_nsG.data[n1:n2].reshape((nb2, nG))
+                plan.ifft_sphere(p_yG, pw_local)
 
+                ab_yR = self._ab_buf[:nb2]
+                ab_yR[:] = tmp_R[:nb2]
+                a_yR = ab_yR[0::2]
+                b_yR = ab_yR[1::2]
+
+                tmp_yR = tmp_R[:nb2]
+                xp.multiply(a_yR, vpz, out=tmp_yR[0::2])
+                tmp_yR[0::2] += b_yR * xmiy
+                xp.multiply(a_yR, xpiy, out=tmp_yR[1::2])
+                tmp_yR[1::2] += b_yR * vmz
+
+                plan.fft(nb2)
+                vt_yG = tmp_Q[:nb2].reshape((nb, 2, -1))[:, :, Q_G]
+                vt_yG *= nb2 / tmp_yR.size
+
+                if self.qspiral_v is None:
+                    xp.multiply(ekin0_G, psit_nsG.data[n1:n2],
+                                out=out_nsG.data[n1:n2])
+                else:
+                    xp.multiply(ekin0_G, psit_nsG.data[n1:n2, 0],
+                                out=out_nsG.data[n1:n2, 0])
+                    xp.multiply(ekin1_G, psit_nsG.data[n1:n2, 1],
+                                out=out_nsG.data[n1:n2, 1])
+                out_nsG.data[n1:n2] += vt_yG
+            return out_nsG
+
+        block_bands = self.blocksize // 2
+        needed = self.blocksize * pw_local.myshape[0]
+        if (self._psit_buf is None or
+                self._psit_buf.size < needed or
+                self._psit_buf.dtype != psit_nsG.data.dtype):
+            self._psit_buf = xp.empty(needed, dtype=psit_nsG.data.dtype)
+        half = block_bands * pw_local.myshape[0]
+        psit0_xG = pw_local.from_data(
+            self._psit_buf[:half].reshape((block_bands, pw_local.myshape[0])))
+        psit1_xG = pw_local.from_data(
+            self._psit_buf[half:needed].reshape(
+                (block_bands, pw_local.myshape[0])))
+
+        psit0 = pw.from_data(xp.ascontiguousarray(psit_nsG.data[:, 0]))
+        psit1 = pw.from_data(xp.ascontiguousarray(psit_nsG.data[:, 1]))
+        out0 = pw.empty(b, xp=xp)
+        out1 = pw.empty(b, xp=xp)
+
+        for (y_idx, p0_yG), (_, p1_yG) in zips(
+                psit0.fullshape_iter_by_dims(psit0_xG, out0),
+                psit1.fullshape_iter_by_dims(psit1_xG, out1)):
+            ny = len(y_idx)
+            if ny == 0:
+                continue
+            tmp_yR = tmp_R[:ny]
+            tmp_yQ = tmp_Q[:ny]
+            scale = ny / tmp_yR.size
+
+            plan.ifft_sphere(p0_yG.data, pw_local)
+            a_yR = self._ab_buf[:ny]
+            a_yR[:] = tmp_yR
+            plan.ifft_sphere(p1_yG.data, pw_local)
+            b_yR = self._ab_buf[ny:2 * ny]
+            b_yR[:] = tmp_yR
+
+            xp.multiply(a_yR, vpz, out=tmp_yR)
+            tmp_yR += b_yR * xmiy
+            plan.fft(ny)
+            vt0_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+            vt0_yG *= scale
+            p0_yG.data *= ekin0_G
+            p0_yG.data += vt0_yG
+
+            xp.multiply(a_yR, xpiy, out=tmp_yR)
+            tmp_yR += b_yR * vmz
+            plan.fft(ny)
+            vt1_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+            vt1_yG *= scale
+            p1_yG.data *= ekin1_G
+            p1_yG.data += vt1_yG
+
+        out_nsG.data[:, 0] = out0.data
+        out_nsG.data[:, 1] = out1.data
         return out_nsG
 
     def create_preconditioner(self, blocksize, xp):

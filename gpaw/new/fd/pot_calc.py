@@ -100,8 +100,8 @@ class FDPotentialCalculator(PotentialCalculator):
 
         charge_r = grid2.empty(xp=self.xp)
         charge_r.data[:] = nt_sr.data[:density.ndensities].sum(axis=0)
-        nt_r = charge_r.copy()
-        e_zero = self.vbar_r.integrate(nt_r)
+        e_zero = self.vbar_r.integrate(charge_r)
+        nt_r = charge_r.copy() if self.extensions else None
 
         ccc_aL = density.calculate_compensation_charge_coefficients()
 
