@@ -80,7 +80,7 @@ static void xc_calculate_loop(const XCFunctionalObject* self,
                               double* dedsigma_g)
 {
   const xc_parameters* par = &self->par;
-  const double kappa = par->kappa;
+  const double kappa = use_pbe_ex ? par->kappa : 0.0;
 
   if constexpr (!spinpol)
     {
@@ -372,6 +372,7 @@ PyObject * NewXCFunctionalObject(PyObject *obj, PyObject *args)
   self->mgga = NULL;
 
   self->par.gga = 1;
+  self->par.kappa = 0.0;
 
   self->correlation = pbe_correlation;
   self->exchange = pbe_exchange;

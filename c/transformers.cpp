@@ -48,10 +48,10 @@ void transapply_worker(TransformerObject *self, int chunksize, int start,
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
-  int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-  int ng2 = bc->ndouble * size2[0] * size2[1] * size2[2];
+  size_t ng = (size_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+  size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
-  int buf2size = ng2;
+  size_t buf2size = ng2;
   if (self->interpolate)
     buf2size *= 16;
   else
@@ -63,8 +63,8 @@ void transapply_worker(TransformerObject *self, int chunksize, int start,
   bc_get_buffers(bc, thread_id,
                  (size_t)bc->maxsend * chunksize,
                  (size_t)bc->maxrecv * chunksize,
-                 (size_t)ng2 * chunksize,
-                 (size_t)buf2size,
+                 ng2 * chunksize,
+                 buf2size,
                  &sendbuf, &recvbuf, &buf, &buf2);
   MPI_Request recvreq[2];
   MPI_Request sendreq[2];
@@ -72,8 +72,8 @@ void transapply_worker(TransformerObject *self, int chunksize, int start,
   const double* my_in;
   double* my_out;
 
-  int out_ng = bc->ndouble * self->size_out[0] * self->size_out[1]
-               * self->size_out[2];
+  size_t out_ng = ((size_t)bc->ndouble * self->size_out[0] * self->size_out[1]
+                   * self->size_out[2]);
 
   for (int n = start; n < end; n += chunksize)
     {

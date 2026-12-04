@@ -449,19 +449,22 @@ class PPCG(PWFDEigensolver):
                     MS_bb.tril2full()
 
                     if nblocks > 2 * block:
-                        with tracectx('cholesky', gpu=xp is not np):
+                        with tracectx('eigvalsh', gpu=xp is not np):
                             eps = (np.finfo(psit_nX.data.dtype).eps *
                                    nblocks**0.5)
                             try:
-                                if xp is np:
-                                    L_bb = sla.cholesky(S_bb, lower=True,
-                                                        check_finite=False)
+                                if not bool(as_np(xp.isfinite(S_bb).all())):
+                                    pos_def = False
                                 else:
-                                    L_bb = xp.linalg.cholesky(S_bb)
-                                min_diag = float(
-                                    as_np(xp.diag(L_bb)).real.min())
-                                pos_def = (not np.isnan(min_diag) and
-                                           min_diag >= eps**0.5)
+                                    if xp is np:
+                                        min_eig = float(sla.eigvalsh(
+                                            S_bb, subset_by_index=[0, 0],
+                                            check_finite=False)[0])
+                                    else:
+                                        min_eig = float(
+                                            as_np(xp.linalg.eigvalsh(S_bb))[0])
+                                    pos_def = (not np.isnan(min_eig) and
+                                               min_eig >= eps)
                             except (np.linalg.LinAlgError,
                                     getattr(xp.linalg, 'LinAlgError',
                                             np.linalg.LinAlgError)):

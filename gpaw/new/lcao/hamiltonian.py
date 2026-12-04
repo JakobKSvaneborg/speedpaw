@@ -72,7 +72,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                                     V_xMM: Array3D) -> Matrix:
         data = V_xMM[0]
         myM, M = data.shape
-        if wfs.dtype == complex:
+        if np.issubdtype(wfs.dtype, np.complexfloating):
             V_MM = Matrix(M, M, dtype=complex, dist=(wfs.band_comm, -1, 1),
                           xp=wfs.xp)
             sdisp_xc, V_xN = self._get_V_rest(V_xMM)
@@ -121,7 +121,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         wfs.domain_comm.sum(H_MM.data, 0)
 
         if wfs.domain_comm.rank == 0:
-            if wfs.dtype == complex:
+            if np.issubdtype(wfs.dtype, np.complexfloating):
                 H_MM.add_hermitian_conjugate(scale=0.5)
             else:
                 H_MM.tril2full()
@@ -148,7 +148,7 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             wfs.domain_comm.sum(V_MM.data, 0)
 
             if wfs.domain_comm.rank == 0:
-                if wfs.dtype == complex:
+                if np.issubdtype(wfs.dtype, np.complexfloating):
                     V_MM.add_hermitian_conjugate(scale=0.5)
                 else:
                     V_MM.tril2full()

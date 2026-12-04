@@ -291,11 +291,12 @@ class PWDescriptor:
         if Q_G is None:
             q = q or 0
             Q_G = self.Q_qG[q]
-        nG = len(Q_G)
+        comm = self.gd.comm
+        is_dist = (comm.size > 1 and not local)
+        nG = self.myng_q[q or 0] if is_dist else len(Q_G)
         if n == 0:
             return np.empty((0, nG), dtype=complex)
-        comm = self.gd.comm
-        if comm.size > 1 and not local:
+        if is_dist:
             out_nG = np.empty((n, nG), dtype=complex)
             for i in range(n):
                 out_nG[i] = self.fft(f_nR[i], q=q, Q_G=Q_G, local=local)
@@ -327,11 +328,13 @@ class PWDescriptor:
         assert q is not None or self.only_one_k_point
         q = q or 0
         n = len(c_nG)
-        if n == 0:
-            return np.empty((0, *self.gd.N_c), dtype=self.dtype)
         comm = self.gd.comm
-        if comm.size > 1 and not local:
-            out_nR = np.empty((n, *self.gd.N_c), dtype=self.dtype)
+        is_dist = (comm.size > 1 and not local)
+        shape_R = tuple(self.gd.n_c if is_dist else self.gd.N_c)
+        if n == 0:
+            return np.empty((0, *shape_R), dtype=self.dtype)
+        if is_dist:
+            out_nR = np.empty((n, *shape_R), dtype=self.dtype)
             for i in range(n):
                 out_nR[i] = self.ifft(c_nG[i], q=q, local=local)
             return out_nR

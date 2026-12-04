@@ -152,7 +152,7 @@ class PlaneWaveBlockDistributor:
 
         return blockdist
 
-    def _redistribute(self, in_wGG, nw):
+    def _redistribute(self, in_wGG, nw, to_freq=None):
         """Redistribute array.
 
         Switch between two kinds of parallel distributions:
@@ -172,7 +172,8 @@ class PlaneWaveBlockDistributor:
         nG = in_wGG.shape[2]
         mynG = (nG + comm.size - 1) // comm.size
 
-        to_freq = (len(in_wGG) == nw)
+        if to_freq is None:
+            to_freq = (len(in_wGG) == nw)
         key = (nw, nG, to_freq)
         cached = self._redist_cache.get(key)
         if cached is None:
@@ -252,7 +253,8 @@ class PlaneWaveBlockDistributor:
             # If the array already has the requested distribution, do nothing
             return array
         else:
-            return self._redistribute(array, nw)
+            return self._redistribute(
+                array, nw, to_freq=(distribution in ['wGG', 'zGG']))
 
     def distribute_frequencies(self, in_wGG, nw):
         """Distribute frequencies to all cores."""

@@ -253,7 +253,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             f_n = self.weight * self.spin_degeneracy * self.myocc_n
             if eigs:
                 f_n *= self.myeig_n
-            if self.xp is np and self.band_comm.size == 1:
+            if (self.xp is np and self.band_comm.size == 1 and
+                    self.dtype in (np.float64, np.complex128)):
                 M = self.C_nM.shape[1]
                 rho_MM = Matrix(M, M, dtype=self.dtype)
                 rho_MM_data = rho_MM.data

@@ -409,11 +409,12 @@ class Matrix(XP):
                 self.dtype in (np.float64, np.complex128)):
             dist = self.dist
             if dist.br == dist.bc and dist.rows * dist.columns > 1:
-                info = cgpaw.scalapack_inverse_cholesky(
-                    self.data, dist.desc, 'U')
-                if info != 0:
-                    raise RuntimeError(
-                        f'scalapack_inverse_cholesky error: {info}')
+                if comm.rank < dist.rows * dist.columns:
+                    info = cgpaw.scalapack_inverse_cholesky(
+                        self.data, dist.desc, 'U')
+                    if info != 0:
+                        raise RuntimeError(
+                            f'scalapack_inverse_cholesky error: {info}')
                 return
             r, c, b = suggest_blocking(M, comm.size)
             if r * c > 1:

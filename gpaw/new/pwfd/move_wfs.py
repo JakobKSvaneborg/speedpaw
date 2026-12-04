@@ -64,7 +64,7 @@ def move_wave_functions(oldrelpos_ac: np.ndarray,
     # Subtract partial wave expansion:
     phit_abX.add_to(psit_nX, P_anb)
 
-    if desc.dtype == complex:
+    if np.issubdtype(desc.dtype, np.complexfloating):
         disp_ac = (newrelpos_ac - oldrelpos_ac).round()
         phase_a = np.exp(2j * np.pi * disp_ac @ desc.kpt_c)
         for a, P_nb in P_anb.items():
