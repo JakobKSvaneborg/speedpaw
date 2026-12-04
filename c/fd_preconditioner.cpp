@@ -20,6 +20,243 @@
 #include <cstdlib>
 #include <cstring>  // for memcpy
 #include <cassert>
+#include <vector>
+
+void bmgs_fd_f(const bmgsstencil* s, const float* GPAW_RESTRICT a,
+               float* GPAW_RESTRICT b);
+void bmgs_fd_fz(const bmgsstencil* s, const float_complex* GPAW_RESTRICT a,
+                float_complex* GPAW_RESTRICT b);
+
+template <int K, typename T>
+static void restrict1D_f(const T* a, int n, int m, T* GPAW_RESTRICT b)
+{
+    a += K - 1;
+    const int len = (n - K * 2 + 3) / 2;
+    if (len <= 0 || m <= 0)
+        return;
+    constexpr int JB = 32;
+    for (int jb = 0; jb < m; jb += JB) {
+        const int jend = (jb + JB < m) ? (jb + JB) : m;
+        for (int i = 0; i < len; i++) {
+            const T* aa_base = a + (ptrdiff_t)jb * n + 2 * i;
+            T* GPAW_RESTRICT bb = b + (ptrdiff_t)i * m;
+            for (int j = jb; j < jend; j++) {
+                const T* aa = aa_base + (ptrdiff_t)(j - jb) * n;
+                if constexpr (K == 2)
+                    bb[j] = 0.5f * (aa[0] + 0.5f * (aa[1] + aa[-1]));
+                else if constexpr (K == 4)
+                    bb[j] = 0.5f * (aa[0] +
+                                    0.5625f * (aa[1] + aa[-1]) +
+                                   -0.0625f * (aa[3] + aa[-3]));
+                else if constexpr (K == 6)
+                    bb[j] = 0.5f * (aa[0] +
+                                    0.58593750f * (aa[1] + aa[-1]) +
+                                   -0.09765625f * (aa[3] + aa[-3]) +
+                                    0.01171875f * (aa[5] + aa[-5]));
+                else
+                    bb[j] = 0.5f * (aa[0] +
+                                    0.59814453125f * (aa[1] + aa[-1]) +
+                                   -0.11962890625f * (aa[3] + aa[-3]) +
+                                    0.02392578125f * (aa[5] + aa[-5]) +
+                                   -0.00244140625f * (aa[7] + aa[-7]));
+            }
+        }
+    }
+}
+
+template <typename T>
+static void restrict_f(int k, T* a, const int n[3], T* b, T* w)
+{
+    void (*plg)(const T*, int, int, T*);
+    if (k == 2)
+        plg = restrict1D_f<2, T>;
+    else if (k == 4)
+        plg = restrict1D_f<4, T>;
+    else if (k == 6)
+        plg = restrict1D_f<6, T>;
+    else
+        plg = restrict1D_f<8, T>;
+
+    int e = k * 2 - 3;
+    int nb[3] = {(n[0] - e) / 2, (n[1] - e) / 2, (n[2] - e) / 2};
+    plg(a, n[2], n[0] * n[1], w);
+    plg(w, n[1], n[0] * nb[2], a);
+    plg(a, n[0], nb[1] * nb[2], b);
+}
+
+template <int K, typename T>
+static void interpolate1D_f(const T* a, const int n, const int m,
+                            T* GPAW_RESTRICT b, const int skip[2])
+{
+    a += K / 2 - 1;
+    if (n <= 0 || m <= 0)
+        return;
+    const ptrdiff_t stride_a = (ptrdiff_t)(K - 1 - skip[1] + n);
+    constexpr int JB = 32;
+    for (int jb = 0; jb < m; jb += JB) {
+        const int jend = (jb + JB < m) ? (jb + JB) : m;
+        for (int i = 0; i < n; i++) {
+            const T* aa_base = a + (ptrdiff_t)jb * stride_a + i;
+            const ptrdiff_t r0 = (ptrdiff_t)2 * i - skip[0];
+            if (!(i == 0 && skip[0])) {
+                T* GPAW_RESTRICT row0 = b + r0 * m;
+                for (int j = jb; j < jend; j++)
+                    row0[j] = aa_base[(ptrdiff_t)(j - jb) * stride_a];
+            }
+            if (!(i == n - 1 && skip[1])) {
+                T* GPAW_RESTRICT row1 = b + (r0 + 1) * m;
+                for (int j = jb; j < jend; j++) {
+                    const T* aa = aa_base + (ptrdiff_t)(j - jb) * stride_a;
+                    if constexpr (K == 2)
+                        row1[j] = 0.5f * (aa[0] + aa[1]);
+                    else if constexpr (K == 4)
+                        row1[j] = (0.5625f * (aa[0] + aa[1]) +
+                                  -0.0625f * (aa[-1] + aa[2]));
+                    else if constexpr (K == 6)
+                        row1[j] = (0.58593750f * (aa[0] + aa[1]) +
+                                  -0.09765625f * (aa[-1] + aa[2]) +
+                                   0.01171875f * (aa[-2] + aa[3]));
+                    else
+                        row1[j] = (0.59814453125f * (aa[0] + aa[1]) +
+                                  -0.11962890625f * (aa[-1] + aa[2]) +
+                                   0.02392578125f * (aa[-2] + aa[3]) +
+                                  -0.00244140625f * (aa[-3] + aa[4]));
+                }
+            }
+        }
+    }
+}
+
+template <typename T>
+static void interpolate_f(int k, const int skip[3][2],
+                          const T* a, const int size[3],
+                          T* GPAW_RESTRICT b, T* GPAW_RESTRICT w)
+{
+    void (*ip)(const T*, const int, const int, T*, const int[2]);
+    if (k == 2)
+        ip = interpolate1D_f<2, T>;
+    else if (k == 4)
+        ip = interpolate1D_f<4, T>;
+    else if (k == 6)
+        ip = interpolate1D_f<6, T>;
+    else
+        ip = interpolate1D_f<8, T>;
+
+    int e = k - 1;
+    ip(a, size[2] - e + skip[2][1], size[0] * size[1], b, skip[2]);
+    ip(b, size[1] - e + skip[1][1],
+       size[0] * ((size[2] - e) * 2 - skip[2][0] + skip[2][1]),
+       w, skip[1]);
+    ip(w, size[0] - e + skip[0][1],
+       ((size[1] - e) * 2 - skip[1][0] + skip[1][1]) *
+       ((size[2] - e) * 2 - skip[2][0] + skip[2][1]),
+       b, skip[0]);
+}
+
+static void apply_worker_f(OperatorObject* self, int nb,
+                           const float* in, float* out,
+                           bool real, const float_complex* ph_f, int thread_id)
+{
+    boundary_conditions* bc = self->bc;
+    const int* size1 = bc->size1;
+    const int* size2 = bc->size2;
+    ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+    ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
+
+    double* sendbuf_d = NULL;
+    double* recvbuf_d = NULL;
+    double* buf_d = NULL;
+    bc_get_buffers(bc, thread_id,
+                   ((size_t)bc->maxsend * nb + 1) / 2,
+                   ((size_t)bc->maxrecv * nb + 1) / 2,
+                   ((size_t)ng2 * nb + 1) / 2, 0,
+                   &sendbuf_d, &recvbuf_d, &buf_d, NULL);
+    float* sendbuf = (float*)sendbuf_d;
+    float* recvbuf = (float*)recvbuf_d;
+    float* buf = (float*)buf_d;
+
+    MPI_Request recvreq[2];
+    MPI_Request sendreq[2];
+    for (int i = 0; i < 3; i++) {
+        bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                     thread_id, nb);
+        bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+    }
+    for (int m = 0; m < nb; m++) {
+        if (real)
+            bmgs_fd_f(&self->stencil, buf + (ptrdiff_t)m * ng2,
+                      out + (ptrdiff_t)m * ng);
+        else
+            bmgs_fd_fz(&self->stencil,
+                       (const float_complex*)(buf + (ptrdiff_t)m * ng2),
+                       (float_complex*)(out + (ptrdiff_t)m * ng));
+    }
+}
+
+static void transapply_worker_f(TransformerObject* self, int nb,
+                                const float* in, float* out,
+                                bool real, const float_complex* ph_f,
+                                int thread_id)
+{
+    boundary_conditions* bc = self->bc;
+    const int* size2 = bc->size2;
+    size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2];
+    size_t out_ng = (size_t)bc->ndouble * self->size_out[0] *
+                    self->size_out[1] * self->size_out[2];
+    size_t buf2size = self->interpolate ? (ng2 * 16) : ((ng2 + 1) / 2);
+
+    double* sendbuf_d = NULL;
+    double* recvbuf_d = NULL;
+    double* buf_d = NULL;
+    double* buf2_d = NULL;
+    bc_get_buffers(bc, thread_id,
+                   ((size_t)bc->maxsend * nb + 1) / 2,
+                   ((size_t)bc->maxrecv * nb + 1) / 2,
+                   (ng2 * nb + 1) / 2,
+                   (buf2size + 1) / 2,
+                   &sendbuf_d, &recvbuf_d, &buf_d, &buf2_d);
+    float* sendbuf = (float*)sendbuf_d;
+    float* recvbuf = (float*)recvbuf_d;
+    float* buf = (float*)buf_d;
+    float* buf2 = (float*)buf2_d;
+
+    MPI_Request recvreq[2];
+    MPI_Request sendreq[2];
+    for (int i = 0; i < 3; i++) {
+        bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                     thread_id, nb);
+        bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+    }
+    for (int m = 0; m < nb; m++) {
+        if (real) {
+            if (self->interpolate)
+                interpolate_f(self->k, self->skip, buf + (size_t)m * ng2,
+                              bc->size2, out + (size_t)m * out_ng, buf2);
+            else
+                restrict_f(self->k, buf + (size_t)m * ng2, bc->size2,
+                           out + (size_t)m * out_ng, buf2);
+        } else {
+            if (self->interpolate)
+                interpolate_f(self->k, self->skip,
+                              (const float_complex*)(buf + (size_t)m * ng2),
+                              bc->size2,
+                              (float_complex*)(out + (size_t)m * out_ng),
+                              (float_complex*)buf2);
+            else
+                restrict_f(self->k, (float_complex*)(buf + (size_t)m * ng2),
+                           bc->size2,
+                           (float_complex*)(out + (size_t)m * out_ng),
+                           (float_complex*)buf2);
+        }
+    }
+}
+
+struct PrecondF32Workspace {
+    std::vector<float> data;
+};
+static thread_local PrecondF32Workspace g_precond_f32_ws;
 
 #define DIMS_SAME(a, b) (PyArray_NDIM(a) == PyArray_NDIM(b) && \
                          memcmp(PyArray_DIMS(a), \
@@ -43,11 +280,13 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     double step;
     size_t size0, size1, size2;  /* Grid sizes on different levels */
     int nin;
+    int use_fp32 = 0;
 
-    if (PyArg_ParseTuple(args, "OOOOOOOOOOOOOOOOOd|O",
+    if (PyArg_ParseTuple(args, "OOOOOOOOOOOOOOOOOd|Oi",
                 &rest0, &rest1, &intp1, &intp2, &kin0, &kin1, &kin2,
                 &d0, &q0, &r1, &d1, &q1, &r2, &d2, &q2,
-                &residuals, &nresiduals_obj, &step, &phases_obj) == 0)
+                &residuals, &nresiduals_obj, &step, &phases_obj,
+                &use_fp32) == 0)
         return NULL;
 
     if (!PyArray_Check((PyObject*)residuals) ||
@@ -194,7 +433,9 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         Py_RETURN_NONE;
 
     // Chunk size must depend only on domain-invariant inputs across MPI ranks.
-    int chunksize = (nin >= 4) ? 4 : ((nin > 0) ? nin : 1);
+    constexpr size_t MAX_BYTES_PER_THREAD = 64ULL * 1024ULL * 1024ULL;
+    int chunksize = bc_compute_chunksize(kin0->bc, nin, real, 1,
+                                         MAX_BYTES_PER_THREAD);
 
     int max_threads = 1;
 #ifdef _OPENMP
@@ -226,6 +467,13 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 
     const double step4 = 4.0 * step;
     const double step16 = 16.0 * step;
+    const float step4_f = (float)step4;
+    const float step16_f = (float)step16;
+    float_complex ph_f[6];
+    if (!real) {
+        for (int k = 0; k < 6; k++)
+            ph_f[k] = float_complex((float)ph[k].real(), (float)ph[k].imag());
+    }
 
     #pragma omp parallel
     {
@@ -256,6 +504,113 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             const double* GPAW_RESTRICT resp = res_base + off0;
             double* GPAW_RESTRICT d0p = d0_base + off0;
             double* GPAW_RESTRICT q0p = q0_base + off0;
+
+            if (use_fp32) {
+                const size_t total_f = len0 + 3 * len1 + 3 * len2;
+                constexpr size_t MAX_RETAIN_FLOATS =
+                    (256ULL * 1024ULL * 1024ULL) / sizeof(float);
+                if (g_precond_f32_ws.data.size() < total_f) {
+                    g_precond_f32_ws.data.resize(total_f);
+                } else if (g_precond_f32_ws.data.size() > MAX_RETAIN_FLOATS &&
+                           total_f * 4 < g_precond_f32_ws.data.size()) {
+                    std::vector<float>(total_f).swap(g_precond_f32_ws.data);
+                }
+                float* GPAW_RESTRICT buf0_f = g_precond_f32_ws.data.data();
+                float* GPAW_RESTRICT r1_f = buf0_f + len0;
+                float* GPAW_RESTRICT d1_f = r1_f + len1;
+                float* GPAW_RESTRICT q1_f = d1_f + len1;
+                float* GPAW_RESTRICT r2_f = q1_f + len1;
+                float* GPAW_RESTRICT d2_f = r2_f + len2;
+                float* GPAW_RESTRICT q2_f = d2_f + len2;
+
+                if (nres_base) {
+                    const double* GPAW_RESTRICT nresp = nres_base + off0;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                    for (size_t i = 0; i < len0; i++)
+                        buf0_f[i] = (float)nresp[i];
+                } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                    for (size_t i = 0; i < len0; i++)
+                        buf0_f[i] = (float)(-resp[i]);
+                }
+
+                const float_complex* ph_f_ptr = real ? NULL : ph_f;
+                transapply_worker_f(rest0, nb, buf0_f, r1_f, real, ph_f_ptr,
+                                    thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len1; i++)
+                    d1_f[i] = step4_f * r1_f[i];
+
+                apply_worker_f(kin1, nb, d1_f, q1_f, real, ph_f_ptr, thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len1; i++)
+                    q1_f[i] -= r1_f[i];
+
+                transapply_worker_f(rest1, nb, q1_f, r2_f, real, ph_f_ptr,
+                                    thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len2; i++)
+                    d2_f[i] = step16_f * r2_f[i];
+
+                apply_worker_f(kin2, nb, d2_f, q2_f, real, ph_f_ptr, thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len2; i++)
+                    d2_f[i] -= step16_f * (q2_f[i] - r2_f[i]);
+
+                transapply_worker_f(intp2, nb, d2_f, q1_f, real, ph_f_ptr,
+                                    thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len1; i++)
+                    d1_f[i] -= q1_f[i];
+
+                apply_worker_f(kin1, nb, d1_f, q1_f, real, ph_f_ptr, thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len1; i++)
+                    d1_f[i] = step4_f * (q1_f[i] - r1_f[i]) - d1_f[i];
+
+                transapply_worker_f(intp1, nb, d1_f, buf0_f, real, ph_f_ptr,
+                                    thread_id);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len0; i++)
+                    d0p[i] = (double)buf0_f[i];
+
+                apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
+                             d0_base, q0_base, real, ph);
+
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (size_t i = 0; i < len0; i++)
+                    d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
+
+                continue;
+            }
+
             double* GPAW_RESTRICT r1p = r1_base + off1;
             double* GPAW_RESTRICT d1p = d1_base + off1;
             double* GPAW_RESTRICT q1p = q1_base + off1;

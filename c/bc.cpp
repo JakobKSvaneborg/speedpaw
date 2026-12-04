@@ -7,11 +7,14 @@
 // Please see the accompanying LICENSE file for further information.
 
 #include "extensions.h"
+#include "gpaw_utils.h"
 #include "bc.h"
 #include <string.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <type_traits>
 
 #ifdef PARALLEL
   #include <mpi.h>
@@ -50,7 +53,7 @@ boundary_conditions* bc_init(const long size1[3],
 
   for (int i = 0; i < 3; i++)
     {
-      int n = bc->ndouble;
+      ptrdiff_t n = bc->ndouble;
       for (int j = 0; j < 3; j++)
       if (j != i)
         n *= size[j];
@@ -131,13 +134,28 @@ boundary_conditions* bc_init(const long size1[3],
   bc->maxrecv = 0;
   for (int i = 0; i < 3; i++)
     {
-      int n = bc->nsend[i][0] + bc->nsend[i][1];
+      ptrdiff_t n = bc->nsend[i][0] + bc->nsend[i][1];
       if (n > bc->maxsend)
         bc->maxsend = n;
       n = bc->nrecv[i][0] + bc->nrecv[i][1];
       if (n > bc->maxrecv)
         bc->maxrecv = n;
     }
+
+  ptrdiff_t local_ng2 =
+      (ptrdiff_t)bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
+  bc->global_maxsend = bc->maxsend;
+  bc->global_max_ng2 = local_ng2;
+#ifdef PARALLEL
+  if (comm != MPI_COMM_NULL)
+    {
+      long long in_vals[2] = {(long long)bc->maxsend, (long long)local_ng2};
+      long long out_vals[2] = {0, 0};
+      MPI_Allreduce(in_vals, out_vals, 2, MPI_LONG_LONG, MPI_MAX, comm);
+      bc->global_maxsend = (ptrdiff_t)out_vals[0];
+      bc->global_max_ng2 = (ptrdiff_t)out_vals[1];
+    }
+#endif
 
   bc->thread_bufs = NULL;
   bc->nthread_bufs = 0;
@@ -146,6 +164,37 @@ boundary_conditions* bc_init(const long size1[3],
   bc_init_gpu(bc);
 #endif
   return bc;
+}
+
+
+struct ThreadBufArena {
+  bc_thread_bufs tb = {};
+  ~ThreadBufArena() {
+    free(tb.sendbuf);
+    free(tb.recvbuf);
+    free(tb.buf);
+    free(tb.buf2);
+  }
+};
+
+static thread_local ThreadBufArena g_tls_arena;
+
+static inline double* ensure_arena_buf(double** ptr, size_t* cap,
+                                       size_t req, bool zero_init)
+{
+  constexpr size_t MAX_RETAIN_DOUBLES =
+      (256ULL * 1024ULL * 1024ULL) / sizeof(double);
+  if (req > *cap || (*cap > MAX_RETAIN_DOUBLES && req * 4 < *cap)) {
+    size_t alloc_n = req > 0 ? req : 1;
+    double* p = zero_init
+        ? (double*)calloc(alloc_n, sizeof(double))
+        : (double*)malloc(alloc_n * sizeof(double));
+    assert(p != NULL);
+    free(*ptr);
+    *ptr = p;
+    *cap = alloc_n;
+  }
+  return *ptr;
 }
 
 
@@ -168,17 +217,8 @@ void bc_free(boundary_conditions* bc)
 
 void bc_ensure_threads(boundary_conditions* bc, int nthreads)
 {
-  if (nthreads <= bc->nthread_bufs)
-    return;
-  bc_thread_bufs* new_bufs = (bc_thread_bufs*)calloc(
-      (size_t)nthreads, sizeof(bc_thread_bufs));
-  if (bc->thread_bufs) {
-    memcpy(new_bufs, bc->thread_bufs,
-           (size_t)bc->nthread_bufs * sizeof(bc_thread_bufs));
-    free(bc->thread_bufs);
-  }
-  bc->thread_bufs = new_bufs;
-  bc->nthread_bufs = nthreads;
+  (void)bc;
+  (void)nthreads;
 }
 
 
@@ -187,53 +227,320 @@ void bc_get_buffers(boundary_conditions* bc, int thread_id,
                     double** sendbuf, double** recvbuf,
                     double** buf, double** buf2)
 {
-  assert(thread_id >= 0 && thread_id < bc->nthread_bufs);
-  bc_thread_bufs* tb = &bc->thread_bufs[thread_id];
+  (void)bc;
+  (void)thread_id;
+  bc_thread_bufs* tb = &g_tls_arena.tb;
 
-  if (sendbuf) {
-    if (nsend > tb->sendbuf_cap) {
-      size_t alloc_n = nsend > 0 ? nsend : 1;
-      double* p = (double*)malloc(alloc_n * sizeof(double));
-      assert(p != NULL);
-      free(tb->sendbuf);
-      tb->sendbuf = p;
-      tb->sendbuf_cap = nsend;
+  if (sendbuf)
+    *sendbuf = ensure_arena_buf(&tb->sendbuf, &tb->sendbuf_cap, nsend, false);
+  if (recvbuf)
+    *recvbuf = ensure_arena_buf(&tb->recvbuf, &tb->recvbuf_cap, nrecv, false);
+  if (buf)
+    *buf = ensure_arena_buf(&tb->buf, &tb->buf_cap, nbuf, true);
+  if (buf2)
+    *buf2 = ensure_arena_buf(&tb->buf2, &tb->buf2_cap, nbuf2, false);
+}
+
+
+int bc_compute_chunksize(const boundary_conditions* bc, int nin, bool real,
+                         size_t buf_mult, size_t max_bytes_per_thread)
+{
+  if (nin <= 0)
+    return 1;
+  int chunksize = (nin >= 4) ? 4 : nin;
+  const char* env_msg = getenv("GPAW_MPI_OPTIMAL_MSG_SIZE");
+  if (env_msg != NULL) {
+    int opt_msg_size = atoi(env_msg);
+    if (bc->global_maxsend > 0 && opt_msg_size > 0) {
+      ptrdiff_t denom = (bc->global_maxsend / 2) * (2 - (int)real) *
+                        (ptrdiff_t)sizeof(double);
+      if (denom > 0) {
+        ptrdiff_t cs = ((ptrdiff_t)opt_msg_size * 1024) / denom;
+        chunksize = (cs > 0) ? (cs > nin ? nin : (int)cs) : 1;
+      }
     }
-    *sendbuf = tb->sendbuf;
   }
-  if (recvbuf) {
-    if (nrecv > tb->recvbuf_cap) {
-      size_t alloc_n = nrecv > 0 ? nrecv : 1;
-      double* p = (double*)malloc(alloc_n * sizeof(double));
-      assert(p != NULL);
-      free(tb->recvbuf);
-      tb->recvbuf = p;
-      tb->recvbuf_cap = nrecv;
+  if (max_bytes_per_thread > 0 && bc->global_max_ng2 > 0) {
+    size_t bytes_per_band =
+        (size_t)bc->global_max_ng2 * buf_mult * sizeof(double);
+    if (bytes_per_band > 0) {
+      size_t max_chunk = max_bytes_per_thread / bytes_per_band;
+      int cap = (max_chunk > 0) ? (int)max_chunk : 1;
+      if (chunksize > cap)
+        chunksize = cap;
     }
-    *recvbuf = tb->recvbuf;
   }
-  if (buf) {
-    if (nbuf > tb->buf_cap) {
-      size_t alloc_n = nbuf > 0 ? nbuf : 1;
-      double* p = (double*)calloc(alloc_n, sizeof(double));
-      assert(p != NULL);
-      free(tb->buf);
-      tb->buf = p;
-      tb->buf_cap = nbuf;
+  if (chunksize < 1)
+    chunksize = 1;
+  if (chunksize > nin)
+    chunksize = nin;
+  return chunksize;
+}
+
+
+template <typename T>
+static inline void box_paste(const T* a, const int sizea[3],
+                             T* b, const int sizeb[3], const int startb[3])
+{
+  b += (ptrdiff_t)startb[2] +
+       ((ptrdiff_t)startb[1] + (ptrdiff_t)startb[0] * sizeb[1]) * sizeb[2];
+  for (int i0 = 0; i0 < sizea[0]; i0++) {
+    for (int i1 = 0; i1 < sizea[1]; i1++) {
+      memcpy(b, a, (size_t)sizea[2] * sizeof(T));
+      a += sizea[2];
+      b += sizeb[2];
     }
-    *buf = tb->buf;
+    b += (ptrdiff_t)sizeb[2] * (sizeb[1] - sizea[1]);
   }
-  if (buf2) {
-    if (nbuf2 > tb->buf2_cap) {
-      size_t alloc_n = nbuf2 > 0 ? nbuf2 : 1;
-      double* p = (double*)malloc(alloc_n * sizeof(double));
-      assert(p != NULL);
-      free(tb->buf2);
-      tb->buf2 = p;
-      tb->buf2_cap = nbuf2;
+}
+
+template <typename T>
+static inline void box_zero(T* a, const int n[3], const int c[3], const int s[3])
+{
+  a += (ptrdiff_t)c[2] +
+       ((ptrdiff_t)c[1] + (ptrdiff_t)c[0] * n[1]) * n[2];
+  for (int i0 = 0; i0 < s[0]; i0++) {
+    for (int i1 = 0; i1 < s[1]; i1++) {
+      std::fill_n(a, s[2], T{});
+      a += n[2];
     }
-    *buf2 = tb->buf2;
+    a += (ptrdiff_t)n[2] * (n[1] - s[1]);
   }
+}
+
+template <typename T>
+static inline void box_cut(const T* a, const int n[3], const int c[3],
+                           T* b, const int m[3])
+{
+  a += (ptrdiff_t)c[2] +
+       ((ptrdiff_t)c[1] + (ptrdiff_t)c[0] * n[1]) * n[2];
+  for (int i0 = 0; i0 < m[0]; i0++) {
+    for (int i1 = 0; i1 < m[1]; i1++) {
+      memcpy(b, a, (size_t)m[2] * sizeof(T));
+      a += n[2];
+      b += m[2];
+    }
+    a += (ptrdiff_t)n[2] * (n[1] - m[1]);
+  }
+}
+
+template <typename TC>
+static inline void box_cutm(const TC* a, const int sizea[3], const int start[3],
+                            TC* b, const int sizeb[3], TC p)
+{
+  a += (ptrdiff_t)start[2] +
+       ((ptrdiff_t)start[1] + (ptrdiff_t)start[0] * sizea[1]) * sizea[2];
+  for (int i0 = 0; i0 < sizeb[0]; i0++) {
+    for (int i1 = 0; i1 < sizeb[1]; i1++) {
+      for (int i2 = 0; i2 < sizeb[2]; i2++)
+        b[i2] = p * a[i2];
+      a += sizea[2];
+      b += sizeb[2];
+    }
+    a += (ptrdiff_t)sizea[2] * (sizea[1] - sizeb[1]);
+  }
+}
+
+template <typename T>
+static inline void box_translate(T* a, const int sizea[3], const int size[3],
+                                 const int start1[3], const int start2[3])
+{
+  const T* GPAW_RESTRICT s = a + (ptrdiff_t)start1[2] +
+      ((ptrdiff_t)start1[1] + (ptrdiff_t)start1[0] * sizea[1]) * sizea[2];
+  T* GPAW_RESTRICT d = a + (ptrdiff_t)start2[2] +
+      ((ptrdiff_t)start2[1] + (ptrdiff_t)start2[0] * sizea[1]) * sizea[2];
+  for (int i0 = 0; i0 < size[0]; i0++) {
+    for (int i1 = 0; i1 < size[1]; i1++) {
+      memcpy(d, s, (size_t)size[2] * sizeof(T));
+      s += sizea[2];
+      d += sizea[2];
+    }
+    s += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+    d += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+  }
+}
+
+template <typename TC>
+static inline void box_translatem(TC* a, const int sizea[3], const int size[3],
+                                  const int start1[3], const int start2[3],
+                                  TC phase)
+{
+  const TC* GPAW_RESTRICT s = a + (ptrdiff_t)start1[2] +
+      ((ptrdiff_t)start1[1] + (ptrdiff_t)start1[0] * sizea[1]) * sizea[2];
+  TC* GPAW_RESTRICT d = a + (ptrdiff_t)start2[2] +
+      ((ptrdiff_t)start2[1] + (ptrdiff_t)start2[0] * sizea[1]) * sizea[2];
+  for (int i0 = 0; i0 < size[0]; i0++) {
+    for (int i1 = 0; i1 < size[1]; i1++) {
+      for (int i2 = 0; i2 < size[2]; i2++)
+        d[i2] = phase * s[i2];
+      s += sizea[2];
+      d += sizea[2];
+    }
+    s += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+    d += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+  }
+}
+
+
+template <typename TReal, typename TComplex>
+static void bc_unpack1_impl(const boundary_conditions* bc,
+                            const TReal* aa1, TReal* aa2, int i,
+                            MPI_Request recvreq[2],
+                            MPI_Request sendreq[2],
+                            TReal* rbuff, TReal* sbuff,
+                            const TComplex phases[2], int thd, int nin)
+{
+  ptrdiff_t ng = (ptrdiff_t)bc->ndouble * bc->size1[0] * bc->size1[1] * bc->size1[2];
+  ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
+  bool real = (bc->ndouble == 1);
+  if (i == 0) {
+    for (int m = 0; m < nin; m++) {
+      if (real)
+        box_paste(aa1 + (ptrdiff_t)m * ng, bc->size1,
+                  aa2 + (ptrdiff_t)m * ng2, bc->size2, bc->sendstart[0][0]);
+      else
+        box_paste((const TComplex*)(aa1 + (ptrdiff_t)m * ng), bc->size1,
+                  (TComplex*)(aa2 + (ptrdiff_t)m * ng2),
+                  bc->size2, bc->sendstart[0][0]);
+    }
+  }
+
+  for (int d = 0; d < 2; d++)
+    if (bc->recvproc[i][d] == DO_NOTHING && bc->recvsize[i][d][i] > 0)
+      for (int m = 0; m < nin; m++) {
+        if (real)
+          box_zero(aa2 + (ptrdiff_t)m * ng2, bc->size2,
+                   bc->recvstart[i][d], bc->recvsize[i][d]);
+        else
+          box_zero((TComplex*)(aa2 + (ptrdiff_t)m * ng2), bc->size2,
+                   bc->recvstart[i][d], bc->recvsize[i][d]);
+      }
+
+#ifdef PARALLEL
+  const MPI_Datatype mpi_t =
+      std::is_same_v<TReal, float> ? MPI_FLOAT : MPI_DOUBLE;
+  for (int d = 0; d < 2; d++) {
+    int p = bc->recvproc[i][d];
+    if (p >= 0) {
+      if (bc->rjoin[i]) {
+        if (d == 0)
+          MPI_Irecv(rbuff,
+                    (int)((bc->nrecv[i][0] + bc->nrecv[i][1]) * nin),
+                    mpi_t, p, 10 * thd + 1000 * i + 100000,
+                    bc->comm, &recvreq[0]);
+      } else {
+        MPI_Irecv(rbuff, (int)(bc->nrecv[i][d] * nin), mpi_t, p,
+                  d + 10 * thd + 1000 * i, bc->comm, &recvreq[d]);
+        rbuff += (ptrdiff_t)bc->nrecv[i][d] * nin;
+      }
+    }
+  }
+
+  TReal* sbuf = sbuff;
+  TReal* sbuf0 = sbuff;
+  for (int d = 0; d < 2; d++) {
+    sendreq[d] = 0;
+    int p = bc->sendproc[i][d];
+    if (p >= 0) {
+      const int* start = bc->sendstart[i][d];
+      const int* size = bc->sendsize[i][d];
+
+      for (int m = 0; m < nin; m++)
+        if (real)
+          box_cut(aa2 + (ptrdiff_t)m * ng2, bc->size2, start,
+                  sbuf + (ptrdiff_t)m * bc->nsend[i][d], size);
+        else
+          box_cutm((const TComplex*)(aa2 + (ptrdiff_t)m * ng2),
+                   bc->size2, start,
+                   (TComplex*)(sbuf + (ptrdiff_t)m * bc->nsend[i][d]),
+                   size, phases[d]);
+
+      if (bc->sjoin[i]) {
+        if (d == 1) {
+          MPI_Isend(sbuf0,
+                    (int)((bc->nsend[i][0] + bc->nsend[i][1]) * nin),
+                    mpi_t, p, 10 * thd + 1000 * i + 100000,
+                    bc->comm, &sendreq[0]);
+        }
+      } else {
+        MPI_Isend(sbuf, (int)(bc->nsend[i][d] * nin), mpi_t, p,
+                  1 - d + 10 * thd + 1000 * i, bc->comm, &sendreq[d]);
+      }
+      sbuf += (ptrdiff_t)bc->nsend[i][d] * nin;
+    }
+  }
+#else
+  (void)recvreq;
+  (void)sendreq;
+  (void)rbuff;
+  (void)sbuff;
+  (void)thd;
+#endif
+
+  for (int m = 0; m < nin; m++) {
+    for (int d = 0; d < 2; d++)
+      if (bc->sendproc[i][d] == COPY_DATA) {
+        if (real)
+          box_translate(aa2 + (ptrdiff_t)m * ng2, bc->size2, bc->sendsize[i][d],
+                        bc->sendstart[i][d], bc->recvstart[i][1 - d]);
+        else
+          box_translatem((TComplex*)(aa2 + (ptrdiff_t)m * ng2), bc->size2,
+                         bc->sendsize[i][d], bc->sendstart[i][d],
+                         bc->recvstart[i][1 - d], phases[d]);
+      }
+  }
+}
+
+
+template <typename TReal, typename TComplex>
+static void bc_unpack2_impl(const boundary_conditions* bc,
+                            TReal* a2, int i,
+                            MPI_Request recvreq[2],
+                            MPI_Request sendreq[2],
+                            TReal* rbuf, int nin)
+{
+#ifdef PARALLEL
+  ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
+  bool real = (bc->ndouble == 1);
+
+  TReal* rbuf0 = rbuf;
+  for (int d = 0; d < 2; d++)
+    if (bc->recvproc[i][d] >= 0) {
+      if (bc->rjoin[i]) {
+        if (d == 0) {
+          MPI_Wait(&recvreq[0], MPI_STATUS_IGNORE);
+          rbuf += (ptrdiff_t)bc->nrecv[i][1] * nin;
+        } else {
+          rbuf = rbuf0;
+        }
+      } else {
+        MPI_Wait(&recvreq[d], MPI_STATUS_IGNORE);
+      }
+
+      for (int m = 0; m < nin; m++)
+        if (real)
+          box_paste(rbuf + (ptrdiff_t)m * bc->nrecv[i][d], bc->recvsize[i][d],
+                    a2 + (ptrdiff_t)m * ng2, bc->size2, bc->recvstart[i][d]);
+        else
+          box_paste((const TComplex*)(rbuf + (ptrdiff_t)m * bc->nrecv[i][d]),
+                    bc->recvsize[i][d],
+                    (TComplex*)(a2 + (ptrdiff_t)m * ng2),
+                    bc->size2, bc->recvstart[i][d]);
+      rbuf += (ptrdiff_t)bc->nrecv[i][d] * nin;
+    }
+
+  for (int d = 0; d < 2; d++)
+    if (sendreq[d] != 0)
+      MPI_Wait(&sendreq[d], MPI_STATUS_IGNORE);
+#else
+  (void)bc;
+  (void)a2;
+  (void)i;
+  (void)recvreq;
+  (void)sendreq;
+  (void)rbuf;
+  (void)nin;
+#endif
 }
 
 
@@ -244,168 +551,40 @@ void bc_unpack1(const boundary_conditions* bc,
                 double* rbuff, double* sbuff,
                 const double_complex phases[2], int thd, int nin)
 {
-
-  int ng = bc->ndouble * bc->size1[0] * bc->size1[1] * bc->size1[2];
-  int ng2 = bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
-  bool real = (bc->ndouble == 1);
-  if (i == 0)
-    {
-      for (int m = 0; m < nin; m++)
-        {
-          // Copy data from a1 to central part of a2:
-          if (real)
-            bmgs_paste(aa1 + m * ng, bc->size1, aa2 + m * ng2,
-                       bc->size2, bc->sendstart[0][0]);
-          else
-            bmgs_pastez((const double_complex*)(aa1 + m * ng), bc->size1,
-                        (double_complex*)(aa2 + m * ng2),
-                        bc->size2, bc->sendstart[0][0]);
-        }
-    }
-
-  // Zero only non-periodic exterior boundary faces for this axis:
-  for (int d = 0; d < 2; d++)
-    if (bc->recvproc[i][d] == DO_NOTHING && bc->recvsize[i][d][i] > 0)
-      for (int m = 0; m < nin; m++)
-        {
-          if (real)
-            bmgs_zero(aa2 + m * ng2, bc->size2,
-                      bc->recvstart[i][d], bc->recvsize[i][d]);
-          else
-            bmgs_zeroz((double_complex*)(aa2 + m * ng2), bc->size2,
-                       bc->recvstart[i][d], bc->recvsize[i][d]);
-        }
-
-#ifdef PARALLEL
-  // Start receiving.
-  for (int d = 0; d < 2; d++)
-    {
-      int p = bc->recvproc[i][d];
-      if (p >= 0)
-        {
-          if (bc->rjoin[i])
-            {
-              if (d == 0)
-                MPI_Irecv(rbuff, (bc->nrecv[i][0] + bc->nrecv[i][1]) * nin,
-			  MPI_DOUBLE, p,
-                          10 * thd + 1000 * i + 100000,
-                          bc->comm, &recvreq[0]);
-            }
-          else
-          {
-            MPI_Irecv(rbuff, bc->nrecv[i][d] * nin, MPI_DOUBLE, p,
-		      d + 10 * thd + 1000 * i,
-                      bc->comm, &recvreq[d]);
-	    rbuff += bc->nrecv[i][d] * nin;
-          }
-        }
-    }
-  // Prepare send-buffers and start sending:
-  double* sbuf = sbuff;
-  double* sbuf0 = sbuff;
-  for (int d = 0; d < 2; d++)
-    {
-      sendreq[d] = 0;
-      int p = bc->sendproc[i][d];
-      if (p >= 0)
-        {
-          const int* start = bc->sendstart[i][d];
-          const int* size = bc->sendsize[i][d];
-
-	  for (int m = 0; m < nin; m++)
-	    if (real)
-	      bmgs_cut(aa2 + m * ng2, bc->size2, start,
-		       sbuf + m * bc->nsend[i][d],
-		       size);
-	    else
-	      bmgs_cutmz((const double_complex*)(aa2 + m * ng2),
-			 bc->size2, start,
-			 (double_complex*)(sbuf + m * bc->nsend[i][d]),
-			 size, phases[d]);
-
-          if (bc->sjoin[i])
-            {
-              if (d == 1)
-                {
-                  MPI_Isend(sbuf0, (bc->nsend[i][0] + bc->nsend[i][1]) * nin,
-			    MPI_DOUBLE, p,
-                            10 * thd + 1000 * i + 100000,
-                            bc->comm, &sendreq[0]);
-                }
-            }
-          else
-            {
-              MPI_Isend(sbuf, bc->nsend[i][d] * nin, MPI_DOUBLE, p,
-                        1 - d + 10 * thd + 1000 * i, bc->comm, &sendreq[d]);
-            }
-          sbuf += bc->nsend[i][d] * nin;
-        }
-    }
-#endif // Parallel
-  for (int m = 0; m < nin; m++)
-    {
-      // Copy data for periodic boundary conditions:
-      for (int d = 0; d < 2; d++)
-        if (bc->sendproc[i][d] == COPY_DATA)
-          {
-            if (real)
-              bmgs_translate(aa2 + m * ng2, bc->size2, bc->sendsize[i][d],
-                 bc->sendstart[i][d], bc->recvstart[i][1 - d]);
-            else
-              bmgs_translatemz((double_complex*)(aa2 + m * ng2), bc->size2,
-                   bc->sendsize[i][d],
-                   bc->sendstart[i][d], bc->recvstart[i][1 - d],
-                       phases[d]);
-          }
-    }
+  bc_unpack1_impl<double, double_complex>(
+      bc, aa1, aa2, i, recvreq, sendreq, rbuff, sbuff, phases, thd, nin);
 }
 
 
 void bc_unpack2(const boundary_conditions* bc,
-    double* a2, int i,
-    MPI_Request recvreq[2],
-    MPI_Request sendreq[2],
-    double* rbuf, int nin)
+                double* a2, int i,
+                MPI_Request recvreq[2],
+                MPI_Request sendreq[2],
+                double* rbuf, int nin)
 {
-#ifdef PARALLEL
-  int ng2 = bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
+  bc_unpack2_impl<double, double_complex>(
+      bc, a2, i, recvreq, sendreq, rbuf, nin);
+}
 
-  // Store data from receive-buffer:
-  bool real = (bc->ndouble == 1);
 
-  double* rbuf0 = rbuf;
-  for (int d = 0; d < 2; d++)
-    if (bc->recvproc[i][d] >= 0)
-      {
-        if (bc->rjoin[i])
-          {
-            if (d == 0)
-              {
-                MPI_Wait(&recvreq[0], MPI_STATUS_IGNORE);
-                rbuf += bc->nrecv[i][1] * nin;
-              }
-            else
-              rbuf = rbuf0;
-	  }
-	else
-	  MPI_Wait(&recvreq[d], MPI_STATUS_IGNORE);
+void bc_unpack1_f(const boundary_conditions* bc,
+                  const float* input, float* output, int i,
+                  MPI_Request recvreq[2],
+                  MPI_Request sendreq[2],
+                  float* rbuf, float* sbuf,
+                  const float_complex phases[2], int thd, int nin)
+{
+  bc_unpack1_impl<float, float_complex>(
+      bc, input, output, i, recvreq, sendreq, rbuf, sbuf, phases, thd, nin);
+}
 
-	for (int m = 0; m < nin; m++)
-	  if (real)
-	    bmgs_paste(rbuf + m * bc->nrecv[i][d], bc->recvsize[i][d],
-		       a2 + m * ng2, bc->size2, bc->recvstart[i][d]);
-	  else
-	    bmgs_pastez((const double_complex*)(rbuf +
-						m * bc->nrecv[i][d]),
-			bc->recvsize[i][d],
-			(double_complex*)(a2 + m * ng2),
-			bc->size2, bc->recvstart[i][d]);
-	rbuf += bc->nrecv[i][d] * nin;
-      }
 
-  // This does not work on the ibm with gcc!  We do a blocking send instead.
-  for (int d = 0; d < 2; d++)
-    if (sendreq[d] != 0)
-      MPI_Wait(&sendreq[d], MPI_STATUS_IGNORE);
-#endif // PARALLEL
+void bc_unpack2_f(const boundary_conditions* bc,
+                  float* a2, int i,
+                  MPI_Request recvreq[2],
+                  MPI_Request sendreq[2],
+                  float* rbuf, int nin)
+{
+  bc_unpack2_impl<float, float_complex>(
+      bc, a2, i, recvreq, sendreq, rbuf, nin);
 }

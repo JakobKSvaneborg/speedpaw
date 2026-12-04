@@ -19,6 +19,9 @@ typedef int* MPI_Comm;
 
 
 #include <stddef.h>
+#include <complex>
+
+using float_complex = std::complex<float>;
 
 typedef struct
 {
@@ -42,10 +45,12 @@ typedef struct
   int recvsize[3][2][3];
   int sendproc[3][2];
   int recvproc[3][2];
-  int nsend[3][2];
-  int nrecv[3][2];
-  int maxsend;
-  int maxrecv;
+  ptrdiff_t nsend[3][2];
+  ptrdiff_t nrecv[3][2];
+  ptrdiff_t maxsend;
+  ptrdiff_t maxrecv;
+  ptrdiff_t global_maxsend;
+  ptrdiff_t global_max_ng2;
   int padding[3];
   bool sjoin[3];
   bool rjoin[3];
@@ -86,6 +91,19 @@ void bc_unpack2(const boundary_conditions* bc,
     MPI_Request recvreq[2],
     MPI_Request sendreq[2],
     double* rbuf, int nin);
+int bc_compute_chunksize(const boundary_conditions* bc, int nin, bool real,
+                         size_t buf_mult, size_t max_bytes_per_thread);
+void bc_unpack1_f(const boundary_conditions* bc,
+                  const float* input, float* output, int i,
+                  MPI_Request recvreq[2],
+                  MPI_Request sendreq[2],
+                  float* rbuf, float* sbuf,
+                  const float_complex phases[2], int thd, int nin);
+void bc_unpack2_f(const boundary_conditions* bc,
+                  float* a2, int i,
+                  MPI_Request recvreq[2],
+                  MPI_Request sendreq[2],
+                  float* rbuf, int nin);
 
 #ifdef GPAW_GPU
 #include "gpu/gpu-runtime.h"

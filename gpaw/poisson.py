@@ -989,29 +989,37 @@ class FastPoissonSolver(BasePoissonSolver):
 
         if xp is np:
             self._work1d_real = gd1d.empty(dtype=float, xp=np)
+            self._use_rfft = True
             if len(fft_axes) == 0:
                 self._work2d_real = gd2d.empty(dtype=float, xp=np)
             else:
                 rfft_axis = fft_axes[0]
                 N_r_c = gd.N_c.copy()
                 N_r_c[rfft_axis] = gd.N_c[rfft_axis] // 2 + 1
-                gd1d_r = gd1d.new_descriptor(N_c=N_r_c,
-                                             allow_empty_domains=True)
                 domain_r = N_r_c.copy()
                 domain_r[axes[2]] = 1
-                parsize_r_c = decompose_domain(domain_r, gd.comm.size)
-                gd2d_r = gd.new_descriptor(
-                    N_c=N_r_c, parsize_c=parsize_r_c,
-                    allow_empty_domains=True)
-                self._gd1d_r = gd1d_r
-                self._gd2d_r = gd2d_r
-                self._plan_1d_r_to_2d_r = _make_plan(gd1d_r, gd2d_r)
-                self._plan_2d_r_to_1d_r = _make_plan(gd2d_r, gd1d_r)
-                self._inv_fft_lambdas_r = (
-                    _build_inv_lambdas(gd2d_r) * fst_scale)
-                self._work1d_r = gd1d_r.empty(dtype=complex, xp=np)
-                self._work2d_r = gd2d_r.empty(dtype=complex, xp=np)
+                try:
+                    parsize_r_c = decompose_domain(domain_r, gd.comm.size)
+                    gd1d_r = gd1d.new_descriptor(N_c=N_r_c,
+                                                 allow_empty_domains=True)
+                    gd2d_r = gd.new_descriptor(
+                        N_c=N_r_c, parsize_c=parsize_r_c,
+                        allow_empty_domains=True)
+                except RuntimeError:
+                    self._use_rfft = False
+                    self._work1d_real = None
+                    self._work2d_real = None
+                else:
+                    self._gd1d_r = gd1d_r
+                    self._gd2d_r = gd2d_r
+                    self._plan_1d_r_to_2d_r = _make_plan(gd1d_r, gd2d_r)
+                    self._plan_2d_r_to_1d_r = _make_plan(gd2d_r, gd1d_r)
+                    self._inv_fft_lambdas_r = (
+                        _build_inv_lambdas(gd2d_r) * fst_scale)
+                    self._work1d_r = gd1d_r.empty(dtype=complex, xp=np)
+                    self._work2d_r = gd2d_r.empty(dtype=complex, xp=np)
         else:
+            self._use_rfft = False
             self._work1d_real = None
             self._work2d_real = None
 
@@ -1026,7 +1034,8 @@ class FastPoissonSolver(BasePoissonSolver):
         gd2d = self.gd2d
         axes = self.axes
 
-        if self.xp is np and np.issubdtype(rho_g.dtype, np.floating):
+        if (self.xp is np and self._use_rfft
+                and rho_g.dtype == np.float64 and phi_g.dtype == np.float64):
             pbc_c = gd.pbc_c
             work1d = self._work1d_real
             with timer('Communicate to 1D'):
