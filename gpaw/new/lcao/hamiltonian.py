@@ -30,34 +30,36 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         self.dH_asii = dH_asii
         self.basis = basis
         self.include_kinetic = include_kinetic
-        self._V_rest_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._V_rest_cache: dict[
+            int, tuple[Array3D, tuple[np.ndarray, Array3D]]] = {}
 
     def _get_V_rest(self, V_xMM: Array3D):
         key = id(V_xMM)
         cached = self._V_rest_cache.get(key)
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] is V_xMM:
+            return cached[1]
 
         sdisp_rest = self.basis.sdisp_xc[1:]
         V_rest = V_xMM[1:]
         if len(sdisp_rest) == 0 or V_rest.size == 0:
-            cached = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
-            self._V_rest_cache[key] = cached
-            return cached
+            result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
+            self._V_rest_cache[key] = (V_xMM, result)
+            return result
 
         if isinstance(V_rest, np.ndarray):
             nz = np.any(V_rest != 0.0, axis=(1, 2))
-            if nz.all():
-                V_xN = V_rest.reshape(len(sdisp_rest), -1)
-                cached = (sdisp_rest, V_xN)
+            n_nz = int(nz.sum())
+            if n_nz == 0:
+                result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
+            elif n_nz == len(sdisp_rest):
+                result = (sdisp_rest, V_rest.reshape(n_nz, -1))
             else:
-                V_xN = np.ascontiguousarray(V_rest[nz]).reshape(
-                    int(nz.sum()), -1)
-                cached = (sdisp_rest[nz], V_xN)
+                result = (sdisp_rest[nz],
+                          np.ascontiguousarray(V_rest[nz]).reshape(n_nz, -1))
         else:
-            cached = (sdisp_rest, V_rest.reshape(len(sdisp_rest), -1))
-        self._V_rest_cache[key] = cached
-        return cached
+            result = (sdisp_rest, V_rest.reshape(len(sdisp_rest), -1))
+        self._V_rest_cache[key] = (V_xMM, result)
+        return result
 
     def calculate_matrix(self,
                          wfs: LCAOWaveFunctions) -> Matrix:
@@ -85,11 +87,11 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                     V_MM.data.imag[:] = res_2N[1]
                 else:
                     xp = V_MM.xp
-                    V_MM.data[:] = data
-                    res_N = xp.asarray(2.0 * phase_x) @ V_xN
+                    V_MM.data[:] = xp.asarray(data)
+                    res_N = xp.asarray(2.0 * phase_x) @ xp.asarray(V_xN)
                     V_MM.data += res_N.reshape(myM, M)
             else:
-                V_MM.data.real[:] = data
+                V_MM.data.real[:] = V_MM.xp.asarray(data)
                 V_MM.data.imag[:] = 0.0
             return V_MM
         return Matrix(M, M, data=data, dist=(wfs.band_comm, -1, 1), xp=wfs.xp)

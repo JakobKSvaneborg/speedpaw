@@ -208,3 +208,32 @@ def test_fd_scf_forces_and_ortho3_stencil():
     f = atoms.get_forces()
     assert np.isfinite(e)
     assert np.allclose(f.sum(axis=0), 0.0, atol=1e-4)
+
+
+def test_lcao_zero_offcell_v_rest():
+    from types import SimpleNamespace
+    from gpaw.mpi import serial_comm
+    from gpaw.new.lcao.hamiltonian import CollinearHamiltonianMatrixCalculator
+
+    rng = np.random.default_rng(7)
+    sdisp_xc = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
+    basis = SimpleNamespace(sdisp_xc=sdisp_xc)
+    V_xMM = np.zeros((3, 4, 4), dtype=float)
+    V_xMM[0] = rng.normal(size=(4, 4))
+
+    calc = CollinearHamiltonianMatrixCalculator(
+        [V_xMM], None, basis, include_kinetic=False)
+    sdisp_out, V_xN = calc._get_V_rest(V_xMM)
+    assert len(sdisp_out) == 0
+    assert V_xN.shape == (0, 0)
+
+    wfs = SimpleNamespace(
+        dtype=complex,
+        band_comm=serial_comm,
+        xp=np,
+        kpt_c=np.array([0.25, 0.1, 0.0]),
+    )
+    V_MM = calc._calculate_potential_matrix(wfs, V_xMM)
+    assert np.allclose(V_MM.data.real, V_xMM[0])
+    assert np.allclose(V_MM.data.imag, 0.0)
+
