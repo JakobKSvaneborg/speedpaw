@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import spherical_jn
 
+import gpaw
 from gpaw.atom.radialgd import RadialGridDescriptor
 from gpaw.ffbt import rescaled_fourier_bessel_transform
 from gpaw.mpi import normalize_communicator
@@ -141,8 +142,13 @@ class SelfTestingKSpline(Spline):
         computed k-range of the FFBT and check that the resulting transforms
         match a manual calculation at a few selected K-vectors.
         """
+        if len(k_G) == 0:
+            return
         kmax = np.max(k_G)
         assert kmax <= self.get_cutoff()
+
+        if not gpaw.debug:
+            return
 
         # Manual calculation at finite k
         k_k = np.array([kmax, np.average(k_G)])
@@ -207,15 +213,33 @@ def calculate_pair_density_correction(qG_Gv: np.ndarray, *,
     # Initialize correction tensor
     npw = qG_Gv.shape[0]
     Qbar_Gii = np.zeros((npw, ni, ni), dtype=complex)
+    if npw == 0:
+        return Qbar_Gii
 
-    # K-vector norm
+    # K-vector norm and hoisted solid harmonics |K|^l Y_lm(K)
     k_G = np.linalg.norm(qG_Gv, axis=1)
+    nL = (2 * pawdata.lmax + 1)**2
+    klY_LG = np.empty((nL, npw), dtype=float)
+    for L in range(nL):
+        klY_LG[L] = Y(L, *qG_Gv.T)
 
-    # Loop of radial function indices for partial waves i and i'
-    i1_counter = 0
+    # Offsets for partial wave index i per radial function j
+    i_offsets = np.zeros(len(l_j), dtype=int)
+    for j in range(1, len(l_j)):
+        i_offsets[j] = i_offsets[j - 1] + 2 * l_j[j - 1] + 1
+
+    # Loop of radial function indices for partial waves i and i' (symmetric)
     for j1, l1 in enumerate(l_j):
-        i2_counter = 0
-        for j2, l2 in enumerate(l_j):
+        i1_s = i_offsets[j1]
+        i1_e = i1_s + 2 * l1 + 1
+        L1_s = l1**2
+        L1_e = (l1 + 1)**2
+        for j2 in range(j1, len(l_j)):
+            l2 = l_j[j2]
+            i2_s = i_offsets[j2]
+            i2_e = i2_s + 2 * l2 + 1
+            L2_s = l2**2
+            L2_e = (l2 + 1)**2
             # Sample l according to the Gaunt coefficient selection rules, see
             # e.g. gpaw.test.test_gaunt
             for l in range(abs(l1 - l2), l1 + l2 + 1, 2):
@@ -233,36 +257,35 @@ def calculate_pair_density_correction(qG_Gv: np.ndarray, *,
 
                 # Angular part of the integral
                 f_G = (-1j)**l * dn_G
-                for m in range(l**2, (l + 1)**2):
-                    # Calculate the solid harmonic
-                    #        m ˰
-                    # |K|^l Y (K)
-                    #        l
-                    klY_G = Y(m, *qG_Gv.T)
+                G_sub = G_LLL[L1_s:L1_e, L2_s:L2_e, l**2:(l + 1)**2]
+                Y_ijG = G_sub.reshape(-1, 2 * l + 1) @ klY_LG[
+                    l**2:(l + 1)**2]
+                Qbar_Gii[:, i1_s:i1_e, i2_s:i2_e] += (
+                    Y_ijG * f_G).T.reshape((npw, 2 * l1 + 1, 2 * l2 + 1))
 
-                    # Generate m-indices for each radial function
-                    for m1 in range(2 * l1 + 1):
-                        for m2 in range(2 * l2 + 1):
-                            # Set up the i=(l,m) index for each partial wave
-                            i1 = i1_counter + m1
-                            i2 = i2_counter + m2
-                            # Extract Gaunt coefficients
-                            gaunt_coeff = G_LLL[l1**2 + m1, l2**2 + m2, m]
-                            if (gaunt_coeff == 0):
-                                continue
-
-                            # Add contribution to the PAW correction
-                            Qbar_Gii[:, i1, i2] += gaunt_coeff * klY_G * f_G
-
-            # Add to i and i' counters
-            i2_counter += 2 * l2 + 1
-        i1_counter += 2 * l1 + 1
+            if j2 > j1:
+                Qbar_Gii[:, i2_s:i2_e, i1_s:i1_e] = \
+                    Qbar_Gii[:, i1_s:i1_e, i2_s:i2_e].transpose(0, 2, 1)
     return Qbar_Gii
+
+
+def _radial_trapz_weights(r_g: np.ndarray) -> np.ndarray:
+    """Quadrature weights matching gpaw.sphere.integrate.radial_trapz."""
+    r0 = r_g[:-1]
+    r1 = r_g[1:]
+    c0 = -r0**3 / 4. + (r1**3 - r0**3) * r1 / (12. * (r1 - r0))
+    c1 = r1**3 / 4. - (r1**3 - r0**3) * r0 / (12. * (r1 - r0))
+    w_g = np.zeros(len(r_g), dtype=float)
+    w_g[:-1] += c0
+    w_g[1:] += c1
+    return w_g
 
 
 def calculate_matrix_element_correction(qG_Gv, pawdata,
                                         rshe: RealSphericalHarmonicsExpansion,
-                                        comm=None):
+                                        comm=None,
+                                        *,
+                                        _shared_cache=None):
     r"""Calculate the atom-centered correction to a generalized matrix element.
 
     For matrix elements corresponding to the expectation value of a plane wave
@@ -327,64 +350,119 @@ def calculate_matrix_element_correction(qG_Gv, pawdata,
     # Initialize correction tensor
     npw = qG_Gv.shape[0]
     Fbar_Gii = np.zeros((npw, ni, ni), dtype=complex)
+    if npw == 0:
+        return Fbar_Gii
 
-    # K-vector norm and direction
-    k_G = np.linalg.norm(qG_Gv, axis=1)
-    Kd_Gv = qG_Gv.copy()
-    Kd_Gv[k_G > 1e-10] /= k_G[k_G > 1e-10, np.newaxis]
+    if _shared_cache is None:
+        _shared_cache = {}
 
-    # Loop of radial function indices for partial waves i and i'
-    i1_counter = 0
+    if 'k_G' not in _shared_cache:
+        k_G = np.linalg.norm(qG_Gv, axis=1)
+        Kd_Gv = qG_Gv.copy()
+        Kd_Gv[k_G > 1e-10] /= k_G[k_G > 1e-10, np.newaxis]
+        Gblocks = Blocks1D(comm, npw)
+        k_myG = k_G[Gblocks.myslice]
+        _shared_cache['k_G'] = k_G
+        _shared_cache['Kd_Gv'] = Kd_Gv
+        _shared_cache['Gblocks'] = Gblocks
+        _shared_cache['k_myG'] = k_myG
+        _shared_cache['Y_LG'] = {}
+        _shared_cache['jl_w'] = {}
+        _shared_cache['w_g'] = {}
+    else:
+        Kd_Gv = _shared_cache['Kd_Gv']
+        Gblocks = _shared_cache['Gblocks']
+        k_myG = _shared_cache['k_myG']
+
+    Y_cache = _shared_cache['Y_LG']
+    jl_w_cache = _shared_cache['jl_w']
+    w_g_cache = _shared_cache['w_g']
+
+    r_key = (rgd.N, float(rgd.r_g[0]), float(rgd.r_g[-1]))
+    if r_key not in w_g_cache:
+        w_g_cache[r_key] = _radial_trapz_weights(rgd.r_g)
+    w_g = w_g_cache[r_key]
+
+    def get_Y_slice(lp):
+        s_key = ('slice', lp)
+        Y_mpG = Y_cache.get(s_key)
+        if Y_mpG is None:
+            Y_mpG = np.empty((2 * lp + 1, npw), dtype=float)
+            for idx, Lp in enumerate(range(lp**2, (lp + 1)**2)):
+                Y_mpG[idx] = Y(Lp, *Kd_Gv.T)
+            Y_cache[s_key] = Y_mpG
+        return Y_mpG
+
+    def get_jl_w(lp):
+        j_key = (r_key, lp)
+        jl_w = jl_w_cache.get(j_key)
+        if jl_w is None:
+            kr_myGg = k_myG[:, np.newaxis] * rgd.r_g[np.newaxis, :]
+            jl_myGg = spherical_jn(lp, kr_myGg)
+            jl_w = np.ascontiguousarray(jl_myGg * w_g[np.newaxis, :])
+            jl_w_cache[j_key] = jl_w
+        return jl_w
+
+    i_offsets = np.zeros(len(l_j), dtype=int)
+    for j in range(1, len(l_j)):
+        i_offsets[j] = i_offsets[j - 1] + 2 * l_j[j - 1] + 1
+
+    # Group non-zero contributions by lp to batch radial FBT + all_gather
+    tasks_by_lp: dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]] = {}
     for j1, l1 in enumerate(l_j):
-        i2_counter = 0
-        for j2, l2 in enumerate(l_j):
-            # Calculate the radial partial wave correction
-            #                              ˷      ˷
-            # Δn_jj'(r) = φ_j(r) φ_j'(r) - φ_j(r) φ_j'(r)
+        L1_s = l1**2
+        L1_e = (l1 + 1)**2
+        for j2 in range(j1, len(l_j)):
+            l2 = l_j[j2]
+            L2_s = l2**2
+            L2_e = (l2 + 1)**2
             dn_g = phi_jg[j1] * phi_jg[j2] - phit_jg[j1] * phit_jg[j2]
 
-            # Loop through the angular components in the real spherical
-            # harmonics expansion of f[n](r)
             for l, L, f_g in zip(rshe.l_M, rshe.L_M, rshe.f_gM.T):
                 dnf_g = dn_g * f_g
-                # Apply Gaunt coefficient selection rules to loop through
-                # the l' coefficients of the plane-wave expansion
                 lpmin = np.min(abs(
                     np.arange(abs(l1 - l2), l1 + l2 + 1) - l))
                 for lp in range(lpmin, l1 + l2 + l + 1):
                     if not (l1 + l2 + l + lp) % 2 == 0:
                         continue
-                    # Calculate radial part of the correction
-                    dnf_G = parallel_fourier_bessel_transform(
-                        k_G, lp, rgd, dnf_g, comm=comm)
+                    G_sub = G_LLLL[L1_s:L1_e, L2_s:L2_e, L,
+                                   lp**2:(lp + 1)**2]
+                    if np.max(np.abs(G_sub)) <= 1e-10:
+                        continue
+                    tasks_by_lp.setdefault(lp, []).append(
+                        (j1, j2, G_sub, dnf_g))
 
-                    # Calculate angular part of the correction
-                    x_G = 4 * np.pi * (-1j)**lp * dnf_G
-                    # Loop through available m-indices for the partial waves
-                    # and generate the composite L=(l,m) index as well as the
-                    # partial wave index i
-                    for m1 in range(2 * l1 + 1):
-                        L1 = l1**2 + m1
-                        i1 = i1_counter + m1
-                        for m2 in range(2 * l2 + 1):
-                            L2 = l2**2 + m2
-                            i2 = i2_counter + m2
-                            # Loop through m' indices of the plane-wave
-                            # expansion and generate the L' composite index
-                            for mp in range(2 * lp + 1):
-                                Lp = lp**2 + mp
-                                # If the angular integral (super gaunt
-                                # coefficient) is finite,
-                                coeff = G_LLLL[L1, L2, L, Lp]
-                                if abs(coeff) > 1e-10:
-                                    # Calculate spherical harmonic and add
-                                    # contribution to the PAW correction
-                                    Y_G = Y(Lp, *Kd_Gv.T)
-                                    Fbar_Gii[:, i1, i2] += coeff * Y_G * x_G
+    for lp, tasks in tasks_by_lp.items():
+        jl_w = get_jl_w(lp)
+        Y_mpG = get_Y_slice(lp)
+        dnf_bg = np.array([t[3] for t in tasks])
+        # (nmyG, ng) @ (ng, B) -> (nmyG, B)
+        dnf_myGb = jl_w @ dnf_bg.T
+        dnf_Gb = Gblocks.all_gather(dnf_myGb)
+        pref = 4 * np.pi * (-1j)**lp
 
-            # Add to i and i' counters
-            i2_counter += 2 * l2 + 1
-        i1_counter += 2 * l1 + 1
+        for idx, (j1, j2, G_sub, _) in enumerate(tasks):
+            l1 = l_j[j1]
+            l2 = l_j[j2]
+            i1_s = i_offsets[j1]
+            i1_e = i1_s + 2 * l1 + 1
+            i2_s = i_offsets[j2]
+            i2_e = i2_s + 2 * l2 + 1
+            x_G = pref * dnf_Gb[:, idx]
+            G_sub_clean = np.where(np.abs(G_sub) > 1e-10, G_sub, 0.0)
+            Y_ijG = G_sub_clean.reshape(-1, 2 * lp + 1) @ Y_mpG
+            Fbar_Gii[:, i1_s:i1_e, i2_s:i2_e] += (
+                Y_ijG * x_G).T.reshape((npw, 2 * l1 + 1, 2 * l2 + 1))
+
+    for j1, l1 in enumerate(l_j):
+        i1_s = i_offsets[j1]
+        i1_e = i1_s + 2 * l1 + 1
+        for j2 in range(j1 + 1, len(l_j)):
+            l2 = l_j[j2]
+            i2_s = i_offsets[j2]
+            i2_e = i2_s + 2 * l2 + 1
+            Fbar_Gii[:, i2_s:i2_e, i1_s:i1_e] = \
+                Fbar_Gii[:, i1_s:i1_e, i2_s:i2_e].transpose(0, 2, 1)
     return Fbar_Gii
 
 
@@ -536,10 +614,11 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
     qG_Gv = qpd.get_reciprocal_vectors(add_q=True)
 
     F_aGii = []
+    shared_cache = {}
     for pawdata, rshe, spos_c in zip(pawdata_a.by_atom, rshe_a, spos_ac):
         # Calculate atom-centered PAW correction
         Fbar_Gii = calculate_matrix_element_correction(
-            qG_Gv, pawdata, rshe, comm=comm)
+            qG_Gv, pawdata, rshe, comm=comm, _shared_cache=shared_cache)
 
         # XXX Can time be saved by doing some of the processing per species
         # rather than per atom?

@@ -10,21 +10,30 @@ class GammaIntegral(Sequence):
         self.qpd = qpd
         self.integral_domain = GammaIntegralDomain(
             coulomb.truncation, coulomb.kd, qpd)
+        self._cached_items = []
+        for qweight, qf_v in self.integral_domain:
+            sqrtV_G = self.coulomb.sqrtV(qpd=self.qpd, q_v=qf_v)
+            V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
+
+            def chi0_mapping(chi0_GG, chi0_vv, chi0_xvG, out_GG=None,
+                             _qf_v=qf_v):
+                if out_GG is None:
+                    out_GG = chi0_GG.copy()
+                else:
+                    np.copyto(out_GG, chi0_GG)
+                out_GG[0, :] = _qf_v @ chi0_xvG[0]
+                out_GG[:, 0] = _qf_v @ chi0_xvG[1]
+                out_GG[0, 0] = _qf_v @ chi0_vv @ _qf_v
+                return out_GG
+
+            self._cached_items.append(
+                (qweight, sqrtV_G, chi0_mapping, V_GG))
 
     def __len__(self):
         return len(self.integral_domain)
 
     def __getitem__(self, q):
-        qweight, qf_v = self.integral_domain[q]
-        sqrtV_G = self.coulomb.sqrtV(qpd=self.qpd, q_v=qf_v)
-
-        def chi0_mapping(chi0_GG, chi0_vv, chi0_xvG):
-            out_GG = chi0_GG.copy()
-            out_GG[0, :] = qf_v @ chi0_xvG[0]
-            out_GG[:, 0] = qf_v @ chi0_xvG[1]
-            out_GG[0, 0] = qf_v @ chi0_vv @ qf_v
-            return out_GG
-
+        qweight, sqrtV_G, chi0_mapping, _ = self._cached_items[q]
         return qweight, sqrtV_G, chi0_mapping
 
 

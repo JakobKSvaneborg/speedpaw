@@ -116,10 +116,17 @@ class BaseMixer:
         return dNt
 
     def calculate_charge_sloshing(self, res_sX: XArray) -> float:
-        slosh_sX = self.desc.empty(self.ncomponents, xp=self.xp)
-        slosh_sX.data[:] = self.xp.abs(res_sX.data)
-        dNt = slosh_sX.integrate().sum()
-        return dNt if self.xp == np else dNt.get()
+        if self.xp is np:
+            local_sum = 0.0
+            if res_sX.data.ndim >= 2:
+                for arr in res_sX.data:
+                    for plane in arr:
+                        local_sum += float(np.abs(plane).sum())
+            else:
+                local_sum = float(np.abs(res_sX.data).sum())
+            return float(self.desc.comm.sum_scalar(local_sum)) * self.desc.dv
+        local_sum = float(self.xp.abs(res_sX.data).sum().get())
+        return float(self.desc.comm.sum_scalar(local_sum)) * self.desc.dv
 
     def calculate_residual(self, ntc_sX: XArray, prev_sX: XArray,
                            res_sX: XArray) -> XArray:

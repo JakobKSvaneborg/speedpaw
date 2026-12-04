@@ -42,7 +42,7 @@ static void Operator_dealloc(OperatorObject *self)
     bc_dealloc_gpu(0);
   }
 #endif
-  free(self->bc);
+  bc_free(self->bc);
   PyObject_DEL(self);
 }
 
@@ -59,17 +59,20 @@ static PyObject * Operator_relax(OperatorObject *self,
                         &nrelax, &w))
     return NULL;
 
-  const boundary_conditions* bc = self->bc;
+  boundary_conditions* bc = self->bc;
 
   double* fun = DOUBLEP(func);
   const double* src = DOUBLEP(source);
   const double_complex* ph;
 
   const int* size2 = bc->size2;
-  double* buf = GPAW_MALLOC(double, size2[0] * size2[1] * size2[2] *
-                            bc->ndouble);
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv);
+  size_t ng2 = (size_t)size2[0] * size2[1] * size2[2] * bc->ndouble;
+  bc_ensure_threads(bc, 1);
+  double* buf = NULL;
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  bc_get_buffers(bc, 0, (size_t)bc->maxsend, (size_t)bc->maxrecv, ng2, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
 
   ph = 0;
 
@@ -85,9 +88,6 @@ static PyObject * Operator_relax(OperatorObject *self,
         }
       bmgs_relax(relax_method, &self->stencil, buf, fun, src, w);
     }
-  free(recvbuf);
-  free(sendbuf);
-  free(buf);
   Py_RETURN_NONE;
 }
 
@@ -100,6 +100,8 @@ void apply_worker(OperatorObject *self, int chunksize, int start,
 		  const double* in, double* out,
 		  bool real, const double_complex* ph)
 {
+  if (start >= end)
+    return;
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
@@ -109,9 +111,14 @@ void apply_worker(OperatorObject *self, int chunksize, int start,
   MPI_Request recvreq[2];
   MPI_Request sendreq[2];
 
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend * chunksize);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv * chunksize);
-  double* buf = GPAW_MALLOC(double, ng2 * chunksize);
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  double* buf = NULL;
+  bc_get_buffers(bc, thread_id,
+                 (size_t)bc->maxsend * chunksize,
+                 (size_t)bc->maxrecv * chunksize,
+                 (size_t)ng2 * chunksize, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
 
   const double* my_in;
   double* my_out;
@@ -137,10 +144,6 @@ void apply_worker(OperatorObject *self, int chunksize, int start,
           bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2),
                                          (double_complex*) (my_out + m * ng));
     }
-  free(buf);
-  free(recvbuf);
-  free(sendbuf);
-
 }
 
 // Double buffering async worker for central difference stencils
@@ -161,14 +164,17 @@ void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
   MPI_Request recvreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
   MPI_Request sendreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
 
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend * chunksize
-                                * GPAW_ASYNC3 * GPAW_ASYNC2);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv * chunksize
-                                * GPAW_ASYNC3 * GPAW_ASYNC2);
-  double* buf = GPAW_MALLOC(double, ng2 * chunksize * GPAW_ASYNC2);
-
   if ((end - start) < chunksize)
     chunksize = end - start;
+
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  double* buf = NULL;
+  bc_get_buffers(bc, thread_id,
+                 (size_t)bc->maxsend * chunksize * GPAW_ASYNC3 * GPAW_ASYNC2,
+                 (size_t)bc->maxrecv * chunksize * GPAW_ASYNC3 * GPAW_ASYNC2,
+                 (size_t)ng2 * chunksize * GPAW_ASYNC2, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
 
   int chunk = chunkinc;
   if (chunk > chunksize)
@@ -235,11 +241,6 @@ void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
     else
       bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2 + odd * ng2 * chunksize),
                                      (double_complex*) (my_out + m * ng));
-
-  free(buf);
-  free(recvbuf);
-  free(sendbuf);
-
 }
 
 static PyObject * Operator_apply(OperatorObject *self,
@@ -268,7 +269,10 @@ static PyObject * Operator_apply(OperatorObject *self,
   else
     ph = COMPLEXP(phases);
 
-  int chunksize = 1;
+  int ng2 = bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
+  int chunksize = (ng2 > 262144) ? 4 : 8;
+  if (chunksize > nin)
+    chunksize = (nin > 0) ? nin : 1;
   if (getenv("GPAW_MPI_OPTIMAL_MSG_SIZE") != NULL)
     {
       int opt_msg_size = atoi(getenv("GPAW_MPI_OPTIMAL_MSG_SIZE"));
@@ -282,6 +286,12 @@ static PyObject * Operator_apply(OperatorObject *self,
   int chunkinc = chunksize;
   if (getenv("GPAW_CHUNK_INC") != NULL)
     chunkinc = atoi(getenv("GPAW_CHUNK_INC"));
+
+  int max_threads = 1;
+#ifdef _OPENMP
+  max_threads = omp_get_max_threads();
+#endif
+  bc_ensure_threads(bc, max_threads);
 
 #ifdef _OPENMP
   #pragma omp parallel

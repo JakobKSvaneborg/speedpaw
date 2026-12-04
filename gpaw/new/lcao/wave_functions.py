@@ -7,12 +7,13 @@ from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
 from gpaw.core.matrix import Matrix
 from gpaw.gpu import XP, as_np
 from gpaw.mpi import MPIComm, receive, send, serial_comm
+from gpaw.new import zips
 from gpaw.new.potential import Potential
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 from gpaw.new.wave_functions import WaveFunctions
 from gpaw.setup import Setups
 from gpaw.typing import Array2D
-from gpaw.utilities.blas import mmm
+from gpaw.utilities.blas import mmm, rk
 from gpaw.utilities import compiled_with_sl
 
 
@@ -180,7 +181,50 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         rho_MM = self.calculate_density_matrix()
         self.basis.construct_density(rho_MM, nt_sR.data[self.spin], q=self.q)
         f_n = self.weight * self.spin_degeneracy * self.myocc_n
-        self.add_to_atomic_density_matrices(f_n, D_asii)
+        self._add_to_atomic_density_matrices_occ(f_n, D_asii)
+
+    def _add_to_atomic_density_matrices_occ(self,
+                                            f_n: np.ndarray,
+                                            D_asii: AtomArrays) -> None:
+        """Add atomic density matrices skipping unoccupied bands."""
+        if self.ncomponents >= 4 or self.xp is not np:
+            self.add_to_atomic_density_matrices(f_n, D_asii)
+            return
+
+        mask = f_n != 0.0
+        if not mask.any():
+            return
+
+        if self._P_ani is not None:
+            f_occ = f_n[mask]
+            for D_sii, P_ni in zips(D_asii.values(), self._P_ani.values()):
+                P_occ = P_ni[mask]
+                D_sii[self.spin] += ((P_occ.T.conj() * f_occ) @ P_occ).real
+            return
+
+        if not isinstance(self.C_nM, Matrix):
+            raise RuntimeError(
+                'Can not calculate projections due to '
+                'wave function collapse!')
+
+        if self.P_aMi.data.shape[1] == 0:
+            return
+
+        idx = np.flatnonzero(mask)
+        if idx[-1] - idx[0] + 1 == len(idx):
+            C_occ = self.C_nM.data[idx[0]:idx[-1] + 1]
+        else:
+            C_occ = np.ascontiguousarray(self.C_nM.data[mask])
+
+        f_occ = f_n[mask]
+        P_occ_data = np.empty(
+            (len(f_occ), self.P_aMi.data.shape[1]), dtype=self.dtype)
+        mmm(1.0, C_occ, 'N', self.P_aMi.data, 'N', 0.0, P_occ_data)
+
+        for D_sii, (_, I1, I2) in zips(
+                D_asii.values(), self.P_aMi.layout.myindices):
+            P_ni = P_occ_data[:, I1:I2]
+            D_sii[self.spin] += ((P_ni.T.conj() * f_occ) @ P_ni).real
 
     def gather_wave_function_coefficients(self) -> np.ndarray | None:
         C_nM = self.C_nM.gather()
@@ -209,13 +253,37 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             f_n = self.weight * self.spin_degeneracy * self.myocc_n
             if eigs:
                 f_n *= self.myeig_n
-            f_n = self.xp.asarray(f_n)
-            TempC_nM = self.C_nM.copy()
-            TempC_nM.data *= f_n[:, None]
-            rho_MM = TempC_nM.multiply(self.C_nM, opa='C')
-            if transposed:
-                rho_MM.complex_conjugate()
-            rho_MM_data = rho_MM.data
+            if self.xp is np and self.band_comm.size == 1:
+                M = self.C_nM.shape[1]
+                rho_MM = Matrix(M, M, dtype=self.dtype)
+                rho_MM_data = rho_MM.data
+                mask = f_n != 0.0
+                if not mask.any() or M == 0:
+                    rho_MM_data[:] = 0.0
+                else:
+                    f_occ = f_n[mask]
+                    C_occ = self.C_nM.data[mask]
+                    pos = f_occ > 0.0
+                    neg = ~pos
+                    beta = 0.0
+                    if pos.any():
+                        C_pos = C_occ[pos] * np.sqrt(f_occ[pos])[:, None]
+                        rk(1.0, C_pos, 0.0, rho_MM_data, 'n')
+                        beta = 1.0
+                    if neg.any():
+                        C_neg = C_occ[neg] * np.sqrt(-f_occ[neg])[:, None]
+                        rk(-1.0, C_neg, beta, rho_MM_data, 'n')
+                    rho_MM.tril2full()
+                    if transposed:
+                        rho_MM.complex_conjugate()
+            else:
+                f_n = self.xp.asarray(f_n)
+                TempC_nM = self.C_nM.copy()
+                TempC_nM.data *= f_n[:, None]
+                rho_MM = TempC_nM.multiply(self.C_nM, opa='C')
+                if transposed:
+                    rho_MM.complex_conjugate()
+                rho_MM_data = rho_MM.data
         else:
             rho_MM_data = np.empty_like(self.T_MM.data)
         self.domain_comm.broadcast(rho_MM_data, 0)

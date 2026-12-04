@@ -99,12 +99,13 @@ class PAWXCBatch:
         return as_np(ekin_a), as_np(e0_a), as_np(ecou_a), dH_ap
 
 
-def pack_xc_batches(D_asii, V_aL, setups, *, functional) -> list[PAWXCBatch]:
+def pack_xc_batches(D_asii, V_aL, setups, *, functional,
+                    max_batch_size: int = 32) -> list[PAWXCBatch]:
     """Group local atoms by tensor shape and gather their input arrays."""
     myid_a = {ind: setups.id_a[ind] for ind in D_asii.layout.atomdist.indices}
     atoms_batch: dict[int, list[Any]] = {}
     for a, id in myid_a.items():
-        atoms_batch[id] = atoms_batch.get(id, []) + [a]
+        atoms_batch.setdefault(id, []).append(a)
 
     assert functional.name in {'LDA', 'PBE'}
 
@@ -114,8 +115,13 @@ def pack_xc_batches(D_asii, V_aL, setups, *, functional) -> list[PAWXCBatch]:
     else:
         from gpaw.new.xc.gga_xc_batch import PBEXCCorrection as cls
 
-    return [cls(a_a, D_asii, V_aL, setups, functional=functional)
-            for a_a in atoms_batch.values()]
+    batches = []
+    for a_a in atoms_batch.values():
+        for start in range(0, len(a_a), max_batch_size):
+            batches.append(
+                cls(a_a[start:start + max_batch_size],
+                    D_asii, V_aL, setups, functional=functional))
+    return batches
 
 
 def unpack_xc_batches(batches, results) -> dict[int, dict[str, Any]]:

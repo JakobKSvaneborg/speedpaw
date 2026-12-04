@@ -139,10 +139,90 @@ boundary_conditions* bc_init(const long size1[3],
         bc->maxrecv = n;
     }
 
+  bc->thread_bufs = NULL;
+  bc->nthread_bufs = 0;
+
 #ifdef GPAW_GPU
   bc_init_gpu(bc);
 #endif
   return bc;
+}
+
+
+void bc_free(boundary_conditions* bc)
+{
+  if (!bc)
+    return;
+  if (bc->thread_bufs) {
+    for (int i = 0; i < bc->nthread_bufs; i++) {
+      free(bc->thread_bufs[i].sendbuf);
+      free(bc->thread_bufs[i].recvbuf);
+      free(bc->thread_bufs[i].buf);
+      free(bc->thread_bufs[i].buf2);
+    }
+    free(bc->thread_bufs);
+  }
+  free(bc);
+}
+
+
+void bc_ensure_threads(boundary_conditions* bc, int nthreads)
+{
+  if (nthreads <= bc->nthread_bufs)
+    return;
+  bc_thread_bufs* new_bufs = (bc_thread_bufs*)calloc(
+      (size_t)nthreads, sizeof(bc_thread_bufs));
+  if (bc->thread_bufs) {
+    memcpy(new_bufs, bc->thread_bufs,
+           (size_t)bc->nthread_bufs * sizeof(bc_thread_bufs));
+    free(bc->thread_bufs);
+  }
+  bc->thread_bufs = new_bufs;
+  bc->nthread_bufs = nthreads;
+}
+
+
+void bc_get_buffers(boundary_conditions* bc, int thread_id,
+                    size_t nsend, size_t nrecv, size_t nbuf, size_t nbuf2,
+                    double** sendbuf, double** recvbuf,
+                    double** buf, double** buf2)
+{
+  assert(thread_id >= 0 && thread_id < bc->nthread_bufs);
+  bc_thread_bufs* tb = &bc->thread_bufs[thread_id];
+
+  if (sendbuf) {
+    if (nsend > tb->sendbuf_cap) {
+      free(tb->sendbuf);
+      tb->sendbuf = GPAW_MALLOC(double, nsend);
+      tb->sendbuf_cap = nsend;
+    }
+    *sendbuf = tb->sendbuf;
+  }
+  if (recvbuf) {
+    if (nrecv > tb->recvbuf_cap) {
+      free(tb->recvbuf);
+      tb->recvbuf = GPAW_MALLOC(double, nrecv);
+      tb->recvbuf_cap = nrecv;
+    }
+    *recvbuf = tb->recvbuf;
+  }
+  if (buf) {
+    if (nbuf > tb->buf_cap) {
+      free(tb->buf);
+      tb->buf = (double*)calloc(nbuf, sizeof(double));
+      assert(tb->buf != NULL);
+      tb->buf_cap = nbuf;
+    }
+    *buf = tb->buf;
+  }
+  if (buf2) {
+    if (nbuf2 > tb->buf2_cap) {
+      free(tb->buf2);
+      tb->buf2 = GPAW_MALLOC(double, nbuf2);
+      tb->buf2_cap = nbuf2;
+    }
+    *buf2 = tb->buf2;
+  }
 }
 
 
@@ -157,24 +237,33 @@ void bc_unpack1(const boundary_conditions* bc,
   int ng = bc->ndouble * bc->size1[0] * bc->size1[1] * bc->size1[2];
   int ng2 = bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
   bool real = (bc->ndouble == 1);
-  for (int m = 0; m < nin; m++)
-    // Copy data:
-    if (i == 0)
-      {
-        // Zero all of a2 array.  We should only zero the bounaries
-        // that are not periodic, but it's simpler to zero everything!
-        // XXX
-        memset(aa2 + m * ng2, 0, ng2 * sizeof(double));
+  if (i == 0)
+    {
+      for (int m = 0; m < nin; m++)
+        {
+          // Copy data from a1 to central part of a2:
+          if (real)
+            bmgs_paste(aa1 + m * ng, bc->size1, aa2 + m * ng2,
+                       bc->size2, bc->sendstart[0][0]);
+          else
+            bmgs_pastez((const double_complex*)(aa1 + m * ng), bc->size1,
+                        (double_complex*)(aa2 + m * ng2),
+                        bc->size2, bc->sendstart[0][0]);
+        }
+    }
 
-        // Copy data from a1 to central part of a2:
-        if (real)
-          bmgs_paste(aa1 + m * ng, bc->size1, aa2 + m * ng2,
-		     bc->size2, bc->sendstart[0][0]);
-        else
-          bmgs_pastez((const double_complex*)(aa1 + m * ng), bc->size1,
-		      (double_complex*)(aa2 + m * ng2),
-		      bc->size2, bc->sendstart[0][0]);
-      }
+  // Zero only non-periodic exterior boundary faces for this axis:
+  for (int d = 0; d < 2; d++)
+    if (bc->recvproc[i][d] == DO_NOTHING && bc->recvsize[i][d][i] > 0)
+      for (int m = 0; m < nin; m++)
+        {
+          if (real)
+            bmgs_zero(aa2 + m * ng2, bc->size2,
+                      bc->recvstart[i][d], bc->recvsize[i][d]);
+          else
+            bmgs_zeroz((double_complex*)(aa2 + m * ng2), bc->size2,
+                       bc->recvstart[i][d], bc->recvsize[i][d]);
+        }
 
 #ifdef PARALLEL
   // Start receiving.

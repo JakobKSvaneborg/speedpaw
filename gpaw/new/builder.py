@@ -158,12 +158,36 @@ class DFTComponentsBuilder:
             comm=comm,
             use_time_reversal=use_time_reversal)
 
+        self.nbands = calculate_number_of_bands(params.nbands,
+                                                self.setups,
+                                                params.charge,
+                                                self.initial_magmom_av,
+                                                self.mode == 'lcao')
+        if self.ncomponents == 4:
+            self.nbands *= 2
+
+        size_c = self.calculate_number_of_grid_points()
+
         d = parallel.get('domain', None)
         k = parallel.get('kpt', None)
         b = parallel.get('band', None)
-        self.communicators = create_communicators(
-            comm, len(self.ibz) * self.nspins,
-            d, k, b, self.xp)
+        if hasattr(self, 'builder'):
+            # Keep LCAODFTComponentsBuilder communicators identical to its
+            # inner potential-calculator builder.
+            self.communicators = self.builder.communicators
+        else:
+            es_name = getattr(params.eigensolver, 'name', None)
+            allow_band = (
+                es_name not in ('etdm-fdpw', 'lcao', 'hybrid-lcao', 'scissors')
+                and self.ncomponents < 4
+            )
+            self.communicators = create_communicators(
+                comm, len(self.ibz) * self.nspins,
+                d, k, b, self.xp,
+                nbands=self.nbands,
+                size_c=size_c,
+                mode=self.mode,
+                allow_band_parallelization=allow_band)
         k = self.communicators['k'].size
         if len(self.ibz) * self.nspins < k:
             raise ValueError(
@@ -174,14 +198,6 @@ class DFTComponentsBuilder:
         if self.mode == 'fd':
             pass  # filter = create_fourier_filter(grid)
             # setups = setups.filter(filter)
-
-        self.nbands = calculate_number_of_bands(params.nbands,
-                                                self.setups,
-                                                params.charge,
-                                                self.initial_magmom_av,
-                                                self.mode == 'lcao')
-        if self.ncomponents == 4:
-            self.nbands *= 2
 
         self.dtype: DTypeLike
         if params.mode.dtype == 'double':
@@ -202,8 +218,6 @@ class DFTComponentsBuilder:
                     self.dtype = np.complex64
         else:
             raise ValueError(f'Unknown dtype {params.mode.dtype}')
-
-        size_c = self.calculate_number_of_grid_points()
 
         # Figure out if we need to distribute the density
         # from the 'd' to the 'x' communicator:
@@ -511,18 +525,71 @@ class DFTComponentsBuilder:
                 [reader.occupations.fermilevel / ha])
 
 
+def _choose_band_parallelization(navail: int,
+                                 nbands: int | None,
+                                 size_c,
+                                 mode: str) -> int:
+    """Split remaining cores between domain and band when beneficial."""
+    if navail <= 1 or nbands is None:
+        return 1
+
+    too_small_for_fd = False
+    if mode in ('fd', 'lcao') and size_c is not None:
+        from gpaw.old.domain import decompose_domain
+        try:
+            parsize_c = decompose_domain(size_c, navail)
+        except RuntimeError:
+            too_small_for_fd = True
+        else:
+            sub_c = np.asarray(size_c) // np.asarray(parsize_c)
+            min_sub = 5 if mode == 'lcao' else 6
+            too_small_for_fd = (
+                int(sub_c.min()) < min_sub or
+                (mode == 'fd' and int(np.prod(size_c)) // navail < 8**3))
+
+    if too_small_for_fd:
+        max_band = min(8, max(1, nbands // 4))
+    elif mode != 'lcao' and navail > 16 and nbands >= 64:
+        max_band = min(8, nbands // 16)
+    else:
+        return 1
+
+    for b in range(max_band, 1, -1):
+        if navail % b == 0:
+            return b
+    return 1
+
+
 def create_communicators(comm: MPIComm,
                          nibzkpts: int = 1,
                          domain: int | tuple[int, int, int] | None = None,
-                         kpt: int = None,
-                         band: int = None,
-                         xp: ModuleType = np) -> dict[str, MPIComm]:
+                         kpt: int | None = None,
+                         band: int | None = None,
+                         xp: ModuleType = np,
+                         *,
+                         nbands: int | None = None,
+                         size_c: Array1D | tuple[int, int, int] | None = None,
+                         mode: str = '',
+                         allow_band_parallelization: bool = True
+                         ) -> dict[str, MPIComm]:
     parallelization = Parallelization(comm, nibzkpts)
     if domain is not None and not isinstance(domain, int):
         domain = prod(domain)
     parallelization.set(kpt=kpt,
                         domain=domain,
                         band=band)
+    if parallelization.kpt is None:
+        parallelization.set(
+            kpt=parallelization.get_optimal_kpt_parallelization())
+    if (band is None and domain is None and
+            parallelization.navail > 1 and
+            allow_band_parallelization and
+            compiled_with_sl() and
+            not (xp is not np and mode == 'fd')):
+        b = _choose_band_parallelization(
+            parallelization.navail, nbands, size_c, mode)
+        if b > 1:
+            parallelization.set(domain=parallelization.navail // b, band=b)
     comms = parallelization.build_communicators()
     if not compiled_with_sl() and comms['b'].size > 1:
         raise ValueError('Parallelization over bands not supported '

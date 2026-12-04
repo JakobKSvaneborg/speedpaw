@@ -397,9 +397,17 @@ class LocalPAWFTEngine:
         G_myGv = G_Gv[G_myG]
 
         # Calculate and add the PAW corrections from each augmentation sphere
+        Gnorm_myG, Gdir_myGv = self._calculate_norm_and_direction(G_myGv)
+        expand_cache = {
+            'Gnorm_myG': Gnorm_myG,
+            'Gdir_myGv': Gdir_myGv,
+            'Y': {},
+            'jl': {},
+        }
         for a, (R_v, micro_setup) in enumerate(zip(R_av, micro_setups)):
             self._add_paw_correction(a, R_v, micro_setup,
-                                     G_myG, G_myGv, fPAW_G)
+                                     G_myG, G_myGv, fPAW_G,
+                                     _expand_cache=expand_cache)
 
         self.context.comm.sum(fPAW_G)
 
@@ -413,7 +421,8 @@ class LocalPAWFTEngine:
 
         return range(Ga, Gb)
 
-    def _add_paw_correction(self, a, R_v, micro_setup, G_myG, G_myGv, fPAW_G):
+    def _add_paw_correction(self, a, R_v, micro_setup, G_myG, G_myGv, fPAW_G,
+                            *, _expand_cache=None):
         r"""Calculate the PAW correction of augmentation sphere a,
 
                               /
@@ -444,16 +453,16 @@ class LocalPAWFTEngine:
         (ii_MmyG,
          j_gMmyG,
          Y_MmyG) = self._expand_plane_waves(
-             G_myGv, rgd.r_g, rshe.L_M, rshe.l_M)
+             G_myGv, rgd.r_g, rshe.L_M, rshe.l_M,
+             _expand_cache=_expand_cache)
 
         # Calculate the PAW correction as an integral over the radial grid
         # and rshe coefficients
         with self.context.timer('Integrate PAW correction'):
             angular_coef_MmyG = ii_MmyG * Y_MmyG
             # Radial integral, dv = 4πr^2
-            df_gM = rshe.f_gM
-            radial_coef_MmyG = np.tensordot(j_gMmyG * df_gM[..., np.newaxis],
-                                            rgd.dv_g, axes=([0, 0]))
+            df_w_gM = rshe.f_gM * rgd.dv_g[:, np.newaxis]
+            radial_coef_MmyG = np.einsum('gM,gMG->MG', df_w_gM, j_gMmyG)
             # Angular integral (sum over l,m)
             atomic_corr_myG = np.sum(angular_coef_MmyG * radial_coef_MmyG,
                                      axis=0)
@@ -470,7 +479,8 @@ class LocalPAWFTEngine:
             info_string.replace('\n', '\n      ') + '\n')
 
     @timer('Expand plane waves in real spherical harmonics')
-    def _expand_plane_waves(self, G_myGv, r_g, L_M, l_M):
+    def _expand_plane_waves(self, G_myGv, r_g, L_M, l_M, *,
+                            _expand_cache=None):
         r"""Expand plane waves in spherical Bessel functions and real spherical
         harmonics:
                         l
@@ -491,21 +501,44 @@ class LocalPAWFTEngine:
             Y_lm(K) for used (l,m) coefficients M
         """
         nmyG = G_myGv.shape[0]
-        Gnorm_myG, Gdir_myGv = self._calculate_norm_and_direction(G_myGv)
-
-        # Setup arrays to fully vectorize computations
         nM = len(L_M)
-        (r_gMmyG, l_gMmyG,
-         Gnorm_gMmyG) = (a.reshape(len(r_g), nM, nmyG)
-                         for a in np.meshgrid(r_g, l_M, Gnorm_myG,
-                                              indexing='ij'))
+        if _expand_cache is not None:
+            Gnorm_myG = _expand_cache['Gnorm_myG']
+            Gdir_myGv = _expand_cache['Gdir_myGv']
+            Y_cache = _expand_cache['Y']
+            jl_cache = _expand_cache['jl']
+        else:
+            Gnorm_myG, Gdir_myGv = self._calculate_norm_and_direction(G_myGv)
+            Y_cache = {}
+            jl_cache = {}
+
+        unique_l, inv_l = np.unique(l_M, return_inverse=True)
+        r_key = (len(r_g), float(r_g[0]), float(r_g[-1])) if len(r_g) else (0,)
 
         with self.context.timer('Compute spherical bessel functions'):
-            # Slow step
-            j_gMmyG = spherical_jn(l_gMmyG, Gnorm_gMmyG * r_gMmyG)
+            j_ugmyG = np.empty((len(unique_l), len(r_g), nmyG), dtype=float)
+            kr_gmyG = None
+            for u, l in enumerate(unique_l):
+                j_key = (r_key, int(l))
+                j_gmyG = jl_cache.get(j_key)
+                if j_gmyG is None:
+                    if kr_gmyG is None:
+                        kr_gmyG = r_g[:, np.newaxis] * Gnorm_myG[np.newaxis, :]
+                    j_gmyG = spherical_jn(int(l), kr_gmyG)
+                    jl_cache[j_key] = j_gmyG
+                j_ugmyG[u] = j_gmyG
+            j_gMmyG = np.transpose(j_ugmyG[inv_l], (1, 0, 2))
 
-        Y_MmyG = Yarr(L_M, Gdir_myGv)
-        ii_MmyG = (-1j) ** np.repeat(l_M, nmyG).reshape((nM, nmyG))
+        missing_L = [int(L) for L in L_M if int(L) not in Y_cache]
+        if missing_L:
+            Y_missing = Yarr(missing_L, Gdir_myGv)
+            for idx, L in enumerate(missing_L):
+                Y_cache[L] = Y_missing[idx]
+        Y_MmyG = np.array([Y_cache[int(L)] for L in L_M])
+        if nM == 0:
+            Y_MmyG = np.empty((0, nmyG), dtype=float)
+        ii_MmyG = np.broadcast_to(((-1j) ** np.asarray(l_M))[:, np.newaxis],
+                                  (nM, nmyG)).copy()
 
         return ii_MmyG, j_gMmyG, Y_MmyG
 

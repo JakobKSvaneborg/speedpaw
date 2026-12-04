@@ -95,10 +95,11 @@ class KPointPairFactory:
 
         with self.context.timer('load wfs'):
             psit_nG = kpt.psit_nG
-            ut_nR = gs.gd.empty(nb - na, gs.dtype)
-            for n in range(na, nb):
-                ut_nR[n - na] = self.gs.ibz2bz[K].map_pseudo_wave(
-                    gs.pd.ifft(psit_nG[n], ik))
+            if nb - na > 0:
+                ut_nR = self.gs.ibz2bz[K].map_pseudo_waves(
+                    gs.pd.ifft_many(psit_nG[na:nb], ik))
+            else:
+                ut_nR = gs.gd.empty(0, gs.dtype)
 
         with self.context.timer('Load projections'):
             if nb - na > 0:
@@ -242,10 +243,17 @@ class ActualPairDensityCalculator:
         n_mG = qpd.empty(kpt2.blocksize)
         myblocksize = kpt2.nb - kpt2.na
 
-        for ut_R, n_G in zip(kpt2.ut_nR, n_mG):
-            n_R = ut1cc_R * ut_R
-            with self.context.timer('fft'):
-                n_G[:] = qpd.fft(n_R, 0, Q_G) * dv
+        if myblocksize > 0:
+            bchunk = 16
+            n_mR_buf = np.empty((min(bchunk, myblocksize), *qpd.gd.N_c),
+                                dtype=complex)
+            for m0 in range(0, myblocksize, bchunk):
+                m1 = min(m0 + bchunk, myblocksize)
+                buf = n_mR_buf[:m1 - m0]
+                np.multiply(ut1cc_R, kpt2.ut_nR[m0:m1], out=buf)
+                with self.context.timer('fft'):
+                    n_mG[m0:m1] = qpd.fft_many(buf, 0, Q_G)
+            n_mG[:myblocksize] *= dv
         # PAW corrections:
         with self.context.timer('gemm'):
             for C1_Gi, P2_mi in zip(C1_aGi, kpt2.P_ani):

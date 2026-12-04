@@ -374,6 +374,186 @@ class RandomDistribution:
         return arr
 
 
+class RedistributePlan:
+    """Precomputed communication plan and buffers for general_redistribute."""
+
+    def __init__(self, comm, domains1, domains2, rank2parpos1, rank2parpos2,
+                 xp=np):
+        if not isinstance(domains1, Domains):
+            domains1 = Domains(domains1)
+        if not isinstance(domains2, Domains):
+            domains2 = Domains(domains2)
+
+        self.comm = comm
+        self.xp = xp
+        self.send_items = []  # list of (slice3d, nstart_1d, nstop_1d)
+        self.recv_items = []  # list of (slice3d, shape3d, nstart_1d, nstop_1d)
+        self.sendcounts_1d = np.zeros(comm.size, dtype=int)
+        self.recvcounts_1d = np.zeros(comm.size, dtype=int)
+        self.senddispls_1d = np.zeros(comm.size, dtype=int)
+        self.recvdispls_1d = np.zeros(comm.size, dtype=int)
+
+        myparpos1_c = rank2parpos1(comm.rank)
+        self.mysize1_c = None
+        if myparpos1_c is not None:
+            myoffset1_c, mysize1_c = domains1.get_box(myparpos1_c)
+            self.mysize1_c = tuple(int(s) for s in mysize1_c)
+
+        myparpos2_c = rank2parpos2(comm.rank)
+        self.mysize2_c = None
+        if myparpos2_c is not None:
+            myoffset2_c, mysize2_c = domains2.get_box(myparpos2_c)
+            self.mysize2_c = tuple(int(s) for s in mysize2_c)
+
+        def _box_intersection(myoffset_c, mysize_c, offset_c, size_c):
+            start_c = np.maximum(myoffset_c, offset_c)
+            stop_c = np.minimum(myoffset_c + mysize_c, offset_c + size_c)
+            shape_c = stop_c - start_c
+            if (shape_c > 0).all():
+                start_c = start_c - myoffset_c
+                stop_c = stop_c - myoffset_c
+                sl = (slice(int(start_c[0]), int(stop_c[0])),
+                      slice(int(start_c[1]), int(stop_c[1])),
+                      slice(int(start_c[2]), int(stop_c[2])))
+                shp = tuple(int(s) for s in shape_c)
+                return sl, shp, int(shp[0] * shp[1] * shp[2])
+            return None
+
+        nsendtotal = 0
+        nrecvtotal = 0
+        for rank in range(comm.size):
+            if myparpos1_c is not None:
+                parpos2_c = rank2parpos2(rank)
+                if parpos2_c is not None:
+                    offset2_c, size2_c = domains2.get_box(parpos2_c)
+                    hit = _box_intersection(myoffset1_c, mysize1_c,
+                                            offset2_c, size2_c)
+                    if hit is not None:
+                        sl, _, cnt = hit
+                        self.sendcounts_1d[rank] = cnt
+                        self.senddispls_1d[rank] = nsendtotal
+                        self.send_items.append((sl, nsendtotal,
+                                                nsendtotal + cnt))
+                        nsendtotal += cnt
+
+            if myparpos2_c is not None:
+                parpos1_c = rank2parpos1(rank)
+                if parpos1_c is not None:
+                    offset1_c, size1_c = domains1.get_box(parpos1_c)
+                    hit = _box_intersection(myoffset2_c, mysize2_c,
+                                            offset1_c, size1_c)
+                    if hit is not None:
+                        sl, shp, cnt = hit
+                        self.recvcounts_1d[rank] = cnt
+                        self.recvdispls_1d[rank] = nrecvtotal
+                        self.recv_items.append((sl, shp, nrecvtotal,
+                                                nrecvtotal + cnt))
+                        nrecvtotal += cnt
+
+        self.nsendtotal_1d = nsendtotal
+        self.nrecvtotal_1d = nrecvtotal
+        self._buf_cache: dict[tuple[int, np.dtype], tuple] = {}
+
+    def _get_buffers(self, nx: int, dtype):
+        key = (nx, np.dtype(dtype))
+        bufs = self._buf_cache.get(key)
+        if bufs is None:
+            sendbuf = self.xp.empty(self.nsendtotal_1d * nx, dtype)
+            recvbuf = self.xp.empty(self.nrecvtotal_1d * nx, dtype)
+            if nx == 1:
+                sendcounts = self.sendcounts_1d
+                recvcounts = self.recvcounts_1d
+                senddispls = self.senddispls_1d
+                recvdispls = self.recvdispls_1d
+            else:
+                sendcounts = self.sendcounts_1d * nx
+                recvcounts = self.recvcounts_1d * nx
+                senddispls = self.senddispls_1d * nx
+                recvdispls = self.recvdispls_1d * nx
+            bufs = (sendbuf, recvbuf,
+                    sendcounts, recvcounts, senddispls, recvdispls)
+            self._buf_cache[key] = bufs
+        return bufs
+
+    def execute(self, src_xg, dst_xg, behavior='overwrite'):
+        assert src_xg.dtype == dst_xg.dtype
+        assert behavior in ('overwrite', 'add')
+
+        if src_xg.ndim == 3 and dst_xg.ndim == 3:
+            if self.mysize1_c is not None:
+                assert src_xg.shape == self.mysize1_c, (
+                    self.mysize1_c, src_xg.shape)
+            if self.mysize2_c is not None:
+                assert dst_xg.shape == self.mysize2_c, (
+                    self.mysize2_c, dst_xg.shape)
+
+            if self.comm.size == 1:
+                if self.send_items and self.recv_items:
+                    ssl, _, _ = self.send_items[0]
+                    rsl, _, _, _ = self.recv_items[0]
+                    if behavior == 'overwrite':
+                        dst_xg[rsl] = src_xg[ssl]
+                    else:
+                        dst_xg[rsl] += src_xg[ssl]
+                return
+
+            (sendbuf, recvbuf, sendcounts, recvcounts,
+             senddispls, recvdispls) = self._get_buffers(1, src_xg.dtype)
+
+            for sl, nstart, nstop in self.send_items:
+                sendbuf[nstart:nstop] = src_xg[sl].ravel()
+
+            self.comm.alltoallv(sendbuf, sendcounts, senddispls,
+                                recvbuf, recvcounts, recvdispls)
+
+            for sl, shp, nstart, nstop in self.recv_items:
+                buf = recvbuf[nstart:nstop].reshape(shp)
+                if behavior == 'overwrite':
+                    dst_xg[sl] = buf
+                else:
+                    dst_xg[sl] += buf
+            return
+
+        nx = np.prod(src_xg.shape[:-3], dtype=int)
+        src_xg = src_xg.reshape(nx, *src_xg.shape[-3:])
+        dst_xg = dst_xg.reshape(nx, *dst_xg.shape[-3:])
+        assert src_xg.shape[0] == dst_xg.shape[0]
+        if self.mysize1_c is not None:
+            assert src_xg.shape[-3:] == self.mysize1_c, (
+                self.mysize1_c, src_xg.shape[-3:])
+        if self.mysize2_c is not None:
+            assert dst_xg.shape[-3:] == self.mysize2_c, (
+                self.mysize2_c, dst_xg.shape[-3:])
+
+        if self.comm.size == 1:
+            if self.send_items and self.recv_items:
+                ssl, _, _ = self.send_items[0]
+                rsl, _, _, _ = self.recv_items[0]
+                if behavior == 'overwrite':
+                    dst_xg[(slice(None),) + rsl] = src_xg[(slice(None),) + ssl]
+                else:
+                    dst_xg[(slice(None),) + rsl] += src_xg[
+                        (slice(None),) + ssl]
+            return
+
+        (sendbuf, recvbuf, sendcounts, recvcounts,
+         senddispls, recvdispls) = self._get_buffers(nx, src_xg.dtype)
+
+        for sl, nstart, nstop in self.send_items:
+            sendbuf[nstart * nx:nstop * nx] = (
+                src_xg[(slice(None),) + sl].ravel())
+
+        self.comm.alltoallv(sendbuf, sendcounts, senddispls,
+                            recvbuf, recvcounts, recvdispls)
+
+        for sl, shp, nstart, nstop in self.recv_items:
+            buf = recvbuf[nstart * nx:nstop * nx].reshape((nx,) + shp)
+            if behavior == 'overwrite':
+                dst_xg[(slice(None),) + sl] = buf
+            else:
+                dst_xg[(slice(None),) + sl] += buf
+
+
 def general_redistribute(comm, domains1, domains2, rank2parpos1, rank2parpos2,
                          src_xg, dst_xg, behavior='overwrite', xp=np):
     """Redistribute array arbitrarily.
@@ -384,122 +564,9 @@ def general_redistribute(comm, domains1, domains2, rank2parpos1, rank2parpos2,
     array, for example.
 
     """
-    assert src_xg.dtype == dst_xg.dtype
-    # Reshaping as arr.reshape(-1, *shape) fails when some dimensions are zero.
-    # Also, make sure datatype is correct even for 0-length tuples:
-    nx = np.prod(src_xg.shape[:-3], dtype=int)
-    src_xg = src_xg.reshape(nx, *src_xg.shape[-3:])
-    dst_xg = dst_xg.reshape(nx, *dst_xg.shape[-3:])
-    assert src_xg.shape[0] == dst_xg.shape[0]
-    assert behavior in ['overwrite', 'add']
-
-    if not isinstance(domains1, Domains):
-        domains1 = Domains(domains1)
-    if not isinstance(domains2, Domains):
-        domains2 = Domains(domains2)
-
-    # Get global coords for local slice
-    myparpos1_c = rank2parpos1(comm.rank)
-    if myparpos1_c is not None:
-        myoffset1_c, mysize1_c = domains1.get_box(myparpos1_c)
-        assert np.all(mysize1_c == src_xg.shape[-3:]), \
-            (mysize1_c, src_xg.shape[-3:])
-    myparpos2_c = rank2parpos2(comm.rank)
-    if myparpos2_c is not None:
-        myoffset2_c, mysize2_c = domains2.get_box(myparpos2_c)
-        assert np.all(mysize2_c == dst_xg.shape[-3:]), \
-            (mysize2_c, dst_xg.shape[-3:])
-
-    sendranks = []
-    recvranks = []
-    sendchunks = []
-    recvchunks = []
-
-    sendcounts, recvcounts, senddispls, recvdispls = np.zeros((4, comm.size),
-                                                              dtype=int)
-
-    # The plan is to loop over all ranks, then figure out:
-    #
-    #   1) What do we have to send to that rank
-    #   2) What are we going to receive from that rank
-    #
-    # Some ranks may not hold any data before, or after, or both.
-
-    def _intersection(myoffset_c, mysize_c, offset_c, size_c, arr_g):
-        # Get intersection of two rectangles, given as offset and size
-        # in global coordinates.  Returns None if no intersection,
-        # else the appropriate slice of the local array
-        start_c = np.max([myoffset_c, offset_c], axis=0)
-        stop_c = np.min([myoffset_c + mysize_c, offset_c + size_c], axis=0)
-        if (stop_c - start_c > 0).all():
-            # Reduce to local array coordinates:
-            start_c -= myoffset_c
-            stop_c -= myoffset_c
-            return arr_g[:, start_c[0]:stop_c[0], start_c[1]:stop_c[1],
-                         start_c[2]:stop_c[2]]
-        else:
-            return None
-
-    def get_sendchunk(offset_c, size_c):
-        return _intersection(myoffset1_c, mysize1_c, offset_c, size_c, src_xg)
-
-    def get_recvchunk(offset_c, size_c):
-        return _intersection(myoffset2_c, mysize2_c, offset_c, size_c, dst_xg)
-
-    nsendtotal = 0
-    nrecvtotal = 0
-    for rank in range(comm.size):
-        # Proceed only if we have something to send
-        if myparpos1_c is not None:
-            parpos2_c = rank2parpos2(rank)
-            # Proceed only if other rank is going to receive something
-            if parpos2_c is not None:
-                offset2_c, size2_c = domains2.get_box(parpos2_c)
-                sendchunk = get_sendchunk(offset2_c, size2_c)
-                if sendchunk is not None:
-                    sendcounts[rank] = sendchunk.size
-                    senddispls[rank] = nsendtotal
-                    nsendtotal += sendchunk.size
-                    sendchunks.append(sendchunk)
-                    sendranks.append(rank)
-
-        # Proceed only if we are going to receive something
-        if myparpos2_c is not None:
-            parpos1_c = rank2parpos1(rank)
-            # Proceed only if other rank has something to send
-            if parpos1_c is not None:
-                offset1_c, size1_c = domains1.get_box(parpos1_c)
-                recvchunk = get_recvchunk(offset1_c, size1_c)
-                if recvchunk is not None:
-                    recvcounts[rank] = recvchunk.size
-                    recvdispls[rank] = nrecvtotal
-                    nrecvtotal += recvchunk.size
-                    recvchunks.append(recvchunk)
-                    recvranks.append(rank)
-
-    # MPI wants contiguous buffers; who are we to argue:
-    sendbuf = xp.empty(nsendtotal, src_xg.dtype)
-    recvbuf = xp.empty(nrecvtotal, src_xg.dtype)
-
-    # Copy non-contiguous slices into contiguous sendbuffer:
-    for sendrank, sendchunk in zip(sendranks, sendchunks):
-        nstart = senddispls[sendrank]
-        nstop = nstart + sendcounts[sendrank]
-        sendbuf[nstart:nstop] = sendchunk.ravel()
-
-    # Finally!
-    comm.alltoallv(sendbuf, sendcounts, senddispls,
-                   recvbuf, recvcounts, recvdispls)
-
-    # Now copy from the recvbuffer into the actual destination array:
-    for recvrank, recvchunk in zip(recvranks, recvchunks):
-        nstart = recvdispls[recvrank]
-        nstop = nstart + recvcounts[recvrank]
-        buf = recvbuf[nstart:nstop]
-        if behavior == 'overwrite':
-            recvchunk.flat[:] = buf
-        elif behavior == 'add':
-            recvchunk.flat[:] += buf
+    plan = RedistributePlan(comm, domains1, domains2,
+                            rank2parpos1, rank2parpos2, xp=xp)
+    plan.execute(src_xg, dst_xg, behavior=behavior)
 
 
 def test_general_redistribute(world=None):

@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import partial
 
 import numpy as np
+import scipy.linalg as sla
 from ase.units import Ha
 
 from gpaw import debug
@@ -10,7 +11,7 @@ from gpaw import debug
 from gpaw.core import PWDesc  # , PWArray
 from gpaw.core.matrix import Matrix
 from gpaw.gpu import as_np
-from gpaw.new import tracectx  # , trace
+from gpaw.new import prod, tracectx  # , trace
 from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
 from gpaw.new.pwfd.eigensolver import PWFDEigensolver, calculate_residuals
@@ -131,17 +132,34 @@ class PPCG(PWFDEigensolver):
             self.max_blocksize = int(np.ceil(self.max_blocksize / S)) * S
 
         super()._initialize(ibzwfs)
-        if self.include_cg:
+        wfs = ibzwfs._wfs_u[0]
+        assert isinstance(wfs, PWFDWaveFunctions)
+        b = wfs.psit_nX.mydims[0]
+        dtype_size = wfs.psit_nX.data.dtype.itemsize
+        band_bytes = b * max(1, prod(ibzwfs.get_max_shape())) * dtype_size
+        self.maintain_hp = (
+            self.include_cg and self.niter > 1 and
+            (self.max_buffer_mem is None or band_bytes <= self.max_buffer_mem))
+        if self.maintain_hp:
+            self._allocate_work_arrays(ibzwfs, shape=(3,))
+        elif self.include_cg:
             self._allocate_work_arrays(ibzwfs, shape=(2,))
         else:
             self._allocate_work_arrays(ibzwfs, shape=(1,))
         self._allocate_buffer_arrays(ibzwfs, shape=(1,))
 
+        self._cached_layout = None
+        self._cached_P_dims = None
+        self._P2_ani = None
+        self._P3_ani = None
+        self._Ptemp_ani = None
+        self._Pbuf_abi = None
+        self._HPbuf_abi = None
+        self._buff_bX_buf = None
+        self._Hbuff_bX_buf = None
+
         band_comm = ibzwfs.band_comm
-        wfs = ibzwfs._wfs_u[0]
-        assert isinstance(wfs, PWFDWaveFunctions)
         B = ibzwfs.nbands
-        b = wfs.psit_nX.mydims[0]
         self.blocksize = max(min(self.max_blocksize, b),
                              1)
         self.nblocksizes = 3 * self.blocksize \
@@ -212,6 +230,8 @@ class PPCG(PWFDEigensolver):
             residual_nX = psit_nX.new(data=self.work_arrays[0, :b])
             if self.include_cg:
                 P_nX = psit_nX.new(data=self.work_arrays[1, :b])
+                if self.maintain_hp:
+                    HP_nX = psit_nX.new(data=self.work_arrays[2, :b])
 
             wfs.subspace_diagonalize(
                 Ht, dH,
@@ -220,14 +240,23 @@ class PPCG(PWFDEigensolver):
                 scalapack_parameters=self.scalapack_parameters)
 
             P_ani = wfs.P_ani
-            P2_ani = P_ani.new()
-            P3_ani = P_ani.new()
-            Ptemp_ani = P_ani.new()
+            if (self._cached_layout != P_ani.layout or
+                    self._cached_P_dims != P_ani.dims):
+                self._P2_ani = P_ani.new()
+                self._P3_ani = P_ani.new()
+                self._Ptemp_ani = P_ani.new()
+                self._Pbuf_abi = P_ani.layout.empty(
+                    (self.nblocksizes, ) + psit_nX.dims[1:])
+                self._HPbuf_abi = P_ani.layout.empty(
+                    (self.nblocksizes - self.blocksize, ) + psit_nX.dims[1:])
+                self._cached_layout = P_ani.layout
+                self._cached_P_dims = P_ani.dims
+            P2_ani = self._P2_ani
+            P3_ani = self._P3_ani
+            Ptemp_ani = self._Ptemp_ani
+            Pbuf_abi = self._Pbuf_abi
+            HPbuf_abi = self._HPbuf_abi
             P_ani.block_diag_multiply(dS_aii, out_ani=Ptemp_ani)
-            Pbuf_abi = P_ani.layout.empty(
-                (self.nblocksizes, ) + psit_nX.dims[1:])
-            HPbuf_abi = P_ani.layout.empty(
-                (self.nblocksizes - self.blocksize, ) + psit_nX.dims[1:])
 
             domain_comm = psit_nX.desc.comm
             band_comm = psit_nX.comm
@@ -238,12 +267,22 @@ class PPCG(PWFDEigensolver):
 
             buffer_array_nX = psit_nX.create_work_buffer(self.data_buffers[0])
 
-            buff_bX = psit_nX.desc.empty(
-                (self.nblocksizes, ) +
-                psit_nX.dims[1:], xp=psit_nX.xp)
-            Hbuff_bX = psit_nX.desc.empty(
-                (self.nblocksizes - self.blocksize, ) +
-                psit_nX.dims[1:], xp=psit_nX.xp)
+            tail_shape = psit_nX.dims[1:] + psit_nX.desc.myshape
+            tail_size = prod(tail_shape)
+            need_b = self.nblocksizes * tail_size
+            need_hb = (self.nblocksizes - self.blocksize) * tail_size
+            if (self._buff_bX_buf is None or
+                    self._buff_bX_buf.size < need_b or
+                    self._buff_bX_buf.dtype != psit_nX.data.dtype):
+                self._buff_bX_buf = xp.empty(need_b, dtype=psit_nX.data.dtype)
+                self._Hbuff_bX_buf = xp.empty(
+                    need_hb, dtype=psit_nX.data.dtype)
+            buff_bX = psit_nX.desc.from_data(
+                self._buff_bX_buf[:need_b].reshape(
+                    (self.nblocksizes,) + tail_shape))
+            Hbuff_bX = psit_nX.desc.from_data(
+                self._Hbuff_bX_buf[:need_hb].reshape(
+                    (self.nblocksizes - self.blocksize,) + tail_shape))
 
         with tracectx('Residual'):
             calculate_residuals(wfs.psit_nX,
@@ -355,14 +394,14 @@ class PPCG(PWFDEigensolver):
                         buff_bX[:nblocks], cc=True, out=MBuf_bb,
                         domain_sum=False, symmetric=False)
                     if self.promote_inner_dtype:
-                        S_bb[:] = buffer_bb
-                        buffer_bb[:] = 0
+                        S_bb[block:nblocks] = buffer_bb[block:nblocks]
+                        buffer_bb[block:nblocks] = 0
                     HPbuf_abi[:, :nblocks - block].matrix.multiply(
                         Pbuf_abi[:, :nblocks], out=MBuf_bb,
                         symmetric=False, beta=1, opb='C')
                     if self.promote_inner_dtype:
-                        S_bb += buffer_bb
-                    domain_comm.sum(S_bb)
+                        S_bb[block:nblocks] += buffer_bb[block:nblocks]
+                    domain_comm.sum(S_bb[block:nblocks])
 
                     # Scale the diagonal elements, to improve numerical
                     # stability. Here, we use the expontent -0.25, which
@@ -380,7 +419,14 @@ class PPCG(PWFDEigensolver):
                     if not self.promote_inner_dtype:
                         MBuf_bb.data = H_bb[block:nblocks]
 
-                    Ht(buff_bX[block:nblocks], out=Hbuff_bX[:nblocks - block])
+                    if i > 0 and self.include_cg and self.maintain_hp:
+                        Ht(buff_bX[block:2 * block], out=Hbuff_bX[:block])
+                        Hbuff_bX.matrix.data[block:nblocks - block] = (
+                            HP_nX.matrix.data[block_slice] *
+                            diag_scale_b[block:, None])
+                    else:
+                        Ht(buff_bX[block:nblocks],
+                           out=Hbuff_bX[:nblocks - block])
                     dH(Pbuf_abi[:, block:nblocks],
                        out_ani=HPbuf_abi[:, :nblocks - block])
                     Hbuff_bX[:nblocks - block].matrix_elements(
@@ -388,35 +434,38 @@ class PPCG(PWFDEigensolver):
                         cc=True, out=MBuf_bb,
                         domain_sum=False, symmetric=False)
                     if self.promote_inner_dtype:
-                        H_bb[:] = buffer_bb
-                        buffer_bb[:] = 0
+                        H_bb[block:nblocks] = buffer_bb[block:nblocks]
+                        buffer_bb[block:nblocks] = 0
                     HPbuf_abi[:, :nblocks - block].matrix.multiply(
                         Pbuf_abi[:, :nblocks], out=MBuf_bb,
                         symmetric=False, beta=1, opb='C')
                     if self.promote_inner_dtype:
-                        H_bb[:] += buffer_bb[:]
-                    domain_comm.sum(H_bb)
+                        H_bb[block:nblocks] += buffer_bb[block:nblocks]
+                    domain_comm.sum(H_bb[block:nblocks])
 
                     H_bb[:block, :block] = xp.diag(wfs.myeig_n[block_slice])
                     S_bb[:block, :block] = xp.eye(block)
                     MS_bb.tril2full()
 
                     if nblocks > 2 * block:
-                        # Eigh approach
-                        # A, temp_bb = xp.linalg.eigh(S_bb, 'L')
-                        # if xp is not np:
-                        #     pos_defness = A.get()[0]
-                        # Eigvalsh approach
-                        with tracectx('eigvalsh', gpu=xp is not np):
+                        with tracectx('cholesky', gpu=xp is not np):
+                            eps = (np.finfo(psit_nX.data.dtype).eps *
+                                   nblocks**0.5)
                             try:
-                                pos_defness = xp.linalg.eigvalsh(S_bb)[0]
-                                if xp is not np:
-                                    pos_defness = pos_defness.get()
-                            except np.linalg.LinAlgError:
-                                pos_defness = -42
-                        if pos_defness < \
-                                np.finfo(psit_nX.data.dtype).eps * \
-                                nblocks**0.5 or np.isnan(pos_defness):
+                                if xp is np:
+                                    L_bb = sla.cholesky(S_bb, lower=True,
+                                                        check_finite=False)
+                                else:
+                                    L_bb = xp.linalg.cholesky(S_bb)
+                                min_diag = float(
+                                    as_np(xp.diag(L_bb)).real.min())
+                                pos_def = (not np.isnan(min_diag) and
+                                           min_diag >= eps**0.5)
+                            except (np.linalg.LinAlgError,
+                                    getattr(xp.linalg, 'LinAlgError',
+                                            np.linalg.LinAlgError)):
+                                pos_def = False
+                        if not pos_def:
                             # Insufficient numerical precision for CG,
                             # thus we only do the steepest descent step
                             nblocks = 2 * block
@@ -463,6 +512,12 @@ class PPCG(PWFDEigensolver):
                                 buff_bX.matrix.data[block:2 * block]
                             P3_ani.matrix.data[block_slice] = \
                                 Pbuf_abi.matrix.data[block:2 * block]
+                            if self.maintain_hp:
+                                Hbuff_bX.matrix.data[:block] = \
+                                    cmin[:, block:] @ Hbuff_bX.matrix.data[
+                                        :nblocks - block]
+                                HP_nX.matrix.data[block_slice] = \
+                                    Hbuff_bX.matrix.data[:block]
 
                         psit_nX.matrix.data[block_slice] = \
                             buff_bX.matrix.data[:block] \
@@ -491,6 +546,21 @@ class PPCG(PWFDEigensolver):
                 else:
                     wfs.orthonormalize(residual_nX)
                     Ht(psit_nX, out=residual_nX)
+
+                if self.include_cg and self.maintain_hp:
+                    P_ani.block_diag_multiply(dS_aii, out_ani=Ptemp_ani)
+                    with tracectx('P-update'):
+                        P_nX.matrix_elements(psit_nX, cc=True, out=M_nn,
+                                             domain_sum=False,
+                                             symmetric=False)
+                        P3_ani.matrix.multiply(Ptemp_ani, opb='C',
+                                               symmetric=False,
+                                               beta=1, out=M_nn)
+                        domain_comm.sum(M_nn.data)
+                        M_nn.multiply(psit_nX, out=P_nX, beta=1.0, alpha=-1.0)
+                        M_nn.multiply(P_ani, out=P3_ani, beta=1.0, alpha=-1.0)
+                        M_nn.multiply(residual_nX, out=HP_nX,
+                                      beta=1.0, alpha=-1.0)
 
                 calculate_residuals(wfs.psit_nX,
                                     residual_nX,
@@ -524,7 +594,7 @@ class PPCG(PWFDEigensolver):
                     break_after_update = True
 
             P_ani.block_diag_multiply(dS_aii, out_ani=Ptemp_ani)
-            if self.include_cg:
+            if self.include_cg and not self.maintain_hp:
                 with tracectx('P-update'):
                     P_nX.matrix_elements(psit_nX, cc=True, out=M_nn,
                                          domain_sum=False,

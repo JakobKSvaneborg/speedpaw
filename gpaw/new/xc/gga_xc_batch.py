@@ -7,43 +7,36 @@ See also the LDA XC batch.
 from __future__ import annotations
 
 from functools import partial
+
 import numpy as np
 
-from gpaw.new.c import evaluate_pbe_gpu
-from gpaw.new.xc.paw_xc_batch import PAWXCBatch
-from gpaw.new.xc.lda_xc_batch import density_L_expansion, integrate_correction
-from gpaw.utilities.tensor_autograd import Engine, TensorResult
 from gpaw.gpu import cupy_is_fake
+from gpaw.new.c import evaluate_pbe_gpu
+from gpaw.new.xc.lda_xc_batch import prepare_xc_batch_matrices
+from gpaw.new.xc.paw_xc_batch import PAWXCBatch
 
 
-class PBEResult(TensorResult):
-    """PBE energy and its density and sigma partial derivatives."""
+def _radial_derivative(values, spacing, xp):
+    """Radial finite difference along the last axis."""
+    derivative = xp.empty_like(values)
+    derivative[..., 0] = (values[..., 1] - values[..., 0]) / spacing[0]
+    derivative[..., 1:-1] = 0.5 * (
+        values[..., 2:] - values[..., :-2]) / spacing[1:-1]
+    derivative[..., -1] = (values[..., -1] - values[..., -2]) / spacing[-1]
+    return derivative
 
-    def __init__(self,
-                 density: TensorResult,
-                 sigma: TensorResult,
-                 function):
-        xp = density.engine.xp
-        density_sx = density.value.reshape((density.value.shape[0], -1))
-        sigma_xr = sigma.value.reshape((sigma.value.shape[0], -1))
-        potential_sx = xp.zeros_like(density_sx)
-        sigma_derivative_xr = xp.empty_like(sigma_xr)
-        energy_r = xp.empty(density_sx.shape[1:], density.value.dtype)
-        function(density_sx, potential_sx, energy_r,
-                 sigma_xr, sigma_derivative_xr)
-        energy_r = energy_r.reshape(density.value.shape[1:])
-        super().__init__(
-            density.engine, energy_r,
-            density.indices.replace('s', '', 1))
-        self.density = density
-        self.sigma = sigma
-        self.potential = potential_sx.reshape(density.value.shape)
-        self.sigma_derivative = sigma_derivative_xr.reshape(sigma.value.shape)
-        self.parents = (density, sigma)
 
-    def _backward(self, gradient):
-        return ((self.density, self.potential * gradient[None]),
-                (self.sigma, self.sigma_derivative * gradient[None]))
+def _radial_derivative_backward(d_deriv, spacing, out) -> None:
+    """Accumulate adjoint of radial finite difference into ``out``."""
+    forward = d_deriv[..., 0] / spacing[0]
+    out[..., 0] -= forward
+    out[..., 1] += forward
+    centered = 0.5 * d_deriv[..., 1:-1] / spacing[1:-1]
+    out[..., 2:] += centered
+    out[..., :-2] -= centered
+    backward = d_deriv[..., -1] / spacing[-1]
+    out[..., -1] += backward
+    out[..., -2] -= backward
 
 
 class GGAXCCorrection(PAWXCBatch):
@@ -55,50 +48,115 @@ class GGAXCCorrection(PAWXCBatch):
             return
         xp = self.xp
         setup = self.setup
-        rgd = self.setup.xc_correction.rgd
+        rgd = setup.xc_correction.rgd
         self.radial_g = xp.asarray(rgd.r_g)
         self.radial_spacing_g = xp.asarray(rgd.dr_g)
         self.inverse_radius2_g = xp.zeros_like(self.radial_g)
-        self.inverse_radius2_g[self.radial_g != 0] = \
-            1. / self.radial_g[self.radial_g != 0]**2
+        self.inverse_radius2_g[self.radial_g != 0] = (
+            1.0 / self.radial_g[self.radial_g != 0]**2)
 
-        self.angular_gradient_nLv = xp.asarray(setup.xc_correction.rnablaY_nLv)
+        rnablaY_nLv = setup.xc_correction.rnablaY_nLv
+        self.angular_gradient_nLv = xp.asarray(rnablaY_nLv)
+        prepare_xc_batch_matrices(self)
+        nangular, nangular_L, ncart = rnablaY_nLv.shape
+        ang_grad_nV_L = rnablaY_nLv.transpose(0, 2, 1).reshape(
+            nangular * ncart, nangular_L)
+        self.ang_grad_nV_L = xp.asarray(ang_grad_nV_L)
+        self.ang_grad_L_nV = xp.asarray(ang_grad_nV_L.T.copy())
+
+    def _eval_grid_gga(self, D_saLq, radial_qg, radial_gq, core_sg):
+        xp = self.xp
+        saLg = D_saLq @ radial_qg
+        saLg[:, :, 0, :] += core_sg[:, None, :]
+
+        nspins, natoms, nangular_L, nradial = saLg.shape
+        nangular = self.angular_nL.shape[0]
+        ncart = self.angular_gradient_nLv.shape[2]
+
+        density_sang = self.angular_nL @ saLg
+        derivative_saLg = _radial_derivative(saLg, self.radial_spacing_g, xp)
+        radial_sang = self.angular_nL @ derivative_saLg
+        tangent_sanvg = (self.ang_grad_nV_L @ saLg).reshape(
+            (nspins, natoms, nangular, ncart, nradial))
+
+        inv_r2_g = self.inverse_radius2_g
+        if not self.spinpol:
+            tangent2_sang = (tangent_sanvg * tangent_sanvg).sum(axis=-2)
+            sigma_xang = (radial_sang * radial_sang +
+                          tangent2_sang * inv_r2_g)
+        else:
+            r_a, r_b = radial_sang[0], radial_sang[1]
+            t_a, t_b = tangent_sanvg[0], tangent_sanvg[1]
+            sigma_aa = r_a * r_a + (t_a * t_a).sum(axis=-2) * inv_r2_g
+            sigma_ab = r_a * r_b + (t_a * t_b).sum(axis=-2) * inv_r2_g
+            sigma_bb = r_b * r_b + (t_b * t_b).sum(axis=-2) * inv_r2_g
+            sigma_xang = xp.stack((sigma_aa, sigma_ab, sigma_bb), axis=0)
+
+        density_sx = density_sang.reshape((nspins, -1))
+        sigma_xr = sigma_xang.reshape((sigma_xang.shape[0], -1))
+        potential_sx = xp.zeros_like(density_sx)
+        sigma_derivative_xr = xp.empty_like(sigma_xr)
+        energy_r = xp.empty(density_sx.shape[1:], density_sang.dtype)
+        self.evaluate_xc(density_sx, potential_sx, energy_r,
+                         sigma_xr, sigma_derivative_xr)
+
+        energy_ang = energy_r.reshape((natoms, nangular, nradial))
+        energy_a = (energy_ang * self.quadrature_ng).sum(axis=(-2, -1))
+
+        quad = self.quadrature_ng[None, None, :, :]
+        d_density_sang = potential_sx.reshape(density_sang.shape) * quad
+        d_sigma_xang = sigma_derivative_xr.reshape(sigma_xang.shape) * quad
+
+        if not self.spinpol:
+            d_radial_sang = 2.0 * d_sigma_xang * radial_sang
+            d_tangent_sanvg = (
+                (2.0 * d_sigma_xang * inv_r2_g)[:, :, :, None, :] *
+                tangent_sanvg)
+        else:
+            d_aa = d_sigma_xang[0]
+            d_ab = d_sigma_xang[1]
+            d_bb = d_sigma_xang[2]
+            d_radial_sang = xp.empty_like(radial_sang)
+            d_radial_sang[0] = 2.0 * d_aa * r_a + d_ab * r_b
+            d_radial_sang[1] = 2.0 * d_bb * r_b + d_ab * r_a
+
+            d_aa_r2 = (d_aa * inv_r2_g)[:, :, None, :]
+            d_ab_r2 = (d_ab * inv_r2_g)[:, :, None, :]
+            d_bb_r2 = (d_bb * inv_r2_g)[:, :, None, :]
+            d_tangent_sanvg = xp.empty_like(tangent_sanvg)
+            d_tangent_sanvg[0] = 2.0 * d_aa_r2 * t_a + d_ab_r2 * t_b
+            d_tangent_sanvg[1] = 2.0 * d_bb_r2 * t_b + d_ab_r2 * t_a
+
+        d_saLg = self.angular_Ln @ d_density_sang
+        d_saLg += self.ang_grad_L_nV @ d_tangent_sanvg.reshape(
+            (nspins, natoms, nangular * ncart, nradial))
+        d_derivative_saLg = self.angular_Ln @ d_radial_sang
+        _radial_derivative_backward(
+            d_derivative_saLg, self.radial_spacing_g, d_saLg)
+        d_D_saLq = d_saLg @ radial_gq
+        return energy_a, d_D_saLq
 
     def evaluate(self):
         if self.setup.xc_correction is None:
             return super().evaluate()
 
-        engine = Engine(self.xp)
+        nspins, natoms, _ = self.density_sap.shape
+        _, nradial_q, nangular_L = self.basis_pqL.shape
+        D_saLq = (self.density_sap @ self.basis_p_Lq).reshape(
+            (nspins, natoms, nangular_L, nradial_q))
 
-        """Return polarized PBE energies and fill dE/dD_asp."""
-        # density_asp is the packed density matrix D_sp for each atom/spin.
-        density_sap = engine.requires_gradient(
-            self.density_sap, self.gradient_sap, 'sap')
-        # D_asLq holds spin-resolved density-expansion coefficients.
-        D_saLq = engine.einsum(
-            'sap,pqL->saLq', density_sap, self.basis_pqL)
-        ae_saLg = density_L_expansion(
-            engine, D_saLq, self.ae_radial_qg, self.nc0_sg,
-            self.xp)
-        pseudo_saLg = density_L_expansion(
-            engine, D_saLq, self.pseudo_radial_qg, self.nct0_sg,
-            self.xp)
-        # Densities are asng; sigma fields are axng with x=(aa, ab, bb).
-        ae_density_sang, ae_sigma_xang = get_density_and_grad(
-            engine, ae_saLg, self.angular_nL, self.angular_gradient_nLv,
-            self.radial_spacing_g, self.inverse_radius2_g, self.spinpol)
-        pseudo_density_sang, pseudo_sigma_xang = get_density_and_grad(
-            engine, pseudo_saLg, self.angular_nL, self.angular_gradient_nLv,
-            self.radial_spacing_g, self.inverse_radius2_g, self.spinpol)
-        energy_a = integrate_correction(
-            engine,
-            PBEResult(ae_density_sang, ae_sigma_xang, self.evaluate_xc),
-            PBEResult(pseudo_density_sang, pseudo_sigma_xang,
-                      self.evaluate_xc),
-            self.angular_weight_n, self.radial_weight_g,
-            self.reference_energy)
-        energy_a.backward()
-        return energy_a.value, self.gradient_sap
+        ae_energy_a, d_D_ae = self._eval_grid_gga(
+            D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg)
+        ps_energy_a, d_D_ps = self._eval_grid_gga(
+            D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
+            self.nct0_sg)
+
+        energy_a = ae_energy_a - ps_energy_a - self.reference_energy
+        d_D_saLq = d_D_ae - d_D_ps
+        self.gradient_sap[:] = (
+            d_D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)) @
+            self.basis_Lq_p)
+        return energy_a, self.gradient_sap
 
 
 class PBEXCCorrection(GGAXCCorrection):
@@ -116,7 +174,7 @@ def _evaluate_pbe_cpu(functional,
                       energy_x,
                       sigma_xr,
                       sigma_derivative_xr):
-    """Adapt GPAW's CPU PBE evaluator to the result-node convention."""
+    """Adapt GPAW's CPU PBE evaluator to the batch convention."""
     # In case of cpupy we want to get the _data object (the numpy array)
     density_sx = getattr(density_sx, '_data', density_sx)
     potential_sx = getattr(potential_sx, '_data', potential_sx)
@@ -128,55 +186,3 @@ def _evaluate_pbe_cpu(functional,
     functional.xc.kernel.calculate(
         energy_x, density_sx, potential_sx,
         sigma_xr, sigma_derivative_xr)
-
-
-def get_density_and_grad(engine: Engine,
-                         density_saLg: TensorResult,
-                         angular_nL,
-                         angular_gradient_nLv,
-                         radial_spacing_g,
-                         inverse_radius2_g,
-                         spinpol: bool
-                         ) -> tuple[TensorResult, TensorResult]:
-    """Construct two densities and aa/ab/bb sigma on the full radial grid."""
-    # density_asng contains n_s(r) for both spins.
-    density_sang = engine.einsum('nL,saLg->sang', angular_nL, density_saLg)
-    derivative_saLg = engine.radial_derivative(density_saLg, radial_spacing_g)
-    # radial_asng contains the radial gradient component for both spins.
-    radial_sang = engine.einsum('nL,saLg->sang', angular_nL, derivative_saLg)
-    tangent_sanvg = engine.einsum('nLv,saLg->sanvg', angular_gradient_nLv,
-                                  density_saLg)
-
-    inverse_radius2_11g = inverse_radius2_g[None, None, :]
-    if not spinpol:
-        # tangent2_ang is the squared angular component before division by r**2
-        tangent2_sang = engine.sum(tangent_sanvg * tangent_sanvg, axis=-2)
-        sigma_sang = (radial_sang * radial_sang +
-                      tangent2_sang * inverse_radius2_11g)
-        return density_sang, sigma_sang
-
-    radial_a_ang = radial_sang.slice(
-        (0, slice(None), slice(None), slice(None)), 'ang')
-    radial_b_ang = radial_sang.slice(
-        (1, slice(None), slice(None), slice(None)), 'ang')
-    tangent_a_anvg = tangent_sanvg.slice(
-        (0, slice(None), slice(None), slice(None), slice(None)), 'anvg')
-    tangent_b_anvg = tangent_sanvg.slice(
-        (1, slice(None), slice(None), slice(None), slice(None)), 'anvg')
-
-    def sigma(radial_left, radial_right, tangent_left, tangent_right):
-        """Form one grad(n_left) dot grad(n_right) field."""
-        tangent2_ang = engine.sum(
-            tangent_left * tangent_right, axis=-2)
-        return (radial_left * radial_right +
-                tangent2_ang * inverse_radius2_11g)
-
-    sigma_aa_ang = sigma(
-        radial_a_ang, radial_a_ang, tangent_a_anvg, tangent_a_anvg)
-    sigma_ab_ang = sigma(
-        radial_a_ang, radial_b_ang, tangent_a_anvg, tangent_b_anvg)
-    sigma_bb_ang = sigma(
-        radial_b_ang, radial_b_ang, tangent_b_anvg, tangent_b_anvg)
-    sigma_xang = engine.stack(
-        (sigma_aa_ang, sigma_ab_ang, sigma_bb_ang), 0, 'xang')
-    return density_sang, sigma_xang

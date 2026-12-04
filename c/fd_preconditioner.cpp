@@ -202,7 +202,21 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const double_complex* ph;
     ph = (real != 0) ? NULL : COMPLEXP(phases);
 
-    int chunksize = 1; // Use a single chunk for a while
+    int chunksize = (size0 > 262144) ? 4 : 8;
+    if (chunksize > nin)
+        chunksize = (nin > 0) ? nin : 1;
+
+    int max_threads = 1;
+#ifdef _OPENMP
+    max_threads = omp_get_max_threads();
+#endif
+    bc_ensure_threads(rest0->bc, max_threads);
+    bc_ensure_threads(rest1->bc, max_threads);
+    bc_ensure_threads(intp1->bc, max_threads);
+    bc_ensure_threads(intp2->bc, max_threads);
+    bc_ensure_threads(kin0->bc, max_threads);
+    bc_ensure_threads(kin1->bc, max_threads);
+    bc_ensure_threads(kin2->bc, max_threads);
 
     #pragma omp parallel
     {

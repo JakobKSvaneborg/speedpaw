@@ -63,11 +63,32 @@ class FDHamiltonian(Hamiltonian):
 
     def calculate_kinetic_energy(self, wfs, skip_sum=False):
         e_kin = 0.0
-        for f, psit_R in zip(wfs.myocc_n, wfs.psit_nX):
-            if f > 1.0e-10:
-                e_kin += f * psit_R.integrate(self.kin(psit_R), skip_sum).real
+        mask = wfs.myocc_n > 1.0e-10
+        if mask.any():
+            xp = wfs.xp
+            desc = wfs.psit_nX.desc
+            f_occ = wfs.myocc_n[mask]
+            idx = np.flatnonzero(mask)
+            if idx[-1] - idx[0] + 1 == len(idx):
+                psit_occ = wfs.psit_nX[idx[0]:idx[-1] + 1]
+            else:
+                psit_occ = wfs.psit_nX[mask]
+            nocc = len(f_occ)
+            batch = min(16, nocc)
+            kin_buf = desc.empty(batch, xp=xp)
+            for b0 in range(0, nocc, batch):
+                b1 = min(b0 + batch, nocc)
+                nb = b1 - b0
+                kin_b = kin_buf[:nb]
+                psit_b = psit_occ[b0:b1]
+                self.kin(psit_b, kin_b)
+                p2d = psit_b.data.reshape(nb, -1)
+                k2d = kin_b.data.reshape(nb, -1)
+                for f, p, k in zip(f_occ[b0:b1], p2d, k2d):
+                    e_kin += float(f) * float(xp.vdot(p, k).real)
+            e_kin *= desc.dv
         if not skip_sum:
-            e_kin = psit_R.desc.comm.sum_scalar(e_kin)
+            e_kin = wfs.psit_nX.desc.comm.sum_scalar(e_kin)
             e_kin = wfs.band_comm.sum_scalar(e_kin)
         return e_kin * wfs.spin_degeneracy
 

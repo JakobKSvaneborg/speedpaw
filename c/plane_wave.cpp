@@ -79,6 +79,141 @@ PyObject *pw_precond(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+static inline void gpaw_sincos(double x, double* s, double* c)
+{
+#if defined(__GLIBC__)
+    sincos(x, s, c);
+#else
+    *s = std::sin(x);
+    *c = std::cos(x);
+#endif
+}
+
+template <bool is_complex, bool swap_ri>
+static inline void pwlfc_expand_j_tile(
+    int len,
+    int nsplines,
+    int nL,
+    int nI,
+    int G0,
+    int s,
+    int l,
+    int I1,
+    double sr,
+    double si,
+    const double* f_Gs,
+    const double* Y_GL,
+    const double* emiGR_r,
+    const double* emiGR_i,
+    double* f_GI)
+{
+    const int l2 = l * l;
+    const int nm = 2 * l + 1;
+    for (int g = 0; g < len; g++) {
+        const size_t G = (size_t)(G0 + g);
+        const double fs = f_Gs[G * nsplines + s];
+        const double f1_r = (swap_ri ? emiGR_i[g] : emiGR_r[g]) * (sr * fs);
+        const double f1_i = (swap_ri ? emiGR_r[g] : emiGR_i[g]) * (si * fs);
+        const double* __restrict Y = Y_GL + G * nL + l2;
+        if constexpr (is_complex) {
+            double* __restrict out = f_GI + 2 * (G * nI + I1);
+            for (int m = 0; m < nm; m++) {
+                const double y = Y[m];
+                out[2 * m + 0] = f1_r * y;
+                out[2 * m + 1] = f1_i * y;
+            }
+        } else {
+            double* __restrict out_r = f_GI + 2 * G * nI + I1;
+            double* __restrict out_i = out_r + nI;
+            for (int m = 0; m < nm; m++) {
+                const double y = Y[m];
+                out_r[m] = f1_r * y;
+                out_i[m] = f1_i * y;
+            }
+        }
+    }
+}
+
+template <bool is_complex>
+static void pwlfc_expand_impl(
+    int nG,
+    int nJ,
+    int nL,
+    int nsplines,
+    int nI,
+    bool cc,
+    const double* f_Gs,
+    const double* GK_Gv,
+    const double* pos_av,
+    const double_complex* eikR_a,
+    const double* Y_GL,
+    const npy_int32* l_s,
+    const npy_int32* a_J,
+    const npy_int32* s_J,
+    double* f_GI)
+{
+    constexpr int TILE = 128;
+    double f0_buf[TILE];
+    double emiGR_r[TILE];
+    double emiGR_i[TILE];
+
+    for (int G0 = 0; G0 < nG; G0 += TILE) {
+        const int len = (G0 + TILE <= nG) ? TILE : (nG - G0);
+        const double* gk = GK_Gv + (size_t)3 * G0;
+        int J1 = 0;
+        int I1 = 0;
+        while (J1 < nJ) {
+            const int a = a_J[J1];
+            int J2 = J1 + 1;
+            while (J2 < nJ && a_J[J2] == a)
+                J2++;
+
+            const double px = pos_av[3 * a + 0];
+            const double py = pos_av[3 * a + 1];
+            const double pz = pos_av[3 * a + 2];
+            const double er = creal(eikR_a[a]);
+            const double ei = cimag(eikR_a[a]);
+
+            for (int g = 0; g < len; g++) {
+                f0_buf[g] = (gk[3 * g + 0] * px +
+                             gk[3 * g + 1] * py +
+                             gk[3 * g + 2] * pz);
+            }
+            for (int g = 0; g < len; g++) {
+                double s, c;
+                gpaw_sincos(f0_buf[g], &s, &c);
+                emiGR_r[g] = c * er + s * ei;
+                emiGR_i[g] = c * ei - s * er;
+            }
+
+            for (int J = J1; J < J2; J++) {
+                const int s = s_J[J];
+                const int l = l_s[s];
+                if (l < 0)
+                    continue;
+                const int mod4 = l & 3;
+                const bool swap_ri = (mod4 & 1) != 0;
+                const double sr = (mod4 >= 2) ? -1.0 : 1.0;
+                double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
+                if (cc)
+                    si = -si;
+
+                if (swap_ri) {
+                    pwlfc_expand_j_tile<is_complex, true>(
+                        len, nsplines, nL, nI, G0, s, l, I1,
+                        sr, si, f_Gs, Y_GL, emiGR_r, emiGR_i, f_GI);
+                } else {
+                    pwlfc_expand_j_tile<is_complex, false>(
+                        len, nsplines, nL, nI, G0, s, l, I1,
+                        sr, si, f_Gs, Y_GL, emiGR_r, emiGR_i, f_GI);
+                }
+                I1 += 2 * l + 1;
+            }
+            J1 = J2;
+        }
+    }
+}
+
 PyObject *pwlfc_expand(PyObject *self, PyObject *args)
 {
     // This algorithm depends on a_J being sorted, for
@@ -103,7 +238,7 @@ PyObject *pwlfc_expand(PyObject *self, PyObject *args)
 
     CHK_ARRAY(f_Gs_obj);
     CHK_ARRAY(GK_Gv_obj);
-    CHK_ARRAY(GK_Gv_obj);
+    CHK_ARRAY(pos_av_obj);
     CHK_ARRAY(eikR_a_obj);
     CHK_ARRAY(Y_GL_obj);
     CHK_ARRAY(l_s_obj);
@@ -126,67 +261,18 @@ PyObject *pwlfc_expand(PyObject *self, PyObject *args)
     int nJ = PyArray_DIM(a_J_obj, 0);
     int nL = PyArray_DIM(Y_GL_obj, 1);
     int nsplines = PyArray_DIM(f_Gs_obj, 1);
+    int nI = PyArray_DIM(f_GI_obj, 1);
 
-    double_complex imag_powers[4] = {1.0, -I, -1.0, I};
-
-    double_complex emiGR = 0;
-
-    if (PyArray_ITEMSIZE(f_GI_obj) == 16)
-        for(int G = 0; G < nG; G++) {
-            int a_old = -1;
-            for (int J = 0; J < nJ; J++) {
-                int s = s_J[J];
-                int l = l_s[s];
-
-                if (a_J[J] != a_old) {
-                    a_old = a_J[J];
-                    double f0 = (GK_Gv[0] * pos_av[0 + 3 * a_old] +
-                                 GK_Gv[1] * pos_av[1 + 3 * a_old] +
-                                 GK_Gv[2] * pos_av[2 + 3 * a_old]);
-                    emiGR = (cos(f0) - I * sin(f0)) * eikR_a[a_old];
-                }
-                double_complex f1 = (emiGR *
-                                     f_Gs[s] * imag_powers[l % 4]);
-                for (int m = 0; m < 2 * l + 1; m++) {
-                    double_complex f = f1 * Y_GL[l * l + m];
-                    *f_GI++ = creal(f);
-                    *f_GI++ = cc ? -cimag(f) : cimag(f);
-                }
-            }
-            f_Gs += nsplines;
-            GK_Gv += 3;
-            Y_GL += nL;
-        }
-    else {
-        int nI = PyArray_DIM(f_GI_obj, 1);
-        for(int G = 0; G < nG; G++) {
-            int a_old = -1;
-            for (int J = 0; J < nJ; J++) {
-                int s = s_J[J];
-                int l = l_s[s];
-
-                if (a_J[J] != a_old) {
-                    a_old = a_J[J];
-                    double f0 = (GK_Gv[0] * pos_av[0 + 3 * a_old] +
-                                 GK_Gv[1] * pos_av[1 + 3 * a_old] +
-                                 GK_Gv[2] * pos_av[2 + 3 * a_old]);
-                    emiGR = (cos(f0) - I * sin(f0)) * eikR_a[a_old];
-                }
-
-                double_complex f1 = (emiGR *
-                                     f_Gs[s] * imag_powers[l % 4]);
-                for (int m = 0; m < 2 * l + 1; m++) {
-                    double_complex f = f1 * Y_GL[l * l + m];
-                    f_GI[0] = creal(f);
-                    f_GI[nI] = cc ? -cimag(f) : cimag(f);
-                    f_GI++;
-                }
-            }
-            f_Gs += nsplines;
-            GK_Gv += 3;
-            Y_GL += nL;
-            f_GI += nI;
-        }
+    if (PyArray_ITEMSIZE(f_GI_obj) == 16) {
+        pwlfc_expand_impl<true>(
+            nG, nJ, nL, nsplines, nI, cc != 0,
+            f_Gs, GK_Gv, pos_av, eikR_a, Y_GL,
+            l_s, a_J, s_J, f_GI);
+    } else {
+        pwlfc_expand_impl<false>(
+            nG, nJ, nL, nsplines, nI, cc != 0,
+            f_Gs, GK_Gv, pos_av, eikR_a, Y_GL,
+            l_s, a_J, s_J, f_GI);
     }
 
     Py_RETURN_NONE;
