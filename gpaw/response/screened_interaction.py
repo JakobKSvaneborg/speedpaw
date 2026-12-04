@@ -10,6 +10,7 @@ from gpaw.response.dielectric_calculator import DielectricFunctionCalculator
 from gpaw.response.hilbert import GWHilbertTransforms
 from gpaw.response.mpa_interpolation import RESolver
 from gpaw.response.q0_correction import Q0Correction
+from gpaw.utilities.blas import mmm
 
 
 class GammaIntegrationMode:
@@ -155,6 +156,7 @@ class WBaseCalculator():
         self.xckernel = xckernel
         self.integrate_gamma = integrate_gamma
         self.eta = eta
+        self._wstc_cache = {}
 
         if q0_correction:
             assert self.coulomb.truncation == '2D'
@@ -170,6 +172,17 @@ class WBaseCalculator():
                                + 'on a %dx%dx%d grid' % tuple(npts_c))
         else:
             self.q0_corrector = None
+
+    def get_wstc(self, cell_cv, N_c):
+        """Return a cached WignerSeitzTruncatedCoulomb for (cell_cv, N_c)."""
+        key = (tuple(np.round(np.asarray(cell_cv, dtype=float).ravel(), 12)),
+               tuple(int(x) for x in N_c))
+        wstc = self._wstc_cache.get(key)
+        if wstc is None:
+            from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
+            wstc = WignerSeitzTruncatedCoulomb(cell_cv, N_c)
+            self._wstc_cache[key] = wstc
+        return wstc
 
     def get_V0sqrtV0(self, chi0):
         """
@@ -225,7 +238,7 @@ class WCalculator(WBaseCalculator):
         # HT used to calculate convulution between time-ordered G and W
         hilbert_transform = GWHilbertTransforms(chi0.wd.omega_w, self.eta)
         with self.context.timer('Hilbert'):
-            HW_swgG = hilbert_transform(W_WgG)
+            HW_swgG = hilbert_transform.transform_inplace_pair(W_WgG)
 
         factor = 1.0 / (self.qd.nbzkpts * 2 * pi * self.gs.volume)
         return FullFrequencyHWModel(chi0.wd, HW_swgG, factor)
@@ -256,9 +269,7 @@ class WCalculator(WBaseCalculator):
         self.context.timer.start('Dyson eq.')
 
         if self.integrate_gamma.is_Wigner_Seitz:
-            from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
-            wstc = WignerSeitzTruncatedCoulomb(chi0.qpd.gd.cell_cv,
-                                               dfc.coulomb.N_c)
+            wstc = self.get_wstc(chi0.qpd.gd.cell_cv, dfc.coulomb.N_c)
             sqrtV_G = wstc.get_potential(chi0.qpd)**0.5
         else:
             sqrtV_G = dfc.sqrtV_G
@@ -442,33 +453,78 @@ class FullFrequencyHWModel(HWModel):
 
         myn_mg = n_mG[:, myslice]
         nc_mG = n_mG.conj()
+        nG_loc = myn_mg.shape[1]
+        nG = nc_mG.shape[1]
 
         # Interpolation indexes w + 1, therefore - 2 here
         valid_m = (w_m <= len(wd) - 2)
 
-        # Bands sharing s and w are grouped together so we only get
-        # one matrix multiplication for each s and w
+        # Sort bands by w_m within each branch so every active frequency
+        # grid point HW_swgG[s][wg] is contracted in one contiguous GEMM
+        # across both [wg - 1, wg] (upper) and [wg, wg + 1] (lower) brackets.
+        Y_buf = None
         for s in range(len(self.HW_swgG)):
-            in_branch_m = valid_m * (s_m == s)
-            for w in np.unique(w_m[in_branch_m]):
-                idxs = np.flatnonzero(in_branch_m * (w_m == w))
-                o1 = wd.omega_w[w]
-                o2 = wd.omega_w[w + 1]
-                # The contraction is linear in HW, so contract with the
-                # two bracketing frequency points and interpolate the
-                # scalars.
-                x1_r = np.einsum('rG,rG->r',
-                                 myn_mg[idxs] @ self.HW_swgG[s][w],
-                                 nc_mG[idxs])
-                x2_r = np.einsum('rG,rG->r',
-                                 myn_mg[idxs] @ self.HW_swgG[s][w + 1],
-                                 nc_mG[idxs])
-                p_r = self.factor * wsign_m[idxs]
-                o_r = o_m[idxs]
-                sigma_m[idxs] = -1j * p_r * (
-                    (o_r - o1) * x2_r + (o2 - o_r) * x1_r) / (o2 - o1)
-                dsigma_m[idxs] = -1j * p_r * wsign_m[idxs] * (
-                    x2_r - x1_r) / (o2 - o1)
+            valid_idx = np.flatnonzero(valid_m & (s_m == s))
+            if len(valid_idx) == 0:
+                continue
+
+            order = np.argsort(w_m[valid_idx], kind='mergesort')
+            sorted_idx = valid_idx[order]
+            sorted_w = w_m[sorted_idx]
+            myn_s = np.ascontiguousarray(myn_mg[sorted_idx], dtype=complex)
+            nc_s = np.ascontiguousarray(nc_mG[sorted_idx], dtype=complex)
+
+            unique_w, starts, counts = np.unique(
+                sorted_w, return_index=True, return_counts=True)
+            ranges = {int(w): (int(st), int(st + cnt))
+                      for w, st, cnt in zip(unique_w, starts, counts)}
+            active_wg = sorted({int(w) for w in unique_w}
+                               | {int(w) + 1 for w in unique_w})
+
+            N_s = len(sorted_idx)
+            x1_all = np.empty(N_s, dtype=complex)
+            x2_all = np.empty(N_s, dtype=complex)
+
+            for wg in active_wg:
+                has_prev = (wg - 1) in ranges
+                has_curr = wg in ranges
+                if has_prev and has_curr:
+                    p0, p1 = ranges[wg - 1]
+                    _, p2 = ranges[wg]
+                elif has_prev:
+                    p0, p1 = ranges[wg - 1]
+                    p2 = p1
+                else:
+                    p0, p2 = ranges[wg]
+                    p1 = p0
+
+                nc_blk = p2 - p0
+                if nG_loc == 0 or nG == 0:
+                    dots = np.zeros(nc_blk, dtype=complex)
+                else:
+                    if Y_buf is None or Y_buf.shape[0] < nc_blk:
+                        Y_buf = np.empty((nc_blk, nG), dtype=complex)
+                    Y = Y_buf[:nc_blk]
+                    HW_wg = np.ascontiguousarray(
+                        self.HW_swgG[s][wg], dtype=complex)
+                    mmm(1.0, myn_s[p0:p2], 'N', HW_wg, 'N', 0.0, Y)
+                    dots = np.einsum('rG,rG->r', Y, nc_s[p0:p2])
+
+                if p1 > p0:
+                    x2_all[p0:p1] = dots[:p1 - p0]
+                if p2 > p1:
+                    x1_all[p1:p2] = dots[p1 - p0:]
+
+            o1_s = wd.omega_w[sorted_w]
+            o2_s = wd.omega_w[sorted_w + 1]
+            inv_do = 1.0 / (o2_s - o1_s)
+            wsign_s = wsign_m[sorted_idx]
+            p_s = -1j * self.factor * wsign_s * inv_do
+            o_s = o_m[sorted_idx]
+            sigma_m[sorted_idx] = p_s * (
+                (o_s - o1_s) * x2_all + (o2_s - o_s) * x1_all)
+            dsigma_m[sorted_idx] = p_s * wsign_s * (x2_all - x1_all)
+
         return sigma_m, dsigma_m
 
 
@@ -536,9 +592,7 @@ class MPACalculator(WBaseCalculator):
                                                   self.mpa['npoles'], 'wGG')
 
         if self.integrate_gamma.is_Wigner_Seitz:
-            from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
-            wstc = WignerSeitzTruncatedCoulomb(chi0.qpd.gd.cell_cv,
-                                               dfc.coulomb.N_c)
+            wstc = self.get_wstc(chi0.qpd.gd.cell_cv, dfc.coulomb.N_c)
             sqrtV_G = wstc.get_potential(chi0.qpd)**0.5
         else:
             sqrtV_G = dfc.sqrtV_G

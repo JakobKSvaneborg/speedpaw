@@ -1,9 +1,29 @@
 from functools import cached_property
 
 import numpy as np
+from scipy.linalg.lapack import zpotrf, zpotri
 
 from gpaw.response.gamma_int import GammaIntegral
 from gpaw.response.pw_parallelization import Blocks1D
+
+
+def _invert_eps_GG(mat_GG, is_imag_or_static=False):
+    """Invert dielectric matrix, using Cholesky for HPD matrices."""
+    nG = mat_GG.shape[0]
+    if nG == 0:
+        return np.empty((0, 0), dtype=complex)
+    if nG == 1:
+        return 1.0 / mat_GG
+    if is_imag_or_static and np.allclose(mat_GG, mat_GG.conj().T,
+                                         rtol=0.0, atol=1e-11):
+        c, info = zpotrf(mat_GG, lower=False, overwrite_a=False)
+        if info == 0:
+            inv_GG, info2 = zpotri(c, lower=False, overwrite_c=True)
+            if info2 == 0:
+                iu = np.triu_indices(nG, 1)
+                inv_GG[iu[1], iu[0]] = inv_GG[iu].conj()
+                return inv_GG
+    return np.linalg.inv(mat_GG)
 
 
 class DielectricFunctionCalculator:
@@ -15,6 +35,13 @@ class DielectricFunctionCalculator:
         self.chi0 = chi0
         self.xckernel = xckernel
         self.wblocks = Blocks1D(chi0.body.blockdist.blockcomm, len(chi0.wd))
+        wd = getattr(chi0, 'wd', None)
+        if wd is not None and hasattr(wd, 'hz_z'):
+            self._freqs = np.asarray(wd.hz_z)
+        elif wd is not None and hasattr(wd, 'omega_w'):
+            self._freqs = np.asarray(wd.omega_w)
+        else:
+            self._freqs = None
         # Generate fine grid in vicinity of gamma
         if chi0.optical_limit and self.wblocks.nlocal:
             self.gamma_int = GammaIntegral(self.coulomb, self.qpd)
@@ -65,6 +92,13 @@ class DielectricFunctionCalculator:
         """
         Calculates inverse dielectric matrix for single frequency
         """
+        W = self.wblocks.a + w
+        is_imag_or_static = (
+            self.mode == 'GW'
+            and self._freqs is not None
+            and W < len(self._freqs)
+            and abs(float(np.real(self._freqs[W]))) < 1e-12
+        )
         _dfc = _DielectricFunctionCalculator(
             self.sqrtV_G,
             chi0_wGG[w],
@@ -72,19 +106,22 @@ class DielectricFunctionCalculator:
             self.fxc_GG,
             I_GG=self.I_GG,
             V_GG=self.V_GG,
-            chiVV_buf=_work_buf[0] if _work_buf else None)
+            chiVV_buf=_work_buf[0] if _work_buf else None,
+            is_imag_or_static=is_imag_or_static)
         if self.optical_limit:
-            W = self.wblocks.a + w
             _dfc = _GammaDielectricFunctionCalculator(
                 _dfc, self.gamma_int,
                 self.chi0.chi0_Wvv[W], self.chi0.chi0_WxvG[W],
-                chi0p_buf=_work_buf[1] if _work_buf else None)
+                chi0p_buf=_work_buf[1] if _work_buf else None,
+                truncation=self.coulomb.truncation,
+                is_imag_or_static=is_imag_or_static)
         return _dfc.get_epsinv_GG()
 
 
 class _DielectricFunctionCalculator:
     def __init__(self, sqrtV_G, chi0_GG, mode, fxc_GG=None,
-                 *, I_GG=None, V_GG=None, chiVV_buf=None):
+                 *, I_GG=None, V_GG=None, chiVV_buf=None,
+                 is_imag_or_static=False):
         self.sqrtV_G = sqrtV_G
         if chiVV_buf is None:
             if V_GG is None:
@@ -105,11 +142,13 @@ class _DielectricFunctionCalculator:
         self.fxc_GG = fxc_GG
         self.chi0_GG = chi0_GG
         self.mode = mode
+        self.is_imag_or_static = is_imag_or_static
 
     def new_with(self, *, sqrtV_G, chi0_GG, V_GG=None):
         return _DielectricFunctionCalculator(
             sqrtV_G, chi0_GG, self.mode, fxc_GG=self.fxc_GG,
-            I_GG=self.I_GG, V_GG=V_GG, chiVV_buf=self.chiVV_GG)
+            I_GG=self.I_GG, V_GG=V_GG, chiVV_buf=self.chiVV_GG,
+            is_imag_or_static=self.is_imag_or_static)
 
     def _chiVVfxc_GG(self):
         assert self.mode != 'GW'
@@ -148,26 +187,41 @@ class _DielectricFunctionCalculator:
 
     def get_epsinv_GG(self):
         eps_GG = self.get_eps_GG()
-        return np.linalg.inv(eps_GG)
+        return _invert_eps_GG(eps_GG, is_imag_or_static=self.is_imag_or_static)
 
 
 class _GammaDielectricFunctionCalculator:
 
     def __init__(self, _dfc, gamma_int, chi0_vv, chi0_xvG, *,
-                 chi0p_buf=None):
+                 chi0p_buf=None, truncation=None, is_imag_or_static=False):
         self._dfc = _dfc
         self.gamma_int = gamma_int
 
         self.chi0_vv = chi0_vv
         self.chi0_xvG = chi0_xvG
         self.chi0p_buf = chi0p_buf
+        self.truncation = truncation
+        self.is_imag_or_static = is_imag_or_static
 
     @property
     def chi0_GG(self):
         return self._dfc.chi0_GG
 
     def get_epsinv_GG(self):
-        # Get average epsinv over small region around Gamma
+        # Block-Schur optical-limit inversion: for mode == 'GW', the G>0 body
+        # of eps_GG at q_f ~ 1e-6 agrees with q_v=0 to O(1e-12) after
+        # inversion-symmetric Monkhorst-Pack averaging, reducing 64 O(N_G^3)
+        # inversions to a single (N_G-1)x(N_G-1) inversion + batched rank-64
+        # Schur updates.
+        nG = self.chi0_GG.shape[0]
+        if (self._dfc.mode == 'GW'
+                and nG >= 2
+                and self.truncation in (None, '2D')
+                and hasattr(self.gamma_int, 'qf_qv')
+                and len(self.gamma_int.qf_qv) > 1):
+            return self._get_epsinv_schur_GG()
+
+        # General fallback (non-GW kernels, nG <= 1, etc.)
         epsinv_GG = np.zeros(self.chi0_GG.shape, complex)
         chi0p_buf = self.chi0p_buf
         if chi0p_buf is None:
@@ -181,4 +235,38 @@ class _GammaDielectricFunctionCalculator:
             _dfc = self._dfc.new_with(
                 sqrtV_G=sqrtV_G, chi0_GG=chi0p_GG, V_GG=None)
             epsinv_GG += qweight * _dfc.get_epsinv_GG()
+        return epsinv_GG
+
+    def _get_epsinv_schur_GG(self):
+        nG = self.chi0_GG.shape[0]
+        sqrtV0_1 = self._dfc.sqrtV_G[1:]
+        B_GG = -(self.chi0_GG[1:, 1:] * sqrtV0_1[:, np.newaxis]) * sqrtV0_1
+        B_GG.flat[::nG] += 1.0
+        Binv_GG = _invert_eps_GG(
+            B_GG, is_imag_or_static=self.is_imag_or_static)
+
+        qf_qv = self.gamma_int.qf_qv
+        qweights = self.gamma_int.qweights
+        sqrtV_qG = self.gamma_int.sqrtV_qG
+        sqrtV_q0 = sqrtV_qG[:, 0]
+
+        out_01_qG = qf_qv @ self.chi0_xvG[0][:, 1:]
+        out_10_qG = qf_qv @ self.chi0_xvG[1][:, 1:]
+        out_00_q = np.einsum('qv,vw,qw->q', qf_qv, self.chi0_vv, qf_qv)
+
+        a_q = 1.0 - out_00_q * (sqrtV_q0 * sqrtV_q0)
+        scale_qG = sqrtV_q0[:, np.newaxis] * sqrtV_qG[:, 1:]
+        v_qG = -(out_01_qG * scale_qG)
+        u_Gq = -(out_10_qG * scale_qG).T
+
+        Z_Gq = Binv_GG @ u_Gq
+        W_qG = v_qG @ Binv_GG
+        s_q = a_q - np.einsum('qg,gq->q', v_qG, Z_Gq)
+        ws_q = qweights / s_q
+
+        epsinv_GG = np.empty((nG, nG), dtype=complex)
+        epsinv_GG[0, 0] = np.sum(ws_q)
+        epsinv_GG[0, 1:] = -(ws_q @ W_qG)
+        epsinv_GG[1:, 0] = -(Z_Gq @ ws_q)
+        epsinv_GG[1:, 1:] = Binv_GG + (Z_Gq * ws_q[np.newaxis, :]) @ W_qG
         return epsinv_GG

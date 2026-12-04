@@ -68,7 +68,8 @@ class WingSymmetryOperators(HeadSymmetryOperators):
         A_flat = A_Gwxv.reshape(nG, K * 3)
         acc = np.zeros((nG, nw, 2, 3), dtype=A_wxvG.dtype)
         acc_2d = acc.reshape(nG * K, 3)
-        Gchunk = min(nG, 512)
+        Gchunk = max(1, min(nG, 512,
+                            (32 * 1024 * 1024) // max(1, K * 3 * 16)))
         buf = np.empty((Gchunk, K, 3), dtype=A_wxvG.dtype)
         use_mmm = (A_wxvG.dtype == np.complex128)
 

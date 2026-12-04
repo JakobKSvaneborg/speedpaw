@@ -132,8 +132,8 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
-  int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-  int ng2 = bc->ndouble * size2[0] * size2[1] * size2[2];
+  ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+  ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
   MPI_Request recvreq[2];
   MPI_Request sendreq[2];
@@ -154,8 +154,8 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
     {
       if (n + chunksize >= end && chunksize > 1)
         chunksize = end - n;
-      my_in = in + n * ng;
-      my_out = out + n * ng;
+      my_in = in + (ptrdiff_t)n * ng;
+      my_out = out + (ptrdiff_t)n * ng;
       for (int i = 0; i < 3; i++)
         {
           bc_unpack1(bc, my_in, buf, i,
@@ -165,7 +165,8 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
           bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
         }
       for (int m = 0; m < chunksize; m++)
-        eval_fd_stencil(&self->stencil, buf + m * ng2, vt, my_out + m * ng, real);
+        eval_fd_stencil(&self->stencil, buf + (ptrdiff_t)m * ng2, vt,
+                        my_out + (ptrdiff_t)m * ng, real);
     }
 }
 
@@ -191,8 +192,8 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
-  int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-  int ng2 = bc->ndouble * size2[0] * size2[1] * size2[2];
+  ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+  ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
   MPI_Request recvreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
   MPI_Request sendreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
@@ -213,14 +214,18 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
   if (chunk > chunksize)
     chunk = chunksize;
 
+  const ptrdiff_t cs_ng2 = ng2 * (ptrdiff_t)chunksize;
+  const ptrdiff_t cs_maxrecv = bc->maxrecv * (ptrdiff_t)chunksize;
+  const ptrdiff_t cs_maxsend = bc->maxsend * (ptrdiff_t)chunksize;
+
   int odd = 0;
-  const double* my_in = in + start * ng;
+  const double* my_in = in + (ptrdiff_t)start * ng;
   double* my_out;
   for (int i = 0; i < 3; i++)
-    bc_unpack1(bc, my_in, buf + odd * ng2 * chunksize, i,
+    bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
                recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-               recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2,
-               sendbuf + odd * bc->maxsend * chunksize + i * bc->maxsend * chunksize * GPAW_ASYNC2,
+               recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+               sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
                ph + 2 * i, thread_id, chunk);
   odd = odd ^ 1;
   int last_chunk = chunk;
@@ -232,42 +237,42 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
 
       if (n + last_chunk >= end && last_chunk > 1)
         last_chunk = end - n;
-      my_in = in + n * ng;
-      my_out = out + (n-chunk) * ng;
+      my_in = in + (ptrdiff_t)n * ng;
+      my_out = out + (ptrdiff_t)(n - chunk) * ng;
       for (int i = 0; i < 3; i++)
         {
-          bc_unpack1(bc, my_in, buf + odd * ng2 * chunksize, i,
+          bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
                      recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-                     recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2,
-                     sendbuf + odd * bc->maxsend * chunksize + i * bc->maxsend * chunksize * GPAW_ASYNC2,
+                     recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+                     sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
                      ph + 2 * i, thread_id, last_chunk);
         }
       odd = odd ^ 1;
       for (int i = 0; i < 3; i++)
         {
-          bc_unpack2(bc, buf + odd * ng2 * chunksize, i,
+          bc_unpack2(bc, buf + (ptrdiff_t)odd * cs_ng2, i,
                      recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-                     recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2, chunk);
+                     recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, chunk);
         }
       for (int m = 0; m < chunk; m++)
         eval_fd_stencil(&self->stencil,
-                        buf + m * ng2 + odd * ng2 * chunksize,
-                        vt, my_out + m * ng, real);
+                        buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+                        vt, my_out + (ptrdiff_t)m * ng, real);
       chunk = last_chunk;
     }
 
   odd = odd ^ 1;
-  my_out = out + (end-last_chunk) * ng;
+  my_out = out + (ptrdiff_t)(end - last_chunk) * ng;
   for (int i = 0; i < 3; i++)
     {
-      bc_unpack2(bc, buf + odd * ng2 * chunksize, i,
+      bc_unpack2(bc, buf + (ptrdiff_t)odd * cs_ng2, i,
                  recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-                 recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2, last_chunk);
+                 recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, last_chunk);
     }
   for (int m = 0; m < last_chunk; m++)
     eval_fd_stencil(&self->stencil,
-                    buf + m * ng2 + odd * ng2 * chunksize,
-                    vt, my_out + m * ng, real);
+                    buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+                    vt, my_out + (ptrdiff_t)m * ng, real);
 }
 
 static PyObject * Operator_apply(OperatorObject *self,
@@ -374,16 +379,14 @@ static PyObject * Operator_apply(OperatorObject *self,
 
   // Chunk size must depend only on domain-invariant inputs so all MPI domain
   // ranks agree on message sizes and tag counts.
-  int chunksize = (nin >= 4) ? 4 : ((nin > 0) ? nin : 1);
-  if (getenv("GPAW_MPI_OPTIMAL_MSG_SIZE") != NULL)
-    {
-      int opt_msg_size = atoi(getenv("GPAW_MPI_OPTIMAL_MSG_SIZE"));
-      if (bc->maxsend > 0 )
-          chunksize = opt_msg_size * 1024 / (bc->maxsend / 2 * (2 - (int)real) *
-                                             sizeof(double));
-      chunksize = (chunksize > 0) ? chunksize : 1;
-      chunksize = (chunksize < nin) ? chunksize : nin;
-    }
+#ifdef GPAW_ASYNC
+  const size_t buf_mult = (bc->cfd == 0) ? 1 : (size_t)GPAW_ASYNC2;
+#else
+  const size_t buf_mult = 1;
+#endif
+  constexpr size_t MAX_BYTES_PER_THREAD = 64ULL * 1024ULL * 1024ULL;
+  int chunksize = bc_compute_chunksize(bc, nin, real, buf_mult,
+                                       MAX_BYTES_PER_THREAD);
 
   int chunkinc = chunksize;
   if (getenv("GPAW_CHUNK_INC") != NULL)

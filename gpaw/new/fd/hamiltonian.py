@@ -68,7 +68,8 @@ class FDHamiltonian(Hamiltonian):
 
     def create_preconditioner(self, blocksize, xp=np):
         from gpaw.preconditioner import Preconditioner as PC
-        pc = PC(self._gd, self.kin, self.grid.dtype, blocksize, xp=xp)
+        pc = PC(self._gd, self.kin, self.grid.dtype, blocksize, xp=xp,
+                fp32=True)
 
         def apply(psit, residuals, out, ekin_n=None):
             pc(residuals.data, out=out.data, phases=psit.desc.phase_factor_cd)
@@ -84,9 +85,9 @@ class FDHamiltonian(Hamiltonian):
             f_occ = wfs.myocc_n[mask]
             idx = np.flatnonzero(mask)
             if idx[-1] - idx[0] + 1 == len(idx):
-                psit_occ = wfs.psit_nX[idx[0]:idx[-1] + 1]
+                psit_occ = wfs.psit_nX[int(idx[0]):int(idx[-1]) + 1]
             else:
-                psit_occ = wfs.psit_nX[mask]
+                psit_occ = wfs.psit_nX[xp.asarray(mask)]
             nocc = len(f_occ)
             batch = min(16, nocc)
             kin_buf = desc.empty(batch, xp=xp)

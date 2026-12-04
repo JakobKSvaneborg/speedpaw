@@ -107,6 +107,7 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         else:
             self.lmaxgaunt = max(oe.lmaxgaunt for oe in oe_jj.ravel())
             self.lmaxspline = max(oe.lmaxspline for oe in oe_jj.ravel())
+        self._G_LLL = gaunt(self.lmaxgaunt)
         slices = []
         Ma1 = 0
         for oe_j in oe_jj:
@@ -128,7 +129,7 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
     def evaluate(self, r, rlY_lm):
         timer.start('tsoe eval')
         x_MM = self.zeros()
-        G_LLL = gaunt(self.lmaxgaunt)
+        G_LLL = self._G_LLL
         rlY_L = rlY_lm.toarray(self.lmaxspline)
         for s1, s2, oe in self._slices:
             oe.evaluate(r, rlY_L, G_LLL, x_MM[..., s1, s2])
@@ -137,7 +138,7 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
 
     def derivative(self, r, Rhat, rlY_lm, drlYdR_lmc):
         x_cMM = self.zeros((3,))
-        G_LLL = gaunt(self.lmaxgaunt)
+        G_LLL = self._G_LLL
         rlY_L = rlY_lm.toarray(self.lmaxspline)
         drlYdR_Lc = drlYdR_lmc.toarray(self.lmaxspline)
         for s1, s2, oe in self._slices:
@@ -599,11 +600,18 @@ class BlochPhases:
 
     def apply(self, src_xMM, dst_qxMM):
         assert dst_qxMM.dtype == complex, dst_qxMM.dtype
-        if len(self.phase_q) == 1:
+        nq = len(self.phase_q)
+        if nq == 1:
             dst_qxMM[0] += self.phase_q[0] * src_xMM
-        else:
+        elif dst_qxMM.nbytes <= 64 * 1024 * 1024:
             dst_qxMM += self.phase_q[
                 (slice(None),) + (None,) * src_xMM.ndim] * src_xMM
+        else:
+            q_step = max(1, (16 * 1024 * 1024) // max(1, src_xMM.size * 16))
+            sl_none = (slice(None),) + (None,) * src_xMM.ndim
+            for q0 in range(0, nq, q_step):
+                q1 = min(q0 + q_step, nq)
+                dst_qxMM[q0:q1] += self.phase_q[q0:q1][sl_none] * src_xMM
 
     def inverse(self):
         return BlochPhases(-self.ibzk_qc, self.offset)

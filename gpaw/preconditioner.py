@@ -7,7 +7,7 @@ from gpaw.transformers import Transformer
 
 
 class Preconditioner:
-    def __init__(self, gd0, kin0, dtype=float, block=1, xp=np):
+    def __init__(self, gd0, kin0, dtype=float, block=1, xp=np, fp32=False):
         gd1 = gd0.coarsen()
         gd2 = gd1.coarsen()
         self.kin0 = kin0
@@ -27,6 +27,7 @@ class Preconditioner:
         self.interpolator2 = self.interpolator_object2.apply
         self.interpolator1 = self.interpolator_object1.apply
         self.xp = xp
+        self.fp32 = bool(fp32)
 
         kin0_op = getattr(self.kin0, 'operator', None)
         kin1_op = getattr(self.kin1, 'operator', None)
@@ -98,7 +99,8 @@ class Preconditioner:
                 and not np.shares_memory(d0, residuals)):
             cgpaw.fd_precond(*self._c_args,
                              d0, q0, r1, d1, q1, r2, d2, q2,
-                             residuals, None, step, phases)
+                             residuals, None, step, phases,
+                             int(self.fp32))
             return d0
         self.restrictor0(-residuals, r1, phases)
         d1[:] = 4 * step * r1

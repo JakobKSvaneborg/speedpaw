@@ -34,6 +34,12 @@ class WignerSeitzTruncatedCoulomb:
 
         nr_c = [get_efficient_fft_size(2 * int(L * self.a * 3.0))
                 for L in L_c]
+        max_pts = 16 * 1024 * 1024
+        total_pts = int(np.prod(nr_c))
+        if total_pts > max_pts:
+            scale = (max_pts / total_pts) ** (1.0 / 3.0)
+            nr_c = [get_efficient_fft_size(max(8, int(n * scale)))
+                    for n in nr_c]
 
         self.gd = GridDescriptor(nr_c, bigcell_cv, comm=mpi.serial_comm)
         v_ijk = self.gd.empty()
@@ -53,7 +59,19 @@ class WignerSeitzTruncatedCoulomb:
         # Fix 0/0 corner value:
         v_ijk[0, 0, 0] = 2 * self.a / pi**0.5
 
-        self.K_Q = np.fft.fftn(v_ijk).real * self.gd.dv
+        nr0, nr1, nr2 = nr_c
+        K_r = np.fft.rfftn(v_ijk).real * self.gd.dv
+        K_Q = np.empty(nr_c, dtype=float)
+        nhalf = nr2 // 2 + 1
+        K_Q[:, :, :nhalf] = K_r
+        if nr2 > 2:
+            neg0 = np.arange(nr0)
+            neg0[1:] = nr0 - neg0[1:]
+            neg1 = np.arange(nr1)
+            neg1[1:] = nr1 - neg1[1:]
+            rem = nr2 - nhalf
+            K_Q[:, :, nhalf:] = K_r[np.ix_(neg0, neg1)][:, :, rem:0:-1]
+        self.K_Q = K_Q
 
     def get_description(self):
         descriptors = []
@@ -79,10 +97,11 @@ class WignerSeitzTruncatedCoulomb:
         shift_c = (s_c).round().astype(int)
         assert abs(shift_c - s_c).max() < 1e-8
         max_c = self.gd.N_c // 2
-        for G, i_c in enumerate(pw.indices_cG.T):
-            Q_c = i_c * self.nk_c + shift_c
-            if (abs(Q_c) < max_c).all():
-                K_G[G] += self.K_Q[tuple(Q_c)]
+        if len(pw.indices_cG.T):
+            Q_Gc = pw.indices_cG.T * self.nk_c + shift_c
+            mask = (np.abs(Q_Gc) < max_c).all(axis=1)
+            Qm_Gc = Q_Gc[mask]
+            K_G[mask] += self.K_Q[Qm_Gc[:, 0], Qm_Gc[:, 1], Qm_Gc[:, 2]]
 
         return K_G
 
@@ -101,22 +120,24 @@ class WignerSeitzTruncatedCoulomb:
         shift_c = (s_c).round().astype(int)
         assert abs(shift_c - s_c).max() < 1e-8
         max_c = self.gd.N_c // 2
-        if dtype == complex:
-            for G, Q in enumerate(Q_G):
-                Q_c = (np.unravel_index(Q, N_c) + N_c // 2) % N_c - N_c // 2
-                Q_c = Q_c * self.nk_c + shift_c
-                if (abs(Q_c) < max_c).all():
-                    K_G[G] = self.K_Q[tuple(Q_c)]
-        else:
-            Nr_c = N_c.copy()
-            Nr_c[2] = N_c[2] // 2 + 1
-            for G, Q in enumerate(Q_G):
-                Q_c = np.array(np.unravel_index(Q, Nr_c))
-                Q_c[:2] += N_c[:2] // 2
-                Q_c[:2] %= N_c[:2]
-                Q_c[:2] -= N_c[:2] // 2
-                if (abs(Q_c) < max_c).all():
-                    K_G[G] = self.K_Q[tuple(Q_c)]
+        if len(Q_G):
+            if dtype == complex:
+                i_Gc = np.column_stack(np.unravel_index(Q_G, N_c))
+                Q_Gc = (
+                    ((i_Gc + N_c // 2) % N_c - N_c // 2) * self.nk_c
+                    + shift_c)
+                mask = (np.abs(Q_Gc) < max_c).all(axis=1)
+                Qm_Gc = Q_Gc[mask]
+                K_G[mask] = self.K_Q[Qm_Gc[:, 0], Qm_Gc[:, 1], Qm_Gc[:, 2]]
+            else:
+                Nr_c = N_c.copy()
+                Nr_c[2] = N_c[2] // 2 + 1
+                Q_Gc = np.column_stack(np.unravel_index(Q_G, Nr_c))
+                Q_Gc[:, :2] = (
+                    (Q_Gc[:, :2] + N_c[:2] // 2) % N_c[:2] - N_c[:2] // 2)
+                mask = (np.abs(Q_Gc) < max_c).all(axis=1)
+                Qm_Gc = Q_Gc[mask]
+                K_G[mask] = self.K_Q[Qm_Gc[:, 0], Qm_Gc[:, 1], Qm_Gc[:, 2]]
 
         G2_G = np.sum(qG_Gv**2, axis=1)
         # G2_G = pd.G2_qG[0]

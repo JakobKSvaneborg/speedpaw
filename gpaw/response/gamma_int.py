@@ -27,6 +27,11 @@ class GammaIntegral(Sequence):
 
             self._cached_items.append(
                 (qweight, sqrtV_G, chi0_mapping))
+        self.qweights = np.array([item[0] for item in self._cached_items],
+                                 dtype=float)
+        self.qf_qv = self.integral_domain.qf_qv
+        self.sqrtV_qG = (np.array([item[1] for item in self._cached_items])
+                         if self._cached_items else np.empty((0, 0)))
 
     def __len__(self):
         return len(self.integral_domain)

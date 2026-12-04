@@ -20,6 +20,9 @@ class HamiltonianMatrixCalculator:
         raise NotImplementedError
 
 
+_MAX_V_REST_CACHE_BYTES = 256 * 1024 * 1024
+
+
 class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
     def __init__(self,
                  V_sxMM: list[np.ndarray],
@@ -31,7 +34,9 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         self.basis = basis
         self.include_kinetic = include_kinetic
         self._V_rest_cache: dict[
-            int, tuple[Array3D, tuple[np.ndarray, Array3D]]] = {}
+            int, tuple[Array3D, tuple[np.ndarray, Array3D | None]]] = {}
+        self._V_rest_nz_cache: dict[int, tuple[Array3D, np.ndarray]] = {}
+        self._V_rest_cache_bytes = 0
 
     def _get_V_rest(self, V_xMM: Array3D):
         key = id(V_xMM)
@@ -46,6 +51,8 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             self._V_rest_cache[key] = (V_xMM, result)
             return result
 
+        cached_bytes = 0
+        nz_idx_stream = None
         if isinstance(V_rest, np.ndarray):
             nz = np.any(V_rest != 0.0, axis=(1, 2))
             n_nz = int(nz.sum())
@@ -54,11 +61,37 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             elif n_nz == len(sdisp_rest):
                 result = (sdisp_rest, V_rest.reshape(n_nz, -1))
             else:
-                result = (sdisp_rest[nz],
-                          np.ascontiguousarray(V_rest[nz]).reshape(n_nz, -1))
+                nz_idx = np.flatnonzero(nz)
+                copy_bytes = (n_nz * V_rest.shape[1] * V_rest.shape[2]
+                              * V_rest.itemsize)
+                if copy_bytes <= _MAX_V_REST_CACHE_BYTES:
+                    V_nz = np.ascontiguousarray(V_rest[nz_idx]).reshape(
+                        n_nz, -1)
+                    cached_bytes = V_nz.nbytes
+                    result = (sdisp_rest[nz_idx], V_nz)
+                else:
+                    # Stream over V_rest[nz_idx] without duplicating
+                    # multi-GB matrices
+                    nz_idx_stream = nz_idx
+                    result = (sdisp_rest[nz_idx], None)
         else:
             result = (sdisp_rest, V_rest.reshape(len(sdisp_rest), -1))
+
+        while self._V_rest_cache and (
+                self._V_rest_cache_bytes + cached_bytes
+                > _MAX_V_REST_CACHE_BYTES):
+            old_key, (_, old_res) = self._V_rest_cache.popitem()
+            self._V_rest_nz_cache.pop(old_key, None)
+            if old_res[1] is not None and old_res[1].base is None:
+                self._V_rest_cache_bytes = max(
+                    0, self._V_rest_cache_bytes - old_res[1].nbytes)
+
         self._V_rest_cache[key] = (V_xMM, result)
+        self._V_rest_cache_bytes += cached_bytes
+        if nz_idx_stream is not None:
+            self._V_rest_nz_cache[key] = (V_xMM, nz_idx_stream)
+        else:
+            self._V_rest_nz_cache.pop(key, None)
         return result
 
     def calculate_matrix(self,
@@ -78,18 +111,49 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             sdisp_xc, V_xN = self._get_V_rest(V_xMM)
             if len(sdisp_xc) > 0 and myM > 0 and M > 0:
                 phase_x = np.exp(-2j * np.pi * (sdisp_xc @ wfs.kpt_c))
+                if V_xN is None:
+                    nz_entry = self._V_rest_nz_cache.get(id(V_xMM))
+                    if nz_entry is not None and nz_entry[0] is V_xMM:
+                        nz_idx = nz_entry[1]
+                    else:
+                        nz_idx = np.flatnonzero(
+                            np.any(V_xMM[1:] != 0.0, axis=(1, 2)))
                 if V_MM.xp is np:
-                    P_2x = np.empty((2, len(phase_x)), dtype=float)
-                    P_2x[0] = 2.0 * phase_x.real
-                    P_2x[1] = 2.0 * phase_x.imag
-                    res_2N = (P_2x @ V_xN).reshape(2, myM, M)
-                    np.add(data, res_2N[0], out=V_MM.data.real)
-                    V_MM.data.imag[:] = res_2N[1]
+                    if V_xN is not None:
+                        P_2x = np.empty((2, len(phase_x)), dtype=float)
+                        P_2x[0] = 2.0 * phase_x.real
+                        P_2x[1] = 2.0 * phase_x.imag
+                        res_2N = (P_2x @ V_xN).reshape(2, myM, M)
+                        np.add(data, res_2N[0], out=V_MM.data.real)
+                        V_MM.data.imag[:] = res_2N[1]
+                    else:
+                        V_MM.data.real[:] = data
+                        V_MM.data.imag[:] = 0.0
+                        V_rest = V_xMM[1:]
+                        row_bytes = max(1, myM * M * V_rest.itemsize)
+                        chunk_x = max(1, (32 * 1024 * 1024) // row_bytes)
+                        for i0 in range(0, len(nz_idx), chunk_x):
+                            sl = slice(i0, min(i0 + chunk_x, len(nz_idx)))
+                            idx_c = nz_idx[sl]
+                            ph_c = phase_x[sl]
+                            P_2c = np.empty((2, len(idx_c)), dtype=float)
+                            P_2c[0] = 2.0 * ph_c.real
+                            P_2c[1] = 2.0 * ph_c.imag
+                            V_cN = np.ascontiguousarray(V_rest[idx_c]).reshape(
+                                len(idx_c), -1)
+                            res_2N = (P_2c @ V_cN).reshape(2, myM, M)
+                            V_MM.data.real += res_2N[0]
+                            V_MM.data.imag += res_2N[1]
                 else:
                     xp = V_MM.xp
                     V_MM.data[:] = xp.asarray(data)
-                    res_N = xp.asarray(2.0 * phase_x) @ xp.asarray(V_xN)
-                    V_MM.data += res_N.reshape(myM, M)
+                    if V_xN is not None:
+                        res_N = xp.asarray(2.0 * phase_x) @ xp.asarray(V_xN)
+                        V_MM.data += res_N.reshape(myM, M)
+                    else:
+                        V_rest = V_xMM[1:]
+                        for idx_c, ph in zip(nz_idx, phase_x):
+                            V_MM.data += (2.0 * ph) * xp.asarray(V_rest[idx_c])
             else:
                 V_MM.data.real[:] = V_MM.xp.asarray(data)
                 V_MM.data.imag[:] = 0.0

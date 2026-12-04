@@ -509,14 +509,49 @@ class TetrahedronIntegrator(Integrator):
         mydomain = self.mydomain(alldomains)
 
         with self.context.timer('eigenvalues'):
-            deps_tMk = None  # t for term
+            npts = len(alldomains)
+            if (self.context.comm.size
+                    == self.blockcomm.size * self.kncomm.size):
+                eig_comm = self.context.comm
+            elif self.blockcomm.size >= self.kncomm.size:
+                eig_comm = self.blockcomm
+            else:
+                eig_comm = self.kncomm
 
-            for point in alldomains:
-                deps_M = -integrand.eigenvalues(point)
-                if deps_tMk is None:
-                    deps_tMk = np.zeros([alldomains.nspins, *deps_M.shape,
-                                         tesselation.nkpts], float)
-                deps_tMk[point.spin, :, point.K] = deps_M
+            if npts == 0:
+                deps_tMk = np.zeros([alldomains.nspins, 0, tesselation.nkpts],
+                                    float)
+            elif eig_comm.size == 1:
+                deps_tMk = None
+                for point in alldomains:
+                    deps_M = -integrand.eigenvalues(point)
+                    if deps_tMk is None:
+                        deps_tMk = np.zeros([alldomains.nspins, *deps_M.shape,
+                                             tesselation.nkpts], float)
+                    deps_tMk[point.spin, :, point.K] = deps_M
+            else:
+                blocks = Blocks1D(eig_comm, npts)
+                if eig_comm.rank == 0:
+                    deps0 = -integrand.eigenvalues(alldomains[0])
+                    deps_shape = deps0.shape
+                else:
+                    deps0 = None
+                    deps_shape = None
+                # Broadcast shape via a small fixed-rank buffer or object bcast
+                from gpaw.mpi import broadcast
+                deps_shape = broadcast(deps_shape, 0, comm=eig_comm)
+                deps_tMk = np.zeros([alldomains.nspins, *deps_shape,
+                                     tesselation.nkpts], float)
+                if eig_comm.rank == 0 and blocks.nlocal > 0:
+                    p0 = alldomains[0]
+                    deps_tMk[p0.spin, :, p0.K] = deps0
+                start_idx = (max(blocks.a, 1)
+                             if eig_comm.rank == 0 else blocks.a)
+                for idx in range(start_idx, blocks.b):
+                    point = alldomains[idx]
+                    deps_tMk[point.spin, :, point.K] = -integrand.eigenvalues(
+                        point)
+                eig_comm.sum(deps_tMk)
 
         # Calculate integrations weight
         pb = ProgressBar(self.context.fd)
@@ -558,16 +593,40 @@ def _iter_tetrahedron_frequency_batches(W_Mw, i0_M, i1_M):
     w_min = int(i0_M[active_m].min())
     w_max = int(i1_M[active_m].max())
     nw_act = w_max - w_min
-    W_wM = np.zeros((nw_act, len(active_m)), dtype=float)
-    for col, m in enumerate(active_m):
-        i0 = int(i0_M[m]) - w_min
-        i1 = int(i1_M[m]) - w_min
-        W_wM[i0:i1, col] = W_Mw[m]
-    for iw in range(nw_act):
-        row = W_wM[iw]
-        nz = np.flatnonzero(row)
-        if len(nz) > 0:
-            yield w_min + iw, active_m[nz], row[nz]
+    max_bytes = 32 * 1024 * 1024
+    if nw_act * len(active_m) * 8 <= max_bytes:
+        W_wM = np.zeros((nw_act, len(active_m)), dtype=float)
+        for col, m in enumerate(active_m):
+            i0 = int(i0_M[m]) - w_min
+            i1 = int(i1_M[m]) - w_min
+            W_wM[i0:i1, col] = W_Mw[m]
+        for iw in range(nw_act):
+            row = W_wM[iw]
+            nz = np.flatnonzero(row)
+            if len(nz) > 0:
+                yield w_min + iw, active_m[nz], row[nz]
+        return
+
+    i0_act = i0_M[active_m]
+    i1_act = i1_M[active_m]
+    wchunk = max(1, min(nw_act, max_bytes // max(1, len(active_m) * 8)))
+    for wc0 in range(w_min, w_max, wchunk):
+        wc1 = min(wc0 + wchunk, w_max)
+        overlap = active_m[(i1_act > wc0) & (i0_act < wc1)]
+        if len(overlap) == 0:
+            continue
+        W_wM = np.zeros((wc1 - wc0, len(overlap)), dtype=float)
+        for col, m in enumerate(overlap):
+            m_i0 = int(i0_M[m])
+            m_i1 = int(i1_M[m])
+            lo = max(m_i0, wc0)
+            hi = min(m_i1, wc1)
+            W_wM[lo - wc0:hi - wc0, col] = W_Mw[m][lo - m_i0:hi - m_i0]
+        for iw in range(wc1 - wc0):
+            row = W_wM[iw]
+            nz = np.flatnonzero(row)
+            if len(nz) > 0:
+                yield wc0 + iw, overlap[nz], row[nz]
 
 
 class HilbertTetrahedron:

@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import cached_property
 
@@ -34,7 +35,7 @@ class IBZ2BZMaps(Sequence):
         self.r_cR = np.array(np.meshgrid(*[np.linspace(0, 1, N, endpoint=False)
                                            for N in N_c], indexing='ij'))
         self._maps = {}
-        self._perm_cache = {}
+        self._perm_cache = OrderedDict()
 
     @classmethod
     def from_calculator(cls, calc):
@@ -98,16 +99,27 @@ class IBZ2BZMap:
 
         self.spos_ac = spos_ac
         self._is_identity = bool((self.U_cc == np.eye(3)).all())
-        self._perm_cache = perm_cache if perm_cache is not None else {}
+        self._perm_cache = (perm_cache if perm_cache is not None
+                            else OrderedDict())
         self._sym_idx = sym_idx
 
     def _get_grid_permutation(self, N_c):
         key = (self._sym_idx, tuple(N_c))
         perm = self._perm_cache.get(key)
-        if perm is None:
-            i_cr = np.dot(self.U_cc.T, np.indices(N_c).reshape((3, -1)))
-            perm = np.ravel_multi_index(i_cr, N_c, 'wrap')
-            self._perm_cache[key] = perm
+        if perm is not None:
+            if isinstance(self._perm_cache, OrderedDict):
+                self._perm_cache.move_to_end(key)
+            return perm
+        i_cr = np.dot(self.U_cc.T, np.indices(N_c).reshape((3, -1)))
+        perm = np.ravel_multi_index(i_cr, N_c, 'wrap')
+        if int(np.prod(N_c)) < 2**31:
+            perm = perm.astype(np.int32, copy=False)
+        if len(self._perm_cache) >= 8:
+            if isinstance(self._perm_cache, OrderedDict):
+                self._perm_cache.popitem(last=False)
+            else:
+                self._perm_cache.pop(next(iter(self._perm_cache)))
+        self._perm_cache[key] = perm
         return perm
 
     def map_kpoint(self):

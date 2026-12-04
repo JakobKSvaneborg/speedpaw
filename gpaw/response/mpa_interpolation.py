@@ -16,6 +16,7 @@ from typing import no_type_check
 import numpy as np
 from numpy.linalg import eigvals
 
+from gpaw.cgpaw import evaluate_mpa_poly
 from gpaw.typing import Array1D, Array2D, Array3D
 
 
@@ -23,40 +24,39 @@ def fit_residue(
     npr_GG: Array2D, omega_w: Array1D, X_wGG: Array3D, E_pGG: Array3D
 ) -> Array3D:
     npols = len(E_pGG)
-    nw = len(omega_w)
-    A_GGwp = np.zeros((*E_pGG.shape[1:], nw, npols), dtype=np.complex128)
-    b_GGw = np.zeros((*E_pGG.shape[1:], nw), dtype=np.complex128)
-    for w in range(nw):
-        A_GGwp[:, :, w, :] = (
-            2 * E_pGG / (omega_w[w]**2 - E_pGG**2)).transpose((1, 2, 0))
-        b_GGw[:, :, w] = X_wGG[w, :, :]
+    E2_pGG = E_pGG**2
+    w2_w = omega_w**2
+    # A_GGwp has shape (nG1, nG2, nw, npols)
+    A_GGwp = (2.0 * E_pGG[:, np.newaxis, :, :]
+              / (w2_w[np.newaxis, :, np.newaxis, np.newaxis]
+                 - E2_pGG[:, np.newaxis, :, :])).transpose((2, 3, 1, 0))
+    b_GGw = np.ascontiguousarray(X_wGG.transpose((1, 2, 0)),
+                                 dtype=np.complex128)
 
-    for p in range(npols):
-        for w in range(A_GGwp.shape[2]):
-            A_GGwp[:, :, w, p][p >= npr_GG] = 0.0
+    inactive_GGp = (
+        np.arange(npols)[np.newaxis, np.newaxis, :]
+        >= npr_GG[:, :, np.newaxis])
+    A_GGwp *= ~inactive_GGp[:, :, np.newaxis, :]
 
-    temp_GGp = np.einsum('GHwp,GHw->GHp',
-                         A_GGwp.conj(), b_GGw)
-    XTX_GGpp = np.einsum('GHwp,GHwo->GHpo',
-                         A_GGwp.conj(), A_GGwp)
+    A_H = A_GGwp.conj().swapaxes(-1, -2)
+    temp_GGp = np.matmul(A_H, b_GGw[..., np.newaxis])[..., 0]
+    XTX_GGpp = np.matmul(A_H, A_GGwp)
 
-    if XTX_GGpp.shape[2] == 1:
+    if npols == 1:
         # 1D matrix, invert the number
-        XTX_GGpp = 1 / XTX_GGpp
-        R_GGp = np.einsum('GHpo,GHo->GHp',
-                          XTX_GGpp, temp_GGp)
+        R_GGp = temp_GGp / np.where(inactive_GGp, 1.0, XTX_GGpp[..., 0])
+        R_GGp[inactive_GGp] = 0.0
     else:
+        p_idx = np.arange(npols)
+        XTX_GGpp[:, :, p_idx, p_idx] = np.where(
+            inactive_GGp, 1.0, XTX_GGpp[:, :, p_idx, p_idx])
+        temp_GGp[inactive_GGp] = 0.0
         try:
-            # Note: Numpy 2.0 changed the broadcasting rules of
-            # `solve()`;
-            # temporarily pad the array shape with an extra dimension to
-            # emulate the old behavior
             R_GGp = np.linalg.solve(
-                XTX_GGpp, temp_GGp.reshape(temp_GGp.shape + (1,)))[..., 0]
+                XTX_GGpp, temp_GGp[..., np.newaxis])[..., 0]
         except np.linalg.LinAlgError:
-            XTX_GGpp = np.linalg.pinv(XTX_GGpp)
-            R_GGp = np.einsum('GHpo,GHo->GHp',
-                              XTX_GGpp, temp_GGp)
+            XTX_pinv = np.linalg.pinv(XTX_GGpp)
+            R_GGp = np.matmul(XTX_pinv, temp_GGp[..., np.newaxis])[..., 0]
 
     return R_GGp.transpose((2, 0, 1))
 
@@ -214,18 +214,29 @@ def pade_solve(X_wGG: Array3D, z_w: Array1D) -> tuple[Array3D, Array2D]:
         bm2_GGm[..., 1:] = c_GGw[..., i, np.newaxis] * bm2_GGm[..., :-1]
         b_GGm[..., 1:] += bm2_GGm[..., 1:]
 
-    companion_GGpp = np.zeros((nG1, nG2, npols, npols),
-                              dtype=np.complex128)
-
-    # Create a poly companion matrix in vectorized form
-    # Equal to following serial code
-    # for i in range(nG):
-    #     for j in range(nG):
-    #         companion_GGpp[i, j] = poly.polycompanion(b_GGm[i, j])
     b_GGm /= b_GGm[:, :, -1][..., None]
-    companion_GGpp.reshape((nG1, nG2, -1))[:, :, npols::npols + 1] = 1
-    companion_GGpp[:, :, :, -1] = -b_GGm[:, :, :npols]
 
-    E_GGp = eigvals(companion_GGpp)
+    def _companion_eigvals(b_sub):
+        n_sub = len(b_sub)
+        companion = np.zeros((n_sub, npols, npols), dtype=np.complex128)
+        companion.reshape((n_sub, -1))[:, npols::npols + 1] = 1.0
+        companion[:, :, -1] = -b_sub[:, :npols]
+        return eigvals(companion)
+
+    if 1 <= npols <= 12 and nG1 > 0 and nG2 > 0:
+        try:
+            E_GGp = np.empty((nG1, nG2, npols), dtype=np.complex128)
+            fallback_GG = np.empty((nG1, nG2), dtype=np.uint8)
+            evaluate_mpa_poly(np.ascontiguousarray(b_GGm), E_GGp, fallback_GG)
+            if np.any(fallback_GG):
+                mask = fallback_GG.astype(bool)
+                E_GGp[mask] = _companion_eigvals(b_GGm[mask])
+        except (NotImplementedError, TypeError):
+            E_GGp = _companion_eigvals(
+                b_GGm.reshape((-1, nm))).reshape((nG1, nG2, npols))
+    else:
+        E_GGp = _companion_eigvals(
+            b_GGm.reshape((-1, nm))).reshape((nG1, nG2, npols))
+
     E_GGp, npr_GG = mpa_cond_vectorized(npols=npols, z_w=z_w, E_GGp=E_GGp)
     return E_GGp, npr_GG

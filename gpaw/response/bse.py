@@ -1,3 +1,4 @@
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timedelta
@@ -26,6 +27,25 @@ from gpaw.response.screened_interaction import (GammaIntegrationMode,
                                                 initialize_w_calculator)
 from gpaw.utilities.blas import mmm
 from gpaw.utilities.elpa import LibElpa
+
+
+def _get_local_ranks(comm):
+    """Best-effort count of MPI ranks sharing the same node as this rank."""
+    if comm.size <= 1:
+        return 1
+    for env_var in ('OMPI_COMM_WORLD_LOCAL_SIZE', 'MPI_LOCALNRANKS',
+                    'PMI_LOCAL_SIZE', 'MV2_COMM_WORLD_LOCAL_SIZE',
+                    'SLURM_NTASKS_PER_NODE'):
+        val = os.environ.get(env_var)
+        if val:
+            head = val.split('(', 1)[0].split(',', 1)[0].strip()
+            try:
+                n = int(head)
+                if n > 0:
+                    return min(comm.size, n)
+            except ValueError:
+                pass
+    return comm.size
 
 
 def decide_whether_tammdancoff(val_m, con_m):
@@ -168,28 +188,37 @@ def parallel_delete(A_nn: np.ndarray,
         Redistributor(comm, grid_desc, new_desc).redistribute(A_nn, A_rr)
         return A_rr, new_desc
 
+    keep_mask = np.ones(N, dtype=bool)
+    keep_mask[deleteN] = False
+
     # redistribute matrix, so it is distributed over first index only.
     # then we can safely delete entries from the second index.
     grid_mN = BlacsGrid(comm, comm.size, 1)
     m = -((-N) // comm.size)
-    desc_mN = grid_mN.new_descriptor(N, N, m, N)
-    A_mN = desc_mN.zeros(dtype=dtype)
-    Redistributor(comm, grid_desc, desc_mN).redistribute(A_nn, A_mN)
+    if (grid_desc.blacsgrid.nprow == comm.size
+            and grid_desc.blacsgrid.npcol == 1
+            and grid_desc.nb == N):
+        A_mN = A_nn
+        mb = grid_desc.mb
+    else:
+        mb = min(m, max(1, (2**28) // max(1, N)))
+        desc_mN = grid_mN.new_descriptor(N, N, mb, N)
+        A_mN = desc_mN.zeros(dtype=dtype)
+        Redistributor(comm, grid_desc, desc_mN).redistribute(A_nn, A_mN)
 
     # delete, and ensure that array is still contiguous in memory
-    A_mR = np.delete(A_mN, deleteN, axis=1)
-    A_mR = np.ascontiguousarray(A_mR)
-    desc_mR = grid_mN.new_descriptor(N, R, m, R)
+    A_mR = np.ascontiguousarray(A_mN[:, keep_mask])
+    desc_mR = grid_mN.new_descriptor(N, R, mb, R)
 
     # now distribute over second index, so we can delete entries from 1st
     r = -((-R) // comm.size)
+    nb_r = min(r, max(1, (2**28) // max(1, N)))
     grid_Nr = BlacsGrid(comm, 1, comm.size)
-    desc_Nr = grid_Nr.new_descriptor(N, R, N, r)
+    desc_Nr = grid_Nr.new_descriptor(N, R, N, nb_r)
     A_Nr = desc_Nr.zeros(dtype=dtype)
     Redistributor(comm, desc_mR, desc_Nr).redistribute(A_mR, A_Nr)
-    A_Rr = np.delete(A_Nr, deleteN, axis=0)
-    A_Rr = np.ascontiguousarray(A_Rr)
-    desc_Rr = grid_Nr.new_descriptor(R, R, R, r)
+    A_Rr = np.ascontiguousarray(A_Nr[keep_mask, :])
+    desc_Rr = grid_Nr.new_descriptor(R, R, R, nb_r)
 
     # Redistribute to final grid.
     # If this is not specified by the user, we try to find the most
@@ -677,7 +706,9 @@ class BSEBackend:
 
         # Bounded caches for IBZ wavefunctions (avoid re-iFFTing nK times)
         # and BZ KPoint objects (avoid remapping ut_nR & P_ani nK times).
-        max_cache_bytes = 1024 * 1024 * 1024
+        local_ranks = _get_local_ranks(self.context.comm)
+        max_cache_bytes = min(256 * 1024**2,
+                              (2 * 1024**3) // max(1, local_ranks))
         ibz_ut_cache: OrderedDict[tuple[int, int, int, int],
                                   tuple[np.ndarray, int]] = OrderedDict()
         ibz_bytes = 0
@@ -717,11 +748,18 @@ class BSEBackend:
                     else:
                         ut_ik_nR = gs.gd.empty(0, gs.dtype)
                 nbytes = ut_ik_nR.nbytes
-                while ibz_bytes + bz_bytes + nbytes > max_cache_bytes and ibz_ut_cache:
-                    _, (_, old_bytes) = ibz_ut_cache.popitem(last=False)
-                    ibz_bytes -= old_bytes
-                ibz_ut_cache[ibz_key] = (ut_ik_nR, nbytes)
-                ibz_bytes += nbytes
+                while ibz_bytes + bz_bytes + nbytes > max_cache_bytes:
+                    if ibz_ut_cache:
+                        _, (_, old_bytes) = ibz_ut_cache.popitem(last=False)
+                        ibz_bytes -= old_bytes
+                    elif bz_kpt_cache:
+                        _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
+                        bz_bytes -= old_bytes
+                    else:
+                        break
+                if nbytes <= max_cache_bytes:
+                    ibz_ut_cache[ibz_key] = (ut_ik_nR, nbytes)
+                    ibz_bytes += nbytes
 
             with kpf.context.timer('load wfs'):
                 ut_nR = ibz2bz_k.map_pseudo_waves(ut_ik_nR)
@@ -738,12 +776,18 @@ class BSEBackend:
             kpt_obj = KPoint(s, K, n1, n2, n2 - n1, n1, n2,
                              ut_nR, eps_n, f_n, P_ani, k_c)
             kpt_bytes = ut_nR.nbytes + sum(P.nbytes for P in P_ani)
-            while (ibz_bytes + bz_bytes + kpt_bytes > max_cache_bytes
-                   and len(bz_kpt_cache) > 4 * self.gs.nspins):
-                _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
-                bz_bytes -= old_bytes
-            bz_kpt_cache[key] = (kpt_obj, kpt_bytes)
-            bz_bytes += kpt_bytes
+            while ibz_bytes + bz_bytes + kpt_bytes > max_cache_bytes:
+                if bz_kpt_cache:
+                    _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
+                    bz_bytes -= old_bytes
+                elif ibz_ut_cache:
+                    _, (_, old_bytes) = ibz_ut_cache.popitem(last=False)
+                    ibz_bytes -= old_bytes
+                else:
+                    break
+            if kpt_bytes <= max_cache_bytes:
+                bz_kpt_cache[key] = (kpt_obj, kpt_bytes)
+                bz_bytes += kpt_bytes
             return kpt_obj
 
         # Build reverse mapping from IBZ q-point index to all BZ indices.
@@ -955,10 +999,54 @@ class BSEBackend:
             pawcorr, I_G = symop.apply_symop_q(qpd, pawcorr0, kpt1, kpt2)
             self.context.timer.stop('Symop')
 
-        rho_nnG = np.zeros((len(kpt1.eps_n), len(kpt2.eps_n), nG), complex)
-        for n in range(len(rho_nnG)):
-            rho_nnG[n] = get_nmG(kpt1, kpt2, pawcorr, n, qpd, I_G,
-                                 pair_calc, timer=self.context.timer)
+        n1_len = len(kpt1.eps_n)
+        n2_len = len(kpt2.eps_n)
+        if pair_calc.blockcomm.size != 1 or n1_len == 0 or n2_len == 0:
+            rho_nnG = np.zeros((n1_len, n2_len, nG), complex)
+            for n in range(n1_len):
+                rho_nnG[n] = get_nmG(kpt1, kpt2, pawcorr, n, qpd, I_G,
+                                     pair_calc, timer=self.context.timer)
+            return rho_nnG, iq, symop.sign
+
+        rho_nnG = np.empty((n1_len, n2_len, nG), dtype=complex)
+        bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+        max_pairs = max(1, min(64, (64 * 1024 * 1024) // bytes_per_pair))
+        n_chunk = max(1, max_pairs // n2_len)
+
+        with self.context.timer('Calculate pair-densities'):
+            if n2_len <= max_pairs:
+                for n0 in range(0, n1_len, n_chunk):
+                    n1 = min(n0 + n_chunk, n1_len)
+                    buf = (np.conj(kpt1.ut_nR[n0:n1, np.newaxis])
+                           * kpt2.ut_nR[np.newaxis, :n2_len])
+                    with self.context.timer('fft'):
+                        rho_nnG[n0:n1] = qpd.fft_many(
+                            buf.reshape((n1 - n0) * n2_len, *qpd.gd.N_c),
+                            0, I_G).reshape((n1 - n0, n2_len, nG))
+            else:
+                for n in range(n1_len):
+                    ut1cc_R = kpt1.ut_nR[n].conj()
+                    for m0 in range(0, n2_len, max_pairs):
+                        m1 = min(m0 + max_pairs, n2_len)
+                        buf = ut1cc_R * kpt2.ut_nR[m0:m1]
+                        with self.context.timer('fft'):
+                            rho_nnG[n, m0:m1] = qpd.fft_many(buf, 0, I_G)
+            rho_nnG *= qpd.gd.dv
+
+            with self.context.timer('gemm'):
+                for Q_Gii, P1_ni, P2_mi in zip(
+                        pawcorr.Q_aGii, kpt1.P_ani, kpt2.P_ani):
+                    ni = Q_Gii.shape[1]
+                    if ni == 0 or nG == 0:
+                        continue
+                    if n1_len <= n2_len:
+                        C1_Gin = Q_Gii @ P1_ni[:n1_len].conj().T
+                        rho_nnG += (
+                            P2_mi[:n2_len] @ C1_Gin).transpose(2, 1, 0)
+                    else:
+                        C2_Gnj = P1_ni[:n1_len].conj() @ Q_Gii
+                        rho_nnG += (
+                            C2_Gnj @ P2_mi[:n2_len].T).transpose(1, 2, 0)
 
         return rho_nnG, iq, symop.sign
 
@@ -1165,8 +1253,8 @@ class BSEBackend:
 
     @timer('get_chi_wGG')
     def get_chi_wGG(self, w_w=None, eta=0.1, readfile=None, optical=True,
-                    irreducible=False):
-        """Returns chi_wGG'"""
+                    irreducible=False, w_distributed=False):
+        """Returns chi_wGG' (or w-distributed slice if w_distributed)."""
 
         self._cache_eig_data(irreducible, optical)
 
@@ -1174,12 +1262,18 @@ class BSEBackend:
             self.eig_data[0], self.eig_data[1], self.eig_data[2]
         rho_SG = self.rho_SG
         df_S = self.df_S
-        df_R = np.delete(df_S, exclude_S)
-        rho_RG = np.delete(rho_SG, exclude_S, axis=0)
+        nG = rho_SG.shape[-1]
+        nR = self.nS - len(exclude_S)
+        if len(exclude_S) == 0:
+            keep_idx = None
+            df_R = df_S
+        else:
+            keep_mask = np.ones(self.nS, dtype=bool)
+            keep_mask[exclude_S] = False
+            keep_idx = np.flatnonzero(keep_mask)
+            df_R = df_S[keep_idx]
 
         comm = self.context.comm
-        nG = rho_RG.shape[-1]
-        nR = self.nS - len(exclude_S)
         nr = -(-nR // comm.size)
         # nr is the local size of the array
 
@@ -1187,11 +1281,29 @@ class BSEBackend:
                            'points' % len(w_w))
         self.blocks = Blocks1D(comm, len(w_T))
 
+        def _project_rho(v_mat):
+            ncols = v_mat.shape[1]
+            A_mat = np.zeros((nG, ncols), dtype=complex)
+            B_mat = np.zeros((nG, ncols), dtype=complex)
+            if nR == 0 or nG == 0 or ncols == 0:
+                return A_mat, B_mat
+            rchunk = max(1, (64 * 1024 * 1024) // max(1, nG * 16))
+            for r0 in range(0, nR, rchunk):
+                r1 = min(r0 + rchunk, nR)
+                if keep_idx is None:
+                    rho_chunk = rho_SG[r0:r1]
+                else:
+                    rho_chunk = rho_SG[keep_idx[r0:r1]]
+                v_chunk = v_mat[r0:r1]
+                A_mat += rho_chunk.T @ v_chunk
+                B_mat += (
+                    rho_chunk.T * df_R[r0:r1][np.newaxis]) @ v_chunk
+            return A_mat, B_mat
+
         if not self.use_tammdancoff:
             if comm.rank == 0:
                 v_RT = v_Rt
-                A_GT = rho_RG.T @ v_RT
-                B_GT = rho_RG.T * df_R[np.newaxis] @ v_RT
+                A_GT, B_GT = _project_rho(v_RT)
                 tmp = v_RT.conj().T @ v_RT
                 overlap_tt = np.linalg.inv(tmp)
                 D_GT = B_GT.conj() @ overlap_tt.T
@@ -1207,8 +1319,7 @@ class BSEBackend:
             B2_Gt = None
             A2_Gt = None
         else:
-            A_Gt = rho_RG.T @ v_Rt
-            B_Gt = (rho_RG.T * df_R[np.newaxis]) @ v_Rt
+            A_Gt, B_Gt = _project_rho(v_Rt)
             if comm.size == 1:
                 w_t = w_T
             else:
@@ -1223,42 +1334,80 @@ class BSEBackend:
         eta_ha = eta / Hartree
         nw = len(w_w)
         nt_local = len(w_t)
-        chi_wGG_local = np.zeros((nw, nG, nG), dtype=complex)
+        wblocks = Blocks1D(comm, nw)
+        if w_distributed:
+            chi_out = np.zeros((wblocks.nlocal, nG, nG), dtype=complex)
+        else:
+            chi_out = np.zeros((nw, nG, nG), dtype=complex)
 
-        if nt_local > 0 and nw > 0 and nG > 0:
-            tchunk = 128
-            C_buf = np.empty((min(tchunk, nt_local), nG, nG), dtype=complex)
-            w_ha = w_w[None, :] / Hartree
-            tmp_tw = 1.0 / (w_ha - w_t[:, None] + 1j * eta_ha)
-            for t0 in range(0, nt_local, tchunk):
-                t1 = min(t0 + tchunk, nt_local)
-                tc = t1 - t0
-                C_tGG = C_buf[:tc]
-                C_tGG[:] = (B1_Gt[:, t0:t1].T[:, :, np.newaxis]
-                            * A1_Gt[:, t0:t1].T[:, np.newaxis, :])
-                w_chunk = np.ascontiguousarray(tmp_tw[t0:t1].T)
-                mmm(1.0, w_chunk, 'N', C_tGG.reshape((tc, nG * nG)),
-                    'N', 1.0, chi_wGG_local.reshape((nw, nG * nG)))
+        if nw > 0 and nG > 0:
+            max_bytes = 32 * 1024 * 1024
+            gchunk = max(1, min(nG, max_bytes // max(1, nw * nG * 16)))
+            tchunk = max(1, min(128, max_bytes // max(1, gchunk * nG * 16)))
+            chi_buf = np.empty((nw, gchunk, nG), dtype=complex)
+            C_buf = (np.empty((min(tchunk, nt_local), gchunk, nG),
+                              dtype=complex)
+                     if nt_local > 0 else None)
 
-            if B2_Gt is not None:
-                n_tmp_tw = -1.0 / (w_ha + w_t[:, None] + 1j * eta_ha)
-                for t0 in range(0, nt_local, tchunk):
-                    t1 = min(t0 + tchunk, nt_local)
-                    tc = t1 - t0
-                    C_tGG = C_buf[:tc]
-                    C_tGG[:] = (B2_Gt[:, t0:t1].T[:, :, np.newaxis]
-                                * A2_Gt[:, t0:t1].T[:, np.newaxis, :])
-                    w_chunk = np.ascontiguousarray(n_tmp_tw[t0:t1].T)
-                    mmm(1.0, w_chunk, 'N', C_tGG.reshape((tc, nG * nG)),
-                        'N', 1.0, chi_wGG_local.reshape((nw, nG * nG)))
+            if nt_local > 0:
+                w_ha = w_w[None, :] / Hartree
+                w_pos_tw = np.ascontiguousarray(
+                    (1.0 / (w_ha - w_t[:, None] + 1j * eta_ha)).T)
+                w_neg_tw = (
+                    np.ascontiguousarray(
+                        (-1.0 / (w_ha + w_t[:, None] + 1j * eta_ha)).T)
+                    if B2_Gt is not None else None)
+            else:
+                w_pos_tw = None
+                w_neg_tw = None
 
-        chi_wGG_local *= 1.0 / self.gs.volume
+            inv_vol = 1.0 / self.gs.volume
+            for g0 in range(0, nG, gchunk):
+                g1 = min(g0 + gchunk, nG)
+                gc = g1 - g0
+                chi_sub = chi_buf[:, :gc, :]
+                chi_sub.fill(0.0)
+                if nt_local > 0:
+                    C_work = C_buf[:, :gc, :]
+                    for t0 in range(0, nt_local, tchunk):
+                        t1 = min(t0 + tchunk, nt_local)
+                        tc = t1 - t0
+                        C_tgG = C_work[:tc]
+                        C_tgG[:] = (B1_Gt[g0:g1, t0:t1].T[:, :, np.newaxis]
+                                    * A1_Gt[:, t0:t1].T[:, np.newaxis, :])
+                        w_chunk = np.ascontiguousarray(w_pos_tw[:, t0:t1])
+                        mmm(1.0, w_chunk, 'N',
+                            C_tgG.reshape((tc, gc * nG)),
+                            'N', 1.0, chi_sub.reshape((nw, gc * nG)))
 
-        if comm.size > 1:
-            comm.sum(chi_wGG_local)
-        chi_wGG = chi_wGG_local
+                    if B2_Gt is not None:
+                        for t0 in range(0, nt_local, tchunk):
+                            t1 = min(t0 + tchunk, nt_local)
+                            tc = t1 - t0
+                            C_tgG = C_work[:tc]
+                            C_tgG[:] = (B2_Gt[g0:g1, t0:t1].T[:, :, np.newaxis]
+                                        * A2_Gt[:, t0:t1].T[:, np.newaxis, :])
+                            w_chunk = np.ascontiguousarray(w_neg_tw[:, t0:t1])
+                            mmm(1.0, w_chunk, 'N',
+                                C_tgG.reshape((tc, gc * nG)),
+                                'N', 1.0, chi_sub.reshape((nw, gc * nG)))
 
-        return np.swapaxes(chi_wGG, -1, -2)
+                chi_sub *= inv_vol
+                if w_distributed:
+                    for r in range(comm.size):
+                        ra = min(r * wblocks.blocksize, nw)
+                        rb = min(ra + wblocks.blocksize, nw)
+                        if rb > ra:
+                            part = np.ascontiguousarray(chi_sub[ra:rb])
+                            comm.sum(part, root=r)
+                            if comm.rank == r:
+                                chi_out[:, g0:g1, :] = part
+                else:
+                    if comm.size > 1:
+                        comm.sum(chi_sub)
+                    chi_out[:, g0:g1, :] = chi_sub
+
+        return np.swapaxes(chi_out, -1, -2)
 
     def get_dielectric_function(self, *args, filename='df_bse.csv', **kwargs):
         vchi = self.vchi(*args, optical=True, **kwargs)
@@ -1848,13 +1997,14 @@ class BSEPlus:
                           bsep_name='chi_BSEPlus',
                           save_chi_BSE=False, save_chi_RPA=False):
 
-        # irreducibale bse chi
+        # irreducibale bse chi (already frequency-distributed across self.comm)
         bse = self.create_bse_calculator()
-        chi_irr_BSE_WGG = bse.get_chi_wGG(
+        chi_irr_BSE_wGG = bse.get_chi_wGG(
             eta=self.eta,
             optical=optical,
             irreducible=True,
-            w_w=self.w_w)
+            w_w=self.w_w,
+            w_distributed=True)
         del bse
 
         # chi0 calculation with the same bands as in the bse
@@ -1883,7 +2033,7 @@ class BSEPlus:
             chi0_limited_WGG = chi0_limited_WGG * \
                 v_G_bare[np.newaxis, np.newaxis, :]
             chi0_full_WGG = chi0_full_WGG * v_G_bare[np.newaxis, np.newaxis, :]
-            chi_irr_BSE_WGG = chi_irr_BSE_WGG * \
+            chi_irr_BSE_wGG = chi_irr_BSE_wGG * \
                 v_G_bare[np.newaxis, np.newaxis, :]
             cell_cv = self.gs.gd.cell_cv
             V = np.abs(np.linalg.det(cell_cv[~pbc_c][:, ~pbc_c]))
@@ -1897,7 +2047,6 @@ class BSEPlus:
         # XXX Should this be another communicator?
         self.blocks = Blocks1D(self.comm, nR)
 
-        chi_irr_BSE_wGG = chi_irr_BSE_WGG[self.blocks.myslice]
         chi0_full_wGG = chi0_full_WGG[self.blocks.myslice]
         chi0_limited_wGG = chi0_limited_WGG[self.blocks.myslice]
 
