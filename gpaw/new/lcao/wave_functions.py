@@ -153,7 +153,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
     @property
     def P_ani(self):
         if self._P_ani is None:
-            self._P_ani = self._layout.empty(self.nbands,
+            dims = (self.nbands, 2) if self.ncomponents == 4 else self.nbands
+            self._P_ani = self._layout.empty(dims,
                                              comm=self.C_nM.dist.comm)
             # As a hack, builder.py injects a NaN in the first element of
             # C_nM.data in order for us to be able to tell that the
@@ -163,11 +164,18 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     'Can not calculate projections due to '
                     'wave function collapse!')
 
-            if self.xp is np:
-                mmm(1.0, self.C_nM.data, 'N', self.P_aMi.data, 'N',
-                    0.0, self._P_ani.data)
+            C_nM = self.C_nM.data
+            if self.ncomponents == 4:
+                mynbands, M2 = C_nM.shape
+                C_nM = C_nM.reshape((mynbands * 2, M2 // 2))
+                out = self._P_ani.data.reshape((mynbands * 2, -1))
             else:
-                self._P_ani.data[:] = self.C_nM.data @ self.P_aMi.data
+                out = self._P_ani.data
+
+            if self.xp is np:
+                mmm(1.0, C_nM, 'N', self.P_aMi.data, 'N', 0.0, out)
+            else:
+                out[:] = C_nM @ self.P_aMi.data
 
         return self._P_ani
 
@@ -179,7 +187,23 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         Adds to ``nt_sR`` and ``D_asii``.
         """
         rho_MM = self.calculate_density_matrix()
-        self.basis.construct_density(rho_MM, nt_sR.data[self.spin], q=self.q)
+        if self.ncomponents < 4:
+            self.basis.construct_density(
+                rho_MM, nt_sR.data[self.spin], q=self.q)
+        else:
+            M = self.T_MM.shape[0]
+            rho00_MM = rho_MM[:M, :M]
+            rho01_MM = rho_MM[:M, M:]
+            rho10_MM = rho_MM[M:, :M]
+            rho11_MM = rho_MM[M:, M:]
+            self.basis.construct_density(
+                rho00_MM + rho11_MM, nt_sR.data[0], q=self.q)
+            self.basis.construct_density(
+                rho01_MM + rho10_MM, nt_sR.data[1], q=self.q)
+            self.basis.construct_density(
+                -1j * (rho01_MM - rho10_MM), nt_sR.data[2], q=self.q)
+            self.basis.construct_density(
+                rho00_MM - rho11_MM, nt_sR.data[3], q=self.q)
         f_n = self.weight * self.spin_degeneracy * self.myocc_n
         self._add_to_atomic_density_matrices_occ(f_n, D_asii)
 
@@ -286,7 +310,13 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     rho_MM.complex_conjugate()
                 rho_MM_data = rho_MM.data
         else:
-            rho_MM_data = np.empty_like(self.T_MM.data)
+            M = self.C_nM.shape[1]
+            if self.band_comm.size == 1:
+                rho_MM_data = self.xp.empty((M, M), dtype=self.dtype)
+            else:
+                rho_MM_data = Matrix(M, M, dtype=self.dtype,
+                                     dist=self.band_comm,
+                                     xp=self.xp).data
         self.domain_comm.broadcast(rho_MM_data, 0)
 
         return rho_MM_data
