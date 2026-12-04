@@ -10,7 +10,7 @@ from functools import partial
 
 import numpy as np
 
-from gpaw.gpu import cupy_is_fake
+from gpaw.gpu import as_np, cupy_is_fake
 from gpaw.new.c import evaluate_pbe_gpu
 from gpaw.new.xc.lda_xc_batch import prepare_xc_batch_matrices
 from gpaw.new.xc.paw_xc_batch import PAWXCBatch
@@ -40,10 +40,11 @@ def _radial_derivative_backward(d_deriv, spacing, out) -> None:
 
 
 class GGAXCCorrection(PAWXCBatch):
-    """Additional radial and angular arrays needed by PBE."""
+    """Additional radial and angular arrays needed by GGA functionals."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.evaluate_xc = self._select_xc_evaluator()
         if self.setup.xc_correction is None:
             return
         xp = self.xp
@@ -63,6 +64,21 @@ class GGAXCCorrection(PAWXCBatch):
             nangular * ncart, nangular_L)
         self.ang_grad_nV_L = xp.asarray(ang_grad_nV_L)
         self.ang_grad_L_nV = xp.asarray(ang_grad_nV_L.T.copy())
+
+    def _select_xc_evaluator(self):
+        from gpaw.xc.libvdwxc import VDWXC
+
+        xc = getattr(self.functional, 'xc', None)
+        if isinstance(xc, VDWXC):
+            xc = xc.semilocal_xc
+        kernel = xc.kernel
+        if self.xp is np or cupy_is_fake:
+            return partial(_evaluate_gga_cpu, kernel)
+        if self.functional.name == 'PBE':
+            return evaluate_pbe_gpu
+        if getattr(kernel, 'gpu_available', False):
+            return partial(_evaluate_gga_libxc_gpu, kernel)
+        return partial(_evaluate_gga_gpu_via_cpu, kernel)
 
     def _eval_grid_gga(self, D_saLq, radial_qg, radial_gq, core_sg):
         xp = self.xp
@@ -95,8 +111,8 @@ class GGAXCCorrection(PAWXCBatch):
         density_sx = density_sang.reshape((nspins, -1))
         sigma_xr = sigma_xang.reshape((sigma_xang.shape[0], -1))
         potential_sx = xp.zeros_like(density_sx)
-        sigma_derivative_xr = xp.empty_like(sigma_xr)
-        energy_r = xp.empty(density_sx.shape[1:], density_sang.dtype)
+        sigma_derivative_xr = xp.zeros_like(sigma_xr)
+        energy_r = xp.zeros(density_sx.shape[1:], density_sang.dtype)
         self.evaluate_xc(density_sx, potential_sx, energy_r,
                          sigma_xr, sigma_derivative_xr)
 
@@ -160,21 +176,16 @@ class GGAXCCorrection(PAWXCBatch):
 
 
 class PBEXCCorrection(GGAXCCorrection):
-    """Prepared atom batch for the spin-polarized PBE PAW correction."""
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.evaluate_xc = (partial(_evaluate_pbe_cpu, self.functional)
-                            if self.xp is np or cupy_is_fake else
-                            evaluate_pbe_gpu)
+    """Prepared atom batch for GGA PAW corrections (legacy alias)."""
 
 
-def _evaluate_pbe_cpu(functional,
+def _evaluate_gga_cpu(kernel,
                       density_sx,
                       potential_sx,
                       energy_x,
                       sigma_xr,
                       sigma_derivative_xr):
-    """Adapt GPAW's CPU PBE evaluator to the batch convention."""
+    """Adapt GPAW's CPU GGA evaluator to the batch convention."""
     # In case of cpupy we want to get the _data object (the numpy array)
     density_sx = getattr(density_sx, '_data', density_sx)
     potential_sx = getattr(potential_sx, '_data', potential_sx)
@@ -183,6 +194,49 @@ def _evaluate_pbe_cpu(functional,
     sigma_derivative_xr = getattr(sigma_derivative_xr, '_data',
                                   sigma_derivative_xr)
 
-    functional.xc.kernel.calculate(
+    kernel.calculate(
         energy_x, density_sx, potential_sx,
         sigma_xr, sigma_derivative_xr)
+
+
+def _evaluate_gga_libxc_gpu(kernel,
+                            density_sx,
+                            potential_sx,
+                            energy_x,
+                            sigma_xr,
+                            sigma_derivative_xr):
+    """Evaluate a LibXC GGA kernel directly on GPU device arrays."""
+    kernel.calculate_gpu(
+        energy_x, density_sx, potential_sx,
+        sigma_xr, sigma_derivative_xr)
+
+
+def _evaluate_gga_gpu_via_cpu(kernel,
+                              density_sx,
+                              potential_sx,
+                              energy_x,
+                              sigma_xr,
+                              sigma_derivative_xr):
+    """Evaluate a CPU-only GGA kernel from GPU batch arrays via staging."""
+    e_cpu = np.empty(energy_x.shape, dtype=energy_x.dtype)
+    v_cpu = np.zeros(potential_sx.shape, dtype=potential_sx.dtype)
+    ds_cpu = np.zeros(sigma_derivative_xr.shape,
+                      dtype=sigma_derivative_xr.dtype)
+    kernel.calculate(
+        e_cpu, as_np(density_sx), v_cpu,
+        as_np(sigma_xr), ds_cpu)
+    energy_x.set(e_cpu)
+    potential_sx.set(v_cpu)
+    sigma_derivative_xr.set(ds_cpu)
+
+
+def _evaluate_pbe_cpu(functional,
+                      density_sx,
+                      potential_sx,
+                      energy_x,
+                      sigma_xr,
+                      sigma_derivative_xr):
+    """Backwards-compatible helper for CPU PBE batch evaluation."""
+    _evaluate_gga_cpu(
+        functional.xc.kernel,
+        density_sx, potential_sx, energy_x, sigma_xr, sigma_derivative_xr)

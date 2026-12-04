@@ -9,13 +9,42 @@ from gpaw.fftw import FFTWPlans, MEASURE
 from gpaw.core.arrays import XArray
 from gpaw.core.plane_waves import PWArray, PWDesc
 from gpaw.core.uniform_grid import UGArray
-from gpaw.gpu import cupy as cp
+from gpaw.gpu import cupy as cp, cupy_is_fake
 from gpaw.new import trace, zips
 from gpaw.new.c import pw_precond
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.utilities import as_complex_dtype, as_real_dtype
 
 _PW_CACHE_MAXSIZE = 512
+_GPU_PW_APPLY_VT_KERNEL = None
+_GPU_SPINOR_POT_KERNEL = None
+
+
+def _get_gpu_pw_apply_vt_kernel():
+    global _GPU_PW_APPLY_VT_KERNEL
+    if _GPU_PW_APPLY_VT_KERNEL is None:
+        _GPU_PW_APPLY_VT_KERNEL = cp.ElementwiseKernel(
+            'raw C tmp_q, raw int32 q_g, raw R e_kin, '
+            'int64 ng, int64 nq, R scale',
+            'C psit',
+            'const long long b = i / ng;'
+            'const long long g = i - b * ng;'
+            'psit = psit * e_kin[g] + tmp_q[b * nq + q_g[g]] * scale;',
+            'gpaw_pw_apply_vt')
+    return _GPU_PW_APPLY_VT_KERNEL
+
+
+def _get_gpu_spinor_pot_kernel():
+    global _GPU_SPINOR_POT_KERNEL
+    if _GPU_SPINOR_POT_KERNEL is None:
+        _GPU_SPINOR_POT_KERNEL = cp.ElementwiseKernel(
+            'C a, C b, R v, R x, R y, R z',
+            'C out0, C out1',
+            'const C iy = C(R(0), y);'
+            'out0 = a * (v + z) + b * (x - iy);'
+            'out1 = a * (x + iy) + b * (v - z);',
+            'gpaw_spinor_apply_vt')
+    return _GPU_SPINOR_POT_KERNEL
 
 
 def _gpu_free_vram_bytes(xp) -> int:
@@ -51,6 +80,9 @@ class PWHamiltonian(Hamiltonian):
         self.pw_cache: OrderedDict[tuple, tuple[PWDesc, object, object]] = (
             OrderedDict())
         self._psit_xG_buf = None
+        self._mgga_plan = None
+        self._mgga_plan_key = None
+        self._mgga_tmp_buf = None
 
     @property
     def plan(self):
@@ -140,6 +172,10 @@ class PWHamiltonian(Hamiltonian):
             return
 
         # Apply the potential
+        use_gpu_fused = (xp is not np and not cupy_is_fake
+                         and Q_G.dtype == xp.int32
+                         and Q_G.flags.c_contiguous
+                         and e_kin_G.flags.c_contiguous)
         for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
             ny = len(y)
             if ny == 0:
@@ -153,10 +189,20 @@ class PWHamiltonian(Hamiltonian):
             tmp_yR *= vt_R.data
 
             plan.fft(ny)
-            vtpsit_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
-            vtpsit_yG *= ny / tmp_yR.size
-            psit_yG.data *= e_kin_G
-            psit_yG.data += vtpsit_yG
+            scale = ny / tmp_yR.size
+            if (use_gpu_fused and psit_yG.data.flags.c_contiguous
+                    and tmp_yQ.flags.c_contiguous
+                    and psit_yG.data.dtype == tmp_yQ.dtype
+                    and psit_yG.data.size > 0):
+                nG = psit_yG.data.shape[-1]
+                nQ = tmp_yQ.size // ny
+                _get_gpu_pw_apply_vt_kernel()(
+                    tmp_yQ, Q_G, e_kin_G, nG, nQ, scale, psit_yG.data)
+            else:
+                vtpsit_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+                vtpsit_yG *= scale
+                psit_yG.data *= e_kin_G
+                psit_yG.data += vtpsit_yG
 
     def apply_mgga(self,
                    dedtaut_R: UGArray,
@@ -164,18 +210,76 @@ class PWHamiltonian(Hamiltonian):
                    vt_nG: XArray) -> None:
         pw = psit_nG.desc
         xp = psit_nG.xp
-        dpsit_R = dedtaut_R.desc.new(dtype=pw.dtype).empty(xp=xp)
-        Gplusk1_Gv = pw.reciprocal_vectors(xp)
-        tmp_G = pw.empty(xp=xp)
+        nbands = psit_nG.mydims[0]
+        if nbands == 0:
+            return
 
+        Gplusk1_Gv = pw.reciprocal_vectors(xp)
+        iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
+
+        if pw.comm.size == 1 and dedtaut_R.desc.comm.size == 1:
+            dedtaut_data = dedtaut_R.data
+            grid_local = dedtaut_R.desc.new(comm=None, dtype=pw.dtype)
+            batch_bands = max(1, min(nbands, self.blocksize))
+            plan_key = (3 * batch_bands, grid_local.dtype,
+                        tuple(int(s) for s in grid_local.size_c), xp)
+            if self._mgga_plan_key != plan_key:
+                self._mgga_plan = grid_local.fft_plans(
+                    xp=xp, blocksize=3 * batch_bands, flags=MEASURE)
+                self._mgga_plan_key = plan_key
+            mgga_plan = self._mgga_plan
+            assert mgga_plan is not None
+            Q_G = pw.indices(
+                mgga_plan.tmp_Q.shape[-3:], gpu=(xp is not np))
+            nG = pw.myshape[0]
+            needed = 3 * batch_bands * nG
+            if (self._mgga_tmp_buf is None
+                    or self._mgga_tmp_buf.size < needed
+                    or self._mgga_tmp_buf.dtype != psit_nG.data.dtype):
+                self._mgga_tmp_buf = xp.empty(
+                    needed, dtype=psit_nG.data.dtype)
+
+            for n1 in range(0, nbands, batch_bands):
+                n2 = min(n1 + batch_bands, nbands)
+                ny = n2 - n1
+                ny3 = 3 * ny
+                tmp_3yG = self._mgga_tmp_buf[:ny3 * nG].reshape((3, ny, nG))
+                xp.multiply(psit_nG.data[n1:n2][None, :, :],
+                            iG_vG[:, None, :],
+                            tmp_3yG)
+                mgga_plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw)
+                mgga_plan.tmp_R[:ny3] *= dedtaut_data
+                mgga_plan.fft(ny3)
+                scale = ny3 / mgga_plan.tmp_R[:ny3].size
+                vt_3yG = mgga_plan.tmp_Q[:ny3].reshape((3, ny, -1))[:, :, Q_G]
+                vt_3yG *= -0.5 * scale
+                vt_3yG *= iG_vG[:, None, :]
+                vt_nG.data[n1:n2] += vt_3yG.sum(axis=0)
+            return
+
+        dpsit_3R = dedtaut_R.desc.new(dtype=pw.dtype).empty(3, xp=xp)
+        plan3 = dedtaut_R.desc.new(comm=None, dtype=pw.dtype).fft_plans(
+            xp=xp, blocksize=3)
+        tmp_3G = pw.empty(3, xp=xp)
+        is_master = dpsit_3R.desc.comm.rank == 0
+        Q_G = (pw.indices(plan3.tmp_Q.shape[-3:], gpu=(xp is not np))
+               if is_master else None)
+        scale = 3.0 / plan3.tmp_R.size
         for psit_G, vt_G in zips(psit_nG, vt_nG):
-            for v in range(3):
-                tmp_G.data[:] = psit_G.data
-                tmp_G.data *= 1j * Gplusk1_Gv[:, v]
-                tmp_G.ifft(out=dpsit_R)
-                dpsit_R.data *= dedtaut_R.data
-                dpsit_R.fft(out=tmp_G)
-                vt_G.data -= 0.5j * Gplusk1_Gv[:, v] * tmp_G.data
+            xp.multiply(psit_G.data[None, :], iG_vG, tmp_3G.data)
+            tmp_3G.ifft(out=dpsit_3R, plan=plan3)
+            dpsit_3R.data *= dedtaut_R.data
+            gathered = dpsit_3R.gather()
+            if is_master:
+                assert gathered is not None
+                plan3.tmp_R[:] = gathered.data
+                plan3.fft(3)
+                coefs_3G = plan3.tmp_Q.reshape((3, -1))[:, Q_G] * scale
+                tmp_3G.scatter_from(coefs_3G)
+            else:
+                tmp_3G.scatter_from(None)
+            tmp_3G.data *= 0.5 * iG_vG
+            vt_G.data -= tmp_3G.data.sum(axis=0)
 
     def create_preconditioner(self,
                               blocksize: int,
@@ -336,11 +440,15 @@ class SpinorPWHamiltonian(Hamiltonian):
         vt_data = (vt_xR.data.astype(real_dtype, copy=False)
                    if vt_xR.data.dtype != real_dtype else vt_xR.data)
         v, x, y, z = vt_data
-        iy = y * (np.complex64(1j) if real_dtype == np.float32 else 1j)
-        vpz = v + z
-        vmz = v - z
-        xmiy = x - iy
-        xpiy = x + iy
+        use_gpu_spinor = (xp is not np and not cupy_is_fake
+                          and vt_data.flags.c_contiguous
+                          and pw.comm.size == 1)
+        if not use_gpu_spinor:
+            iy = y * (np.complex64(1j) if real_dtype == np.float32 else 1j)
+            vpz = v + z
+            vmz = v - z
+            xmiy = x - iy
+            xpiy = x + iy
 
         b = psit_nsG.mydims[0]
         if b == 0:
@@ -362,10 +470,16 @@ class SpinorPWHamiltonian(Hamiltonian):
                 b_yR = ab_yR[1::2]
 
                 tmp_yR = tmp_R[:nb2]
-                xp.multiply(a_yR, vpz, out=tmp_yR[0::2])
-                tmp_yR[0::2] += b_yR * xmiy
-                xp.multiply(a_yR, xpiy, out=tmp_yR[1::2])
-                tmp_yR[1::2] += b_yR * vmz
+                if (use_gpu_spinor and a_yR.flags.c_contiguous
+                        and tmp_yR.flags.c_contiguous):
+                    _get_gpu_spinor_pot_kernel()(
+                        a_yR, b_yR, v, x, y, z,
+                        tmp_yR[0::2], tmp_yR[1::2])
+                else:
+                    xp.multiply(a_yR, vpz, tmp_yR[0::2])
+                    tmp_yR[0::2] += b_yR * xmiy
+                    xp.multiply(a_yR, xpiy, tmp_yR[1::2])
+                    tmp_yR[1::2] += b_yR * vmz
 
                 plan.fft(nb2)
                 vt_yG = tmp_Q[:nb2].reshape((nb, 2, -1))[:, :, Q_G]
@@ -373,12 +487,12 @@ class SpinorPWHamiltonian(Hamiltonian):
 
                 if self.qspiral_v is None:
                     xp.multiply(ekin0_G, psit_nsG.data[n1:n2],
-                                out=out_nsG.data[n1:n2])
+                                out_nsG.data[n1:n2])
                 else:
                     xp.multiply(ekin0_G, psit_nsG.data[n1:n2, 0],
-                                out=out_nsG.data[n1:n2, 0])
+                                out_nsG.data[n1:n2, 0])
                     xp.multiply(ekin1_G, psit_nsG.data[n1:n2, 1],
-                                out=out_nsG.data[n1:n2, 1])
+                                out_nsG.data[n1:n2, 1])
                 out_nsG.data[n1:n2] += vt_yG
             return out_nsG
 
@@ -417,7 +531,7 @@ class SpinorPWHamiltonian(Hamiltonian):
             b_yR = self._ab_buf[ny:2 * ny]
             b_yR[:] = tmp_yR
 
-            xp.multiply(a_yR, vpz, out=tmp_yR)
+            xp.multiply(a_yR, vpz, tmp_yR)
             tmp_yR += b_yR * xmiy
             plan.fft(ny)
             vt0_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
@@ -425,7 +539,7 @@ class SpinorPWHamiltonian(Hamiltonian):
             p0_yG.data *= ekin0_G
             p0_yG.data += vt0_yG
 
-            xp.multiply(a_yR, xpiy, out=tmp_yR)
+            xp.multiply(a_yR, xpiy, tmp_yR)
             tmp_yR += b_yR * vmz
             plan.fft(ny)
             vt1_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]

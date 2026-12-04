@@ -19,6 +19,9 @@
 #ifdef PARALLEL
   #include <mpi.h>
 #endif
+#ifdef _OPENMP
+  #include <omp.h>
+#endif
 
 boundary_conditions* bc_init(const long size1[3],
            const long padding[3][2],
@@ -146,19 +149,46 @@ boundary_conditions* bc_init(const long size1[3],
       (ptrdiff_t)bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
   bc->global_maxsend = bc->maxsend;
   bc->global_max_ng2 = local_ng2;
+  bc->thread_bufs = NULL;
+  bc->nthread_bufs = 1;
+  int my_threads = 1;
+#ifdef _OPENMP
+  my_threads = omp_get_max_threads();
+#endif
 #ifdef PARALLEL
   if (comm != MPI_COMM_NULL)
     {
-      long long in_vals[2] = {(long long)bc->maxsend, (long long)local_ng2};
-      long long out_vals[2] = {0, 0};
-      MPI_Allreduce(in_vals, out_vals, 2, MPI_LONG_LONG, MPI_MAX, comm);
+      int provided = MPI_THREAD_SINGLE;
+      MPI_Query_thread(&provided);
+      long long in_vals[4] = {
+          (long long)bc->maxsend,
+          (long long)local_ng2,
+          (long long)my_threads,
+          -(long long)my_threads
+      };
+      long long out_vals[4] = {0, 0, 0, 0};
+      MPI_Allreduce(in_vals, out_vals, 4, MPI_LONG_LONG, MPI_MAX, comm);
       bc->global_maxsend = (ptrdiff_t)out_vals[0];
       bc->global_max_ng2 = (ptrdiff_t)out_vals[1];
+      int global_max_threads = (int)out_vals[2];
+      int global_min_threads = (int)(-out_vals[3]);
+      if (bc->global_maxsend == 0) {
+        bc->nthread_bufs = my_threads;
+      } else if (provided < MPI_THREAD_MULTIPLE) {
+        bc->nthread_bufs = 1;
+      } else if (global_min_threads != global_max_threads) {
+        bc->nthread_bufs = (global_min_threads > 0) ? global_min_threads : 1;
+      } else {
+        bc->nthread_bufs = (my_threads > 0) ? my_threads : 1;
+      }
     }
+  else
+    {
+      bc->nthread_bufs = my_threads;
+    }
+#else
+  bc->nthread_bufs = my_threads;
 #endif
-
-  bc->thread_bufs = NULL;
-  bc->nthread_bufs = 0;
 
 #ifdef GPAW_GPU
   bc_init_gpu(bc);
@@ -180,11 +210,10 @@ struct ThreadBufArena {
 static thread_local ThreadBufArena g_tls_arena;
 
 static inline double* ensure_arena_buf(double** ptr, size_t* cap,
-                                       size_t req, bool zero_init)
+                                       size_t req, bool zero_init,
+                                       size_t max_retain_doubles)
 {
-  constexpr size_t MAX_RETAIN_DOUBLES =
-      (256ULL * 1024ULL * 1024ULL) / sizeof(double);
-  if (req > *cap || (*cap > MAX_RETAIN_DOUBLES && req * 4 < *cap)) {
+  if (req > *cap || (*cap > max_retain_doubles && req * 2 < *cap)) {
     size_t alloc_n = req > 0 ? req : 1;
     double* p = zero_init
         ? (double*)calloc(alloc_n, sizeof(double))
@@ -217,8 +246,15 @@ void bc_free(boundary_conditions* bc)
 
 void bc_ensure_threads(boundary_conditions* bc, int nthreads)
 {
+#ifdef _OPENMP
+  if (bc && bc->global_maxsend > 0 && bc->nthread_bufs > 0 &&
+      nthreads > bc->nthread_bufs) {
+    omp_set_num_threads(bc->nthread_bufs);
+  }
+#else
   (void)bc;
   (void)nthreads;
+#endif
 }
 
 
@@ -230,15 +266,46 @@ void bc_get_buffers(boundary_conditions* bc, int thread_id,
   (void)bc;
   (void)thread_id;
   bc_thread_bufs* tb = &g_tls_arena.tb;
+  constexpr size_t MAX_ARENA_DOUBLES =
+      (64ULL * 1024ULL * 1024ULL) / sizeof(double);
+  constexpr size_t MAX_PER_BUF_DOUBLES = MAX_ARENA_DOUBLES / 4;
 
   if (sendbuf)
-    *sendbuf = ensure_arena_buf(&tb->sendbuf, &tb->sendbuf_cap, nsend, false);
+    *sendbuf = ensure_arena_buf(&tb->sendbuf, &tb->sendbuf_cap, nsend, false,
+                                MAX_PER_BUF_DOUBLES);
   if (recvbuf)
-    *recvbuf = ensure_arena_buf(&tb->recvbuf, &tb->recvbuf_cap, nrecv, false);
+    *recvbuf = ensure_arena_buf(&tb->recvbuf, &tb->recvbuf_cap, nrecv, false,
+                                MAX_PER_BUF_DOUBLES);
   if (buf)
-    *buf = ensure_arena_buf(&tb->buf, &tb->buf_cap, nbuf, true);
+    *buf = ensure_arena_buf(&tb->buf, &tb->buf_cap, nbuf, true,
+                            MAX_PER_BUF_DOUBLES);
   if (buf2)
-    *buf2 = ensure_arena_buf(&tb->buf2, &tb->buf2_cap, nbuf2, false);
+    *buf2 = ensure_arena_buf(&tb->buf2, &tb->buf2_cap, nbuf2, false,
+                             MAX_PER_BUF_DOUBLES);
+
+  size_t total_cap =
+      tb->sendbuf_cap + tb->recvbuf_cap + tb->buf_cap + tb->buf2_cap;
+  if (total_cap > MAX_ARENA_DOUBLES) {
+    auto trim_unused = [&](double** ptr, size_t* cap, bool zero_init) {
+      if (*cap > MAX_PER_BUF_DOUBLES) {
+        double* p = zero_init
+            ? (double*)calloc(1, sizeof(double))
+            : (double*)malloc(sizeof(double));
+        assert(p != NULL);
+        free(*ptr);
+        *ptr = p;
+        *cap = 1;
+      }
+    };
+    if (!sendbuf)
+      trim_unused(&tb->sendbuf, &tb->sendbuf_cap, false);
+    if (!recvbuf)
+      trim_unused(&tb->recvbuf, &tb->recvbuf_cap, false);
+    if (!buf)
+      trim_unused(&tb->buf, &tb->buf_cap, true);
+    if (!buf2)
+      trim_unused(&tb->buf2, &tb->buf2_cap, false);
+  }
 }
 
 

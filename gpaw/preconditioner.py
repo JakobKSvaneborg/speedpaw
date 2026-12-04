@@ -10,12 +10,16 @@ class Preconditioner:
     def __init__(self, gd0, kin0, dtype=float, block=1, xp=np, fp32=False):
         gd1 = gd0.coarsen()
         gd2 = gd1.coarsen()
+        self._gd1 = gd1
+        self._gd2 = gd2
+        self._dtype = dtype
+        self._block = block
         self.kin0 = kin0
         self.kin1 = Laplace(gd1, -0.5, 1, dtype, xp=xp)
         self.kin2 = Laplace(gd2, -0.5, 1, dtype, xp=xp)
         self.scratch0 = gd0.zeros((2, block), dtype, False, xp=xp)
-        self.scratch1 = gd1.zeros((3, block), dtype, False, xp=xp)
-        self.scratch2 = gd2.zeros((3, block), dtype, False, xp=xp)
+        self._scratch1 = None
+        self._scratch2 = None
         self.step = 0.66666666 / kin0.get_diagonal_element()
 
         self.restrictor_object0 = Transformer(gd0, gd1, 1, dtype, xp=xp)
@@ -48,7 +52,32 @@ class Preconditioner:
         else:
             self._c_args = None
             self.use_c_precond = False
+        if not (self.use_c_precond and self.fp32 and self.xp is np):
+            self._scratch1 = gd1.zeros((3, block), dtype, False, xp=xp)
+            self._scratch2 = gd2.zeros((3, block), dtype, False, xp=xp)
         self._scratch_cache = {}
+
+    @property
+    def scratch1(self):
+        if self._scratch1 is None:
+            self._scratch1 = self._gd1.zeros(
+                (3, self._block), self._dtype, False, xp=self.xp)
+        return self._scratch1
+
+    @scratch1.setter
+    def scratch1(self, value):
+        self._scratch1 = value
+
+    @property
+    def scratch2(self):
+        if self._scratch2 is None:
+            self._scratch2 = self._gd2.zeros(
+                (3, self._block), self._dtype, False, xp=self.xp)
+        return self._scratch2
+
+    @scratch2.setter
+    def scratch2(self, value):
+        self._scratch2 = value
 
     def _get_scratch_views(self, nb):
         views = self._scratch_cache.get(nb)
@@ -89,7 +118,8 @@ class Preconditioner:
             return out
 
         step = self.step
-        d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
+        d0_buf = self.scratch0[0, :nb]
+        q0 = self.scratch0[1, :nb]
         d0 = d0_buf if out is None else out
         if (self.use_c_precond and self.xp is np and self._c_args is not None
                 and residuals.flags.c_contiguous and d0.flags.c_contiguous
@@ -97,11 +127,17 @@ class Preconditioner:
                 and d0.dtype == residuals.dtype
                 and d0.dtype in (np.float64, np.complex128)
                 and not np.shares_memory(d0, residuals)):
-            cgpaw.fd_precond(*self._c_args,
-                             d0, q0, r1, d1, q1, r2, d2, q2,
-                             residuals, None, step, phases,
-                             int(self.fp32))
+            if self.fp32:
+                cgpaw.fd_precond(*self._c_args,
+                                 d0, q0, None, None, None, None, None, None,
+                                 residuals, None, step, phases, 1)
+            else:
+                _, _, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
+                cgpaw.fd_precond(*self._c_args,
+                                 d0, q0, r1, d1, q1, r2, d2, q2,
+                                 residuals, None, step, phases, 0)
             return d0
+        d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
         self.restrictor0(-residuals, r1, phases)
         d1[:] = 4 * step * r1
         self.kin1.apply(d1, q1, phases)

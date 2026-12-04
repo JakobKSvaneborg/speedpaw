@@ -19,6 +19,7 @@ from gpaw.xc.gga import add_gradient_correction
 from gpaw.xc.hybrid import HybridXC as OldHybridXC
 from gpaw.xc.libvdwxc import VDWXC
 from gpaw.xc.mgga import MGGA
+from gpaw.xc.qna import QNA
 from gpaw.xc.vdw import VDWFunctionalBase
 from gpaw.mpi import serial_comm
 from gpaw.new.xc.paw_xc_batch import pack_xc_batches, unpack_xc_batches
@@ -99,11 +100,20 @@ class Functional:
     def calculate_paw_corrections(self, setups, D_asii, V_aL):
         """Calculate a local collection of PAW corrections.
 
-        The experimental result graph supports exactly LDA and PBE.  Density
-        layouts outside its current scope retain the established atom loop.
+        Supports collinear LDA, GGA, and VDWXC (with GGA semilocal XC)
+        functionals.  Unsupported functionals and density layouts retain
+        the established atom loop.
         """
-        supported = self.name in {'LDA', 'PBE'}
-        supported = supported and D_asii.mydims[0] in {1, 2}
+        xc = getattr(self, 'xc', None)
+        if xc is None or not hasattr(D_asii, 'mydims'):
+            return None
+        xc_base = xc.semilocal_xc if isinstance(xc, VDWXC) else xc
+        supported = (
+            getattr(xc_base, 'type', None) in {'LDA', 'GGA'}
+            and hasattr(xc_base, 'kernel')
+            and not isinstance(xc_base, QNA)
+            and getattr(xc_base, 'name', None) != 'QNA'
+            and D_asii.mydims[0] in {1, 2})
         if supported:
             if hasattr(self, 'paw_xc_batches') and \
                     self.paw_xc_batches is not None:
@@ -309,18 +319,9 @@ def gradient_and_sigma(grad_v, n_sr: UGArray) -> tuple[UGArray, UGArray]:
     xp = n_sr.xp
 
     gradn_svr = n_sr.desc.empty((nspins, 3), xp=xp)
-    if xp is not np:
-        # Calculating the gradients on the GPU is currently broken,
-        # so we do it on the CPU:
-        n_sr = n_sr.to_xp(np)
-        gradn_r = n_sr.desc.empty()
     for v, grad in enumerate(grad_v):
         for s in range(nspins):
-            if xp is np:
-                grad(n_sr[s], gradn_svr[s, v])
-            else:
-                grad(n_sr[s], gradn_r)
-                gradn_svr.data[s, v].set(gradn_r.data)
+            grad(n_sr[s], gradn_svr[s, v])
 
     sigma_xr = n_sr.desc.empty(nspins * 2 - 1, xp=xp)
     dot_product(gradn_svr[0], None, sigma_xr[0])

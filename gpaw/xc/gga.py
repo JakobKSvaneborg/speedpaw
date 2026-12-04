@@ -164,8 +164,10 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
     sigma_xg after calling this function.
     """
     if not isinstance(gradn_svg, np.ndarray):
-        tmp_r = np.empty(gradn_svg.shape[2:5])
-        grad_v = [GPUGrad(grad, tmp_r) for grad in grad_v]
+        grad_xp = getattr(getattr(grad_v[0], '__self__', None), 'xp', np)
+        if grad_xp is np:
+            tmp_r = np.empty(gradn_svg.shape[2:5])
+            grad_v = [GPUGrad(grad, tmp_r) for grad in grad_v]
     nspins = len(v_sg)
     # vv_g is a calculation buffer.  Its contents will be corrupted.
     vv_g = sigma_xg[0]
@@ -203,7 +205,6 @@ def gga_vars(gd, grad_v, n_sg):
 
 
 def get_gradient_ops(gd, nn, xp):
-    xp = np  # xp=cp currently broken:
     return [Gradient(gd, v, n=nn, xp=xp).apply for v in range(3)]
 
 
