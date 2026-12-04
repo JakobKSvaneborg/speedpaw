@@ -91,13 +91,13 @@ class LibElpa:
         raise TypeError(f'Unsupported dtype {array.dtype} for Elpa interface')
 
     def diagonalize(self, A, C, eps):
-        assert self.nev == len(eps)
+        assert len(eps) in (self.nev, self.desc.gshape[0])
         self.desc.checkassert(A)
         self.desc.checkassert(C)
         cgpaw.pyelpa_diagonalize(self._ptr, A, C, eps, self._is_complex(A))
 
     def general_diagonalize(self, A, S, C, eps, is_already_decomposed=0):
-        assert self.nev == len(eps)
+        assert len(eps) in (self.nev, self.desc.gshape[0])
         self.desc.checkassert(A)
         self.desc.checkassert(S)
         self.desc.checkassert(C)

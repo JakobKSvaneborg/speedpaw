@@ -744,7 +744,15 @@ class PWArray(XArray[PWDesc]):
         a_nG = self
 
         # Undistributed work arrays:
-        blocksize = 1 if self.xp is np else 16
+        (N,) = self.mydims
+        if self.xp is np:
+            nbytes_1 = max(1, int(np.prod(out.desc.size_c))) * np.dtype(
+                self.complex_dtype).itemsize
+            max_block = min(8, max(1, (32 * 1024 * 1024) // nbytes_1))
+            nb_rank = max(1, (N + domain_comm.size - 1) // domain_comm.size)
+            blocksize = min(max_block, nb_rank)
+        else:
+            blocksize = 16
         desc0 = out.desc.new(comm=None, dtype=pw.dtype)
         pw0 = pw.new(comm=None)
         plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
@@ -753,7 +761,6 @@ class PWArray(XArray[PWDesc]):
         b1_R = out.desc.new(comm=None).zeros(xp=xp)
         weights = xp.asarray(weights)
 
-        (N,) = self.mydims
         for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
             # TODO: Vectorize
             if len(n_x) == 0:
@@ -844,20 +851,33 @@ class PWArray(XArray[PWDesc]):
             pwin = in_xG.desc
             pwout = pw.new(comm=None)
 
-            d = {}
-            for G, i_c in enumerate(pwout.indices_cG.T):
-                d[tuple(i_c)] = G
-            G_G0 = []
-            G0_G = []
-            for G0, i_c in enumerate(pwin.indices_cG.T):
-                G = d.get(tuple(i_c), -1)
-                if G != -1:
-                    G_G0.append(G)
-                    G0_G.append(G0)
+            in_cG = pwin.indices_cG
+            out_cG = pwout.indices_cG
+            if in_cG.shape[1] > 0 and out_cG.shape[1] > 0:
+                min_c = np.minimum(in_cG.min(axis=1), out_cG.min(axis=1))
+                max_c = np.maximum(in_cG.max(axis=1), out_cG.max(axis=1))
+                size_c = tuple((max_c - min_c + 1).tolist())
+                Q_out = np.ravel_multi_index(out_cG - min_c[:, None], size_c)
+                Q_in = np.ravel_multi_index(in_cG - min_c[:, None], size_c)
+                G_Q = np.full(prod(size_c), -1, dtype=np.int32)
+                G_Q[Q_out] = np.arange(len(Q_out), dtype=np.int32)
+                G_in = G_Q[Q_in]
+                mask = G_in >= 0
+                G_G0 = G_in[mask]
+                G0_G = np.nonzero(mask)[0]
+            else:
+                G_G0 = np.empty(0, dtype=np.int32)
+                G0_G = np.empty(0, dtype=np.int32)
+
             out0_xG = pwout.zeros(self.dims,
                                   comm=self.comm,
                                   xp=self.xp)
-            out0_xG.data[..., G_G0] = in_xG.data[..., G0_G]
+            if len(G_G0) > 0:
+                if self.xp is np:
+                    out0_xG.data[..., G_G0] = in_xG.data[..., G0_G]
+                else:
+                    out0_xG.data[..., self.xp.asarray(G_G0)] = (
+                        in_xG.data[..., self.xp.asarray(G0_G)])
         else:
             out0_xG = None
 

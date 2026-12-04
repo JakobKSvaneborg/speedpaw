@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import cached_property
 from math import pi
@@ -22,6 +23,10 @@ from gpaw.typing import (Array1D, Array2D, Array3D, Array4D, ArrayLike1D,
 
 if TYPE_CHECKING:
     import plotly.graph_objects as go
+
+
+_eikr_cache: OrderedDict[tuple, Array3D] = OrderedDict()
+_EIKR_CACHE_MAXSIZE = 32
 
 
 class UGDesc(Domain['UGArray']):
@@ -90,6 +95,7 @@ class UGDesc(Domain['UGArray']):
 
         if (self.zerobc_c & self.pbc_c).any():
             raise ValueError('Bad boundary conditions')
+        self._eikr_local_cache: dict[tuple, Array3D] = {}
 
     @property
     def size(self):
@@ -241,9 +247,36 @@ class UGDesc(Domain['UGArray']):
         """
         if kpt_c is None:
             kpt_c = self.kpt_c
-        index_Rc = np.indices(self.mysize_c).T + self.start_c
-        arr = np.exp(2j * pi * (index_Rc @ (kpt_c / self.size_c))).T
-        return as_xp(arr, xp)
+        kpt_key = tuple(float(x) for x in kpt_c)
+        local_key = (kpt_key, xp is np)
+        arr = self._eikr_local_cache.get(local_key)
+        if arr is not None:
+            return arr
+
+        global_key = (
+            tuple(int(s) for s in self.size_c),
+            tuple(int(s) for s in self.start_c),
+            tuple(int(s) for s in self.end_c),
+            kpt_key,
+            xp is np,
+            cupy_is_fake)
+        arr = _eikr_cache.get(global_key)
+        if arr is None:
+            e0 = np.exp((2j * pi * kpt_c[0] / self.size_c[0]) *
+                        np.arange(self.start_c[0], self.end_c[0]))
+            e1 = np.exp((2j * pi * kpt_c[1] / self.size_c[1]) *
+                        np.arange(self.start_c[1], self.end_c[1]))
+            e2 = np.exp((2j * pi * kpt_c[2] / self.size_c[2]) *
+                        np.arange(self.start_c[2], self.end_c[2]))
+            arr = as_xp(e0[:, None, None] * e1[None, :, None] *
+                        e2[None, None, :], xp)
+            _eikr_cache[global_key] = arr
+            if len(_eikr_cache) > _EIKR_CACHE_MAXSIZE:
+                _eikr_cache.popitem(last=False)
+        else:
+            _eikr_cache.move_to_end(global_key)
+        self._eikr_local_cache[local_key] = arr
+        return arr
 
     @property
     def _gd(self):
@@ -660,37 +693,44 @@ class UGArray(XArray[UGDesc]):
         a_Q = plan1.tmp_Q
         b_Q = plan2.tmp_Q
 
+        is_real = np.issubdtype(self.desc.dtype, np.floating)
         e0, e1, e2 = 1 - size1_c % 2  # even or odd size
-        a0, a1, a2 = size2_c // 2 - size1_c // 2
-        b0, b1, b2 = size1_c + (a0, a1, a2)
+        h0, h1, h2 = size1_c // 2
+        N0, N1, N2 = (int(x) for x in size1_c)
+        M0, M1, M2 = (int(x) for x in size2_c)
+        h0, h1, h2 = int(h0), int(h1), int(h2)
+        e0, e1, e2 = int(e0), int(e1), int(e2)
 
-        if self.desc.dtype == float:
-            b2 = (b2 - a2) // 2 + 1
-            a2 = 0
-            axes = [0, 1]
-        else:
-            axes = [0, 1, 2]
+        s0_list = [(slice(0, h0 + 1), slice(0, h0 + 1))]
+        if h0 > 0:
+            s0_list.append((slice(M0 - h0, M0), slice(N0 - h0, N0)))
+        s1_list = [(slice(0, h1 + 1), slice(0, h1 + 1))]
+        if h1 > 0:
+            s1_list.append((slice(M1 - h1, M1), slice(N1 - h1, N1)))
+        s2_list = [(slice(0, h2 + 1), slice(0, h2 + 1))]
+        if not is_real and h2 > 0:
+            s2_list.append((slice(M2 - h2, M2), slice(N2 - h2, N2)))
 
         b_Q[:] = 0.0
-        b_Q[a0:b0, a1:b1, a2:b2] = self.xp.fft.fftshift(a_Q, axes=axes)
+        for b0s, a0s in s0_list:
+            for b1s, a1s in s1_list:
+                for b2s, a2s in s2_list:
+                    b_Q[b0s, b1s, b2s] = a_Q[a0s, a1s, a2s]
 
         if e0:
-            b_Q[a0, a1:b1, a2:b2] *= 0.5
-            b_Q[b0, a1:b1, a2:b2] = b_Q[a0, a1:b1, a2:b2]
-            b0 += 1
+            b_Q[h0] *= 0.5
+            b_Q[M0 - h0] *= 0.5
         if e1:
-            b_Q[a0:b0, a1, a2:b2] *= 0.5
-            b_Q[a0:b0, b1, a2:b2] = b_Q[a0:b0, a1, a2:b2]
-            b1 += 1
-        if self.desc.dtype == complex:
+            b_Q[:, h1] *= 0.5
+            b_Q[:, M1 - h1] *= 0.5
+        if is_real:
             if e2:
-                b_Q[a0:b0, a1:b1, a2] *= 0.5
-                b_Q[a0:b0, a1:b1, b2] = b_Q[a0:b0, a1:b1, a2]
+                b_Q[:, :, h2] *= 0.5
         else:
             if e2:
-                b_Q[a0:b0, a1:b1, b2 - 1] *= 0.5
+                b_Q[:, :, h2] *= 0.5
+                b_Q[:, :, M2 - h2] *= 0.5
 
-        b_Q[:] = self.xp.fft.ifftshift(b_Q, axes=axes)
         plan2.ifft()
         out.data[:] = plan2.tmp_R
         out.data *= (1.0 / self.data.size)
@@ -757,34 +797,41 @@ class UGArray(XArray[UGDesc]):
         b_Q = plan1.tmp_Q
 
         e0, e1, e2 = 1 - size2_c % 2  # even or odd size
-        a0, a1, a2 = size1_c // 2 - size2_c // 2
-        b0, b1, b2 = size2_c // 2 + size1_c // 2 + 1
-
-        if is_real:
-            b2 = size2_c[2] // 2 + 1
-            a2 = 0
-            axes = [0, 1]
-        else:
-            axes = [0, 1, 2]
+        h0, h1, h2 = size2_c // 2
+        M0, M1, M2 = (int(x) for x in size1_c)
+        N0, N1, N2 = (int(x) for x in size2_c)
+        h0, h1, h2 = int(h0), int(h1), int(h2)
+        e0, e1, e2 = int(e0), int(e1), int(e2)
 
         plan1.fft()
-        b_Q[:] = self.xp.fft.fftshift(b_Q, axes=axes)
-
         if e0:
-            b_Q[a0, a1:b1, a2:b2] += b_Q[b0 - 1, a1:b1, a2:b2]
-            b_Q[a0, a1:b1, a2:b2] *= 0.5
-            b0 -= 1
+            b_Q[M0 - h0] += b_Q[h0]
+            b_Q[M0 - h0] *= 0.5
         if e1:
-            b_Q[a0:b0, a1, a2:b2] += b_Q[a0:b0, b1 - 1, a2:b2]
-            b_Q[a0:b0, a1, a2:b2] *= 0.5
-            b1 -= 1
+            b_Q[:, M1 - h1] += b_Q[:, h1]
+            b_Q[:, M1 - h1] *= 0.5
         if not is_real and e2:
-            b_Q[a0:b0, a1:b1, a2] += b_Q[a0:b0, a1:b1, b2 - 1]
-            b_Q[a0:b0, a1:b1, a2] *= 0.5
-            b2 -= 1
+            b_Q[:, :, M2 - h2] += b_Q[:, :, h2]
+            b_Q[:, :, M2 - h2] *= 0.5
 
-        a_Q[:] = b_Q[a0:b0, a1:b1, a2:b2]
-        a_Q[:] = self.xp.fft.ifftshift(a_Q, axes=axes)
+        r0_list = [(slice(0, h0 + 1 - e0), slice(0, h0 + 1 - e0))]
+        if h0 > 0:
+            r0_list.append((slice(N0 - h0, N0), slice(M0 - h0, M0)))
+        r1_list = [(slice(0, h1 + 1 - e1), slice(0, h1 + 1 - e1))]
+        if h1 > 0:
+            r1_list.append((slice(N1 - h1, N1), slice(M1 - h1, M1)))
+        if is_real:
+            r2_list = [(slice(0, h2 + 1), slice(0, h2 + 1))]
+        else:
+            r2_list = [(slice(0, h2 + 1 - e2), slice(0, h2 + 1 - e2))]
+            if h2 > 0:
+                r2_list.append((slice(N2 - h2, N2), slice(M2 - h2, M2)))
+
+        for a0s, b0s in r0_list:
+            for a1s, b1s in r1_list:
+                for a2s, b2s in r2_list:
+                    a_Q[a0s, a1s, a2s] = b_Q[b0s, b1s, b2s]
+
         plan2.ifft()
         out.data[:] = plan2.tmp_R
         out.data *= (1.0 / self.data.size)

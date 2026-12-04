@@ -17,6 +17,7 @@ from gpaw.gpu.diagonalization import suggest_diagonalizer
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
 from gpaw.typing import Array1D, Array2D, ArrayLike1D, ArrayLike2D
 from gpaw.utilities import compiled_with_sl
+from gpaw.utilities.elpa import LibElpa
 
 HAS_SCALAPACK = compiled_with_sl()
 
@@ -401,6 +402,32 @@ class Matrix(XP):
         array([[ 1.        ,  0.        ],
                [-0.10050378,  1.00503782]])
         """
+        M, N = self.shape
+        assert M == N
+        comm = self.dist.comm
+        if (comm.size > 1 and M > 256 and self.xp is np and HAS_SCALAPACK and
+                self.dtype in (np.float64, np.complex128)):
+            dist = self.dist
+            if dist.br == dist.bc and dist.rows * dist.columns > 1:
+                info = cgpaw.scalapack_inverse_cholesky(
+                    self.data, dist.desc, 'U')
+                if info != 0:
+                    raise RuntimeError(
+                        f'scalapack_inverse_cholesky error: {info}')
+                return
+            r, c, b = suggest_blocking(M, comm.size)
+            if r * c > 1:
+                S = self.new(dist=(comm, r, c, b))
+                self.redist(S)
+                if comm.rank < r * c:
+                    info = cgpaw.scalapack_inverse_cholesky(
+                        S.data, S.dist.desc, 'U')
+                    if info != 0:
+                        raise RuntimeError(
+                            f'scalapack_inverse_cholesky error: {info}')
+                S.redist(self)
+                return
+
         S = self.gather()
         # Skip an empty array (fails for SciPy < 1.14)
         if S is not None and S.data.size > 0:
@@ -946,11 +973,64 @@ class BLACSDistribution(MatrixDistribution):
                                ctx, 'G')
 
 
+class _ElpaBlacsGrid:
+    def __init__(self, comm, context: int, myrow: int, mycol: int):
+        self.comm = comm
+        self.context = context
+        self.myrow = myrow
+        self.mycol = mycol
+
+
+class _ElpaMatrixDesc:
+    """Adapter exposing BLACSDistribution attributes required by LibElpa."""
+    def __init__(self, H: Matrix):
+        dist = H.dist
+        context = int(dist.desc[1])
+        myrow_f, mycol_f = cgpaw.get_blacs_gridinfo(
+            context, dist.columns, dist.rows)
+        # BlacsGrid swaps mycol/myrow relative to Fortran coordinates;
+        # LibElpa swaps them back when calling elpa_set.
+        self.blacsgrid = _ElpaBlacsGrid(dist.comm, context, mycol_f, myrow_f)
+        self.gshape = H.shape
+        self.shape = dist.shape
+        self.mb = dist.br
+        self.nb = dist.bc
+
+    def checkassert(self, array):
+        assert array.shape == self.shape
+
+
 def eigh_parallel(H: Matrix,
                   S: Matrix | None,
                   eigs: np.ndarray,
                   cc: bool = False,
                   limit: int | None = None) -> None:
+    dist = H.dist
+    if (LibElpa.have_elpa() and
+            dist.rows == dist.columns and
+            dist.rows * dist.columns == dist.comm.size and
+            dist.br == dist.bc and
+            H.shape[0] == H.shape[1] and
+            H.dtype in (np.float64, np.complex128)):
+        H.tril2full()
+        if S is not None:
+            S.tril2full()
+        array = H.data.copy()
+        if not cc and np.issubdtype(H.dtype, np.complexfloating):
+            np.negative(array.imag, array.imag)
+        eigs0 = np.empty(H.shape[0])
+        desc = _ElpaMatrixDesc(H)
+        elpa = LibElpa(desc, nev=limit)
+        if S is None:
+            elpa.diagonalize(array, H.data, eigs0)
+        else:
+            sarray = S.data
+            if not cc and np.issubdtype(H.dtype, np.complexfloating):
+                np.negative(sarray.imag, sarray.imag)
+            elpa.general_diagonalize(array, sarray, H.data, eigs0)
+        eigs[:] = eigs0[:limit] if limit else eigs0
+        return
+
     array = H.data.copy()
     if not cc and np.issubdtype(H.dtype, np.complexfloating):
         np.negative(array.imag, array.imag)
