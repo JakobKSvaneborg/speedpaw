@@ -318,9 +318,7 @@ class KohnShamKPointPairExtractor:
                             thisr2_et = r2_et == r2
                             # What ns are the process sending?
                             n_reh = np.unique(n_et[thisr2_et])
-                            eh_reh = []
-                            for n in n_reh:
-                                eh_reh.append(np.where(n_eh == n)[0][0])
+                            eh_reh = np.searchsorted(n_eh, n_reh).tolist()
                             # How to send it
                             eh_r2reh[r2] = eh_reh
                             nreh = len(eh_reh)
@@ -348,16 +346,19 @@ class KohnShamKPointPairExtractor:
                             thisr1_rt = r1_rt == r1
                             # What ns are the process getting?
                             n_reh = np.unique(n_rt[thisr1_rt])
-                            # Where to put them
-                            for n in n_reh:
-                                h = h_rn[np.where(n_rn == n)[0][0]]
-                                h_r1rh[r1].append(h)
+                            h_idx = h_rn[np.searchsorted(n_rn, n_reh)]
+                            h_r1rh[r1].extend(h_idx.tolist())
 
-                                # h to t mapping
-                                thisn_myt = n_myt == n
-                                thish_myt = np.logical_and(thisn_myt,
-                                                           thiss_myt)
-                                h_myt[thish_myt] = h
+                        # Vectorized h to t mapping for this spin
+                        if np.any(thiss_myt):
+                            n_sub = n_myt[thiss_myt]
+                            pos = np.searchsorted(n_rn, n_sub)
+                            valid = (pos < nrn) & (
+                                n_rn[np.minimum(pos, max(0, nrn - 1))]
+                                == n_sub)
+                            if np.any(valid):
+                                sub_idx = np.flatnonzero(thiss_myt)[valid]
+                                h_myt[sub_idx] = h_rn[pos[valid]]
 
         return (*mykpt, myu_eu, myn_eueh, ik_r2, nrh_r2,
                 eh_eur2reh, rh_eur2reh, h_r1rh, h_myt)
@@ -590,8 +591,13 @@ class KohnShamKPointPairExtractor:
                 Ph.array[h_rn] = kpt.projections.array[myn_rn]
 
             with self.context.timer('Extracting wave function from wfs'):
-                for myn, h in zip(myn_rn, h_rn):
-                    psit_hG[h] = kpt.psit_nG[myn]
+                if (len(myn_rn) > 0
+                        and myn_rn[-1] - myn_rn[0] + 1 == len(myn_rn)):
+                    psit_hG[h_rn] = kpt.psit_nG[
+                        int(myn_rn[0]):int(myn_rn[-1]) + 1]
+                else:
+                    for myn, h in zip(myn_rn, h_rn):
+                        psit_hG[h] = kpt.psit_nG[myn]
 
         return K, ik, eps_h, f_h, Ph, psit_hG, h_myt
 
@@ -617,14 +623,12 @@ class KohnShamKPointPairExtractor:
             # Find unique composite h = (n, u) indeces
             n_rn = np.unique(n_ct)
             nrn = len(n_rn)
-            h_eurn.append(np.arange(nrn) + nh)
+            h_rn = np.arange(nrn) + nh
+            h_eurn.append(h_rn)
             nh += nrn
 
-            # Find mapping between h and the transition index
-            for n, h in zip(n_rn, h_eurn[-1]):
-                thisn_myt = n_myt == n
-                thish_myt = np.logical_and(thisn_myt, thiss_myt)
-                h_myt[thish_myt] = h
+            # Vectorized mapping between h and the transition index
+            h_myt[thiss_myt] = h_rn[np.searchsorted(n_rn, n_ct)]
 
             # Find out where data is
             u = ik * self.gs.nspins + s

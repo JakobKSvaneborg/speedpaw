@@ -12,14 +12,18 @@ from gpaw.response.frequencies import ComplexFrequencyDescriptor
 from gpaw.response.matrix_elements import (NewPairDensityCalculator,
                                            PlaneWaveMatrixElementCalculator,
                                            TransversePairPotentialCalculator)
+from gpaw.response.pair import phase_shifted_fft_indices
 from gpaw.response.pair_functions import Chi
 from gpaw.response.pair_integrator import PairFunctionIntegrator
 from gpaw.response.pair_transitions import PairTransitions
+from gpaw.response.paw import MatrixElementPAWCorrectionData
 from gpaw.response.pw_parallelization import PlaneWaveBlockDistributor
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.symmetrize import BodySymmetryOperators
 from gpaw.response.symmetry import QSymmetryAnalyzer, QSymmetryInput
 from gpaw.utilities.blas import mmm
+
+_MAX_CHIKS_TILE_BYTES = 64 * 1024 * 1024
 
 
 class RealAxisWarning(UserWarning):
@@ -253,6 +257,14 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         supplied kptpair integral weight.
         """
         # Calculate the matrix elements f_kt(G+q) and g_kt(G+q)
+        if (isinstance(self.matrix_element_calc1,
+                       PlaneWaveMatrixElementCalculator)
+                and isinstance(self.matrix_element_calc2,
+                               PlaneWaveMatrixElementCalculator)):
+            self._add_integrand_tiled(kptpair, weight, chiks)
+            return
+
+        # Fallback for custom non-plane-wave matrix element calculators
         matrix_element1 = self.matrix_element_calc1(kptpair, chiks.qpd)
         if self.matrix_element_calc2 is self.matrix_element_calc1:
             matrix_element2 = matrix_element1
@@ -267,6 +279,275 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
         self._add_integrand(
             matrix_element1, matrix_element2, x_tZ, weight, chiks)
+
+    def _add_integrand_tiled(self, kptpair, weight, chiks):
+        """Stream matrix elements & susceptibility contraction in bounded tiles.
+
+        Keeps real-space wave functions (no full-band iFFT), pair-density
+        scratch, and blockcomm all_gather buffers strictly bounded while
+        contracting PAW corrections via species/sublattice-factored 2-GEMM.
+        """
+        mecalc1 = self.matrix_element_calc1
+        mecalc2 = self.matrix_element_calc2
+        same_calc = (mecalc2 is mecalc1)
+
+        if chiks.spincomponent == '00' and self.gs.nspins == 1:
+            weight = 2 * weight
+        x_mytZ = get_temporal_part(chiks.spincomponent, chiks.zd.hz_z,
+                                   kptpair, self.bandsummation)
+
+        active_loc = np.flatnonzero(np.any(x_mytZ, axis=1))
+        ikpt1, ikpt2 = kptpair.ikpt1, kptpair.ikpt2
+        if len(active_loc) > 1:
+            order = np.lexsort((ikpt2.h_myt[active_loc],
+                                ikpt1.h_myt[active_loc]))
+            active_loc = active_loc[order]
+
+        blockcomm = kptpair.tblocks.blockcomm
+        nblocks = blockcomm.size
+        max_active = (blockcomm.max_scalar(len(active_loc))
+                      if nblocks > 1 else len(active_loc))
+        if max_active == 0:
+            return
+
+        qpd = chiks.qpd
+        nG = qpd.ngmax
+        nZ = len(chiks.zd)
+        if nZ == 0 or nG == 0:
+            return
+
+        if chiks.distribution == 'ZgG':
+            ng = chiks.array.shape[1]
+            chiks_2d = chiks.array.reshape((nZ * ng, nG))
+        elif chiks.distribution == 'GZg':
+            ng = chiks.array.shape[2]
+            chiks_2d = chiks.array.reshape((nG, nZ * ng))
+        else:
+            raise ValueError(f'Invalid distribution {chiks.distribution}')
+        myslice = chiks.blocks1d.myslice
+
+        P1h = (self.gs.ibz2bz[kptpair.K1].map_projections(ikpt1.Ph)
+               if ikpt1.nh > 0 else None)
+        P2h = (self.gs.ibz2bz[kptpair.K2].map_projections(ikpt2.Ph)
+               if ikpt2.nh > 0 else None)
+        F_corr1 = mecalc1.get_paw_corrections(qpd)
+        F_corr2 = F_corr1 if same_calc else mecalc2.get_paw_corrections(qpd)
+
+        k1_c = self.gs.ibz2bz[kptpair.K1].map_kpoint()
+        k2_c = self.gs.ibz2bz[kptpair.K2].map_kpoint()
+        Q_G = phase_shifted_fft_indices(k1_c, k2_c, qpd)
+
+        f1_R = mecalc1._cached_f_R
+        f2_R = None if same_calc else mecalc2._cached_f_R
+        dv = self.gs.gd.dv
+        global_pd = self.gs.global_pd
+        ibz2bz1 = self.gs.ibz2bz[kptpair.K1]
+        ibz2bz2 = self.gs.ibz2bz[kptpair.K2]
+
+        n_arrays = 1 if same_calc else 2
+        bytes_per_t = max(1, nblocks * (nG * n_arrays + nZ) * 16)
+        T_loc = max(1, min(max_active, _MAX_CHIKS_TILE_BYTES // bytes_per_t))
+
+        grid_bytes = max(1, int(np.prod(self.gs.gd.N_c)) * 16)
+        B_h = max(1, min(64, (32 * 1024 * 1024) // grid_bytes))
+        fft_chunk = max(1, min(64, (16 * 1024 * 1024) // grid_bytes))
+
+        tc_max = min(T_loc, max_active)
+        x_loc_buf = np.empty((tc_max, nZ), dtype=complex)
+        f1_loc_buf = np.empty((tc_max, nG), dtype=complex)
+        f2_loc_buf = (None if same_calc
+                      else np.empty((tc_max, nG), dtype=complex))
+        if nblocks > 1:
+            x_glob_buf = np.empty((tc_max * nblocks, nZ), dtype=complex)
+            f1_glob_buf = np.empty((tc_max * nblocks, nG), dtype=complex)
+            f2_glob_buf = (
+                None if same_calc
+                else np.empty((tc_max * nblocks, nG), dtype=complex))
+
+        ft_buf = np.empty((min(fft_chunk, tc_max), *self.gs.gd.N_c),
+                          dtype=complex)
+        xf_tchunk = max(
+            16, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
+        xf_buf = (np.empty(nZ * ng * min(xf_tchunk, tc_max * nblocks),
+                           dtype=complex)
+                  if ng > 0 else None)
+
+        ut1_cache_key = None
+        ut1_cache_val = None
+
+        for t0 in range(0, max_active, T_loc):
+            t1 = min(t0 + T_loc, max_active)
+            tc = t1 - t0
+            sub_loc = active_loc[t0:t1]
+            cur = len(sub_loc)
+            x_loc = x_loc_buf[:tc]
+            f1_loc = f1_loc_buf[:tc]
+            f2_loc = None if f2_loc_buf is None else f2_loc_buf[:tc]
+
+            if cur > 0:
+                x_loc[:cur] = x_mytZ[sub_loc]
+                f1_loc[:cur].fill(0.0)
+                if f2_loc is not None:
+                    f2_loc[:cur].fill(0.0)
+
+                h1_sub = ikpt1.h_myt[sub_loc]
+                h2_sub = ikpt2.h_myt[sub_loc]
+
+                with self.context.timer('Calculate pseudo matrix element'):
+                    u1, inv1 = np.unique(h1_sub, return_inverse=True)
+                    for i1_0 in range(0, len(u1), B_h):
+                        i1_1 = min(i1_0 + B_h, len(u1))
+                        h1_chunk = u1[i1_0:i1_1]
+                        key1 = tuple(h1_chunk.tolist())
+                        if key1 == ut1_cache_key:
+                            ut1_chunk = ut1_cache_val
+                        else:
+                            ut1_chunk = ibz2bz1.map_pseudo_waves(
+                                global_pd.ifft_many(
+                                    ikpt1.psit_hG[h1_chunk], ikpt1.ik))
+                            ut1_cache_key = key1
+                            ut1_cache_val = ut1_chunk
+
+                        p0 = int(np.searchsorted(
+                            h1_sub, h1_chunk[0], side='left'))
+                        p1 = int(np.searchsorted(
+                            h1_sub, h1_chunk[-1], side='right'))
+                        h1_p = inv1[p0:p1] - i1_0
+                        h2_p = h2_sub[p0:p1]
+                        u2, inv2 = np.unique(h2_p, return_inverse=True)
+                        for i2_0 in range(0, len(u2), B_h):
+                            i2_1 = min(i2_0 + B_h, len(u2))
+                            h2_chunk = u2[i2_0:i2_1]
+                            ut2_chunk = ibz2bz2.map_pseudo_waves(
+                                global_pd.ifft_many(
+                                    ikpt2.psit_hG[h2_chunk], ikpt2.ik))
+                            idx2 = np.flatnonzero(
+                                (inv2 >= i2_0) & (inv2 < i2_1))
+                            t_dst = p0 + idx2
+                            l1 = h1_p[idx2]
+                            l2 = inv2[idx2] - i2_0
+                            for k0 in range(0, len(t_dst), fft_chunk):
+                                k1 = min(k0 + fft_chunk, len(t_dst))
+                                buf = ft_buf[:k1 - k0]
+                                np.conj(ut1_chunk[l1[k0:k1]], out=buf)
+                                buf *= ut2_chunk[l2[k0:k1]]
+                                dst_slice = t_dst[k0:k1]
+                                if same_calc:
+                                    if f1_R is not None:
+                                        buf *= f1_R[np.newaxis]
+                                    f1_loc[dst_slice] += qpd.fft_many(
+                                        buf, 0, Q_G) * dv
+                                elif f1_R is None and f2_R is not None:
+                                    f1_loc[dst_slice] += qpd.fft_many(
+                                        buf, 0, Q_G) * dv
+                                    buf *= f2_R[np.newaxis]
+                                    f2_loc[dst_slice] += qpd.fft_many(
+                                        buf, 0, Q_G) * dv
+                                elif f1_R is not None and f2_R is None:
+                                    f2_loc[dst_slice] += qpd.fft_many(
+                                        buf, 0, Q_G) * dv
+                                    buf *= f1_R[np.newaxis]
+                                    f1_loc[dst_slice] += qpd.fft_many(
+                                        buf, 0, Q_G) * dv
+                                elif f1_R is not None:
+                                    buf2 = buf * f2_R[np.newaxis]
+                                    buf *= f1_R[np.newaxis]
+                                    f1_loc[dst_slice] += qpd.fft_many(
+                                        buf, 0, Q_G) * dv
+                                    f2_loc[dst_slice] += qpd.fft_many(
+                                        buf2, 0, Q_G) * dv
+                                else:
+                                    f_tmp = qpd.fft_many(buf, 0, Q_G) * dv
+                                    f1_loc[dst_slice] += f_tmp
+                                    f2_loc[dst_slice] += f_tmp
+
+                with self.context.timer(
+                        'Calculate the matrix-element PAW corrections'):
+                    if P1h is not None and P2h is not None:
+                        self._contract_paw_tile(
+                            F_corr1, P1h, P2h, h1_sub, h2_sub, f1_loc[:cur])
+                        if not same_calc:
+                            self._contract_paw_tile(
+                                F_corr2, P1h, P2h, h1_sub, h2_sub,
+                                f2_loc[:cur])
+
+            if cur < tc:
+                x_loc[cur:tc].fill(0.0)
+                f1_loc[cur:tc].fill(0.0)
+                if f2_loc is not None:
+                    f2_loc[cur:tc].fill(0.0)
+
+            if nblocks == 1:
+                x_tile = x_loc[:cur]
+                f_tile = f1_loc[:cur]
+                g_tile = f_tile if f2_loc is None else f2_loc[:cur]
+            else:
+                with self.context.timer('Set up gcc and xf'):
+                    x_tile = x_glob_buf[:tc * nblocks]
+                    f_tile = f1_glob_buf[:tc * nblocks]
+                    blockcomm.all_gather(x_loc, x_tile)
+                    blockcomm.all_gather(f1_loc, f_tile)
+                    if f2_loc is not None:
+                        g_tile = f2_glob_buf[:tc * nblocks]
+                        blockcomm.all_gather(f2_loc, g_tile)
+                    else:
+                        g_tile = f_tile
+
+                    valid = np.flatnonzero(np.any(x_tile, axis=1))
+                    if len(valid) < len(x_tile):
+                        x_tile = x_tile[valid]
+                        f_tile = f_tile[valid]
+                        g_tile = f_tile if f2_loc is None else g_tile[valid]
+
+            if ng == 0 or len(x_tile) == 0:
+                continue
+
+            nt_tile = len(x_tile)
+            if chiks.distribution == 'ZgG':
+                with self.context.timer('Set up gcc and xf'):
+                    x_Zt = np.ascontiguousarray(weight * x_tile.T)
+                    f_gt = np.ascontiguousarray(f_tile[:, myslice].T)
+                for s0 in range(0, nt_tile, xf_tchunk):
+                    s1 = min(s0 + xf_tchunk, nt_tile)
+                    sc = s1 - s0
+                    with self.context.timer('Set up gcc and xf'):
+                        gcc_chunk = np.ascontiguousarray(g_tile[s0:s1].conj())
+                        xf_Zgt = xf_buf[:nZ * ng * sc].reshape((nZ, ng, sc))
+                        np.multiply(x_Zt[:, np.newaxis, s0:s1],
+                                    f_gt[np.newaxis, :, s0:s1], out=xf_Zgt)
+                    with self.context.timer(
+                            'Perform sum over t-transitions of xf * gcc'):
+                        mmm(1.0, xf_Zgt.reshape((nZ * ng, sc)), 'N',
+                            gcc_chunk, 'N', 1.0, chiks_2d)
+            else:
+                with self.context.timer('Set up gcc and xf'):
+                    x_tZ_w = weight * x_tile
+                    f_tg = np.ascontiguousarray(f_tile[:, myslice])
+                    g_act = (f_tg if (g_tile is f_tile and ng == nG)
+                             else g_tile)
+                for s0 in range(0, nt_tile, xf_tchunk):
+                    s1 = min(s0 + xf_tchunk, nt_tile)
+                    sc = s1 - s0
+                    with self.context.timer('Set up gcc and xf'):
+                        xf_tZg = xf_buf[:sc * nZ * ng].reshape((sc, nZ, ng))
+                        np.multiply(x_tZ_w[s0:s1, :, np.newaxis],
+                                    f_tg[s0:s1, np.newaxis, :], out=xf_tZg)
+                    with self.context.timer(
+                            'Perform sum over t-transitions of gcc * xf'):
+                        g_chunk = np.ascontiguousarray(g_act[s0:s1])
+                        mmm(1.0, g_chunk, 'C', xf_tZg.reshape((sc, nZ * ng)),
+                            'N', 1.0, chiks_2d)
+
+    @staticmethod
+    def _contract_paw_tile(F_corr, P1h, P2h, h1_sub, h2_sub, out_tG):
+        if isinstance(F_corr, MatrixElementPAWCorrectionData):
+            F_corr.contract_transitions(P1h, P2h, h1_sub, h2_sub, out_tG)
+            return
+        # Fallback for plain list F_aGii
+        for a, F_Gii in enumerate(F_corr):
+            P1_ti = np.ascontiguousarray(P1h[a][h1_sub], dtype=complex)
+            P2_ti = np.ascontiguousarray(P2h[a][h2_sub], dtype=complex)
+            out_tG += np.einsum('ti,Gij,tj->tG', P1_ti.conj(), F_Gii, P2_ti)
 
     def _add_integrand(self, matrix_element1, matrix_element2, x_tZ,
                        weight, chiks):

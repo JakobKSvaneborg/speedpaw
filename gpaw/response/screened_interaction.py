@@ -445,16 +445,29 @@ class FullFrequencyHWModel(HWModel):
     def contract_HW(self, deps_m, occ_m, n_mG, myslice):
         # Efficient contraction of HW with pair densities
         # which avoids explicit construction of sigma_gG and dsigma_gG
+        M = len(deps_m)
+        sigma_m = np.zeros(M, complex)
+        dsigma_m = np.zeros(M, complex)
+        if M == 0:
+            return sigma_m, dsigma_m
+
+        nG = n_mG.shape[1]
+        max_bytes = 64 * 1024 * 1024
+        chunk = max(1, max_bytes // max(1, nG * 16))
+        if M > chunk:
+            for m0 in range(0, M, chunk):
+                m1 = min(m0 + chunk, M)
+                s_sub, ds_sub = self.contract_HW(
+                    deps_m[m0:m1], occ_m[m0:m1], n_mG[m0:m1], myslice)
+                sigma_m[m0:m1] = s_sub
+                dsigma_m[m0:m1] = ds_sub
+            return sigma_m, dsigma_m
+
         wd = self.wd
         wsign_m, s_m, w_m, o_m = self._get_signs_and_indices(deps_m, occ_m)
 
-        sigma_m = np.zeros(len(deps_m), complex)
-        dsigma_m = np.zeros(len(deps_m), complex)
-
         myn_mg = n_mG[:, myslice]
-        nc_mG = n_mG.conj()
         nG_loc = myn_mg.shape[1]
-        nG = nc_mG.shape[1]
 
         # Interpolation indexes w + 1, therefore - 2 here
         valid_m = (w_m <= len(wd) - 2)
@@ -472,7 +485,8 @@ class FullFrequencyHWModel(HWModel):
             sorted_idx = valid_idx[order]
             sorted_w = w_m[sorted_idx]
             myn_s = np.ascontiguousarray(myn_mg[sorted_idx], dtype=complex)
-            nc_s = np.ascontiguousarray(nc_mG[sorted_idx], dtype=complex)
+            nc_s = np.ascontiguousarray(n_mG[sorted_idx], dtype=complex)
+            np.conj(nc_s, out=nc_s)
 
             unique_w, starts, counts = np.unique(
                 sorted_w, return_index=True, return_counts=True)
@@ -551,6 +565,26 @@ class MPAHWModel(HWModel):
         sigma_m = np.empty(M, dtype=complex)
         dsigma_m = np.empty(M, dtype=complex)
         if M == 0:
+            return sigma_m, dsigma_m
+        nG = n_mG.shape[1]
+        max_bytes = 64 * 1024 * 1024
+        chunk = max(1, max_bytes // max(1, nG * 16))
+        if M > chunk:
+            for m0 in range(0, M, chunk):
+                m1 = min(m0 + chunk, M)
+                deps_arr = np.ascontiguousarray(deps_m[m0:m1], dtype=float)
+                occ_arr = np.ascontiguousarray(occ_m[m0:m1], dtype=float)
+                myn_gm = np.ascontiguousarray(
+                    n_mG[m0:m1, myslice].T, dtype=complex)
+                n_Gm = np.ascontiguousarray(n_mG[m0:m1].T, dtype=complex)
+                s_sub = np.empty(m1 - m0, dtype=complex)
+                ds_sub = np.empty(m1 - m0, dtype=complex)
+                evaluate_mpa_poly(
+                    s_sub, ds_sub, deps_arr, occ_arr,
+                    myn_gm, n_Gm, self.omegat_GGp, self.W_GGp,
+                    self.eta, self.factor)
+                sigma_m[m0:m1] = s_sub
+                dsigma_m[m0:m1] = ds_sub
             return sigma_m, dsigma_m
         deps_arr = np.ascontiguousarray(deps_m, dtype=float)
         occ_arr = np.ascontiguousarray(occ_m, dtype=float)

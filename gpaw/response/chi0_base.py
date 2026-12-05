@@ -10,7 +10,8 @@ from gpaw.bztools import convex_hull_volume
 from gpaw.response import timer
 from gpaw.response.frequencies import NonLinearFrequencyDescriptor
 from gpaw.response.integrators import (Domain, Integrand, PointIntegrator,
-                                       TetrahedronIntegrator)
+                                       TetrahedronIntegrator,
+                                       tetrahedron_weights_batch)
 from gpaw.response.kpoints import KPointDomain, KPointDomainGenerator
 from gpaw.response.pair import (KPointPair, KPointPairFactory,
                                 phase_shifted_fft_indices)
@@ -388,31 +389,70 @@ class TiledTetrahedronIntegrator(TetrahedronIntegrator):
         pair_calc = integrand._chi0calc.pair_calc
 
         pb = ProgressBar(self.context.fd)
+        use_batched = hasattr(task, 'run_wM') and hasattr(
+            tesselation, 'local_tessellation')
         for _, point in pb.enumerate(mydomain):
-            simplices_s = tesselation.pts_k[point.K]
-            vol_s = tesselation.simplex_volumes[simplices_s]
-            cached = (simplices_s, vol_s)
             neigh = tesselation.neighbours_k[point.K]
             sidx = spin_to_idx[point.spin]
             e1_nk = eps1_snk[sidx]
             e2_mk = eps2_smk[sidx]
 
-            for n0, n1, m0, m1, n_MG, _ in integrand.iter_tiles(
-                    point, pair_calc=pair_calc):
-                deps_Mk = (
-                    e2_mk[np.newaxis, m0 - integrand.m1:m1 - integrand.m1, :]
-                    - e1_nk[n0 - integrand.n1:n1 - integrand.n1, np.newaxis, :]
-                ).reshape(-1, tesselation.nkpts)
-                teteps_Mk = deps_Mk[:, neigh]
-                i0_M, i1_M = wd.get_index_range(
-                    teteps_Mk.min(1), teteps_Mk.max(1))
-                with self.context.timer('tetrahedron weight'):
-                    W_Mw = [
-                        tesselation.tetrahedron_weight(
-                            point.K, deps_k, wd.omega_w[i0:i1], _cached=cached)
-                        for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M)
-                    ]
-                task.run(n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx)
+            if use_batched:
+                e1_nN = e1_nk[:, neigh]
+                e2_mN = e2_mk[:, neigh]
+                _, local_K, local_simplices, vol_s = (
+                    tesselation.local_tessellation(point.K))
+                for n0, n1, m0, m1, n_MG, _ in integrand.iter_tiles(
+                        point, pair_calc=pair_calc):
+                    teteps_MN = (
+                        e2_mN[np.newaxis,
+                              m0 - integrand.m1:m1 - integrand.m1, :]
+                        - e1_nN[n0 - integrand.n1:n1 - integrand.n1,
+                                np.newaxis, :]
+                    ).reshape(-1, len(neigh))
+                    i0_M, i1_M = wd.get_index_range(
+                        teteps_MN.min(1), teteps_MN.max(1))
+                    active_m = np.flatnonzero(i0_M < i1_M)
+                    if len(active_m) == 0:
+                        continue
+                    w_min = int(i0_M[active_m].min())
+                    w_max = int(i1_M[active_m].max())
+                    nw_act = w_max - w_min
+                    wchunk = max(
+                        1, min(nw_act,
+                               (32 * 1024 * 1024)
+                               // max(1, len(active_m) * 8)))
+                    teteps_act = teteps_MN[active_m]
+                    for wc0 in range(w_min, w_max, wchunk):
+                        wc1 = min(wc0 + wchunk, w_max)
+                        with self.context.timer('tetrahedron weight'):
+                            W_wM = tetrahedron_weights_batch(
+                                local_K, local_simplices, vol_s,
+                                teteps_act, wd.omega_w[wc0:wc1])
+                        task.run_wM(n_MG, active_m, wc0, W_wM, out_wxx)
+            else:
+                simplices_s = tesselation.pts_k[point.K]
+                vol_s = tesselation.simplex_volumes[simplices_s]
+                cached = (simplices_s, vol_s)
+                for n0, n1, m0, m1, n_MG, _ in integrand.iter_tiles(
+                        point, pair_calc=pair_calc):
+                    deps_Mk = (
+                        e2_mk[np.newaxis,
+                              m0 - integrand.m1:m1 - integrand.m1, :]
+                        - e1_nk[n0 - integrand.n1:n1 - integrand.n1,
+                                np.newaxis, :]
+                    ).reshape(-1, tesselation.nkpts)
+                    teteps_Mk = deps_Mk[:, neigh]
+                    i0_M, i1_M = wd.get_index_range(
+                        teteps_Mk.min(1), teteps_Mk.max(1))
+                    with self.context.timer('tetrahedron weight'):
+                        W_Mw = [
+                            tesselation.tetrahedron_weight(
+                                point.K, deps_k, wd.omega_w[i0:i1],
+                                _cached=cached)
+                            for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M)
+                        ]
+                    task.run(n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx)
 
         self.kncomm.sum(out_wxx)
 

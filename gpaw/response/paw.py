@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -706,7 +707,6 @@ class PWPAWCorrectionData:
                 a1 = min(a0 + ac, Ks)
                 ac_cur = a1 - a0
                 a_slice = atom_idx[a0:a1]
-                x_sub_Ga = np.ascontiguousarray(self._x_aG[a_slice].T)
                 if small_n:
                     P_first = np.ascontiguousarray(
                         np.stack(
@@ -737,6 +737,7 @@ class PWPAWCorrectionData:
                     (2 * ni * ac_cur * B_first + B_first * B_second) * 16)
                 gc = max(1, min(nG, max_tile_bytes // bytes_per_g))
                 Cbar_buf = np.empty((gc * ni, ac_cur * B_first), dtype=complex)
+                C_buf = np.empty((gc * B_first, ac_cur * ni), dtype=complex)
                 out_buf = np.empty((gc * B_first, B_second), dtype=complex)
 
                 for g0 in range(0, nG, gc):
@@ -748,13 +749,18 @@ class PWPAWCorrectionData:
                         Q_sub.reshape(g_cur * ni, ni), dtype=complex)
                     Cbar_view = Cbar_buf[:g_cur * ni]
                     mmm(1.0, Q_mat, 'N', P_first, 'N', 0.0, Cbar_view)
-                    C_gn_K = np.ascontiguousarray(
-                        (Cbar_view.reshape(g_cur, ni, ac_cur, B_first)
-                         * x_sub_Ga[g0:g1, np.newaxis, :, np.newaxis]
-                         ).transpose(0, 3, 2, 1)
-                    ).reshape(g_cur * B_first, ac_cur * ni)
+                    C_view = C_buf[:g_cur * B_first].reshape(
+                        g_cur, B_first, ac_cur, ni)
+                    x_ga = self._x_aG[a_slice, g0:g1].T
+                    np.multiply(
+                        Cbar_view.reshape(
+                            g_cur, ni, ac_cur, B_first
+                        ).transpose(0, 3, 2, 1),
+                        x_ga[:, np.newaxis, :, np.newaxis],
+                        out=C_view)
                     out_view = out_buf[:g_cur * B_first]
-                    mmm(1.0, C_gn_K, 'N', P_second, 'N', 0.0, out_view)
+                    mmm(1.0, C_view.reshape(g_cur * B_first, ac_cur * ni),
+                        'N', P_second, 'N', 0.0, out_view)
                     if small_n:
                         out_nmG[:, :, g0:g1] += out_view.reshape(
                             g_cur, Bn, Bm).transpose(1, 2, 0)
@@ -827,6 +833,205 @@ def get_pair_density_paw_corrections(pawdatasets, qpd, spos_ac, atomrotations):
                                x_aG=x_aG)
 
 
+class MatrixElementPAWCorrectionData(Sequence):
+    """Factored PAW correction data for generalized matrix elements.
+
+    Groups atom-centered tensors ``Fbar_rGii`` by ``rshe_key`` (preserving
+    spin/sublattice distinctions in magnetic/AFM crystals) together with
+    per-atom phase factors ``x_aG`` ``(natoms, nG)``, avoiding storing
+    ``(natoms, nG, ni, ni)`` in memory while supporting both lazy per-atom
+    indexing and bounded 2-GEMM transition contraction.
+    """
+
+    def __init__(self, Fbar_rGii: list[np.ndarray],
+                 r_by_atom: np.ndarray,
+                 x_aG: np.ndarray):
+        self._Fbar_rGii = Fbar_rGii
+        self._r_by_atom = np.asarray(r_by_atom, dtype=int)
+        self._x_aG = np.ascontiguousarray(x_aG, dtype=complex)
+        self._group_atoms: dict[int, np.ndarray] = {}
+        groups: dict[int, list[int]] = {}
+        for a, r in enumerate(self._r_by_atom):
+            groups.setdefault(int(r), []).append(a)
+        self._group_atoms = {
+            r: np.asarray(atoms, dtype=int) for r, atoms in groups.items()}
+
+    def __len__(self) -> int:
+        return len(self._r_by_atom)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[a] for a in range(*index.indices(len(self)))]
+        a = int(index)
+        return (self._x_aG[a, :, np.newaxis, np.newaxis]
+                * self._Fbar_rGii[int(self._r_by_atom[a])])
+
+    def contract_transitions(self, P1h, P2h, h1_t, h2_t, out_tG):
+        """Accumulate PAW corrections for transition list ``(h1_t, h2_t)``.
+
+        Evaluates ``sum_a P1^*[h1_t, a, i] * x_aG[a, G] * Fbar[r(a), G, i, j]
+        * P2[h2_t, a, j]`` via bounded 2-GEMM contraction per ``rshe_key``
+        group, never materializing per-atom ``F_aGii``.
+        """
+        nt, nG = out_tG.shape
+        natoms = len(self)
+        if nt == 0 or nG == 0 or natoms == 0:
+            return
+
+        h1_t = np.asarray(h1_t, dtype=int)
+        h2_t = np.asarray(h2_t, dtype=int)
+        u1, inv1 = np.unique(h1_t, return_inverse=True)
+        u2, inv2 = np.unique(h2_t, return_inverse=True)
+        nu1, nu2 = len(u1), len(u2)
+        small_1 = (nu1 <= nu2)
+
+        if small_1:
+            u_first, u_second = u1, u2
+            inv_first, inv_second = inv1, inv2
+        else:
+            u_first, u_second = u2, u1
+            inv_first, inv_second = inv2, inv1
+        B_first = len(u_first)
+        B_second = len(u_second)
+
+        # Sort transition indices by inv_first so each f0:f1 run is contiguous
+        if nt <= 1 or np.all(inv_first[:-1] <= inv_first[1:]):
+            order = None
+            sorted_inv1 = inv_first
+            sorted_inv2 = inv_second
+        else:
+            order = np.argsort(inv_first, kind='mergesort')
+            sorted_inv1 = inv_first[order]
+            sorted_inv2 = inv_second[order]
+
+        counts_j = np.bincount(sorted_inv1, minlength=B_first)
+        ends_j = np.cumsum(counts_j)
+        starts_j = ends_j - counts_j
+
+        max_a_bytes = 8 * 1024 * 1024
+        max_tile_bytes = 16 * 1024 * 1024
+
+        for r, atom_idx in self._group_atoms.items():
+            Fbar_Gii = self._Fbar_rGii[r]
+            ni = Fbar_Gii.shape[1]
+            if ni == 0:
+                continue
+            Kr = len(atom_idx)
+            ac = max(1, min(Kr, max_a_bytes // max(1, B_second * ni * 16)))
+
+            for a0 in range(0, Kr, ac):
+                a1 = min(a0 + ac, Kr)
+                ac_cur = a1 - a0
+                a_slice = atom_idx[a0:a1]
+
+                if small_1:
+                    P_first_all = np.ascontiguousarray(
+                        np.stack([P1h[int(a)][u_first] for a in a_slice],
+                                 axis=0).conj().transpose(2, 0, 1).reshape(
+                                     ni, ac_cur * B_first),
+                        dtype=complex)
+                    P_second_all = np.ascontiguousarray(
+                        np.stack([P2h[int(a)][u_second] for a in a_slice],
+                                 axis=0).transpose(0, 2, 1).reshape(
+                                     ac_cur * ni, B_second),
+                        dtype=complex)
+                else:
+                    P_first_all = np.ascontiguousarray(
+                        np.stack([P2h[int(a)][u_first] for a in a_slice],
+                                 axis=0).transpose(2, 0, 1).reshape(
+                                     ni, ac_cur * B_first),
+                        dtype=complex)
+                    P_second_all = np.ascontiguousarray(
+                        np.stack([P1h[int(a)][u_second] for a in a_slice],
+                                 axis=0).conj().transpose(0, 2, 1).reshape(
+                                     ac_cur * ni, B_second),
+                        dtype=complex)
+
+                fc = max(1, min(
+                    B_first,
+                    (4 * 1024 * 1024) // max(1, ac_cur * ni * 16)))
+                for f0 in range(0, B_first, fc):
+                    f1 = min(f0 + fc, B_first)
+                    f_cur = f1 - f0
+                    t_s0 = int(starts_j[f0])
+                    t_s1 = int(ends_j[f1 - 1])
+                    if t_s0 == t_s1:
+                        continue
+
+                    if f_cur == B_first:
+                        P_first = P_first_all
+                    else:
+                        P_first = np.ascontiguousarray(
+                            P_first_all.reshape(ni, ac_cur, B_first)[
+                                :, :, f0:f1].reshape(ni, ac_cur * f_cur))
+
+                    bytes_per_g = max(
+                        1, (2 * ni * ac_cur * f_cur + f_cur * B_second) * 16)
+                    gc = max(1, min(nG, max_tile_bytes // bytes_per_g))
+                    Cbar_buf = np.empty(
+                        (gc * ni, ac_cur * f_cur), dtype=complex)
+                    C_buf = np.empty(
+                        (gc * f_cur, ac_cur * ni), dtype=complex)
+                    n_t_sub = t_s1 - t_s0
+                    use_outer = (
+                        n_t_sub >= 0.75 * f_cur * B_second
+                        and gc * f_cur * B_second * 16 <= max_tile_bytes)
+                    if use_outer:
+                        out_buf = np.empty(
+                            (gc * f_cur, B_second), dtype=complex)
+                    else:
+                        out_buf = np.empty(gc * n_t_sub, dtype=complex)
+                    t_sub_idx = (slice(t_s0, t_s1) if order is None
+                                 else order[t_s0:t_s1])
+
+                    for g0 in range(0, nG, gc):
+                        g1 = min(g0 + gc, nG)
+                        g_cur = g1 - g0
+                        F_sub = (Fbar_Gii[g0:g1] if small_1
+                                 else Fbar_Gii[g0:g1].transpose(0, 2, 1))
+                        F_mat = np.ascontiguousarray(
+                            F_sub.reshape(g_cur * ni, ni), dtype=complex)
+                        Cbar_view = Cbar_buf[:g_cur * ni]
+                        mmm(1.0, F_mat, 'N', P_first, 'N', 0.0, Cbar_view)
+                        C_view = C_buf[:g_cur * f_cur].reshape(
+                            g_cur, f_cur, ac_cur, ni)
+                        x_ga = self._x_aG[a_slice, g0:g1].T
+                        np.multiply(
+                            Cbar_view.reshape(
+                                g_cur, ni, ac_cur, f_cur
+                            ).transpose(0, 3, 2, 1),
+                            x_ga[:, np.newaxis, :, np.newaxis],
+                            out=C_view)
+
+                        if use_outer:
+                            out_view = out_buf[:g_cur * f_cur]
+                            mmm(1.0,
+                                C_view.reshape(g_cur * f_cur, ac_cur * ni),
+                                'N', P_second_all, 'N', 0.0, out_view)
+                            res = out_view.reshape(g_cur, f_cur, B_second)
+                            out_tG[t_sub_idx, g0:g1] += res[
+                                :,
+                                sorted_inv1[t_s0:t_s1] - f0,
+                                sorted_inv2[t_s0:t_s1]].T
+                        else:
+                            C_2d = C_view.reshape(
+                                g_cur, f_cur, ac_cur * ni)
+                            for j in range(f0, f1):
+                                js0 = int(starts_j[j])
+                                js1 = int(ends_j[j])
+                                if js0 == js1:
+                                    continue
+                                mj = js1 - js0
+                                C_j = np.ascontiguousarray(C_2d[:, j - f0])
+                                P_sub = np.ascontiguousarray(
+                                    P_second_all[:, sorted_inv2[js0:js1]])
+                                tmp = out_buf[:g_cur * mj].reshape(g_cur, mj)
+                                mmm(1.0, C_j, 'N', P_sub, 'N', 0.0, tmp)
+                                jt_idx = (slice(js0, js1) if order is None
+                                          else order[js0:js1])
+                                out_tG[jt_idx, g0:g1] += tmp.T
+
+
 def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
                                        comm=None):
     r"""Calculate the PAW correction to a generalized matrix element.
@@ -841,14 +1046,15 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
     comm = normalize_communicator(comm)
     qG_Gv = qpd.get_reciprocal_vectors(add_q=True)
 
-    F_aGii = []
     shared_cache = {}
-    Fbar_by_species = {}
+    Fbar_by_key: dict[tuple, int] = {}
+    Fbar_rGii: list[np.ndarray] = []
+    r_by_atom: list[int] = []
     id_by_atom = getattr(pawdata_a, 'id_by_atom', None)
-    for a, (pawdata, rshe, spos_c) in enumerate(
-            zip(pawdata_a.by_atom, rshe_a, spos_ac)):
+    for a, (pawdata, rshe) in enumerate(zip(pawdata_a.by_atom, rshe_a)):
         # Deduplicate atom-centered PAW correction across atoms of the same
-        # species when their RSHE expansion coefficients match.
+        # species when their RSHE expansion coefficients match (preserving
+        # distinct spin/magnetic sublattices automatically).
         species_id = id_by_atom[a] if id_by_atom is not None else id(pawdata)
         rshe_key = (
             species_id,
@@ -859,15 +1065,22 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
                 digest_size=16,
             ).digest(),
         )
-        Fbar_Gii = Fbar_by_species.get(rshe_key)
-        if Fbar_Gii is None:
-            Fbar_Gii = calculate_matrix_element_correction(
-                qG_Gv, pawdata, rshe, comm=comm, _shared_cache=shared_cache)
-            Fbar_by_species[rshe_key] = Fbar_Gii
+        r_idx = Fbar_by_key.get(rshe_key)
+        if r_idx is None:
+            Fbar_Gii = np.ascontiguousarray(
+                calculate_matrix_element_correction(
+                    qG_Gv, pawdata, rshe, comm=comm,
+                    _shared_cache=shared_cache))
+            r_idx = len(Fbar_rGii)
+            Fbar_rGii.append(Fbar_Gii)
+            Fbar_by_key[rshe_key] = r_idx
+        r_by_atom.append(r_idx)
 
-        # Add dependency on the atomic position (phase factor)
-        pos_v = spos_c @ qpd.gd.cell_cv
-        x_G = np.exp(-1j * (qG_Gv @ pos_v))
-        F_aGii.append(x_G[:, np.newaxis, np.newaxis] * Fbar_Gii)
+    if len(spos_ac) > 0:
+        pos_av = spos_ac @ qpd.gd.cell_cv
+        x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
+    else:
+        x_aG = np.zeros((0, len(qG_Gv)), dtype=complex)
 
-    return F_aGii
+    return MatrixElementPAWCorrectionData(
+        Fbar_rGii, np.asarray(r_by_atom), x_aG)

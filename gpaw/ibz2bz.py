@@ -9,6 +9,9 @@ from gpaw.old.projections import Projections
 from gpaw.utilities.blas import gemmdot
 
 
+_MAX_MAP_CACHE = 32
+
+
 class IBZ2BZMaps(Sequence):
     """Sequence of data maps from k-points in the IBZ to the full BZ.
 
@@ -31,11 +34,37 @@ class IBZ2BZMaps(Sequence):
         self.spos_ac = spos_ac
         self.R_asii = R_asii
 
-        # Scaled coordinates of the real-space grid
-        self.r_cR = np.array(np.meshgrid(*[np.linspace(0, 1, N, endpoint=False)
-                                           for N in N_c], indexing='ij'))
-        self._maps = {}
+        # Store separable 1D grid axes; full 3D r_cR is constructed lazily
+        self._N_c = tuple(int(n) for n in N_c)
+        self._r_1d = tuple(
+            np.linspace(0, 1, N, endpoint=False) for N in self._N_c)
+
+        # Deduplicate species rotation matrices (O(N_species * N_sym * ni^2))
+        self._R_species_sii_T = []
+        self._species_id_a = []
+        species_atoms: dict[int, list[int]] = {}
+        seen: dict[int, int] = {}
+        for a, R_sii in enumerate(R_asii):
+            key = id(R_sii)
+            sid = seen.get(key)
+            if sid is None:
+                sid = len(self._R_species_sii_T)
+                seen[key] = sid
+                self._R_species_sii_T.append(
+                    np.ascontiguousarray(np.asarray(R_sii).swapaxes(1, 2)))
+            self._species_id_a.append(sid)
+            species_atoms.setdefault(sid, []).append(a)
+        self._species_atoms = {
+            sid: np.asarray(atoms, dtype=int)
+            for sid, atoms in species_atoms.items()}
+
+        self._maps: OrderedDict[int, IBZ2BZMap] = OrderedDict()
         self._perm_cache = OrderedDict()
+
+    @cached_property
+    def r_cR(self):
+        """Scaled coordinates of the real-space grid (lazy)."""
+        return np.array(np.meshgrid(*self._r_1d, indexing='ij'))
 
     @classmethod
     def from_calculator(cls, calc):
@@ -47,19 +76,34 @@ class IBZ2BZMaps(Sequence):
 
     def __getitem__(self, K):
         K_int = int(K)
-        if K_int not in self._maps:
-            kd = self.kd
-            s = int(kd.sym_k[K_int])
-            self._maps[K_int] = IBZ2BZMap(
-                kd.ibzk_kc[kd.bz2ibz_k[K_int]],
-                *self.get_symmetry_transformations(s),
-                kd.time_reversal_k[K_int],
-                self.spos_ac,
-                self.kd.bzk_kc[K_int],
-                self.r_cR,
-                perm_cache=self._perm_cache,
-                sym_idx=s)
-        return self._maps[K_int]
+        cached = self._maps.get(K_int)
+        if cached is not None:
+            self._maps.move_to_end(K_int)
+            return cached
+
+        kd = self.kd
+        s = int(kd.sym_k[K_int])
+        R_species_ii_T = [R_sii_T[s] for R_sii_T in self._R_species_sii_T]
+        m = IBZ2BZMap(
+            kd.ibzk_kc[kd.bz2ibz_k[K_int]],
+            self.get_rotation_matrix(s),
+            self.get_atomic_permutations(s),
+            None,
+            kd.time_reversal_k[K_int],
+            self.spos_ac,
+            self.kd.bzk_kc[K_int],
+            None,
+            perm_cache=self._perm_cache,
+            sym_idx=s,
+            _r_1d=self._r_1d,
+            _maps_parent=self,
+            _R_species_ii_T=R_species_ii_T,
+            _species_id_a=self._species_id_a,
+            _species_atoms=self._species_atoms)
+        if len(self._maps) >= _MAX_MAP_CACHE:
+            self._maps.popitem(last=False)
+        self._maps[K_int] = m
+        return m
 
     def get_symmetry_transformations(self, s):
         return (self.get_rotation_matrix(s),
@@ -86,15 +130,23 @@ class IBZ2BZMap:
     """Functionality to map orbitals from the IBZ to a specific k-point K."""
 
     def __init__(self, ik_c, U_cc, b_a, R_aii,
-                 time_reversal, spos_ac, k_c, r_cR,
-                 perm_cache=None, sym_idx=None):
+                 time_reversal, spos_ac, k_c, r_cR=None,
+                 perm_cache=None, sym_idx=None, *,
+                 _r_1d=None, _maps_parent=None,
+                 _R_species_ii_T=None, _species_id_a=None,
+                 _species_atoms=None):
         """Construct the IBZ2BZMap."""
         self.ik_c = ik_c
         self.k_c = k_c  # k_c in 1:st BZ that IBZ-kpoint is mapped to
-        self.r_cR = r_cR
+        self._r_cR = r_cR
+        self._r_1d = _r_1d
+        self._maps_parent = _maps_parent
         self.U_cc = U_cc
         self.b_a = b_a
-        self.R_aii = R_aii
+        self._R_aii = R_aii
+        self._R_species_ii_T = _R_species_ii_T
+        self._species_id_a = _species_id_a
+        self._species_atoms = _species_atoms
         self.time_reversal = time_reversal
 
         self.spos_ac = spos_ac
@@ -102,6 +154,23 @@ class IBZ2BZMap:
         self._perm_cache = (perm_cache if perm_cache is not None
                             else OrderedDict())
         self._sym_idx = sym_idx
+
+    @property
+    def r_cR(self):
+        if self._r_cR is not None:
+            return self._r_cR
+        if self._maps_parent is not None:
+            return self._maps_parent.r_cR
+        if self._r_1d is not None:
+            self._r_cR = np.array(np.meshgrid(*self._r_1d, indexing='ij'))
+            return self._r_cR
+        return None
+
+    @property
+    def R_aii(self):
+        if self._R_aii is not None:
+            return self._R_aii
+        return [self._R_species_ii_T[sid].T for sid in self._species_id_a]
 
     def _get_grid_permutation(self, N_c):
         key = (self._sym_idx, tuple(N_c))
@@ -194,8 +263,27 @@ class IBZ2BZMap:
         # a reciprocal lattice vector G
         assert np.allclose((kpt_shift_c - np.round(kpt_shift_c)), 0.0)
 
-        # Add a phase e^iG.r to the periodic part of the wf
+        # Add a phase e^iG.r to the periodic part of the wf via 1D phases
+        if self._r_1d is not None:
+            r0, r1, r2 = self._r_1d
+            p0 = np.exp(
+                2j * np.pi * kpt_shift_c[0] * r0)[:, np.newaxis, np.newaxis]
+            p1 = np.exp(
+                2j * np.pi * kpt_shift_c[1] * r1)[np.newaxis, :, np.newaxis]
+            p2 = np.exp(
+                2j * np.pi * kpt_shift_c[2] * r2)[np.newaxis, np.newaxis, :]
+            out = utout_R * p0
+            out *= p1
+            out *= p2
+            return out
         return utout_R * np.exp(2j * np.pi * gemmdot(kpt_shift_c, self.r_cR))
+
+    def _get_phase_a(self):
+        if len(self.spos_ac) == 0:
+            return np.empty(0, dtype=complex)
+        cell_shift_ac = self.spos_ac @ self.U_cc - self.spos_ac[self.b_a]
+        assert np.allclose(cell_shift_ac.round(), cell_shift_ac, atol=1e-6)
+        return np.exp(2j * np.pi * (cell_shift_ac @ self.ik_c))
 
     def map_projections(self, projections):
         """Perform IBZ -> K mapping of the PAW projections.
@@ -214,42 +302,62 @@ class IBZ2BZMap:
         """
         mapped_projections = projections.new()
         if mapped_projections.atom_partition.comm.rank == 0:
-            for a, (b, U_ii) in enumerate(zip(self.b_a, self.U_aii)):
-                # Map projections
-                Pin_ni = projections[b]
-                Pout_ni = Pin_ni @ U_ii
-                if self.time_reversal:
-                    Pout_ni = np.conj(Pout_ni)
+            if mapped_projections.nbands == 0 or len(self.b_a) == 0:
+                return mapped_projections
 
-                # Store output projections
-                I1, I2 = mapped_projections.map[a]
-                mapped_projections.array[..., I1:I2] = Pout_ni
+            phase_a = self._get_phase_a()
+            if self._R_species_ii_T is not None:
+                lead_shape = mapped_projections.array.shape[:-1]
+                nb = int(np.prod(lead_shape))
+                for sid, atom_idx in self._species_atoms.items():
+                    R_ii_T = self._R_species_ii_T[sid]
+                    ni = R_ii_T.shape[0]
+                    if ni == 0:
+                        continue
+                    Ka = len(atom_idx)
+                    if Ka == 1:
+                        a = int(atom_idx[0])
+                        b = int(self.b_a[a])
+                        Pout_ni = (projections[b] @ R_ii_T) * phase_a[a]
+                        if self.time_reversal:
+                            np.conj(Pout_ni, out=Pout_ni)
+                        I1, I2 = mapped_projections.map[a]
+                        mapped_projections.array[..., I1:I2] = Pout_ni
+                    else:
+                        Pin_ani = np.stack(
+                            [projections[int(self.b_a[a])] for a in atom_idx],
+                            axis=0)
+                        Pout_ani = (
+                            Pin_ani.reshape(Ka * nb, ni) @ R_ii_T
+                        ).reshape((Ka, *lead_shape, ni))
+                        p_shape = (Ka,) + (1,) * len(lead_shape) + (1,)
+                        Pout_ani = Pout_ani * phase_a[atom_idx].reshape(
+                            p_shape)
+                        if self.time_reversal:
+                            np.conj(Pout_ani, out=Pout_ani)
+                        for k, a in enumerate(atom_idx):
+                            I1, I2 = mapped_projections.map[int(a)]
+                            mapped_projections.array[..., I1:I2] = Pout_ani[k]
+            else:
+                for a, (b, R_ii) in enumerate(zip(self.b_a, self.R_aii)):
+                    Pout_ni = (projections[b] @ R_ii.T) * phase_a[a]
+                    if self.time_reversal:
+                        np.conj(Pout_ni, out=Pout_ni)
+                    I1, I2 = mapped_projections.map[a]
+                    mapped_projections.array[..., I1:I2] = Pout_ni
         else:
             assert len(mapped_projections.indices) == 0
 
         return mapped_projections
 
-    @cached_property
+    @property
     def U_aii(self):
-        """Phase corrected rotation matrices for the PAW projections."""
-        U_aii = []
-        for a, R_ii in enumerate(self.R_aii):
-            # The symmetry transformation maps atom "a" to a position which is
-            # related to atom "b" by a lattice vector (but which does not
-            # necessarily lie within the unit cell)
-            b = self.b_a[a]
-            cell_shift_c = self.spos_ac[a] @ self.U_cc - self.spos_ac[b]
-            assert np.allclose(cell_shift_c.round(), cell_shift_c, atol=1e-6)
-            # This means, that when we want to extract the projections at K for
-            # atom a according to psi_K(r_a) = psi_ik(U^T r_a), we need the
-            # projections at U^T r_a for k-point ik. Since we only have the
-            # projections within the unit cell we need to multiply them with a
-            # phase factor according to the cell shift.
-            phase_factor = np.exp(2j * np.pi * self.ik_c @ cell_shift_c)
-            U_ii = R_ii.T * phase_factor
-            U_aii.append(U_ii)
-
-        return U_aii
+        """Phase corrected rotation matrices for the PAW projections (lazy)."""
+        phase_a = self._get_phase_a()
+        if self._R_species_ii_T is not None:
+            return [self._R_species_ii_T[self._species_id_a[a]] * phase_a[a]
+                    for a in range(len(self.b_a))]
+        return [R_ii.T * phase_a[a] for a, R_ii in enumerate(self.R_aii)]
 
 
 def get_overlap(bands,
