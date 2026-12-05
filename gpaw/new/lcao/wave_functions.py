@@ -113,10 +113,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             C_nM[:, M1:M2] *= phase
             M1 = M2
 
-    @property
-    def L_MM(self):
-        if self._L_MM is not None:
-            return self._L_MM
+    def _compute_L_MM(self):
         S_MM = self.S_MM.copy()
         M = S_MM.shape[0]
         if self.ncomponents < 4:
@@ -130,54 +127,63 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     self.domain_comm.broadcast(S_MM.data, 0)
                 else:
                     S_MM.invcholesky()
-                self._L_MM = S_MM
+                return S_MM
+            # Distribute L_MM over both band and domain comms:
+            S2_MM = S_MM.new(
+                dist=(self.domain_band_comm,
+                      self.band_comm.size, self.domain_comm.size,
+                      S_MM.dist.br, M),
+                data=S_MM.data if self.domain_comm.rank == 0 else None)
+            L_MM = S_MM.new(
+                dist=(self.domain_band_comm,
+                      self.domain_band_comm.size, 1))
+            if (M > 256 and self.domain_band_comm.size > 1 and
+                    S_MM.dtype in (np.float64, np.complex128)):
+                S2_MM.redist(L_MM)
+                L_MM.invcholesky()
             else:
-                # Distribute L_MM over both band and domain comms:
-                S2_MM = S_MM.new(
-                    dist=(self.domain_band_comm,
-                          self.band_comm.size, self.domain_comm.size,
-                          S_MM.dist.br, M),
-                    data=S_MM.data if self.domain_comm.rank == 0 else None)
-                self._L_MM = S_MM.new(
-                    dist=(self.domain_band_comm,
-                          self.domain_band_comm.size, 1))
-                if (M > 256 and self.domain_band_comm.size > 1 and
-                        S_MM.dtype in (np.float64, np.complex128)):
-                    S2_MM.redist(self._L_MM)
-                    self._L_MM.invcholesky()
-                else:
-                    if self.domain_comm.rank == 0:
-                        S_MM.invcholesky()
-                    S2_MM.redist(self._L_MM)
-        else:
-            if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
                 if self.domain_comm.rank == 0:
                     S_MM.invcholesky()
-                self.domain_comm.broadcast(S_MM.data, 0)
-            else:
+                S2_MM.redist(L_MM)
+            return L_MM
+
+        if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
+            if self.domain_comm.rank == 0:
                 S_MM.invcholesky()
-            if self.band_comm.size == 1:
-                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex, xp=self.xp)
-                L_sMsM.data[:] = 0.0
-                L_sMsM.data[:M, :M] = S_MM.data
-                L_sMsM.data[M:, M:] = S_MM.data
-            else:
-                S_full = S_MM.gather(broadcast=True)
-                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
-                                dist=(self.band_comm, self.band_comm.size, 1),
-                                xp=self.xp)
-                L_sMsM.data[:] = 0.0
-                r1, r2 = L_sMsM.dist.my_row_range()
-                if r1 < M and r2 > 0:
-                    a1 = max(r1, 0)
-                    a2 = min(r2, M)
-                    L_sMsM.data[a1 - r1:a2 - r1, :M] = S_full.data[a1:a2]
-                if r2 > M:
-                    b1 = max(r1, M)
-                    b2 = min(r2, 2 * M)
-                    L_sMsM.data[b1 - r1:b2 - r1, M:] = (
-                        S_full.data[b1 - M:b2 - M])
-            self._L_MM = L_sMsM
+            self.domain_comm.broadcast(S_MM.data, 0)
+        else:
+            S_MM.invcholesky()
+        if self.band_comm.size == 1:
+            L_sMsM = Matrix(2 * M, 2 * M, dtype=complex, xp=self.xp)
+            L_sMsM.data[:] = 0.0
+            L_sMsM.data[:M, :M] = S_MM.data
+            L_sMsM.data[M:, M:] = S_MM.data
+        else:
+            S_full = S_MM.gather(broadcast=True)
+            L_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                            dist=(self.band_comm, self.band_comm.size, 1),
+                            xp=self.xp)
+            L_sMsM.data[:] = 0.0
+            r1, r2 = L_sMsM.dist.my_row_range()
+            if r1 < M and r2 > 0:
+                a1 = max(r1, 0)
+                a2 = min(r2, M)
+                L_sMsM.data[a1 - r1:a2 - r1, :M] = S_full.data[a1:a2]
+            if r2 > M:
+                b1 = max(r1, M)
+                b2 = min(r2, 2 * M)
+                L_sMsM.data[b1 - r1:b2 - r1, M:] = (
+                    S_full.data[b1 - M:b2 - M])
+        return L_sMsM
+
+    @property
+    def L_MM(self):
+        if self._L_MM is not None:
+            return self._L_MM
+        if hasattr(self.S_MM, 'store'):
+            return self.S_MM.store.get_L_MM(
+                self.q, self.ncomponents >= 4, self._compute_L_MM)
+        self._L_MM = self._compute_L_MM()
         return self._L_MM
 
     def _short_string(self, global_shape):
@@ -225,12 +231,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 out = self._P_ani.data
 
             if isinstance(self.P_aMi, SparseAtomProjectors):
-                for a, I1, I2 in self.P_aMi.layout.myindices:
-                    P_loc, cols = self.P_aMi.get_sparse(a)
-                    if len(cols) == 0:
-                        out[:, I1:I2] = 0.0
-                    else:
-                        out[:, I1:I2] = C_nM[:, cols] @ P_loc
+                self.P_aMi.project(C_nM, out)
             elif self.xp is np:
                 mmm(1.0, C_nM, 'N', self.P_aMi.data, 'N', 0.0, out)
             else:
@@ -280,17 +281,20 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                         p0 = p[:, 0]
                         p1 = p[:, 1]
                         fb = f_occ[b0:b1]
-                        p0_sq = p0.real * p0.real + p0.imag * p0.imag
-                        p1_sq = p1.real * p1.real + p1.imag * p1.imag
-                        p01 = p0.conj() * p1
-                        nt_target[0] += np.einsum(
-                            'b, b... -> ...', fb, p0_sq + p1_sq)
-                        nt_target[3] += np.einsum(
-                            'b, b... -> ...', fb, p0_sq - p1_sq)
-                        nt_target[1] += 2.0 * np.einsum(
-                            'b, b... -> ...', fb, p01.real)
-                        nt_target[2] += 2.0 * np.einsum(
-                            'b, b... -> ...', fb, p01.imag)
+                        p0_sq = (
+                            p0.real * p0.real + p0.imag * p0.imag
+                        ).reshape(nb, -1)
+                        p1_sq = (
+                            p1.real * p1.real + p1.imag * p1.imag
+                        ).reshape(nb, -1)
+                        p01 = (p0.conj() * p1).reshape(nb, -1)
+                        nt0 = fb @ p0_sq
+                        nt1 = fb @ p1_sq
+                        nt01 = (2.0 * fb) @ p01
+                        nt_target[0].ravel()[:] += nt0 + nt1
+                        nt_target[3].ravel()[:] += nt0 - nt1
+                        nt_target[1].ravel()[:] += nt01.real
+                        nt_target[2].ravel()[:] += nt01.imag
                     if self.xp is not np:
                         nt_sR.data += self.xp.asarray(nt_target)
             else:
@@ -469,8 +473,18 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 if eigs:
                     f_n = f_n * self.myeig_n
                 occ_idx = np.flatnonzero(f_n != 0.0)
-                C_occ = self.C_nM.data[occ_idx]
-                f_occ = f_n[occ_idx]
+                if len(occ_idx) > 0:
+                    if occ_idx[-1] - occ_idx[0] + 1 == len(occ_idx):
+                        C_occ = np.ascontiguousarray(
+                            self.C_nM.data[occ_idx[0]:occ_idx[-1] + 1])
+                    else:
+                        C_occ = np.ascontiguousarray(self.C_nM.data[occ_idx])
+                    f_occ = f_n[occ_idx]
+                    Cf_T = np.ascontiguousarray(
+                        (C_occ * f_occ[:, None]).T.conj())
+                else:
+                    C_occ = None
+                    Cf_T = None
                 P = self.band_comm.size
                 b = (M + P - 1) // P
                 for r in range(P):
@@ -478,8 +492,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     Mr2 = min(Mr1 + b, M)
                     if Mr2 <= Mr1:
                         continue
-                    if len(occ_idx) > 0:
-                        buf = (C_occ[:, Mr1:Mr2].T.conj() * f_occ) @ C_occ
+                    if C_occ is not None:
+                        buf = np.empty((Mr2 - Mr1, M), dtype=self.dtype)
+                        mmm(1.0, Cf_T[Mr1:Mr2], 'N', C_occ, 'N', 0.0, buf)
                     else:
                         buf = np.zeros((Mr2 - Mr1, M), dtype=self.dtype)
                     self.band_comm.sum(buf, root=r)
@@ -490,13 +505,33 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             self.domain_comm.broadcast(rho_MM.data, 0)
             return rho_MM.data
 
+        f_n = self.weight * self.spin_degeneracy * self.myocc_n
+        if eigs:
+            f_n = f_n * self.myeig_n
+        if self.band_comm.size == 1:
+            occ_idx = np.flatnonzero(f_n != 0.0)
+            if len(occ_idx) == 0 or M == 0:
+                return self.xp.zeros((M, M), dtype=self.dtype)
+            if self.domain_comm.rank == 0:
+                if occ_idx[-1] - occ_idx[0] + 1 == len(occ_idx):
+                    C_occ = self.C_nM.data[occ_idx[0]:occ_idx[-1] + 1]
+                else:
+                    C_occ = self.C_nM.data[self.xp.asarray(occ_idx)]
+                f_occ = self.xp.asarray(f_n[occ_idx])
+                Cf_occ = C_occ * f_occ[:, None]
+                if transposed:
+                    rho_MM_data = Cf_occ.T @ C_occ.conj()
+                else:
+                    rho_MM_data = Cf_occ.T.conj() @ C_occ
+            else:
+                rho_MM_data = self.xp.empty((M, M), dtype=self.dtype)
+            self.domain_comm.broadcast(rho_MM_data, 0)
+            return rho_MM_data
+
         if self.domain_comm.rank == 0:
-            f_n = self.weight * self.spin_degeneracy * self.myocc_n
-            if eigs:
-                f_n *= self.myeig_n
-            f_n = self.xp.asarray(f_n)
+            f_n_xp = self.xp.asarray(f_n)
             TempC_nM = self.C_nM.copy()
-            TempC_nM.data *= f_n[:, None]
+            TempC_nM.data *= f_n_xp[:, None]
             if self.xp is not np and self.band_comm.size > 1:
                 rho_MM = TempC_nM.to_cpu().multiply(
                     self.C_nM.to_cpu(), opa='C').to_xp(self.xp)
@@ -506,12 +541,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 rho_MM.complex_conjugate()
             rho_MM_data = rho_MM.data
         else:
-            if self.band_comm.size == 1:
-                rho_MM_data = self.xp.empty((M, M), dtype=self.dtype)
-            else:
-                rho_MM_data = Matrix(M, M, dtype=self.dtype,
-                                     dist=self.band_comm,
-                                     xp=self.xp).data
+            rho_MM_data = Matrix(M, M, dtype=self.dtype,
+                                 dist=self.band_comm,
+                                 xp=self.xp).data
         self.domain_comm.broadcast(rho_MM_data, 0)
 
         return rho_MM_data
