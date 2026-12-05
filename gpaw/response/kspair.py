@@ -1,12 +1,115 @@
 from __future__ import annotations
 
 from functools import cached_property
+import numbers
 
 import numpy as np
 
 from gpaw.old.projections import Projections, serial_comm
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.pw_parallelization import Blocks1D
+
+
+class _StreamingPsiTHG:
+    """Lazy 2D view over IrreducibleKPoint.psit_hG for serial GS extraction.
+
+    Streams only requested band slices from ``gs.kpt_u[myu].psit_nG`` on
+    demand (using contiguous slice reads where possible) instead of Eagerly
+    allocating and reading all ``(nh, nG)`` plane-wave coefficients upfront.
+    """
+
+    def __init__(self, gs: ResponseGroundStateAdapter,
+                 myu_eu, myn_eurn, h_eurn, nh: int, nG: int, dtype):
+        self._gs = gs
+        self._nh = int(nh)
+        self._nG = int(nG)
+        self.shape = (self._nh, self._nG)
+        self.ndim = 2
+        self.size = self._nh * self._nG
+        self.dtype = np.dtype(dtype)
+        self._segments = []
+        for myu, myn_rn, h_rn in zip(myu_eu, myn_eurn, h_eurn):
+            if len(h_rn) > 0:
+                self._segments.append(
+                    (int(h_rn[0]), int(h_rn[-1]) + 1, int(myu),
+                     np.asarray(myn_rn, dtype=int)))
+
+    def __len__(self) -> int:
+        return self._nh
+
+    def _read_rows(self, h_idx: np.ndarray) -> np.ndarray:
+        out = np.empty((len(h_idx), self._nG), dtype=self.dtype)
+        if len(h_idx) == 0 or self._nG == 0:
+            return out
+        for h_start, h_stop, myu, myn_rn in self._segments:
+            pos = np.flatnonzero((h_idx >= h_start) & (h_idx < h_stop))
+            if len(pos) == 0:
+                continue
+            psit_nG = self._gs.kpt_u[myu].psit_nG
+            myn = myn_rn[h_idx[pos] - h_start]
+            if len(myn) == 1:
+                out[pos[0]] = psit_nG[int(myn[0])]
+                continue
+            order = (None if np.all(np.diff(myn) >= 0)
+                     else np.argsort(myn, kind='mergesort'))
+            myn_sorted = myn if order is None else myn[order]
+            pos_sorted = pos if order is None else pos[order]
+            breaks = np.flatnonzero(np.diff(myn_sorted) != 1) + 1
+            starts = np.concatenate(([0], breaks))
+            stops = np.concatenate((breaks, [len(myn_sorted)]))
+            for r0, r1 in zip(starts, stops):
+                b0 = int(myn_sorted[r0])
+                b1 = int(myn_sorted[r1 - 1]) + 1
+                if r1 - r0 == b1 - b0:
+                    out[pos_sorted[r0:r1]] = psit_nG[b0:b1]
+                else:
+                    # Deduplicated / repeated band indices within a run
+                    block = np.asarray(psit_nG[b0:b1])
+                    out[pos_sorted[r0:r1]] = block[myn_sorted[r0:r1] - b0]
+        return out
+
+    def __getitem__(self, item):
+        if isinstance(item, tuple):
+            row_item = item[0]
+            col_item = item[1:]
+            rows = self[row_item]
+            if isinstance(row_item, numbers.Integral):
+                return rows[col_item] if len(col_item) > 1 else rows[
+                    col_item[0]]
+            return rows[(slice(None), *col_item)]
+        if isinstance(item, numbers.Integral):
+            h = int(item)
+            if h < 0:
+                h += self._nh
+            if h < 0 or h >= self._nh:
+                raise IndexError(
+                    f'index {item} out of bounds for axis 0 with size '
+                    f'{self._nh}')
+            for h_start, h_stop, myu, myn_rn in self._segments:
+                if h_start <= h < h_stop:
+                    return np.asarray(
+                        self._gs.kpt_u[myu].psit_nG[
+                            int(myn_rn[h - h_start])],
+                        dtype=self.dtype)
+            raise IndexError(item)
+        if isinstance(item, slice):
+            start, stop, step = item.indices(self._nh)
+            h_idx = np.arange(start, stop, step, dtype=int)
+            return self._read_rows(h_idx)
+        h_idx = np.asarray(item, dtype=int)
+        if h_idx.ndim == 0:
+            return self[int(h_idx)]
+        h_idx = np.where(h_idx < 0, h_idx + self._nh, h_idx)
+        if np.any((h_idx < 0) | (h_idx >= self._nh)):
+            raise IndexError(
+                f'index out of bounds for axis 0 with size {self._nh}')
+        return self._read_rows(h_idx)
+
+    def __array__(self, dtype=None, copy=None):
+        arr = self._read_rows(np.arange(self._nh, dtype=int))
+        if dtype is not None:
+            return np.asarray(arr, dtype=dtype)
+        return arr
 
 
 class IrreducibleKPoint:
@@ -239,6 +342,7 @@ class KohnShamKPointPairExtractor:
         with self.context.timer('Waiting to complete mpi.send'):
             while self.srequests:
                 self.context.comm.wait(self.srequests.pop(0))
+        del eps_r2rh, f_r2rh, P_r2rhI, psit_r2rhG
 
         return data
 
@@ -587,7 +691,10 @@ class KohnShamKPointPairExtractor:
         eps_h = np.empty(nh)
         f_h = np.empty(nh)
         Ph = self.new_projections(nh)
-        psit_hG = self.new_wfs(nh, self.gs.pd.ng_q[ik])
+        assert self.gs.dtype == self.gs.kpt_u[0].psit.array.dtype
+        psit_hG = _StreamingPsiTHG(
+            self.gs, myu_eu, myn_eurn, h_eurn, nh,
+            self.gs.pd.ng_q[ik], self.gs.dtype)
 
         # Extract data from the ground state
         for myu, myn_rn, h_rn in zip(myu_eu, myn_eurn, h_eurn):
@@ -605,13 +712,6 @@ class KohnShamKPointPairExtractor:
                     Ph.array[h_rn] = kpt.projections.array[band_slice]
                 else:
                     Ph.array[h_rn] = kpt.projections.array[myn_rn]
-
-            with self.context.timer('Extracting wave function from wfs'):
-                if band_slice is not None:
-                    psit_hG[h_rn] = kpt.psit_nG[band_slice]
-                else:
-                    for myn, h in zip(myn_rn, h_rn):
-                        psit_hG[h] = kpt.psit_nG[myn]
 
         return K, ik, eps_h, f_h, Ph, psit_hG, h_myt
 

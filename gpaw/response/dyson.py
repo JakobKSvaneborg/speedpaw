@@ -8,6 +8,7 @@ import numpy as np
 
 from gpaw.response import timer
 from gpaw.response.pair_functions import Chi
+from gpaw.utilities.blas import mmm
 
 
 class HXCScaling(ABC):
@@ -156,6 +157,29 @@ class DysonEquationsWithKernel(DysonEquations):
         chiks_GG = self.chiks.array[z]
         xi_GG = chiks_GG @ self.Khxc_GG
         return DysonEquation(chiks_GG, xi_GG)
+
+    def invert(self, hxc_scaling: HXCScaling | None = None) -> Chi:
+        lambd = 1.0 if (hxc_scaling is None or hxc_scaling.lambd is None) \
+            else float(hxc_scaling.lambd)
+        chi = self.chiks.new()
+        nG = self.Khxc_GG.shape[0]
+        if nG == 0 or len(self) == 0:
+            return chi
+        Khxc_c = np.ascontiguousarray(self.Khxc_GG, dtype=complex)
+        leftside_GG = np.empty((nG, nG), dtype=complex)
+        diag_idx = slice(0, nG * nG, nG + 1)
+        use_np = (nG * nG * nG < 2_000_000)
+        for z in range(len(self)):
+            chiks_GG = np.ascontiguousarray(
+                self.chiks.array[z], dtype=complex)
+            if use_np:
+                np.matmul(chiks_GG, Khxc_c, out=leftside_GG)
+                leftside_GG *= -lambd
+            else:
+                mmm(-lambd, chiks_GG, 'N', Khxc_c, 'N', 0.0, leftside_GG)
+            leftside_GG.ravel()[diag_idx] += 1.0
+            chi.array[z] = np.linalg.solve(leftside_GG, chiks_GG)
+        return chi
 
 
 class DysonEquationsWithXi(DysonEquations):

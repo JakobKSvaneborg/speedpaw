@@ -383,6 +383,64 @@ class _DeferredAtomArrays:
         raise RuntimeError('Projections are deferred for lazy loading')
 
 
+class _LazyWaveFunctionsReader:
+    """Proxy for reader.wave_functions that streams `indices` per k-point."""
+
+    def __init__(self, wf_reader):
+        self._wf = wf_reader
+
+    @property
+    def indices(self):
+        return self._wf.proxy('indices')
+
+    def __contains__(self, key):
+        return key in self._wf
+
+    def __getattr__(self, name):
+        return getattr(self._wf, name)
+
+
+class _LazyGPWReaderProxy:
+    """Proxy for ASE ULM Reader exposing _LazyWaveFunctionsReader."""
+
+    def __init__(self, reader):
+        self._reader = reader
+
+    @property
+    def wave_functions(self):
+        return _LazyWaveFunctionsReader(self._reader.wave_functions)
+
+    def __contains__(self, key):
+        return key in self._reader
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+
+@contextmanager
+def _lazy_gpw_indices():
+    """Stream reader.wave_functions.indices per k-point during .gpw read."""
+    from gpaw.new.pw.builder import PWDFTComponentsBuilder
+    from gpaw.old.wavefunctions.pw import PWWaveFunctions
+
+    orig_new_pw = PWDFTComponentsBuilder.read_ibz_wave_functions
+    orig_old_pw = PWWaveFunctions.read
+
+    def _new_pw_read_lazy(self, reader):
+        return orig_new_pw(self, _LazyGPWReaderProxy(reader))
+
+    def _old_pw_read_lazy(self, reader):
+        return orig_old_pw(self, _LazyGPWReaderProxy(reader))
+
+    PWDFTComponentsBuilder.read_ibz_wave_functions = _new_pw_read_lazy
+    PWWaveFunctions.read = _old_pw_read_lazy
+    try:
+        yield
+    finally:
+        PWDFTComponentsBuilder.read_ibz_wave_functions = orig_new_pw
+        PWWaveFunctions.read = orig_old_pw
+
+
 @contextmanager
 def _defer_gpw_projections():
     from gpaw.new.builder import DFTComponentsBuilder
@@ -393,12 +451,12 @@ def _defer_gpw_projections():
 
     def _new_read_values_lazy(self, reader, ibzwfs):
         ha = reader.ha
-        eig_skn = reader.wave_functions.eigenvalues
-        occ_skn = reader.wave_functions.occupations
+        eig_proxy = reader.wave_functions.proxy('eigenvalues')
+        occ_proxy = reader.wave_functions.proxy('occupations')
         for wfs in ibzwfs:
             index = (wfs.spin, wfs.k) if self.ncomponents < 4 else (wfs.k,)
-            wfs.eig_n = eig_skn[index] / ha
-            wfs._occ_n = occ_skn[index]
+            wfs.eig_n = np.asarray(eig_proxy.proxy(*index)[:]) / ha
+            wfs._occ_n = np.asarray(occ_proxy.proxy(*index)[:])
             wfs._P_ani = _DeferredAtomArrays()
         try:
             ibzwfs.fermi_levels = reader.wave_functions.fermi_levels / ha
@@ -495,7 +553,7 @@ class ResponseGroundStateAdapter:
         from gpaw import GPAW, disable_dry_run
         assert Path(gpw).is_file()
         defer = _should_defer_projections(gpw, lazy)
-        with disable_dry_run():
+        with disable_dry_run(), _lazy_gpw_indices():
             if defer:
                 with _defer_gpw_projections():
                     calc = GPAW(gpw, communicator=mpi.serial_comm,
@@ -555,14 +613,19 @@ class ResponseGroundStateAdapter:
         on all k-points in the case where calc is parallelized over k-points,
         see gpaw.response.kspair
         """
-        from gpaw.old.pw.descriptor import PWDescriptor
+        from gpaw.new.backwards_compatibility import LazyPWDescriptor
 
         assert self.gd.comm.size == 1
+        pd = self.pd
+        if (self.kd.comm.size == 1
+                and getattr(pd, 'kd', None) is not None
+                and pd.kd.comm.size == 1):
+            return pd
         kd = self.kd.copy()  # global KPointDescriptor without a comm
-        return PWDescriptor(self.pd.ecut, self.gd,
-                            dtype=self.pd.dtype,
-                            kd=kd, fftwflags=self.pd.fftwflags,
-                            gammacentered=self.pd.gammacentered)
+        return LazyPWDescriptor(pd.ecut, self.gd,
+                                dtype=pd.dtype,
+                                kd=kd, fftwflags=pd.fftwflags,
+                                gammacentered=pd.gammacentered)
 
     def get_occupations_width(self):
         # Ugly hack only used by pair.intraband_pair_density I think.

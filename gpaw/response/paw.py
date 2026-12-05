@@ -748,7 +748,10 @@ class PWPAWCorrectionData:
                     Q_mat = np.ascontiguousarray(
                         Q_sub.reshape(g_cur * ni, ni), dtype=complex)
                     Cbar_view = Cbar_buf[:g_cur * ni]
-                    mmm(1.0, Q_mat, 'N', P_first, 'N', 0.0, Cbar_view)
+                    if Q_mat.shape[0] * ni * P_first.shape[1] < 2_000_000:
+                        np.matmul(Q_mat, P_first, out=Cbar_view)
+                    else:
+                        mmm(1.0, Q_mat, 'N', P_first, 'N', 0.0, Cbar_view)
                     C_view = C_buf[:g_cur * B_first].reshape(
                         g_cur, B_first, ac_cur, ni)
                     x_ga = self._x_aG[a_slice, g0:g1].T
@@ -759,8 +762,12 @@ class PWPAWCorrectionData:
                         x_ga[:, np.newaxis, :, np.newaxis],
                         out=C_view)
                     out_view = out_buf[:g_cur * B_first]
-                    mmm(1.0, C_view.reshape(g_cur * B_first, ac_cur * ni),
-                        'N', P_second, 'N', 0.0, out_view)
+                    C_flat = C_view.reshape(g_cur * B_first, ac_cur * ni)
+                    if (C_flat.shape[0] * C_flat.shape[1] * B_second
+                            < 2_000_000):
+                        np.matmul(C_flat, P_second, out=out_view)
+                    else:
+                        mmm(1.0, C_flat, 'N', P_second, 'N', 0.0, out_view)
                     if small_n:
                         out_nmG[:, :, g0:g1] += out_view.reshape(
                             g_cur, Bn, Bm).transpose(1, 2, 0)
