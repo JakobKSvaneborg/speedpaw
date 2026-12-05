@@ -686,6 +686,8 @@ def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
         assert np.all(np.isfinite(as_np(sout_gpu.data)))
 
     # 3. PPCG handles converged zero-residual (diag_s == 0.0) without Inf/NaN
+    # or non-posdef S_bb corruption on CPU/GPU
+    from ase.units import Ha
     atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.8]],
                   cell=[4.0, 4.0, 4.0], pbc=True)
     atoms.center()
@@ -694,7 +696,11 @@ def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
               convergence={'eigenstates': 1e-12},
               communicator=serial_comm, txt=None)
     dft.converge()
+    e1 = float(dft.energies.total_free * Ha)
+    assert -10.0 < e1 < -5.0
     dft.converge()
+    e2 = float(dft.energies.total_free * Ha)
+    assert abs(e2 - e1) < 1e-8
     for wfs in dft.ibzwfs:
         assert np.all(np.isfinite(wfs.myeig_n))
-        assert np.all(np.isfinite(wfs.psit_nX.data))
+        assert np.all(np.isfinite(as_np(wfs.psit_nX.data)))

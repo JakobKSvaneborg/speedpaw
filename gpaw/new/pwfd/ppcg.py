@@ -651,66 +651,44 @@ class PPCG(PWFDEigensolver):
                     S_bb.ravel()[:block * nblocks:nblocks + 1] = 1.0
                     MS_bb.tril2full()
 
-                    if xp is np:
-                        if nblocks > 2 * block:
-                            with tracectx('eigvalsh'):
-                                eps = (np.finfo(psit_nX.data.dtype).eps *
-                                       nblocks**0.5)
-                                try:
-                                    if not bool(np.isfinite(S_bb).all()):
-                                        pos_def = False
-                                    else:
+                    if nblocks > 2 * block:
+                        with tracectx('eigvalsh', gpu=xp is not np):
+                            eps = (np.finfo(psit_nX.data.dtype).eps *
+                                   nblocks**0.5)
+                            try:
+                                if not bool(as_np(xp.isfinite(S_bb).all())):
+                                    pos_def = False
+                                else:
+                                    if xp is np:
                                         min_eig = float(sla.eigvalsh(
                                             S_bb, subset_by_index=[0, 0],
                                             check_finite=False)[0])
-                                        pos_def = (not np.isnan(min_eig) and
-                                                   min_eig >= eps)
-                                except np.linalg.LinAlgError:
-                                    pos_def = False
-                            if not pos_def:
-                                nblocks = 2 * block
-                                MH_bb = Matrix(M=nblocks, N=nblocks,
-                                               data=H_bb[:nblocks, :nblocks],
-                                               xp=xp)
-                                MS_bb = Matrix(M=nblocks, N=nblocks,
-                                               data=S_bb[:nblocks, :nblocks],
-                                               xp=xp)
-                                eig_b = MH_bb.eigh(MS_bb)
-                            elif is_complex_inner:
-                                eig_b = MH_bb.eigh(MS_bb, limit=block)
-                            else:
-                                eig_b = MH_bb.eigh(MS_bb)
-                        else:
-                            eig_b = MH_bb.eigh(MS_bb)
-                    else:
-                        if nblocks > 2 * block:
-                            H_2b_save = H_bb[:2 * block, :2 * block].copy()
-                            S_2b_save = S_bb[:2 * block, :2 * block].copy()
-                            try:
-                                eig_b = MH_bb.eigh(MS_bb)
-                                need_fallback = not (
-                                    bool(xp.isfinite(eig_b[:block]).all()) and
-                                    bool(xp.isfinite(
-                                        H_bb[:block, :nblocks]).all()) and
-                                    bool(xp.max(xp.abs(
-                                        H_bb[:block, :nblocks])) < 1e8))
+                                    else:
+                                        min_eig = float(as_np(
+                                            xp.linalg.eigvalsh(S_bb))[0])
+                                    pos_def = (not np.isnan(min_eig) and
+                                               min_eig >= eps)
                             except (np.linalg.LinAlgError,
                                     getattr(xp.linalg, 'LinAlgError',
                                             np.linalg.LinAlgError)):
-                                need_fallback = True
-                            if need_fallback:
-                                nblocks = 2 * block
-                                H_bb[:nblocks, :nblocks] = H_2b_save
-                                S_bb[:nblocks, :nblocks] = S_2b_save
-                                MH_bb = Matrix(M=nblocks, N=nblocks,
-                                               data=H_bb[:nblocks, :nblocks],
-                                               xp=xp)
-                                MS_bb = Matrix(M=nblocks, N=nblocks,
-                                               data=S_bb[:nblocks, :nblocks],
-                                               xp=xp)
-                                eig_b = MH_bb.eigh(MS_bb)
+                                pos_def = False
+                        if not pos_def:
+                            # Insufficient numerical precision for CG,
+                            # thus we only do the steepest descent step
+                            nblocks = 2 * block
+                            MH_bb = Matrix(M=nblocks, N=nblocks,
+                                           data=H_bb[:nblocks, :nblocks],
+                                           xp=xp)
+                            MS_bb = Matrix(M=nblocks, N=nblocks,
+                                           data=S_bb[:nblocks, :nblocks],
+                                           xp=xp)
+                            eig_b = MH_bb.eigh(MS_bb)
+                        elif xp is np and is_complex_inner:
+                            eig_b = MH_bb.eigh(MS_bb, limit=block)
                         else:
                             eig_b = MH_bb.eigh(MS_bb)
+                    else:
+                        eig_b = MH_bb.eigh(MS_bb)
 
                     if self.promote_inner_dtype:
                         buffer_bb[:block, :nblocks] = (
