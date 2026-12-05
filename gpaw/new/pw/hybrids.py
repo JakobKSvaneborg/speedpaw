@@ -35,6 +35,8 @@ from gpaw.utilities.blas import mmm
 if TYPE_CHECKING:
     from gpaw.dft import DFT
 
+_SPECIES_PAW_MIN_ATOMS = 6
+
 
 def _xp_mmm(xp, alpha, a, opa, b, opb, beta, c) -> None:
     if a.size == 0 or b.size == 0 or c.size == 0:
@@ -462,6 +464,7 @@ class PWHybridHamiltonian(PWHamiltonian):
             tuple[float, ...], tuple[dict[int, int], list]] = {}
         self._pw_sym_cache: dict[tuple, tuple] = {}
         self._coulomb_xp_cache: dict[tuple, object] = {}
+        self._species_paw_cache: dict[tuple, list] = {}
 
     def _ensure_xp(self, xp) -> None:
         if xp is not np and not GPU_AWARE_MPI:
@@ -482,6 +485,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._ace_ops.clear()
         self._pw_sym_cache.clear()
         self._coulomb_xp_cache.clear()
+        self._species_paw_cache.clear()
         self._serial_atom_layout = AtomArraysLayout(
             [setup.ni for setup in self.setups],
             AtomDistribution.from_number_of_atoms(
@@ -1298,6 +1302,56 @@ class PWHybridHamiltonian(PWHamiltonian):
         e *= -self.exx_fraction / self.nbzk
         return self.comm.sum_scalar(e)
 
+    def _get_species_paw_groups(self, P2_ani, Q_anL, Q1_aniL, xp):
+        atoms = tuple(Q1_aniL.keys())
+        if not atoms:
+            return []
+        key = (
+            tuple(P2_ani.layout.myindices),
+            tuple(Q_anL.layout.myindices),
+            atoms,
+            xp is np,
+        )
+        groups = self._species_paw_cache.get(key)
+        if groups is not None:
+            return groups
+
+        p_slices = {a: (i1, i2) for a, i1, i2 in P2_ani.layout.myindices}
+        q_slices = {a: (i1, i2) for a, i1, i2 in Q_anL.layout.myindices}
+        by_shape: dict[tuple[int, int], list[int]] = {}
+        for a in atoms:
+            shape_iL = (int(Q1_aniL[a].shape[1]), int(Q1_aniL[a].shape[2]))
+            by_shape.setdefault(shape_iL, []).append(a)
+
+        groups = []
+        for (ni, nL), atoms_g in by_shape.items():
+            S = len(atoms_g)
+            p_ranges = [p_slices[a] for a in atoms_g]
+            q_ranges = [q_slices[a] for a in atoms_g]
+            p_contig = all(
+                p_ranges[k][1] == p_ranges[k + 1][0] for k in range(S - 1))
+            q_contig = all(
+                q_ranges[k][1] == q_ranges[k + 1][0] for k in range(S - 1))
+            p_slice = (slice(p_ranges[0][0], p_ranges[-1][1])
+                       if p_contig else None)
+            q_slice = (slice(q_ranges[0][0], q_ranges[-1][1])
+                       if q_contig else None)
+            p_cols = (None if p_contig else xp.asarray(
+                [c for i1, i2 in p_ranges for c in range(i1, i2)], dtype=int))
+            q_cols = (None if q_contig else xp.asarray(
+                [c for i1, i2 in q_ranges for c in range(i1, i2)], dtype=int))
+            atoms_idx = (np.asarray(atoms_g, dtype=int) if xp is np
+                         else xp.asarray(atoms_g, dtype=int))
+            groups.append((
+                atoms_g, atoms_idx,
+                S, ni, nL,
+                p_contig, p_slice, p_cols,
+                q_contig, q_slice, q_cols))
+        if len(self._species_paw_cache) > 16:
+            self._species_paw_cache.clear()
+        self._species_paw_cache[key] = groups
+        return groups
+
     def _apply3(self,
                 pw: PWDesc,
                 v_G,
@@ -1318,10 +1372,14 @@ class PWHybridHamiltonian(PWHamiltonian):
         ut1_nR = psit1.ut_nR
         Q1_aniL = psit1.Q_aniL
         f1_n = psit1.f_n
-        ghat_aLG, ghat_GA = self._get_ghat(pw)
         N2 = len(ut2_nR)
         if N2 == 0:
             return 0.0
+        active_n1 = [n1 for n1, f1 in enumerate(f1_n) if float(f1) != 0.0]
+        if not active_n1:
+            return 0.0
+
+        ghat_aLG, ghat_GA = self._get_ghat(pw)
         Q_anL = ghat_aLG.layout.empty(N2)
         rhot2_nG = pw.empty(N2, xp=xp)
         batch_plan = self._get_batch_plan()
@@ -1339,68 +1397,224 @@ class PWHybridHamiltonian(PWHamiltonian):
                    if calculate_energy else None)
         Q_G = pw.indices(grid_shape, gpu=(xp is not np))
         Q2_G = pw2.indices(grid_shape, gpu=(xp is not np))
-        e = 0.0
-        for n1, ut1_R in enumerate(ut1_nR.data):
-            f1 = f1_n[n1]
-            if f1 == 0.0:
-                continue
+
+        # Use species-batched PAW for medium/large cells; direct loop avoids
+        # kernel/buffer overhead on small cells (< _SPECIES_PAW_MIN_ATOMS).
+        N1_act = len(active_n1)
+        use_species_paw = len(Q1_aniL) >= _SPECIES_PAW_MIN_ATOMS
+        q_dtype = Q_anL.data.dtype
+        q_is_real = bool(np.issubdtype(q_dtype, np.floating))
+        bwd_paw = bool(need_potential and F1_av is None)
+
+        if use_species_paw:
+            eikR_xp = (eikR_a
+                       if (xp is np or not isinstance(eikR_a, np.ndarray))
+                       else xp.asarray(eikR_a))
+            species_groups = self._get_species_paw_groups(
+                P2_ani, Q_anL, Q1_aniL, xp)
+
+            prepared_species = []
+            total_q_cols = 0
+            total_q1_elems = 0
+            for (atoms_g, atoms_idx, S, ni, nL,
+                 p_contig, p_slice, p_cols,
+                 q_contig, q_slice, q_cols) in species_groups:
+                total_q_cols += S * nL
+                total_q1_elems += S * ni * nL
+                p_mat = (P2_ani.data[:, p_slice]
+                         if p_contig else P2_ani.data[:, p_cols])
+                P2_g = xp.ascontiguousarray(
+                    xp.moveaxis(p_mat.reshape((N2, S, ni)), 0, 1))
+                if xp is not np and P2_g.dtype != q_dtype:
+                    P2_g = P2_g.astype(q_dtype)
+
+                eikR_g = eikR_xp[atoms_idx]
+                eikR_conj = eikR_g.real if q_is_real else eikR_g.conj()
+                if eikR_conj.dtype != q_dtype:
+                    eikR_conj = eikR_conj.astype(q_dtype)
+
+                V2_g = (xp.zeros((S, N2, ni), dtype=V2_ani.data.dtype)
+                        if bwd_paw else None)
+                prepared_species.append((
+                    atoms_g, S, ni, nL,
+                    p_contig, p_slice, p_cols,
+                    q_contig, q_slice, q_cols,
+                    P2_g, eikR_conj, V2_g))
+
+            # Chunk active occupied bands to bound PAW workspace (<= 32 MiB)
+            itemsize = np.dtype(q_dtype).itemsize
+            bytes_per_n1 = max(
+                1, max(N2 * total_q_cols, total_q1_elems) * itemsize)
+            B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
+        else:
+            eikR_is_np = isinstance(eikR_a, np.ndarray)
+            direct_atoms = []
             for a, Q1_niL in Q1_aniL.items():
-                Q_anL[a] = P2_ani[a] @ Q1_niL[n1] * eikR_a[a].conj()
-            _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot2_nG.data,
-                          pw.dv, self.real, xp, beta=0.0)
-            ut1_conj = ut1_R if self.real else ut1_R.conj()
-            has_bs = batch_plan.blocksize is not None
-            for b1 in range(0, N2, B):
-                b2 = min(b1 + B, N2)
-                ny = b2 - b1
-                tmp_yR = tmp_R[:ny] if has_bs else tmp_R[np.newaxis]
-                tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
-                tmp_yR[:] = ut2_nR.data[b1:b2]
-                tmp_yR *= ut1_conj
-                batch_plan.fft(ny if has_bs else None)
-                a_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
-                rhot_yG = rhot2_nG.data[b1:b2]
-                rhot_yG += (1.0 / NR) * a_yG
-                if not calculate_energy:
-                    rhot_yG *= v_G_xp
+                Q1_xp = (xp.asarray(Q1_niL)
+                         if (xp is not np and isinstance(Q1_niL, np.ndarray))
+                         else Q1_niL)
+                if eikR_is_np:
+                    phase = (float(eikR_a[a].real) if q_is_real
+                             else complex(eikR_a[a]))
+                    phase_conj = phase if q_is_real else phase.conjugate()
                 else:
-                    assert tmp_yG_buf is not None and f2_n_xp is not None
-                    tmp_yG = tmp_yG_buf[:ny]
-                    tmp_yG[:] = rhot_yG
-                    rhot_yG *= v_G_xp
-                    e12_y = xp.einsum('nG, nG -> n',
-                                      tmp_yG.view(float),
-                                      rhot_yG.view(float))
-                    if self.real and NG > 0:
-                        e12_y = (2.0 * e12_y -
-                                 (tmp_yG[:, 0] * rhot_yG[:, 0]).real)
-                    e += float(e12_y @ f2_n_xp[b1:b2]) * f1 * weight_k1 * pw.dv
-            if not need_potential:
-                continue
-            if F1_av is not None:
-                forces(ghat_aLG, rhot2_nG, P2_ani,
-                       Q_anL,
-                       f1, f2_n, self.nbzk, self.delta_aiiL,
-                       psit1.dP_anvi,
-                       n1, eikR_a, F1_av, w, self.exx_fraction)
-                continue
-            _ghat_backward(ghat_aLG, ghat_GA, rhot2_nG.data, Q_anL.data,
-                           self.real, xp)
-            x = self.exx_fraction * f1 * weight_k1 / self.nbzk
-            scale_x = -x / NR
-            for b1 in range(0, N2, B):
-                b2 = min(b1 + B, N2)
-                ny = b2 - b1
-                tmp_yR = tmp_R[:ny] if has_bs else tmp_R[np.newaxis]
-                tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
-                batch_plan.ifft_sphere(
-                    rhot2_nG.data[b1:b2] if has_bs else rhot2_nG.data[b1], pw)
-                tmp_yR *= ut1_R
-                batch_plan.fft(ny if has_bs else None)
-                v2_yG = tmp_yQ.reshape((ny, -1))[:, Q2_G]
-                Htpsit2_nG.data[b1:b2] += scale_x * v2_yG
-            for a, Q1_niL in Q1_aniL.items():
-                V2_ani[a] -= x * Q_anL[a] @ Q1_niL[n1].T.conj() * eikR_a[a]
+                    phase = eikR_a[a].real if q_is_real else eikR_a[a]
+                    phase_conj = phase if q_is_real else phase.conj()
+                direct_atoms.append((a, Q1_xp, phase, phase_conj))
+            B1 = N1_act
+        has_bs = batch_plan.blocksize is not None
+
+        e = 0.0
+        for c0 in range(0, N1_act, B1):
+            c1 = min(c0 + B1, N1_act)
+            nc = c1 - c0
+            fwd_chunks = []
+            bwd_chunks = []
+            if use_species_paw:
+                sub_n1 = active_n1[c0:c1]
+                sub_contig = (sub_n1[-1] - sub_n1[0] + 1 == nc)
+                sub_np = (slice(sub_n1[0], sub_n1[-1] + 1)
+                          if sub_contig else np.asarray(sub_n1, dtype=int))
+                sub_xp = (sub_np if (sub_contig or xp is np)
+                          else xp.asarray(sub_np))
+                for (atoms_g, S, ni, nL,
+                     p_contig, p_slice, p_cols,
+                     q_contig, q_slice, q_cols,
+                     P2_g, eikR_conj, V2_g) in prepared_species:
+                    if xp is not np and all(
+                            isinstance(Q1_aniL[a], np.ndarray)
+                            for a in atoms_g):
+                        q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
+                        for s_i, a in enumerate(atoms_g):
+                            q1_host[s_i] = np.moveaxis(
+                                Q1_aniL[a][sub_np], 0, 1)
+                        Q1_fwd_4d = xp.asarray(q1_host)
+                    else:
+                        Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
+                        for s_i, a in enumerate(atoms_g):
+                            q1_arr = Q1_aniL[a]
+                            if isinstance(q1_arr, np.ndarray):
+                                q1_c = xp.asarray(
+                                    q1_arr[sub_np], dtype=q_dtype)
+                            else:
+                                q1_c = q1_arr[sub_xp]
+                                if q1_c.dtype != q_dtype:
+                                    q1_c = q1_c.astype(q_dtype)
+                            Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
+                    Q1_fwd_4d *= eikR_conj[:, None, None, None]
+                    Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
+                    Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
+                    Q_fwd_flat = xp.ascontiguousarray(
+                        xp.moveaxis(Q_fwd, (0, 2), (2, 0))
+                    ).reshape((nc, N2, S * nL))
+                    fwd_chunks.append((q_contig, q_slice, q_cols, Q_fwd_flat))
+                    if bwd_paw:
+                        bwd_chunks.append((
+                            S, ni, nL, q_contig, q_slice, q_cols,
+                            Q1_fwd_4d, V2_g,
+                            xp.empty((nc, N2, S * nL), dtype=q_dtype)))
+
+            for slot, act_pos in enumerate(range(c0, c1)):
+                n1 = active_n1[act_pos]
+                ut1_R = ut1_nR.data[n1]
+                f1 = f1_n[n1]
+                if use_species_paw:
+                    for q_contig, q_slice, q_cols, Q_fwd_flat in fwd_chunks:
+                        if q_contig:
+                            Q_anL.data[:, q_slice] = Q_fwd_flat[slot]
+                        else:
+                            Q_anL.data[:, q_cols] = Q_fwd_flat[slot]
+                else:
+                    for a, Q1_xp, _phase, phase_conj in direct_atoms:
+                        Q_anL[a] = P2_ani[a] @ Q1_xp[n1] * phase_conj
+                _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot2_nG.data,
+                              pw.dv, self.real, xp, beta=0.0)
+                ut1_conj = ut1_R if self.real else ut1_R.conj()
+                for b1 in range(0, N2, B):
+                    b2 = min(b1 + B, N2)
+                    ny = b2 - b1
+                    tmp_yR = tmp_R[:ny] if has_bs else tmp_R[np.newaxis]
+                    tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
+                    tmp_yR[:] = ut2_nR.data[b1:b2]
+                    tmp_yR *= ut1_conj
+                    batch_plan.fft(ny if has_bs else None)
+                    a_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+                    rhot_yG = rhot2_nG.data[b1:b2]
+                    rhot_yG += (1.0 / NR) * a_yG
+                    if not calculate_energy:
+                        rhot_yG *= v_G_xp
+                    else:
+                        assert tmp_yG_buf is not None and f2_n_xp is not None
+                        tmp_yG = tmp_yG_buf[:ny]
+                        tmp_yG[:] = rhot_yG
+                        rhot_yG *= v_G_xp
+                        e12_y = xp.einsum('nG, nG -> n',
+                                          tmp_yG.view(float),
+                                          rhot_yG.view(float))
+                        if self.real and NG > 0:
+                            e12_y = (2.0 * e12_y -
+                                     (tmp_yG[:, 0] * rhot_yG[:, 0]).real)
+                        e += (float(e12_y @ f2_n_xp[b1:b2]) *
+                              float(f1) * float(weight_k1) * pw.dv)
+                if not need_potential:
+                    continue
+                if F1_av is not None:
+                    forces(ghat_aLG, rhot2_nG, P2_ani,
+                           Q_anL,
+                           f1, f2_n, self.nbzk, self.delta_aiiL,
+                           psit1.dP_anvi,
+                           n1, eikR_a, F1_av, w, self.exx_fraction)
+                    continue
+                _ghat_backward(ghat_aLG, ghat_GA, rhot2_nG.data, Q_anL.data,
+                               self.real, xp)
+                x = float(self.exx_fraction * f1 * weight_k1 / self.nbzk)
+                scale_x = float(-x / NR)
+                for b1 in range(0, N2, B):
+                    b2 = min(b1 + B, N2)
+                    ny = b2 - b1
+                    tmp_yR = tmp_R[:ny] if has_bs else tmp_R[np.newaxis]
+                    tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
+                    batch_plan.ifft_sphere(
+                        rhot2_nG.data[b1:b2] if has_bs else rhot2_nG.data[b1],
+                        pw)
+                    tmp_yR *= ut1_R
+                    batch_plan.fft(ny if has_bs else None)
+                    v2_yG = tmp_yQ.reshape((ny, -1))[:, Q2_G]
+                    Htpsit2_nG.data[b1:b2] += scale_x * v2_yG
+                if use_species_paw:
+                    for (_S, _ni, _nL, q_contig, q_slice, q_cols,
+                         _Q1_eff_g, _V2_g, Q_bwd_chunk_g) in bwd_chunks:
+                        q_part = (Q_anL.data[:, q_slice]
+                                  if q_contig else Q_anL.data[:, q_cols])
+                        Q_bwd_chunk_g[slot] = x * q_part
+                else:
+                    for a, Q1_xp, phase, _phase_conj in direct_atoms:
+                        V2_ani[a] -= x * Q_anL[a] @ Q1_xp[n1].T.conj() * phase
+
+            if use_species_paw and bwd_paw:
+                for (S, ni, nL, _qc, _qs, _qcols,
+                     Q1_fwd_4d, V2_g, Q_bwd_chunk_g) in bwd_chunks:
+                    Q_bwd_mat = xp.ascontiguousarray(
+                        xp.moveaxis(
+                            Q_bwd_chunk_g.reshape((nc, N2, S, nL)),
+                            (0, 2), (2, 0))
+                    ).reshape((S, N2, nc * nL))
+                    Q1_bwd_mat = xp.ascontiguousarray(
+                        xp.moveaxis(Q1_fwd_4d, 1, 3)
+                    ).conj().reshape((S, nc * nL, ni))
+                    V2_g -= Q_bwd_mat @ Q1_bwd_mat
+
+        if use_species_paw and bwd_paw:
+            for (_atoms_g, S, ni, _nL,
+                 p_contig, p_slice, p_cols,
+                 _qc, _qs, _qcols,
+                 _P2_g, _eikR_conj, V2_g) in prepared_species:
+                v_add = xp.ascontiguousarray(
+                    xp.moveaxis(V2_g, 0, 1)).reshape((N2, S * ni))
+                if p_contig:
+                    V2_ani.data[:, p_slice] += v_add
+                else:
+                    V2_ani.data[:, p_cols] += v_add
         return e
 
 

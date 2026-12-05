@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Sequence
 from functools import cached_property
+from math import pi
 from types import SimpleNamespace
 
 import numpy as np
 from ase import Atoms
 from ase.units import Bohr
 
+import gpaw.fftw as fftw
 from gpaw.densities import Densities
 from gpaw.fftw import MEASURE
 from gpaw.gpu import as_np
@@ -48,6 +52,256 @@ class _ScaledArrayProxy:
         if dtype is not None:
             return np.asarray(arr, dtype=dtype)
         return arr
+
+
+class _LazyPWGridSeq(Sequence):
+    """Lazy per-k-point view into a LazyPWDescriptor."""
+
+    def __init__(self, pd: LazyPWDescriptor, kind: str):
+        self._pd = pd
+        self._kind = kind
+
+    def __len__(self) -> int:
+        return len(self._pd.K_qv)
+
+    def __getitem__(self, idx):
+        nq = len(self._pd.K_qv)
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(nq))]
+        q = int(idx)
+        if q < 0:
+            q += nq
+        if q < 0 or q >= nq:
+            raise IndexError(f'k-point index {idx} out of range [0, {nq})')
+        return self._pd._get_item(self._kind, q)
+
+
+class LazyPWDescriptor(PWDescriptor):
+    """PWDescriptor computing per-k-point Q_qG/G2_qG in a bounded LRU."""
+
+    def __init__(self, ecut, gd, dtype=None, kd=None,
+                 fftwflags=fftw.MEASURE, gammacentered=False,
+                 _new=False, blocksize=None, ng_q=None,
+                 ngmin: int | None = None, ngmax: int | None = None,
+                 max_cache_entries: int = 16,
+                 max_cache_bytes: int = 64 * 1024 * 1024):
+        assert gd.pbc_c.all()
+
+        self.gd = gd
+        self.fftwflags = fftwflags
+        N_c = gd.N_c
+        self.comm = gd.comm
+
+        ecut0 = 0.5 * pi**2 / (self.gd.h_cv**2).sum(1).max()
+        if ecut is None:
+            ecut = 0.9999 * ecut0
+        else:
+            assert ecut <= ecut0
+        self.ecut = ecut
+
+        if dtype is None:
+            if kd is None or kd.gamma:
+                dtype = float
+            else:
+                dtype = complex
+        self.dtype = dtype
+        self.gammacentered = gammacentered
+
+        if dtype == float:
+            Nr_c = N_c.copy()
+            Nr_c[2] = N_c[2] // 2 + 1
+            i_Qc = np.indices(Nr_c, dtype=np.int32).transpose((1, 2, 3, 0))
+            i_Qc[..., :2] += N_c[:2] // 2
+            i_Qc[..., :2] %= N_c[:2]
+            i_Qc[..., :2] -= N_c[:2] // 2
+        else:
+            i_Qc = np.indices(N_c, dtype=np.int32).transpose((1, 2, 3, 0))
+            i_Qc += N_c // 2
+            i_Qc %= N_c
+            i_Qc -= N_c // 2
+
+        self.fftplans = fftw.create_plans(N_c, dtype=dtype, flags=fftwflags,
+                                          blocksize=blocksize)
+        self.blocksize = blocksize
+        self._batch_fftplans = {}
+        self.tmp_R = self.fftplans.tmp_R
+        self.tmp_Q = self.fftplans.tmp_Q
+
+        B_cv = 2.0 * pi * gd.icell_cv
+        i_Qc = i_Qc.reshape((-1, 3))
+        self.G_Qv = np.dot(i_Qc, B_cv)
+
+        self.kd = kd
+        if kd is None:
+            self.K_qv = np.zeros((1, 3))
+            self.only_one_k_point = True
+        else:
+            self.K_qv = np.dot(kd.ibzk_qc, B_cv)
+            self.only_one_k_point = (kd.nbzkpts == 1)
+
+        if dtype == float:
+            self._real_half_mask = (
+                (i_Qc[:, 2] > 0)
+                | (i_Qc[:, 1] > 0)
+                | ((i_Qc[:, 0] >= 0) & (i_Qc[:, 1] == 0)))
+        else:
+            self._real_half_mask = None
+
+        if gammacentered:
+            self._gamma_mask = (self.G_Qv**2).sum(axis=1) <= 2 * self.ecut
+        else:
+            self._gamma_mask = None
+
+        self._new = _new
+        nq = len(self.K_qv)
+        if ng_q is not None and len(ng_q) == nq:
+            self._ng_q = [None if x is None else int(x) for x in ng_q]
+        else:
+            self._ng_q = [None] * nq
+
+        self._max_cache_entries = max_cache_entries
+        self._max_cache_bytes = max_cache_bytes
+        self._q_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = (
+            OrderedDict())
+        self._q_cache_bytes = 0
+
+        self.ng_q = _LazyPWGridSeq(self, 'ng')
+        self.Q_qG = _LazyPWGridSeq(self, 'Q')
+        self.G2_qG = _LazyPWGridSeq(self, 'G2')
+        self.myQ_qG = _LazyPWGridSeq(self, 'myQ')
+        self.myng_q = _LazyPWGridSeq(self, 'myng')
+        self.maxmyng_q = _LazyPWGridSeq(self, 'maxmyng')
+
+        if ngmin is not None and ngmax is not None:
+            ngmin = int(ngmin)
+            ngmax = int(ngmax)
+        else:
+            self._ensure_all_ng()
+            if self._ng_q:
+                ngmin = min(self._ng_q)
+                ngmax = max(self._ng_q)
+            else:
+                ngmin = int(prod(N_c))
+                ngmax = 0
+            if kd is not None:
+                ngmin = int(kd.comm.min_scalar(ngmin))
+                ngmax = int(kd.comm.max_scalar(ngmax))
+        self.ngmin = ngmin
+        self.ngmax = ngmax
+        S = self.gd.comm.size
+        self.maxmyng = (self.ngmax + S - 1) // S
+
+    def _compute_ng_q(self, q: int) -> int:
+        val = self._ng_q[q]
+        if val is not None:
+            return val
+        cached = self._q_cache.get(q)
+        if cached is not None:
+            val = len(cached[0])
+            self._ng_q[q] = val
+            return val
+        if self.gammacentered:
+            mask_Q = self._gamma_mask
+        else:
+            K_v = self.K_qv[q]
+            G2_Q = ((self.G_Qv + K_v)**2).sum(axis=1)
+            mask_Q = G2_Q <= 2 * self.ecut
+        if self._real_half_mask is not None:
+            mask_Q = mask_Q & self._real_half_mask
+        val = int(np.count_nonzero(mask_Q))
+        self._ng_q[q] = val
+        return val
+
+    def _get_q_data(self, q: int) -> tuple[np.ndarray, np.ndarray]:
+        cached = self._q_cache.get(q)
+        if cached is not None:
+            self._q_cache.move_to_end(q)
+            return cached
+
+        K_v = self.K_qv[q]
+        G2_Q = ((self.G_Qv + K_v)**2).sum(axis=1)
+        if self.gammacentered:
+            mask_Q = self._gamma_mask
+        else:
+            mask_Q = G2_Q <= 2 * self.ecut
+        if self._real_half_mask is not None:
+            mask_Q = mask_Q & self._real_half_mask
+        Q_G = np.flatnonzero(mask_Q).astype(np.int32)
+        G2_G = G2_Q[Q_G]
+        Q_G.flags.writeable = False
+        G2_G.flags.writeable = False
+        self._ng_q[q] = len(Q_G)
+
+        nbytes = int(Q_G.nbytes + G2_G.nbytes)
+        while self._q_cache and (
+                len(self._q_cache) >= self._max_cache_entries
+                or self._q_cache_bytes + nbytes > self._max_cache_bytes):
+            _, (old_Q, old_G2) = self._q_cache.popitem(last=False)
+            self._q_cache_bytes -= int(old_Q.nbytes + old_G2.nbytes)
+        if nbytes <= self._max_cache_bytes:
+            self._q_cache[q] = (Q_G, G2_G)
+            self._q_cache_bytes += nbytes
+        return Q_G, G2_G
+
+    def _ensure_all_ng(self):
+        for q in range(len(self.K_qv)):
+            if self._ng_q[q] is None:
+                self._compute_ng_q(q)
+
+    @cached_property
+    def tmp_G(self):
+        S = self.gd.comm.size
+        if S > 1:
+            return np.empty(self.maxmyng * S, complex)
+        return None
+
+    def _slice_bounds(self, q: int) -> tuple[int, int, int]:
+        S = self.gd.comm.size
+        if S == 1:
+            ng = self._compute_ng_q(q)
+            return 0, ng, ng
+        if self._new:
+            ng = self._compute_ng_q(q)
+            x = (ng + S - 1) // S
+        else:
+            x = self.maxmyng
+        ng1 = self.gd.comm.rank * x
+        return ng1, ng1 + x, x
+
+    def _get_item(self, kind: str, q: int):
+        if kind == 'ng':
+            return self._compute_ng_q(q)
+        if kind == 'maxmyng':
+            S = self.gd.comm.size
+            ng = self._compute_ng_q(q)
+            return (ng + S - 1) // S
+        if kind == 'myng':
+            S = self.gd.comm.size
+            ng = self._compute_ng_q(q)
+            if S == 1:
+                return ng
+            ng1, ng2, _ = self._slice_bounds(q)
+            return max(0, min(ng, ng2) - ng1)
+
+        Q_G, G2_full = self._get_q_data(q)
+        if kind == 'Q':
+            return Q_G
+        ng1, ng2, _ = self._slice_bounds(q)
+        if kind == 'myQ':
+            return Q_G if self.gd.comm.size == 1 else Q_G[ng1:ng2]
+        if kind == 'G2':
+            if self.gd.comm.size == 1:
+                return G2_full
+            G2_G = G2_full[ng1:ng2].copy()
+            G2_G.flags.writeable = False
+            return G2_G
+        raise KeyError(kind)
+
+    def estimate_memory(self, mem):
+        nbytes = (self.tmp_R.nbytes +
+                  self.G_Qv.nbytes +
+                  self._q_cache_bytes)
+        mem.subnode('Arrays', nbytes)
 
 
 class PT:
@@ -107,16 +361,32 @@ class FakeWFS:
         self.nspins = ibzwfs.nspins
         self.dtype = ibzwfs.dtype
         wfs = ibzwfs._wfs_u[0]
-        self.pd = None
         self.basis_functions = getattr(wfs,  # dft.scf_loop.hamiltonian,
                                        'basis', None)
         if isinstance(wfs, PWFDWaveFunctions):
             if hasattr(wfs.psit_nX.desc, 'ecut'):
                 self.mode = 'pw'
                 self.ecut = wfs.psit_nX.desc.ecut
-                self.pd = PWDescriptor(self.ecut,
-                                       self.gd, self.dtype, self.kd, _new=True)
-                self.pwgrid = self.grid.new(dtype=self.dtype)
+                ng_q: list[int | None] = [None] * len(self.kd.ibzk_qc)
+                for local_wfs in ibzwfs._wfs_u:
+                    if (hasattr(local_wfs, 'psit_nX')
+                            and hasattr(local_wfs.psit_nX, 'desc')
+                            and 0 <= local_wfs.q < len(ng_q)):
+                        ng_q[local_wfs.q] = int(
+                            local_wfs.psit_nX.desc.shape[-1])
+                ng_vals = [x for x in ng_q if x is not None]
+                if ng_vals:
+                    ngmin = min(ng_vals)
+                    ngmax = max(ng_vals)
+                else:
+                    ngmin = int(prod(self.gd.N_c))
+                    ngmax = 0
+                if self.kd.comm.size > 1:
+                    ngmin = int(self.kd.comm.min_scalar(ngmin))
+                    ngmax = int(self.kd.comm.max_scalar(ngmax))
+                self._pd_ng_q = ng_q
+                self._pd_ngmin = ngmin
+                self._pd_ngmax = ngmax
             else:
                 self.mode = 'fd'
         else:
@@ -144,6 +414,18 @@ class FakeWFS:
         else:
             self.scale = 1
         self.fftwflags = MEASURE
+
+    @cached_property
+    def pd(self):
+        if self.mode != 'pw':
+            return None
+        return LazyPWDescriptor(
+            self.ecut, self.gd, self.dtype, self.kd, _new=True,
+            ng_q=self._pd_ng_q, ngmin=self._pd_ngmin, ngmax=self._pd_ngmax)
+
+    @cached_property
+    def pwgrid(self):
+        return self.grid.new(dtype=self.dtype)
 
     def apply_pseudo_hamiltonian(self, kpt, ham, a1, a2):
         desc = self.ibzwfs._wfs_u[self.ibzwfs.u_q[kpt.q]].psit_nX.desc
@@ -313,16 +595,30 @@ class KPT:
         self.q = wfs.q
         self.weight = wfs.spin_degeneracy * wfs.weight
         self.weightk = wfs.weight
+        self._S_MM = None
+        self._S_MM_set = False
         if isinstance(wfs, PWFDWaveFunctions):
             self.psit_nX = wfs.psit_nX
         else:
             self.C_nM = wfs.C_nM.data
-            self.S_MM = wfs.S_MM.data.conj()
             self.P_aMi = wfs.P_aMi
         if mode == 'fd':
             self.phase_cd = wfs.psit_nX.desc.phase_factor_cd
         else:
             self.phase_cd = None
+
+    @property
+    def S_MM(self):
+        if self._S_MM_set:
+            return self._S_MM
+        if not hasattr(self.wfs, 'S_MM') or self.wfs.S_MM is None:
+            return None
+        return self.wfs.S_MM.data.conj()
+
+    @S_MM.setter
+    def S_MM(self, val):
+        self._S_MM = val
+        self._S_MM_set = True
 
     @property
     def P_ani(self):

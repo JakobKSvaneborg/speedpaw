@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import warnings
 from abc import abstractmethod
+from collections import OrderedDict
 from time import ctime
 
 import numpy as np
@@ -24,6 +25,7 @@ from gpaw.response.symmetry import QSymmetryAnalyzer, QSymmetryInput
 from gpaw.utilities.blas import mmm
 
 _MAX_CHIKS_TILE_BYTES = 64 * 1024 * 1024
+_MAX_UT2_CACHE_BYTES = 128 * 1024 * 1024
 
 
 class RealAxisWarning(UserWarning):
@@ -371,9 +373,15 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         xf_buf = (np.empty(nZ * ng * min(xf_tchunk, tc_max * nblocks),
                            dtype=complex)
                   if ng > 0 else None)
+        gcc_buf = (np.empty((min(xf_tchunk, tc_max * nblocks), nG),
+                            dtype=complex)
+                   if chiks.distribution == 'ZgG' and ng > 0 else None)
 
-        ut1_cache_key = None
-        ut1_cache_val = None
+        max_ut1_bytes = 32 * 1024 * 1024
+        ut1_cache: OrderedDict[tuple[int, ...], np.ndarray] = OrderedDict()
+        ut1_cache_bytes = 0
+        ut2_cache: OrderedDict[tuple[int, ...], np.ndarray] = OrderedDict()
+        ut2_cache_bytes = 0
 
         for t0 in range(0, max_active, T_loc):
             t1 = min(t0 + T_loc, max_active)
@@ -399,14 +407,22 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                         i1_1 = min(i1_0 + B_h, len(u1))
                         h1_chunk = u1[i1_0:i1_1]
                         key1 = tuple(h1_chunk.tolist())
-                        if key1 == ut1_cache_key:
-                            ut1_chunk = ut1_cache_val
+                        ut1_chunk = ut1_cache.get(key1)
+                        if ut1_chunk is not None:
+                            ut1_cache.move_to_end(key1)
                         else:
                             ut1_chunk = ibz2bz1.map_pseudo_waves(
                                 global_pd.ifft_many(
                                     ikpt1.psit_hG[h1_chunk], ikpt1.ik))
-                            ut1_cache_key = key1
-                            ut1_cache_val = ut1_chunk
+                            c1_bytes = int(ut1_chunk.nbytes)
+                            if c1_bytes <= max_ut1_bytes:
+                                while (ut1_cache
+                                       and ut1_cache_bytes + c1_bytes
+                                       > max_ut1_bytes):
+                                    _, ev1 = ut1_cache.popitem(last=False)
+                                    ut1_cache_bytes -= int(ev1.nbytes)
+                                ut1_cache[key1] = ut1_chunk
+                                ut1_cache_bytes += c1_bytes
 
                         p0 = int(np.searchsorted(
                             h1_sub, h1_chunk[0], side='left'))
@@ -418,9 +434,23 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                         for i2_0 in range(0, len(u2), B_h):
                             i2_1 = min(i2_0 + B_h, len(u2))
                             h2_chunk = u2[i2_0:i2_1]
-                            ut2_chunk = ibz2bz2.map_pseudo_waves(
-                                global_pd.ifft_many(
-                                    ikpt2.psit_hG[h2_chunk], ikpt2.ik))
+                            key2 = tuple(h2_chunk.tolist())
+                            ut2_chunk = ut2_cache.get(key2)
+                            if ut2_chunk is not None:
+                                ut2_cache.move_to_end(key2)
+                            else:
+                                ut2_chunk = ibz2bz2.map_pseudo_waves(
+                                    global_pd.ifft_many(
+                                        ikpt2.psit_hG[h2_chunk], ikpt2.ik))
+                                c2_bytes = int(ut2_chunk.nbytes)
+                                if c2_bytes <= _MAX_UT2_CACHE_BYTES:
+                                    while (ut2_cache
+                                           and ut2_cache_bytes + c2_bytes
+                                           > _MAX_UT2_CACHE_BYTES):
+                                        _, ev2 = ut2_cache.popitem(last=False)
+                                        ut2_cache_bytes -= int(ev2.nbytes)
+                                    ut2_cache[key2] = ut2_chunk
+                                    ut2_cache_bytes += c2_bytes
                             idx2 = np.flatnonzero(
                                 (inv2 >= i2_0) & (inv2 < i2_1))
                             t_dst = p0 + idx2
@@ -511,7 +541,8 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                     s1 = min(s0 + xf_tchunk, nt_tile)
                     sc = s1 - s0
                     with self.context.timer('Set up gcc and xf'):
-                        gcc_chunk = np.ascontiguousarray(g_tile[s0:s1].conj())
+                        gcc_chunk = gcc_buf[:sc]
+                        np.conjugate(g_tile[s0:s1], out=gcc_chunk)
                         xf_Zgt = xf_buf[:nZ * ng * sc].reshape((nZ, ng, sc))
                         np.multiply(x_Zt[:, np.newaxis, s0:s1],
                                     f_gt[np.newaxis, :, s0:s1], out=xf_Zgt)

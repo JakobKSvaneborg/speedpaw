@@ -21,7 +21,8 @@ from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.chi0 import Chi0Calculator, get_frequency_descriptor
 from gpaw.response.coulomb_kernels import CoulombKernel
 from gpaw.response.mpa_sampling import mpa_frequency_sampling
-from gpaw.response.pair import KPoint, KPointPair, phase_shifted_fft_indices
+from gpaw.response.pair import (KPoint, KPointPair, KPointPairFactory,
+                                phase_shifted_fft_indices)
 from gpaw.response.pw_parallelization import Blocks1D
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.screened_interaction import (GammaIntegrationMode,
@@ -428,22 +429,97 @@ def select_kpts(kpts, kd):
     return indices
 
 
+class _LazyG0W0KPoint:
+    """Lightweight KPoint stand-in that streams ut_nR and P_ani per tile."""
+
+    def __init__(self, gs, s, K, n1, n2, blockcomm=None):
+        assert n1 <= n2
+        self._gs = gs
+        self.s = s
+        self.K = K
+        self.n1 = n1
+        self.n2 = n2
+        if blockcomm is not None:
+            nblocks = blockcomm.size
+            rank = blockcomm.rank
+        else:
+            nblocks = 1
+            rank = 0
+        self.blocksize = (n2 - n1 + nblocks - 1) // nblocks
+        self.na = min(n1 + rank * self.blocksize, n2)
+        self.nb = min(self.na + self.blocksize, n2)
+
+        ik = gs.kd.bz2ibz_k[K]
+        assert gs.kd.comm.size == 1
+        kpt = gs.kpt_ks[ik][s]
+        assert n2 <= len(kpt.eps_n), \
+            'Increase GS-nbands or decrease chi0-nbands!'
+        self._ik = ik
+        self._kpt = kpt
+        self._ibz2bz = gs.ibz2bz[K]
+        self.eps_n = kpt.eps_n[n1:n2]
+        self.f_n = kpt.f_n[n1:n2] / kpt.weight
+        self.k_c = self._ibz2bz.map_kpoint()
+        self._ut_nR_cached = None
+        self._P_ani_cached = None
+
+    def load_tile(self, loc0: int, loc1: int):
+        """Load and iFFT only local bands [loc0, loc1) into real space."""
+        b0 = self.na + loc0
+        b1 = self.na + loc1
+        if b1 > b0:
+            ut_nR = self._ibz2bz.map_pseudo_waves(
+                self._gs.pd.ifft_many(self._kpt.psit_nG[b0:b1], self._ik))
+            proj = self._kpt.projections.new(nbands=b1 - b0, bcomm=None)
+            proj.array[:] = self._kpt.projections.array[b0:b1]
+            proj = self._ibz2bz.map_projections(proj)
+            P_ani = [P_ni for _, P_ni in proj.items()]
+        else:
+            ut_nR = self._gs.gd.empty(0, self._gs.dtype)
+            P_ani = []
+        return ut_nR, P_ani
+
+    @property
+    def ut_nR(self):
+        if self._ut_nR_cached is None:
+            self._ut_nR_cached, self._P_ani_cached = self.load_tile(
+                0, self.nb - self.na)
+        return self._ut_nR_cached
+
+    @property
+    def P_ani(self):
+        if self._P_ani_cached is None:
+            self._ut_nR_cached, self._P_ani_cached = self.load_tile(
+                0, self.nb - self.na)
+        return self._P_ani_cached
+
+
 class PairDistribution:
     def __init__(self, kptpair_factory, blockcomm, mysKn1n2):
+        self.kptpair_factory = kptpair_factory
         self.get_k_point = kptpair_factory.get_k_point
         self.kd = kptpair_factory.gs.kd
         self.blockcomm = blockcomm
         self.mysKn1n2 = mysKn1n2
         self.mykpts = [self.get_k_point(s, K, n1, n2)
                        for s, K, n1, n2 in self.mysKn1n2]
+        self._stream_kpt2 = (
+            getattr(kptpair_factory.get_k_point, '__func__', None)
+            is KPointPairFactory.get_k_point
+            and isinstance(kptpair_factory.gs, ResponseGroundStateAdapter))
 
     def kpt_pairs_by_q(self, q_c, m1, m2):
         mykpts = self.mykpts
         for u, kpt1 in enumerate(mykpts):
             progress = u / len(mykpts)
             K2 = self.kd.find_k_plus_q(q_c, [kpt1.K])[0]
-            kpt2 = self.get_k_point(kpt1.s, K2, m1, m2,
-                                    blockcomm=self.blockcomm)
+            if self._stream_kpt2:
+                kpt2 = _LazyG0W0KPoint(
+                    self.kptpair_factory.gs, kpt1.s, K2, m1, m2,
+                    blockcomm=self.blockcomm)
+            else:
+                kpt2 = self.get_k_point(kpt1.s, K2, m1, m2,
+                                        blockcomm=self.blockcomm)
 
             yield progress, kpt1, kpt2
 
@@ -500,14 +576,16 @@ def _iter_g0w0_m_tiles(kpt2, blockcomm, B_m):
     """Yield right-band ``(kpt2_tile, m_m, eps2_m, f2_m)`` tiles.
 
     Aligned with ``blockcomm`` distribution so ``get_pair_density`` takes
-    the batched FFT + 2-GEMM PAW path without gather gaps.
+    the batched FFT + 2-GEMM PAW path without gather gaps. When ``kpt2``
+    is a ``_LazyG0W0KPoint``, streams and iFFTs only each tile's bands.
     """
     M = kpt2.n2 - kpt2.n1
     if M <= 0:
         return
+    is_lazy = isinstance(kpt2, _LazyG0W0KPoint)
     nblocks = blockcomm.size
     if nblocks == 1:
-        if M <= B_m:
+        if M <= B_m and not is_lazy:
             yield kpt2, np.arange(kpt2.n1, kpt2.n2), kpt2.eps_n, kpt2.f_n
             return
         for m0 in range(0, M, B_m):
@@ -515,21 +593,33 @@ def _iter_g0w0_m_tiles(kpt2, blockcomm, B_m):
             bm = m1 - m0
             eps2_m = kpt2.eps_n[m0:m1]
             f2_m = kpt2.f_n[m0:m1]
+            if is_lazy:
+                ut_tile, P_tile = kpt2.load_tile(m0, m1)
+            else:
+                ut_tile = kpt2.ut_nR[m0:m1]
+                P_tile = [P_mi[m0:m1] for P_mi in kpt2.P_ani]
             kpt2_tile = KPoint(
                 kpt2.s, kpt2.K, kpt2.n1 + m0, kpt2.n1 + m1, bm,
                 kpt2.n1 + m0, kpt2.n1 + m1,
-                kpt2.ut_nR[m0:m1], eps2_m, f2_m,
-                [P_mi[m0:m1] for P_mi in kpt2.P_ani], kpt2.k_c)
+                ut_tile, eps2_m, f2_m, P_tile, kpt2.k_c)
             yield (kpt2_tile, np.arange(kpt2_tile.n1, kpt2_tile.n2),
                    eps2_m, f2_m)
         return
 
     b_loc = max(1, B_m // nblocks)
+    loc_len = kpt2.nb - kpt2.na
     if b_loc >= kpt2.blocksize:
-        yield kpt2, np.arange(kpt2.n1, kpt2.n2), kpt2.eps_n, kpt2.f_n
+        if is_lazy:
+            ut_tile, P_tile = kpt2.load_tile(0, loc_len)
+            kpt2_full = KPoint(
+                kpt2.s, kpt2.K, kpt2.n1, kpt2.n2, kpt2.blocksize,
+                kpt2.na, kpt2.nb, ut_tile, kpt2.eps_n, kpt2.f_n,
+                P_tile, kpt2.k_c)
+            yield kpt2_full, np.arange(kpt2.n1, kpt2.n2), kpt2.eps_n, kpt2.f_n
+        else:
+            yield kpt2, np.arange(kpt2.n1, kpt2.n2), kpt2.eps_n, kpt2.f_n
         return
 
-    loc_len = kpt2.nb - kpt2.na
     for t0 in range(0, kpt2.blocksize, b_loc):
         t1 = min(t0 + b_loc, kpt2.blocksize)
         cur_b = t1 - t0
@@ -552,10 +642,14 @@ def _iter_g0w0_m_tiles(kpt2, blockcomm, B_m):
         nb_tile = min(na_tile + cur_b, M_tile)
         eps2_m = kpt2.eps_n[m_idx]
         f2_m = kpt2.f_n[m_idx]
+        if is_lazy:
+            ut_tile, P_tile = kpt2.load_tile(loc0, loc1)
+        else:
+            ut_tile = kpt2.ut_nR[loc0:loc1]
+            P_tile = [P_mi[loc0:loc1] for P_mi in kpt2.P_ani]
         kpt2_tile = KPoint(
             kpt2.s, kpt2.K, 0, M_tile, cur_b, na_tile, nb_tile,
-            kpt2.ut_nR[loc0:loc1], eps2_m, f2_m,
-            [P_mi[loc0:loc1] for P_mi in kpt2.P_ani], kpt2.k_c)
+            ut_tile, eps2_m, f2_m, P_tile, kpt2.k_c)
         yield kpt2_tile, np.arange(0, M_tile), eps2_m, f2_m
 
 
@@ -916,8 +1010,12 @@ class G0W0Calculator:
         if B_n * bytes_per_G > max_chunk_bytes:
             B_n = max(1, max_chunk_bytes // bytes_per_G)
         B_m = max(1, min(M, max_chunk_bytes // (B_n * bytes_per_G)))
-
         pair_calc = self.chi0calc.pair_calc
+        bytes_per_grid = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+        max_m_wf = max(
+            pair_calc.blockcomm.size,
+            (max_chunk_bytes * pair_calc.blockcomm.size) // bytes_per_grid)
+        B_m = max(1, min(B_m, max_m_wf))
         assert set(Wdict) == set(sigmas)
 
         for kpt2_tile, m_m_tile, eps2_m, f2_m in _iter_g0w0_m_tiles(
@@ -1463,11 +1561,8 @@ class G0W0(G0W0Calculator):
 
         # Check if nblocks is compatible, adjust if not
         if nblocksmax:
-            max_nblocks = mpa['npoles'] if mpa else None
-            if ppa:
-                max_nblocks = 1
             nblocks = get_max_nblocks(
-                context.comm, gpwfile, ecut_e, max_nblocks, gs=gs)
+                context.comm, gpwfile, ecut_e, None, gs=gs)
 
         if nbands is None:
             if gs.is_planewave:
@@ -1488,9 +1583,6 @@ class G0W0(G0W0Calculator):
                    'eta0': 1e-6, 'eta_rest': Ha, 'alpha': 1}
 
         if mpa:
-            if nblocks > mpa['npoles']:
-                raise ValueError('Too many nblocks')
-
             frequencies = mpa_frequency_sampling(**mpa)
 
             parameters = {'eta': 1e-6,

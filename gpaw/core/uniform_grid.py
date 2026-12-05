@@ -539,13 +539,70 @@ class UGDesc(Domain['UGArray']):
         """
         from gpaw.transformers import Transformer
 
-        apply = Transformer(self._gd, other._gd, nn=stencil_range, xp=xp).apply
+        t = Transformer(self._gd, other._gd, nn=stencil_range, xp=xp)
+        apply = t.apply
+        t_dtype = getattr(t, 'dtype', None)
 
         def transform(functions, out=None):
             if out is None:
                 out = other.empty(functions.dims, functions.comm, xp=xp)
-            for input, output in zips(functions._arrays(), out._arrays()):
-                apply(input, output)
+            if (functions.dims
+                    and functions.data.flags.c_contiguous
+                    and out.data.flags.c_contiguous):
+                in_4d = functions.data.reshape(
+                    (-1,) + functions.data.shape[-3:])
+                out_4d = out.data.reshape((-1,) + out.data.shape[-3:])
+                if (in_4d.shape[0] > 0
+                        and (t_dtype is None
+                             or (in_4d.dtype == t_dtype
+                                 and out_4d.dtype == t_dtype))):
+                    if xp is not np and not cupy_is_fake:
+                        pad = 2 * stencil_range
+                        padded_points = max(
+                            int(np.prod(np.asarray(self._gd.n_c) + pad)),
+                            int(np.prod(np.asarray(other._gd.n_c) + pad)))
+                        B = max(
+                            1,
+                            min(in_4d.shape[0],
+                                (256 * 1024**2) // max(
+                                    1, 17 * padded_points *
+                                    in_4d.dtype.itemsize)))
+                        if self._gd.comm.size > 1:
+                            B = int(self._gd.comm.min_scalar(B))
+                        for b0 in range(0, in_4d.shape[0], B):
+                            b1 = min(b0 + B, in_4d.shape[0])
+                            apply(in_4d[b0:b1], out_4d[b0:b1])
+                    else:
+                        apply(in_4d, out_4d)
+                    return out
+            if not functions.dims:
+                pairs = [(functions.data, out.data)]
+            else:
+                pairs = [(functions.data[idx], out.data[idx])
+                         for idx in np.ndindex(functions.mydims)]
+            for inp, outp in pairs:
+                if t_dtype is None or (inp.flags.c_contiguous
+                                       and outp.flags.c_contiguous
+                                       and inp.dtype == t_dtype
+                                       and outp.dtype == t_dtype):
+                    apply(inp, outp)
+                else:
+                    if (np.iscomplexobj(inp)
+                            and not np.iscomplexobj(
+                                np.empty(0, dtype=t_dtype))):
+                        raise TypeError(
+                            f'Transformer with dtype={t_dtype} cannot '
+                            f'transform complex array of dtype={inp.dtype}')
+                    inp_c = (inp if inp.dtype == t_dtype
+                             else inp.astype(t_dtype))
+                    if not inp_c.flags.c_contiguous:
+                        inp_c = xp.ascontiguousarray(inp_c)
+                    if outp.flags.c_contiguous and outp.dtype == t_dtype:
+                        apply(inp_c, outp)
+                    else:
+                        tmp_out = xp.empty(outp.shape, dtype=t_dtype)
+                        apply(inp_c, tmp_out)
+                        outp[:] = tmp_out
             return out
 
         return transform
@@ -949,11 +1006,28 @@ class UGArray(XArray[UGDesc]):
         if not kind == 'normal' or skip_sum:
             raise NotImplementedError
 
-        norm_x = []
+        xp = self.xp
         arrays_xR = self._arrays()
-        for a_R in arrays_xR:
-            norm_x.append(self.xp.vdot(a_R, a_R).real * self.desc.dv)
-        result = self.xp.array(norm_x).reshape(self.mydims)
+        n = len(arrays_xR)
+        if n == 0:
+            result = xp.zeros(self.mydims, dtype=float)
+            self.desc.comm.sum(result)
+            return result
+        a_xR = arrays_xR.reshape((n, -1))
+        if np.issubdtype(a_xR.dtype, np.complexfloating):
+            if a_xR.flags.c_contiguous:
+                fdt = np.float32 if a_xR.dtype == np.complex64 else np.float64
+                a_f = a_xR.view(fdt)
+                norm_x = xp.einsum('nr, nr -> n', a_f, a_f)
+            else:
+                norm_x = ((a_xR.real * a_xR.real).sum(axis=1) +
+                          (a_xR.imag * a_xR.imag).sum(axis=1))
+        else:
+            if a_xR.flags.c_contiguous:
+                norm_x = xp.einsum('nr, nr -> n', a_xR, a_xR)
+            else:
+                norm_x = (a_xR * a_xR).sum(axis=1)
+        result = (norm_x * float(self.desc.dv)).reshape(self.mydims)
         self.desc.comm.sum(result)
         return result
 

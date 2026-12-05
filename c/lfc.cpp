@@ -670,8 +670,6 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
       has_row_W[W] = (MIN(M + nm, Mstop) > MAX(M, Mstart)) ? 1 : 0;
     }
 
-    const int B_G = 64;
-    const int MAX_NW = 512;
     const LFVolume* vol_W = lfc->volume_W;
     int nM_i = (int)nM;
 
@@ -679,6 +677,8 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
 #ifdef _OPENMP
     max_threads = omp_get_max_threads();
 #endif
+    const int B_G = 64;
+    const int MAX_NW = 512;
 
     std::vector<LFCSegRef> segs;
     std::vector<LFCSegItem> items;
@@ -1327,8 +1327,12 @@ static PyObject* calculate_potential_matrices_impl(
 #ifndef GPAW_WITHOUT_BLAS
     size_t xstride = (size_t)Mloc * nM;
     const int nW = lfc->nW;
+    int max_threads = 1;
+#ifdef _OPENMP
+    max_threads = omp_get_max_threads();
+#endif
     const int B_G = 64;
-    const int MAX_NW = 720;
+    const int MAX_NW = (nM > 512) ? 512 : 720;
     struct XGroup {
         int x_val;
         size_t w_beg;
@@ -1343,11 +1347,6 @@ static PyObject* calculate_potential_matrices_impl(
         std::vector<XGroup> x_groups;
         std::vector<double> A_batch, W_batch, B_buf;
     };
-
-    int max_threads = 1;
-#ifdef _OPENMP
-    max_threads = omp_get_max_threads();
-#endif
 
     std::vector<uint8_t> has_row_W(nW, 0);
     for (int W = 0; W < nW; W++) {
@@ -2426,8 +2425,6 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
       has_row_W[W] = (MIN(M + nm, Mstop) > MAX(M, Mstart)) ? 1 : 0;
     }
 
-    const int B_G = 64;
-    const int MAX_NW = 512;
     const LFVolume* vol_W = lfc->volume_W;
     int nM_i = (int)nM;
 
@@ -2435,6 +2432,8 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
 #ifdef _OPENMP
     max_threads = omp_get_max_threads();
 #endif
+    const int B_G = 64;
+    const int MAX_NW = 512;
 
     std::vector<LFCSegRef> segs;
     std::vector<LFCSegItem> items;
@@ -2665,12 +2664,10 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
         }
       } else {
         const double_complex* rho_MM = (const double_complex*)PyArray_DATA(rho_MM_obj);
-        pack_A_fold_complex(batch, segs.data(), items.data(), ws, Nu);
-        int TwoNu = 2 * Nu;
-        int TwoNu1 = 2 * Nu1;
-        const double* A1_ptr = ws.A_fold.data();
+        pack_Ac_fold_complex(batch, segs.data(), items.data(), ws, Nu);
+        const double_complex* Ac1_ptr = ws.Ac_fold.data();
         if (Nu1 != Nu) {
-          ws.A1_fold.resize((size_t)K * TwoNu1);
+          ws.C_sub.resize((size_t)K * Nu1);
           for (int u = 0; u < nu; u++) {
             int nm1p = ws.uniq_nm1p[u];
             if (nm1p <= 0)
@@ -2679,17 +2676,14 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
             int r1 = ws.uniq_r1[u];
             int m1s = ws.uniq_M1p[u] - ws.uniq_M[u];
             for (int g = 0; g < K; g++) {
-              const double* sr = ws.A_fold.data() + (size_t)g * TwoNu + col + m1s;
-              const double* si = sr + Nu;
-              double* dr1 = ws.A1_fold.data() + (size_t)g * TwoNu1 + r1;
-              double* di1 = dr1 + Nu1;
-              std::memcpy(dr1, sr, nm1p * sizeof(double));
-              std::memcpy(di1, si, nm1p * sizeof(double));
+              std::memcpy(ws.C_sub.data() + (size_t)g * Nu1 + r1,
+                          ws.Ac_fold.data() + (size_t)g * Nu + col + m1s,
+                          (size_t)nm1p * sizeof(double_complex));
             }
           }
-          A1_ptr = ws.A1_fold.data();
+          Ac1_ptr = ws.C_sub.data();
         }
-        ws.R_sub.resize((size_t)TwoNu1 * TwoNu);
+        ws.Rc_sub.resize((size_t)Nu1 * Nu);
         for (int u1 = 0; u1 < nu; u1++) {
           int nm1p = ws.uniq_nm1p[u1];
           if (nm1p <= 0)
@@ -2701,52 +2695,45 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
             int nm2 = ws.uniq_nm[u2];
             int c2 = ws.uniq_col[u2];
             const double_complex* rho_mm = rho_MM + (ptrdiff_t)(M1p - Mstart) * nM + M2;
+            double_complex* R_mm = ws.Rc_sub.data() + (size_t)r1 * Nu + c2;
             for (int m1 = 0; m1 < nm1p; m1++) {
-              const double_complex* src = rho_mm + (ptrdiff_t)m1 * nM;
-              double* rtl = ws.R_sub.data() + (size_t)(r1 + m1) * TwoNu + c2;
-              double* rtr = rtl + Nu;
-              double* rbl = ws.R_sub.data() + (size_t)(Nu1 + r1 + m1) * TwoNu + c2;
-              double* rbr = rbl + Nu;
-              for (int m2 = 0; m2 < nm2; m2++) {
-                double_complex rho = src[m2];
-                double rr = creal(rho);
-                double ri = cimag(rho);
-                rtl[m2] = rr;
-                rtr[m2] = ri;
-                rbl[m2] = -ri;
-                rbr[m2] = rr;
-              }
+              std::memcpy(R_mm + (size_t)m1 * Nu,
+                          rho_mm + (ptrdiff_t)m1 * nM,
+                          (size_t)nm2 * sizeof(double_complex));
             }
           }
         }
-        ws.W_buf.resize((size_t)K * TwoNu);
-        if ((ptrdiff_t)K * TwoNu1 * TwoNu >= 512) {
-          double one = 1.0, zero = 0.0;
-          dgemm_("N", "N", &TwoNu, &K, &TwoNu1, &one,
-                 ws.R_sub.data(), &TwoNu,
-                 const_cast<double*>(A1_ptr), &TwoNu1,
-                 &zero, ws.W_buf.data(), &TwoNu);
+        ws.Wc_buf.resize((size_t)K * Nu);
+        if ((ptrdiff_t)K * Nu1 * Nu >= 128) {
+          double_complex one(1.0, 0.0), zero(0.0, 0.0);
+          myzgemm("N", "N", &Nu, &K, &Nu1, &one,
+                  ws.Rc_sub.data(), &Nu,
+                  const_cast<double_complex*>(Ac1_ptr), &Nu1,
+                  &zero, ws.Wc_buf.data(), &Nu);
         } else {
           for (int g = 0; g < K; g++) {
-            const double* a1_g = A1_ptr + (size_t)g * TwoNu1;
-            double* w_g = ws.W_buf.data() + (size_t)g * TwoNu;
-            std::memset(w_g, 0, (size_t)TwoNu * sizeof(double));
-            for (int r = 0; r < TwoNu1; r++) {
-              double a1 = a1_g[r];
-              const double* r_row = ws.R_sub.data() + (size_t)r * TwoNu;
-              for (int c = 0; c < TwoNu; c++)
+            const double_complex* a1_g = Ac1_ptr + (size_t)g * Nu1;
+            double_complex* w_g = ws.Wc_buf.data() + (size_t)g * Nu;
+            std::memset(w_g, 0, (size_t)Nu * sizeof(double_complex));
+            for (int r = 0; r < Nu1; r++) {
+              double_complex a1 = a1_g[r];
+              const double_complex* r_row = ws.Rc_sub.data() + (size_t)r * Nu;
+              for (int c = 0; c < Nu; c++)
                 w_g[c] += a1 * r_row[c];
             }
           }
         }
         int g_cur = 0;
+        const int two_Nu = 2 * Nu;
         for (int s = batch.seg_beg; s < batch.seg_end; s++) {
           const LFCSegRef& seg = segs[s];
           for (int g = 0; g < seg.nG; g++) {
-            const double* w_g = ws.W_buf.data() + (size_t)(g_cur + g) * TwoNu;
-            const double* a_g = ws.A_fold.data() + (size_t)(g_cur + g) * TwoNu;
+            const double* w_g = reinterpret_cast<const double*>(
+                ws.Wc_buf.data() + (size_t)(g_cur + g) * Nu);
+            const double* a_g = reinterpret_cast<const double*>(
+                ws.Ac_fold.data() + (size_t)(g_cur + g) * Nu);
             double nt = 0.0;
-            for (int c = 0; c < TwoNu; c++)
+            for (int c = 0; c < two_Nu; c++)
               nt += w_g[c] * a_g[c];
             nt_G[seg.Ga + g] += nt;
           }
@@ -4312,7 +4299,7 @@ PyObject* calculate_potential_matrix_force_contribution(LFCObject *lfc, PyObject
 #ifndef GPAW_WITHOUT_BLAS
   if (nM <= INT32_MAX) {
     const int B_G = 128;
-    const int MAX_NW = 1024;
+    const int MAX_NW = (nM > 512) ? 512 : 1024;
     const LFVolume* vol_W = lfc->volume_W;
     int nM_i = (int)nM;
 

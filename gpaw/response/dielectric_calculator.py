@@ -76,7 +76,11 @@ class DielectricFunctionCalculator:
 
         # chi0_wGG cannot be a cached property since some cores do not have
         # any frequency points. Therefore we get it here.
+        if self.mode != 'GW':
+            _ = self.fxc_GG
         chi0_wGG = self.chi0.body.array_with_distribution('wGG')
+        if self.wblocks.nlocal == 0:
+            return epsinv_wGG
         nG = self.qpd.ngmax
         work_buf = (np.empty((nG, nG), dtype=complex),
                     np.empty((nG, nG), dtype=complex))

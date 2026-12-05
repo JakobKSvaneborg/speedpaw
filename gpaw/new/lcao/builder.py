@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import numpy as np
 from gpaw.core.atom_arrays import (AtomArraysLayout, AtomDistribution,
                                    SparseAtomProjectors, block_diag_product)
-from gpaw.core.matrix import Matrix, MatrixWithNoData
+from gpaw.core.matrix import Matrix, MatrixWithNoData, create_distribution
 from gpaw.dft import Parameters
 from gpaw.lcao.tci import TCIExpansions
 from gpaw.new import zips
@@ -191,6 +193,221 @@ def create_lcao_ibzwfs(basis,
     return ibzwfs, tciexpansions
 
 
+_MAX_DENSE_ST_BYTES = 256 * 1024 * 1024
+
+_MUTATING_MATRIX_METHODS = frozenset((
+    'scatter_from',
+    'scatter',
+    'inv',
+    'invcholesky',
+    'eigh',
+    'eighl',
+    'complex_conjugate',
+    'add_hermitian_conjugate',
+    'tril2full',
+    'add_to_diagonal',
+))
+
+
+def _tril2full_dist_safe(
+        mat: Matrix, band_comm, out_dtype: np.dtype) -> Matrix:
+    """Complete tril2full in double precision for distributed SP matrices."""
+    out_dtype = np.dtype(out_dtype)
+    if band_comm.size > 1 and out_dtype not in (np.float64, np.complex128):
+        work_dtype = np.dtype(
+            np.complex128 if np.issubdtype(out_dtype, np.complexfloating)
+            else np.float64)
+        tmp = Matrix(
+            mat.shape[0], mat.shape[1],
+            data=np.ascontiguousarray(mat.data.astype(work_dtype)),
+            dist=(band_comm, band_comm.size, 1))
+        tmp.tril2full()
+        return Matrix(
+            mat.shape[0], mat.shape[1],
+            data=np.ascontiguousarray(tmp.data.astype(out_dtype)),
+            dist=(band_comm, band_comm.size, 1))
+    mat.tril2full()
+    return mat
+
+
+class LazyTCIStore:
+    """Memory-bounded on-demand S_MM / T_MM materializer from displaced TCI."""
+
+    def __init__(self,
+                 displaced_ot,
+                 kpt_qc: np.ndarray,
+                 P_qaMi: list,
+                 dO_aii,
+                 domain_comm,
+                 band_comm,
+                 nao: int,
+                 dtype,
+                 xp,
+                 budget_bytes: int) -> None:
+        self.displaced_ot = displaced_ot
+        self.kpt_qc = kpt_qc
+        self.P_qaMi = P_qaMi
+        self.dO_aii = dO_aii
+        self.domain_comm = domain_comm
+        self.band_comm = band_comm
+        self.nao = nao
+        self.dtype = np.dtype(dtype)
+        self.xp = xp
+        self.budget_bytes = budget_bytes
+        self.nq = len(kpt_qc)
+        self.dist = create_distribution(
+            nao, nao, band_comm, band_comm.size, 1, xp=xp)
+        self._st_entry_bytes = (
+            -(-nao // max(1, band_comm.size)) * nao * self.dtype.itemsize)
+        self._cache: OrderedDict[tuple[str, int], tuple[Matrix, int]] = (
+            OrderedDict())
+        self._cache_bytes = 0
+        self._L_cache: OrderedDict[
+            tuple[int, bool, int], tuple[Matrix, int]] = OrderedDict()
+        self._L_cache_bytes = 0
+
+    def _evict_st_one(self) -> None:
+        for k in self._cache:
+            if k[0] == 'S':
+                _, old_bytes = self._cache.pop(k)
+                self._cache_bytes = max(0, self._cache_bytes - old_bytes)
+                return
+        _, (_, old_bytes) = self._cache.popitem(last=False)
+        self._cache_bytes = max(0, self._cache_bytes - old_bytes)
+
+    def get_matrix(self, kind: str, q: int) -> Matrix:
+        key = (kind, q)
+        entry = self._cache.get(key)
+        if entry is not None:
+            self._cache.move_to_end(key)
+            return entry[0]
+
+        if kind == 'T':
+            if (self.band_comm.size > 1
+                    and self.dtype not in (np.float64, np.complex128)):
+                work_dtype = np.dtype(
+                    np.complex128
+                    if np.issubdtype(self.dtype, np.complexfloating)
+                    else np.float64)
+                data = self.displaced_ot.materialize(
+                    'T', self.kpt_qc[q], work_dtype)
+                mat = Matrix(self.nao, self.nao, data=data,
+                             dist=(self.band_comm, self.band_comm.size, 1))
+                mat.tril2full()
+                mat = Matrix(
+                    self.nao, self.nao,
+                    data=np.ascontiguousarray(mat.data.astype(self.dtype)),
+                    dist=(self.band_comm, self.band_comm.size, 1))
+            else:
+                data = self.displaced_ot.materialize(
+                    'T', self.kpt_qc[q], self.dtype)
+                mat = Matrix(self.nao, self.nao, data=data,
+                             dist=(self.band_comm, self.band_comm.size, 1))
+                mat.tril2full()
+        else:
+            data = self.displaced_ot.materialize(
+                'O', self.kpt_qc[q], self.dtype)
+            mat = Matrix(self.nao, self.nao, data=data,
+                         dist=(self.band_comm, self.band_comm.size, 1))
+            P_aMi_cpu = self.P_qaMi[q].to_cpu()
+            block_diag_product(P_aMi_cpu, self.dO_aii, mat)
+            self.domain_comm.sum(mat.data)
+            mat = _tril2full_dist_safe(mat, self.band_comm, self.dtype)
+
+        mat = mat.to_xp(self.xp)
+        nbytes = self._st_entry_bytes
+        avail_st = self.budget_bytes - self._L_cache_bytes
+        if nbytes <= avail_st:
+            while self._cache and self._cache_bytes + nbytes > avail_st:
+                self._evict_st_one()
+            self._cache[key] = (mat, nbytes)
+            self._cache_bytes += nbytes
+        return mat
+
+    def get_L_MM(self,
+                 q: int,
+                 is_noncollinear: bool,
+                 compute_fn,
+                 domain_band_comm_size: int = 1) -> Matrix:
+        db_size = max(1, int(domain_band_comm_size))
+        key = (q, is_noncollinear, db_size)
+        entry = self._L_cache.get(key)
+        if entry is not None:
+            return entry[0]
+
+        L_MM = compute_fn()
+        M_L = L_MM.shape[0]
+        nbytes = (-(-M_L // db_size)) * M_L * L_MM.dtype.itemsize
+        keep = (nbytes <= self.budget_bytes or
+                (self.nq == 1 and self.budget_bytes >= 1024))
+        if keep:
+            limit = (max(self.budget_bytes, nbytes)
+                     if self.nq == 1 else self.budget_bytes)
+            while (self._cache and
+                   self._L_cache_bytes + self._cache_bytes + nbytes > limit):
+                self._evict_st_one()
+            if self._L_cache_bytes + nbytes <= limit:
+                self._L_cache[key] = (L_MM, nbytes)
+                self._L_cache_bytes += nbytes
+        return L_MM
+
+
+class LazyTCIMatrix:
+    """Matrix-compatible lazy proxy for per-q S_MM / T_MM."""
+
+    def __init__(self, store: LazyTCIStore, q: int, kind: str) -> None:
+        self.store = store
+        self.q = q
+        self.kind = kind
+        self.shape = (store.nao, store.nao)
+        self.dtype = store.dtype
+        self.dist = store.dist
+        self.xp = store.xp
+
+    def _ensure(self) -> Matrix:
+        return self.store.get_matrix(self.kind, self.q)
+
+    @property
+    def matrix(self) -> Matrix:
+        return self._ensure()
+
+    @property
+    def myshape(self) -> tuple[int, int]:
+        return self.dist.shape
+
+    @property
+    def data(self):
+        return self._ensure().data
+
+    def copy(self) -> Matrix:
+        return self._ensure().copy()
+
+    def new(self, dist='inherit', data=None) -> Matrix:
+        return Matrix(*self.shape,
+                      dtype=self.dtype,
+                      dist=self.dist if dist == 'inherit' else dist,
+                      data=data,
+                      xp=self.xp)
+
+    def gather(self, broadcast: bool = False) -> Matrix | None:
+        return self._ensure().gather(broadcast=broadcast)
+
+    def to_xp(self, xp) -> Matrix:
+        return self._ensure().to_xp(xp)
+
+    def to_cpu(self) -> Matrix:
+        return self.to_xp(np)
+
+    def __getattr__(self, name: str):
+        if name.startswith('__') and name.endswith('__'):
+            raise AttributeError(name)
+        if name in _MUTATING_MATRIX_METHODS:
+            raise AttributeError(
+                f'Cannot call mutating method {name!r} on LazyTCIMatrix; '
+                'call .copy() first')
+        return getattr(self._ensure(), name)
+
+
 def tci_helper(basis,
                ibz,
                domain_comm, band_comm, kpt_comm,
@@ -205,19 +422,39 @@ def tci_helper(basis,
     here_k = (rank_ks == kpt_comm.rank).any(axis=1)
     kpt_qc = ibz.kpt_kc[here_k]
 
+    is_complex = np.issubdtype(dtype, np.complexfloating)
+    tci_dtype = complex if is_complex else float
     if tciexpansions is None:
         tciexpansions = TCIExpansions.new_from_setups(setups)
     manytci = tciexpansions.get_manytci_calculator(
         setups, grid._gd, relpos_ac,
-        kpt_qc, dtype, NullTimer())
+        kpt_qc, tci_dtype, NullTimer())
 
     my_atom_indices = basis.my_atom_indices
     M1 = basis.Mstart
     M2 = basis.Mstop
-    S0_qMM, T0_qMM = manytci.O_qMM_T_qMM(domain_comm, M1, M2, True)
-    if dtype == complex:
-        np.negative(S0_qMM.imag, S0_qMM.imag)
-        np.negative(T0_qMM.imag, T0_qMM.imag)
+    nao = setups.nao
+    nq = len(kpt_qc)
+    myM_max = -(-nao // max(1, band_comm.size))
+    itemsize = np.dtype(dtype).itemsize
+    est_st_bytes = 2 * nq * myM_max * nao * itemsize
+    budget_bytes = _MAX_DENSE_ST_BYTES
+    use_lazy_st = est_st_bytes > budget_bytes
+
+    if use_lazy_st:
+        displaced_ot = manytci.displaced_O_T(
+            domain_comm, M1, M2,
+            complex_phases=(is_complex and bool(kpt_qc.any())))
+    else:
+        S0_qMM, T0_qMM = manytci.O_qMM_T_qMM(domain_comm, M1, M2, True)
+        if is_complex:
+            np.negative(S0_qMM.imag, S0_qMM.imag)
+            np.negative(T0_qMM.imag, T0_qMM.imag)
+        if S0_qMM.dtype != np.dtype(dtype):
+            S0_qMM = S0_qMM.astype(dtype)
+            if (band_comm.size == 1
+                    or np.dtype(dtype) in (np.float64, np.complex128)):
+                T0_qMM = T0_qMM.astype(dtype)
 
     atomdist = AtomDistribution.from_atom_indices(
         my_atom_indices,
@@ -226,8 +463,6 @@ def tci_helper(basis,
     layout = AtomArraysLayout([setup.ni for setup in setups],
                               atomdist=atomdist,
                               dtype=dtype)
-    nao = setups.nao
-    nq = len(S0_qMM)
 
     a1a2 = manytci.tci.a1a2
     Mindices = manytci.Mindices
@@ -285,26 +520,48 @@ def tci_helper(basis,
                     P_Mi[N1:N2] = P_qim[q].T.conj()
             P_qaMi.append(P_aMi)
 
-    S_qMM = [Matrix(nao, nao, data=S_MM,
-                    dist=(band_comm, band_comm.size, 1)) for S_MM in S0_qMM]
-    T_qMM = [Matrix(nao, nao, data=T_MM,
-                    dist=(band_comm, band_comm.size, 1)) for T_MM in T0_qMM]
-
     dO_aii = AtomArraysLayout([(setup.ni, setup.ni) for setup in setups],
                               atomdist=atomdist).empty()
     for a, dO_ii in dO_aii.items():
         dO_ii[:] = setups[a].dO_ii
 
+    tci_derivatives = TCIDerivatives(manytci, atomdist, nao)
+
+    if use_lazy_st:
+        P_qaMi = [P_aMi.to_xp(xp) for P_aMi in P_qaMi]
+        store = LazyTCIStore(
+            displaced_ot=displaced_ot,
+            kpt_qc=kpt_qc,
+            P_qaMi=P_qaMi,
+            dO_aii=dO_aii,
+            domain_comm=domain_comm,
+            band_comm=band_comm,
+            nao=nao,
+            dtype=dtype,
+            xp=xp,
+            budget_bytes=budget_bytes)
+        S_qMM = [LazyTCIMatrix(store, q, 'S') for q in range(nq)]
+        T_qMM = [LazyTCIMatrix(store, q, 'T') for q in range(nq)]
+        return S_qMM, T_qMM, P_qaMi, tciexpansions, tci_derivatives
+
+    S_qMM = [Matrix(nao, nao, data=S_MM,
+                    dist=(band_comm, band_comm.size, 1)) for S_MM in S0_qMM]
+    T_qMM = [Matrix(nao, nao, data=T_MM,
+                    dist=(band_comm, band_comm.size, 1)) for T_MM in T0_qMM]
+
     for P_aMi, S_MM in zips(P_qaMi, S_qMM):
         block_diag_product(P_aMi, dO_aii, S_MM)
         domain_comm.sum(S_MM.data)
 
-    for S_MM in S_qMM:
-        S_MM.tril2full()
-    for T_MM in T_qMM:
+    for i, S_MM in enumerate(S_qMM):
+        S_qMM[i] = _tril2full_dist_safe(S_MM, band_comm, dtype)
+    for i, T_MM in enumerate(T_qMM):
         T_MM.tril2full()
-
-    tci_derivatives = TCIDerivatives(manytci, atomdist, nao)
+        if T_MM.dtype != np.dtype(dtype):
+            T_qMM[i] = Matrix(
+                nao, nao,
+                data=np.ascontiguousarray(T_MM.data.astype(dtype)),
+                dist=(band_comm, band_comm.size, 1))
 
     # Copy to GPU if needed:
     S_qMM = [S_MM.to_xp(xp) for S_MM in S_qMM]

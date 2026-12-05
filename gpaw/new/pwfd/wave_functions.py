@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import partial
 from math import pi
@@ -20,7 +21,11 @@ from gpaw.new.potential import Potential
 from gpaw.new.wave_functions import WaveFunctions
 from gpaw.setup import Setups
 from gpaw.typing import Array2D, Array3D, Vector
-from gpaw.utilities import as_real_dtype
+from gpaw.utilities import as_complex_dtype, as_real_dtype
+
+_P_WORK_MAX_ENTRIES = 2
+_P_WORK_MAX_BYTES = 256 * 1024 * 1024
+_P_work_cache: OrderedDict[tuple, AtomArrays] = OrderedDict()
 
 
 class PWFDWaveFunctions(WaveFunctions, XP):
@@ -140,6 +145,30 @@ class PWFDWaveFunctions(WaveFunctions, XP):
             self.pt_aiX.integrate(self.psit_nX, self._P_ani)
         return self._P_ani
 
+    def _get_P_work_ani(self, P_ani: AtomArrays) -> AtomArrays:
+        key = (id(P_ani.layout.xp),
+               P_ani.data.dtype,
+               P_ani.data.shape,
+               P_ani.dims,
+               id(P_ani.comm),
+               id(P_ani.domain_comm))
+        work = _P_work_cache.get(key)
+        if (work is not None and
+                work is not P_ani and
+                work.data is not P_ani.data and
+                work.data.flags.c_contiguous and
+                len(work.layout) == len(P_ani.layout) and
+                work.layout == P_ani.layout):
+            _P_work_cache.move_to_end(key)
+            return work
+        work = P_ani.new()
+        if work.data.nbytes <= _P_WORK_MAX_BYTES:
+            _P_work_cache[key] = work
+            _P_work_cache.move_to_end(key)
+            while len(_P_work_cache) > _P_WORK_MAX_ENTRIES:
+                _P_work_cache.popitem(last=False)
+        return work
+
     def move(self,
              relpos_ac: Array2D,
              atomdist: AtomDistribution,
@@ -170,7 +199,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         psit_nsG = self.psit_nX
         assert isinstance(psit_nsG, PWArray)
 
-        tmp_sR = nt_sR.desc.new(dtype=complex).empty(2)
+        tmp_sR = nt_sR.desc.new(dtype=complex).empty(2, xp=self.xp)
         p1_R, p2_R = tmp_sR.data
         nt_xR = nt_sR.data
 
@@ -221,7 +250,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         domain_comm = psit_nX.desc.comm
         P_ani = self.P_ani
 
-        P2_ani = P_ani.new()
+        P2_ani = self._get_P_work_ani(P_ani)
         dS_aii = self.setups.get_overlap_corrections(
             P_ani.layout.atomdist,
             self.xp,
@@ -296,7 +325,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         self.orthonormalize(psit2_nX)
         psit_nX = self.psit_nX
         P_ani = self.P_ani
-        P2_ani = P_ani.new()
+        P2_ani = self._get_P_work_ani(P_ani)
         domain_comm = psit_nX.desc.comm
 
         Ht = partial(Ht, out=psit2_nX, spin=self.spin,
@@ -344,7 +373,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         # needed for force calculations
         psit_nX = self.psit_nX
         P_ani = self.P_ani
-        P2_ani = P_ani.new()
+        P2_ani = self._get_P_work_ani(P_ani)
         if data_buffer is None:
             H_nm.multiply(psit_nX, out=psit2_nX)
             self.psit_nX.data[:] = psit2_nX.data
@@ -429,21 +458,28 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                                           dH_asii,
                                           myocc_n,
                                           F_av):
+        xp = self.xp
+        myeig_n = xp.asarray(self.myeig_n)
         F_ansvi = self.pt_aiX.derivative(self.psit_nX)
         for a, F_nsvi in F_ansvi.items():
             F_nsvi = F_nsvi.conj()
             F_nsvi *= myocc_n[:, np.newaxis, np.newaxis, np.newaxis]
-            dH_sii = dH_asii[a]
+            dH_sii = xp.asarray(dH_asii[a])
             dH_ii = dH_sii[0]
             dH_vii = dH_sii[1:]
-            dH_ssii = np.array(
-                [[dH_ii + dH_vii[2], dH_vii[0] - 1j * dH_vii[1]],
-                 [dH_vii[0] + 1j * dH_vii[1], dH_ii - dH_vii[2]]])
+            dH_ssii = xp.empty((2, 2) + dH_ii.shape,
+                               dtype=as_complex_dtype(dH_ii.dtype))
+            dH_ssii[0, 0] = dH_ii + dH_vii[2]
+            dH_ssii[0, 1] = dH_vii[0] - 1j * dH_vii[1]
+            dH_ssii[1, 0] = dH_vii[0] + 1j * dH_vii[1]
+            dH_ssii[1, 1] = dH_ii - dH_vii[2]
             P_nsi = self.P_ani[a]
-            F_v = np.einsum('nsvi, stij, ntj -> v', F_nsvi, dH_ssii, P_nsi)
-            F_nsvi *= self.myeig_n[:, np.newaxis, np.newaxis, np.newaxis]
-            dO_ii = self.setups[a].dO_ii
-            F_v -= np.einsum('nsvi, ij, nsj -> v', F_nsvi, dO_ii, P_nsi)
+            F_v = xp.einsum(
+                'nsvi, stij, ntj -> v', F_nsvi, dH_ssii, P_nsi, optimize=True)
+            F_nsvi *= myeig_n[:, np.newaxis, np.newaxis, np.newaxis]
+            dO_ii = xp.asarray(self.setups[a].dO_ii)
+            F_v -= xp.einsum(
+                'nsvi, ij, nsj -> v', F_nsvi, dO_ii, P_nsi, optimize=True)
             F_av[a] += 2 * F_v.real
 
     def collect_bands(self,

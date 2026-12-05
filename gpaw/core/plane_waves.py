@@ -153,6 +153,7 @@ class PWDesc(Domain['PWArray']):
         self.dv = float(abs(np.linalg.det(self.cell_cv)))
         self._shared_indices_cache = shared_indices_cache
         self._indices_cache: dict[tuple[int, ...], Array1D] = {}
+        self._ekin_xp_cache: dict[tuple, Array1D] = {}
 
     def __repr__(self) -> str:
         m = self.myshape[0]
@@ -193,6 +194,19 @@ class PWDesc(Domain['PWArray']):
     @cached_property
     def _cupy_G_plus_k_Gv(self):
         return cp.asarray(self.G_plus_k_Gv)
+
+    def ekin_G_xp(self, xp, dtype=None, scale: float = 1.0):
+        target_dtype = (np.dtype(self.ekin_G.dtype) if dtype is None
+                        else np.dtype(dtype))
+        if xp is np and scale == 1.0 and target_dtype == self.ekin_G.dtype:
+            return self.ekin_G
+        key = (xp is np, target_dtype, float(scale))
+        arr = self._ekin_xp_cache.get(key)
+        if arr is None:
+            src = self.ekin_G if scale == 1.0 else (self.ekin_G * scale)
+            arr = xp.asarray(src, dtype=target_dtype)
+            self._ekin_xp_cache[key] = arr
+        return arr
 
     def kinetic_energies(self) -> Array1D:
         """Kinetic energy of plane waves.
@@ -339,6 +353,8 @@ class PWDesc(Domain['PWArray']):
                 pw_insert(coef_nG, Q_G, 1.0, array_nQ)
         else:
             # GPU
+            if not coef_nG.flags.c_contiguous:
+                coef_nG = cp.ascontiguousarray(coef_nG)
             array_nX: ArrayND
             if coef_nG.ndim > 1:
                 array_nX = array_nQ.reshape((coef_nG.shape[0], -1))
@@ -774,15 +790,15 @@ class PWArray(XArray[PWDesc]):
             x, G2 = a_xG.shape
             if self.xp is not np:
                 result_x = self.xp.empty((x,), dtype=self.real_dtype)
-                pw_norm_kinetic_gpu(result_x, self._arrays(),
-                                    self.xp.asarray(self.desc.ekin_G,
-                                                    dtype=self.real_dtype))
+                pw_norm_kinetic_gpu(
+                    result_x, self._arrays(),
+                    self.desc.ekin_G_xp(self.xp, self.real_dtype))
             else:
                 a_xGz = a_xG.reshape((x, G2 // 2, 2))
                 result_x = self.xp.einsum('xGz, xGz, G -> x',
                                           a_xGz,
                                           a_xGz,
-                                          self.xp.asarray(self.desc.ekin_G))
+                                          self.desc.ekin_G_xp(self.xp))
         elif kind == 'weighted':
             assert weights is not None
             x, G2 = a_xG.shape
@@ -825,17 +841,24 @@ class PWArray(XArray[PWDesc]):
         a_nG = self
 
         # Undistributed work arrays:
-        blocksize = 1 if self.xp is np else 16
-        if domain_comm.size == 1 and out.desc.comm.size == 1:
+        if self.xp is np:
+            blocksize = 1
+        else:
+            bytes_per_grid = max(
+                1, int(prod(out.desc.size_c)) * np.dtype(pw.dtype).itemsize)
+            blocksize = max(1, min(16, (256 * 1024**2) // bytes_per_grid))
+        if (domain_comm.size == 1 and out.desc.comm.size == 1 and
+                a_nG.data.ndim == 2 and
+                a_nG.data.flags.c_contiguous and
+                out.data.flags.c_contiguous and
+                out.data.dtype == np.float64 and
+                np.ndim(weights) == 1 and
+                len(weights) == a_nG.data.shape[0]):
             pw0 = pw
             plan = out.desc.fft_plans(blocksize=blocksize, xp=xp,
                                       dtype=pw.dtype)
             if (xp is np and isinstance(plan, fftw.FFTWPlans) and
-                    a_nG.data.ndim == 2 and
-                    a_nG.data.dtype == np.complex128 and
-                    out.data.dtype == np.float64 and
-                    a_nG.data.flags.c_contiguous and
-                    out.data.flags.c_contiguous):
+                    a_nG.data.dtype == np.complex128):
                 if a_nG.data.shape[0] > 0:
                     weights_arr = np.ascontiguousarray(weights,
                                                        dtype=np.float64)
@@ -845,22 +868,105 @@ class PWArray(XArray[PWDesc]):
                         plan.abs_square(a_nG.data, Q_G, weights_arr,
                                         out.data, is_real, batched=False)
                 return
-            desc0 = out.desc.new(comm=None, dtype=pw.dtype)
+
+            a_2d = a_nG._arrays()
+            N = a_2d.shape[0]
+            if N == 0:
+                return
+            is_real_pw = bool(np.issubdtype(pw.dtype, np.floating))
+            real_gpu = (xp is not np and not cupy_is_fake)
+            weights_np = (weights if isinstance(weights, np.ndarray)
+                          else None)
+            weights_xp = xp.ascontiguousarray(
+                xp.asarray(weights, dtype=np.float64))
+            need_tmp_r = is_real_pw or (not real_gpu)
+            a_yR = (out.desc.new(comm=None, dtype=pw.dtype).empty(
+                blocksize, xp=xp) if need_tmp_r else None)
+            for n1 in range(0, N, blocksize):
+                n2 = min(n1 + blocksize, N)
+                ny = n2 - n1
+                if weights_np is not None:
+                    if not weights_np[n1:n2].any():
+                        continue
+                elif (weights_xp[n1:n2] == 0.0).all():
+                    continue
+                weight_x = weights_xp[n1:n2]
+                if real_gpu:
+                    plan.ifft_sphere(a_2d[n1:n2], pw0)
+                    if is_real_pw:
+                        assert a_yR is not None
+                        buf_R = a_yR.data[:ny]
+                        buf_R[:] = plan.tmp_R[:ny]
+                    else:
+                        buf_R = plan.tmp_R[:ny]
+                    add_to_density_gpu(weight_x, buf_R, out.data)
+                else:
+                    assert a_yR is not None
+                    a_xR = a_yR[:ny]
+                    plan.ifft_sphere(a_2d[n1:n2], pw0, a_xR)
+                    if xp is np:
+                        if a_xR.data.dtype in (np.float64, np.complex128):
+                            for w, a_R in zip(weight_x, a_xR.data):
+                                add_to_density(float(w), a_R, out.data)
+                        else:
+                            for w, a_R in zip(weight_x, a_xR.data):
+                                sq_R = (a_R.real**2 + a_R.imag**2
+                                        if np.iscomplexobj(a_R) else a_R**2)
+                                out.data += float(w) * sq_R
+                    else:
+                        add_to_density_gpu(weight_x, a_xR.data, out.data)
+            return
+
+        if len(a_nG.dims) == 0:
+            a_iter = PWArray(
+                pw, (1,),
+                data=xp.ascontiguousarray(a_nG.data).reshape(
+                    (1,) + a_nG.myshape))
+            weights_1d = xp.asarray(weights, dtype=np.float64).reshape((1,))
+        elif len(a_nG.dims) == 1:
+            a_iter = (a_nG if a_nG.data.flags.c_contiguous
+                      else PWArray(pw, a_nG.dims, comm=a_nG.comm,
+                                   data=xp.ascontiguousarray(a_nG.data)))
+            w_arr = xp.asarray(weights, dtype=np.float64)
+            if w_arr.ndim == 0:
+                weights_1d = xp.ones(
+                    (a_nG.mydims[0],), dtype=np.float64) * float(w_arr)
+            else:
+                weights_1d = w_arr.reshape((a_nG.mydims[0],))
         else:
-            desc0 = out.desc.new(comm=None, dtype=pw.dtype)
-            pw0 = pw.new(comm=None)
-            plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
+            n_flat = prod(a_nG.mydims)
+            a_iter = PWArray(
+                pw, (n_flat,),
+                data=xp.ascontiguousarray(a_nG.data).reshape(
+                    (n_flat,) + a_nG.myshape))
+            w_arr = xp.asarray(weights, dtype=np.float64)
+            if w_arr.ndim == 0:
+                weights_1d = xp.ones(
+                    (n_flat,), dtype=np.float64) * float(w_arr)
+            elif w_arr.shape == a_nG.mydims or w_arr.size == n_flat:
+                weights_1d = w_arr.reshape((n_flat,))
+            elif w_arr.ndim == 1 and len(w_arr) == a_nG.mydims[0]:
+                bshape = (a_nG.mydims[0],) + (1,) * (len(a_nG.mydims) - 1)
+                weights_1d = xp.broadcast_to(
+                    w_arr.reshape(bshape), a_nG.mydims).reshape((n_flat,))
+            else:
+                raise ValueError(
+                    f'Incompatible weights shape {w_arr.shape} '
+                    f'for dims {a_nG.mydims}')
+
+        desc0 = out.desc.new(comm=None, dtype=pw.dtype)
+        pw0 = pw.new(comm=None)
+        plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
 
         a_yG = pw0.empty(blocksize, xp=xp)
-        b1_R = out.desc.new(comm=None).zeros(xp=xp)
+        b1_R = out.desc.new(comm=None, dtype=float).zeros(xp=xp)
 
         if (xp is np and isinstance(plan, fftw.FFTWPlans) and
-                a_nG.data.dtype == np.complex128 and
-                out.data.dtype == np.float64):
+                a_iter.data.dtype == np.complex128):
             is_real = bool(np.issubdtype(pw.dtype, np.floating))
             Q_G = pw0.indices(plan.tmp_Q.shape[-3:])
-            weights_arr = np.ascontiguousarray(weights, dtype=np.float64)
-            for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
+            weights_arr = np.ascontiguousarray(weights_1d, dtype=np.float64)
+            for n_x, a_xG in a_iter.fullshape_iter_by_dims(a_yG):
                 if len(n_x) == 0:
                     continue
                 weight_x = np.ascontiguousarray(weights_arr[n_x],
@@ -871,30 +977,42 @@ class PWArray(XArray[PWDesc]):
                                 is_real, batched=(len(n_x) > 1))
         else:
             a_yR = desc0.empty(blocksize, xp=xp)
-            weights = xp.asarray(weights)
 
-            for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
+            for n_x, a_xG in a_iter.fullshape_iter_by_dims(a_yG):
                 # TODO: Vectorize
                 if len(n_x) == 0:
                     # This rank has no data.
                     continue
-                weight_x = weights[n_x].copy()
+                weight_x = xp.ascontiguousarray(weights_1d[n_x])
                 a_xR = a_yR[:len(n_x)]
                 if (weight_x == 0.0).all():
                     continue
 
                 plan.ifft_sphere(a_xG.data, pw0, a_xR)
                 if xp is np:
-                    for weight, a_R in zip(weight_x, a_xR.data):
-                        add_to_density(weight, a_R, b1_R.data)
+                    if a_xR.data.dtype in (np.float64, np.complex128):
+                        for weight, a_R in zip(weight_x, a_xR.data):
+                            add_to_density(float(weight), a_R, b1_R.data)
+                    else:
+                        for weight, a_R in zip(weight_x, a_xR.data):
+                            sq_R = (a_R.real**2 + a_R.imag**2
+                                    if np.iscomplexobj(a_R) else a_R**2)
+                            b1_R.data += float(weight) * sq_R
                 else:
                     add_to_density_gpu(weight_x, a_xR.data,
                                        b1_R.data)
 
         domain_comm.sum(b1_R.data)
-        b_R = out.new()
-        b_R.scatter_from(b1_R)
-        out.data += b_R.data
+        if out.desc.comm.size == 1:
+            res_R = b1_R.data
+        else:
+            b_R = out.desc.new(dtype=float).empty(xp=xp)
+            b_R.scatter_from(b1_R)
+            res_R = b_R.data
+        if res_R.dtype != out.data.dtype:
+            out.data += res_R.astype(out.data.dtype)
+        else:
+            out.data += res_R
 
     def to_pbc_grid(self):
         return self

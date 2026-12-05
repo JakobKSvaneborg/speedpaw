@@ -5,7 +5,8 @@ from ase.neighborlist import PrimitiveNeighborList
 # from gpaw import debug
 from gpaw.lcao.overlap import (AtomicDisplacement, BlochPhases,
                                DerivativeAtomicDisplacement,
-                               FourierTransformer, ManySiteOverlapCalculator,
+                               FourierTransformer, LazySphericalHarmonics,
+                               ManySiteOverlapCalculator,
                                NullPhases, TwoSiteOverlapCalculator)
 # from ase.utils.timing import timer
 from gpaw.utilities.tools import tri2full
@@ -163,6 +164,8 @@ class TCICalculator:
             self.get_phases = BlochPhases
         else:
             self.get_phases = NullPhases
+        self._bloch_phase_cache: dict[tuple[int, int, int], BlochPhases] = {}
+        self._null_phases = NullPhases(ibzk_qc, np.zeros(3, dtype=int))
 
         self.O_T = self._tci_shortcut(False, False)
         self.P = self._tci_shortcut(True, False)
@@ -219,7 +222,16 @@ class TCICalculator:
 
         for R_c, offset in R_c_and_offset_a:
             norm = np.linalg.norm(R_c)
-            phases = get_phases(ibzk_qc, offset)
+            if get_phases is NullPhases:
+                phases = self._null_phases
+            elif q is None:
+                key = (int(offset[0]), int(offset[1]), int(offset[2]))
+                phases = self._bloch_phase_cache.get(key)
+                if phases is None:
+                    phases = get_phases(ibzk_qc, offset)
+                    self._bloch_phase_cache[key] = phases
+            else:
+                phases = get_phases(ibzk_qc, offset)
 
             disp = displacement(None, a1, a2, R_c, offset, phases)
 
@@ -232,6 +244,60 @@ class TCICalculator:
                 disp.evaluate_overlap(T_expansion, T_qmm)
 
         return obj
+
+
+class DisplacedOverlapKinetic:
+    """Block-sparse displaced real-space O/T storage for lazy per-q assembly.
+
+    Stores non-zero real-space overlap and kinetic blocks grouped by unique
+    unit-cell displacement ``offsets_xc``, independent of the number of
+    k-points ``nq``. Materializes a single k-point ``(mynao, nao)`` lower
+    triangle on demand via :meth:`materialize`.
+    """
+
+    def __init__(self,
+                 mynao: int,
+                 nao: int,
+                 offsets_xc: np.ndarray,
+                 O_blocks_x: list[list[tuple[int, int, int, int, np.ndarray]]],
+                 T_blocks_x: list[list[tuple[int, int, int, int, np.ndarray]]]
+                 ) -> None:
+        self.mynao = mynao
+        self.nao = nao
+        self.offsets_xc = offsets_xc
+        self.O_blocks_x = O_blocks_x
+        self.T_blocks_x = T_blocks_x
+
+    def materialize(self,
+                    kind: str,
+                    kpt_c: np.ndarray,
+                    dtype) -> np.ndarray:
+        out = np.zeros((self.mynao, self.nao), dtype=dtype)
+        if self.mynao == 0 or self.nao == 0 or len(self.offsets_xc) == 0:
+            return out
+        blocks_x = self.O_blocks_x if kind == 'O' else self.T_blocks_x
+        if np.issubdtype(dtype, np.complexfloating):
+            # BlochPhases uses exp(-2j * pi * k . R) and builder.py negates
+            # imag, giving net phase exp(+2j * pi * k . R).
+            phase_x = np.exp(2j * np.pi * (self.offsets_xc @ kpt_c))
+            for x, blocks in enumerate(blocks_x):
+                ph = complex(phase_x[x])
+                if ph.imag == 0.0:
+                    pr = ph.real
+                    if pr == 1.0:
+                        for m1, m2, n1, n2, blk in blocks:
+                            out.real[m1:m2, n1:n2] += blk
+                    else:
+                        for m1, m2, n1, n2, blk in blocks:
+                            out.real[m1:m2, n1:n2] += pr * blk
+                else:
+                    for m1, m2, n1, n2, blk in blocks:
+                        out[m1:m2, n1:n2] += ph * blk
+        else:
+            for blocks in blocks_x:
+                for m1, m2, n1, n2, blk in blocks:
+                    out[m1:m2, n1:n2] += blk
+        return out
 
 
 class ManyTCICalculator:
@@ -369,3 +435,92 @@ class ManyTCICalculator:
                     tri2full(tmp_MM, UL='L', map=lumap)
 
         return O_xMM, T_xMM
+
+    def displaced_O_T(self,
+                      gdcomm,
+                      Mstart: int,
+                      Mstop: int,
+                      complex_phases: bool = True
+                      ) -> DisplacedOverlapKinetic:
+        """Evaluate real-space O and T blocks once, grouped by cell offset."""
+        mynao = Mstop - Mstart
+        Mindices = self.Mindices
+        a1a2 = self.tci.a1a2
+        phit_rcmax_a = self.tci.phit_rcmax_a
+        O_exps = self.tci.tciexpansions.O_expansions
+        T_exps = self.tci.tciexpansions.T_expansions
+
+        o_by_off: dict[tuple[int, int, int],
+                       list[tuple[int, int, int, int, np.ndarray]]] = {}
+        t_by_off: dict[tuple[int, int, int],
+                       list[tuple[int, int, int, int, np.ndarray]]] = {}
+
+        pair_idx = 0
+        for a1 in range(self.natoms):
+            M1, M2 = Mindices[a1]
+            if M2 <= Mstart or M1 >= Mstop:
+                continue
+
+            myM1 = max(M1 - Mstart, 0)
+            myM2 = min(M2 - Mstart, mynao)
+            nM = myM2 - myM1
+            m1 = max(Mstart - M1, 0)
+            m2 = m1 + nM
+            rc1 = phit_rcmax_a[a1]
+
+            for a2 in a1a2.get_neighbors(a1):
+                if a2 > a1:
+                    break
+                if pair_idx % gdcomm.size != gdcomm.rank:
+                    pair_idx += 1
+                    continue
+                pair_idx += 1
+
+                R_and_off = a1a2.get(a1, a2)
+                if R_and_off is None:
+                    continue
+                maxdist = rc1 + phit_rcmax_a[a2]
+                active_disps = [(R_c, off) for R_c, off in R_and_off
+                                if np.linalg.norm(R_c) < maxdist]
+                if not active_disps:
+                    continue
+
+                O_exp = O_exps.get(a1, a2)
+                T_exp = T_exps.get(a1, a2)
+                N1, N2 = Mindices[a2]
+
+                pair_o: dict[tuple[int, int, int], np.ndarray] = {}
+                pair_t: dict[tuple[int, int, int], np.ndarray] = {}
+                for R_c, offset in active_disps:
+                    r = float(np.linalg.norm(R_c))
+                    rlY_lm = LazySphericalHarmonics(R_c)
+                    O_mm = O_exp.evaluate(r, rlY_lm)
+                    T_mm = T_exp.evaluate(r, rlY_lm)
+                    if m1 > 0 or m2 < O_mm.shape[0]:
+                        O_mm = np.ascontiguousarray(O_mm[m1:m2, :])
+                        T_mm = np.ascontiguousarray(T_mm[m1:m2, :])
+                    key = ((int(offset[0]), int(offset[1]), int(offset[2]))
+                           if complex_phases else (0, 0, 0))
+                    if key in pair_o:
+                        pair_o[key] += O_mm
+                        pair_t[key] += T_mm
+                    else:
+                        pair_o[key] = O_mm
+                        pair_t[key] = T_mm
+
+                for key in pair_o:
+                    o_by_off.setdefault(key, []).append(
+                        (myM1, myM2, int(N1), int(N2), pair_o[key]))
+                    t_by_off.setdefault(key, []).append(
+                        (myM1, myM2, int(N1), int(N2), pair_t[key]))
+
+        if not o_by_off:
+            return DisplacedOverlapKinetic(
+                mynao, self.nao, np.zeros((0, 3), dtype=np.int64), [], [])
+
+        sorted_keys = sorted(o_by_off)
+        offsets_xc = np.array(sorted_keys, dtype=np.int64)
+        O_blocks_x = [o_by_off[k] for k in sorted_keys]
+        T_blocks_x = [t_by_off[k] for k in sorted_keys]
+        return DisplacedOverlapKinetic(
+            mynao, self.nao, offsets_xc, O_blocks_x, T_blocks_x)

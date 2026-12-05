@@ -329,17 +329,24 @@ class Davidson(PWFDEigensolver):
 
 def sliced_preconditioner(psit_nX, psit2_nX, buffer, precon):
     # Sliced recursive preconditioning
-    buffer_size = buffer.data.shape[0]
     mybands = psit_nX.data.shape[0]
-    if not mybands == 0:
-        for i_local in range(0, mybands, buffer_size):
-            buffer_view = buffer[:mybands - i_local]
-            precon(
-                psit_nX[i_local:i_local + buffer_size],
-                psit2_nX[i_local:i_local + buffer_size],
-                out=buffer_view)
-            psit2_nX.data[i_local:i_local + buffer_size] \
-                = buffer_view.data[:]
+    if mybands == 0:
+        return
+    if (hasattr(psit_nX.desc, 'ekin_G') and
+            getattr(precon, '__module__', '') == 'gpaw.new.pw.hamiltonian' and
+            psit_nX.data.flags.c_contiguous and
+            psit2_nX.data.flags.c_contiguous):
+        precon(psit_nX, psit2_nX, out=psit2_nX)
+        return
+    buffer_size = buffer.data.shape[0]
+    for i_local in range(0, mybands, buffer_size):
+        buffer_view = buffer[:mybands - i_local]
+        precon(
+            psit_nX[i_local:i_local + buffer_size],
+            psit2_nX[i_local:i_local + buffer_size],
+            out=buffer_view)
+        psit2_nX.data[i_local:i_local + buffer_size] \
+            = buffer_view.data[:]
 
 
 def sliced_matrix_elements(psit1_nX, psit2_nX, buffer_mX, Ht, M1_nn, M2_nn,

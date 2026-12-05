@@ -10,7 +10,7 @@ from gpaw import debug
 # from gpaw.typing import Array2D
 from gpaw.core import PWDesc  # , PWArray
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import as_np, cupy_is_fake, gpu_gemm
+from gpaw.gpu import as_np, cupy as cp, cupy_is_fake, gpu_gemm
 from gpaw.new import prod, tracectx  # , trace
 from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
@@ -36,6 +36,18 @@ def _resolve_block_slice(active_indicies, s0: int, s1: int):
 
 
 _DEFAULT_MAX_BUFFER_MEM = 200 * 1024 ** 2
+_GPU_COND_COPY_KERNEL = None
+
+
+def _get_gpu_cond_copy_kernel():
+    global _GPU_COND_COPY_KERNEL
+    if _GPU_COND_COPY_KERNEL is None:
+        _GPU_COND_COPY_KERNEL = cp.ElementwiseKernel(
+            'raw bool ok, T src, T cur',
+            'T dst',
+            'dst = ok[0] ? src : cur;',
+            'gpaw_ppcg_cond_copy')
+    return _GPU_COND_COPY_KERNEL
 
 
 def _gpu_free_vram_bytes(xp) -> int:
@@ -663,8 +675,10 @@ class PPCG(PWFDEigensolver):
                     S_bb[block:, block:] *= diag_scale_b[None, :]
                     H_bb[block:, :] *= diag_scale_b[:, None]
                     H_bb[block:, block:] *= diag_scale_b[None, :]
-                    buff_mat[block:nblocks, :] *= diag_scale_b[:, None]
-                    Pbuf_mat[block:nblocks, :] *= diag_scale_b[:, None]
+                    if has_X:
+                        buff_mat[block:nblocks, :] *= diag_scale_b[:, None]
+                    if has_P:
+                        Pbuf_mat[block:nblocks, :] *= diag_scale_b[:, None]
 
                     H_bb[:block, :block] = 0
                     if xp is np:
@@ -829,6 +843,7 @@ class PPCG(PWFDEigensolver):
                                 rp2 = self._rot_P_buf[
                                     block * p_cols:need_rp].reshape(
                                         (block, p_cols))
+                                cond_copy = _get_gpu_cond_copy_kernel()
                                 if update_cg:
                                     if has_X:
                                         gpu_gemm('N', 'N', cmin[:, :block],
@@ -837,11 +852,13 @@ class PPCG(PWFDEigensolver):
                                         gpu_gemm('N', 'N', cmin[:, block:],
                                                  buff_mat[block:nblocks], rx2,
                                                  1.0, 0.0)
-                                        Pn_mat[block_slice] = xp.where(
-                                            ok_dev, rx2, Pn_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rx2, Pn_mat[block_slice],
+                                            Pn_mat[block_slice])
                                         rx1 += rx2
-                                        psit_mat[block_slice] = xp.where(
-                                            ok_dev, rx1, psit_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rx1, psit_mat[block_slice],
+                                            psit_mat[block_slice])
                                     if has_P:
                                         gpu_gemm('N', 'N', cmin[:, :block],
                                                  Pbuf_mat[:block], rp1,
@@ -849,30 +866,35 @@ class PPCG(PWFDEigensolver):
                                         gpu_gemm('N', 'N', cmin[:, block:],
                                                  Pbuf_mat[block:nblocks], rp2,
                                                  1.0, 0.0)
-                                        P3_mat[block_slice] = xp.where(
-                                            ok_dev, rp2, P3_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rp2, P3_mat[block_slice],
+                                            P3_mat[block_slice])
                                         rp1 += rp2
-                                        P_mat[block_slice] = xp.where(
-                                            ok_dev, rp1, P_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rp1, P_mat[block_slice],
+                                            P_mat[block_slice])
                                     if self.maintain_hp and has_X:
                                         gpu_gemm('N', 'N', cmin[:, block:],
                                                  Hbuff_mat[:nblocks - block],
                                                  rx2, 1.0, 0.0)
-                                        HP_mat[block_slice] = xp.where(
-                                            ok_dev, rx2, HP_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rx2, HP_mat[block_slice],
+                                            HP_mat[block_slice])
                                 else:
                                     if has_X:
                                         gpu_gemm('N', 'N', cmin,
                                                  buff_mat[:nblocks], rx1,
                                                  1.0, 0.0)
-                                        psit_mat[block_slice] = xp.where(
-                                            ok_dev, rx1, psit_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rx1, psit_mat[block_slice],
+                                            psit_mat[block_slice])
                                     if has_P:
                                         gpu_gemm('N', 'N', cmin,
                                                  Pbuf_mat[:nblocks], rp1,
                                                  1.0, 0.0)
-                                        P_mat[block_slice] = xp.where(
-                                            ok_dev, rp1, P_mat[block_slice])
+                                        cond_copy(
+                                            ok_dev, rp1, P_mat[block_slice],
+                                            P_mat[block_slice])
                             elif update_cg:
                                 buff_mat[:block] = (
                                     cmin[:, :block] @ buff_mat[:block])
