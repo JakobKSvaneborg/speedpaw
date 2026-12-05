@@ -358,15 +358,15 @@ class Density:
 
         elif self.ncomponents == 4:
             for a, D_sii in self.D_asii.items():
-                M_vii = D_sii[1:4].real
+                M_vii = as_np(D_sii[1:4].real)
                 magmom_av[a] = np.einsum('vij, ij -> v',
                                          M_vii, self.N0_aii[a])
-                magmom_v += (np.einsum('vij, ij -> v', M_vii,
-                                       self.delta_aiiL[a][:, :, 0]) *
+                delta_ii = as_np(self.delta_aiiL[a][:, :, 0])
+                magmom_v += (np.einsum('vij, ij -> v', M_vii, delta_ii) *
                              sqrt(4 * pi))
             domain_comm.sum(magmom_av)
             domain_comm.sum(magmom_v)
-            magmom_v += self.nt_sR.integrate()[1:]
+            magmom_v += as_np(self.nt_sR.integrate())[1:]
 
         return magmom_v, magmom_av
 

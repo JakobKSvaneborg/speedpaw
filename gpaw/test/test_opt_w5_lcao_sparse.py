@@ -737,6 +737,7 @@ def test_part4_lcao_all_electron_wf_mpi():
 
 def test_phase9c_spinor_lcao_to_uniform_grid():
     """Verify H5 spinor ncomponents==4 LCAOWaveFunctions.to_uniform_grid."""
+    from gpaw.gpu import as_np
     atoms = Atoms('H2', positions=[[2.0, 2.0, 2.0], [2.0, 2.0, 2.8]],
                   cell=[4.5, 4.5, 5.3], pbc=True)
     atoms.calc = GPAW(
@@ -747,7 +748,7 @@ def test_phase9c_spinor_lcao_to_uniform_grid():
     wfs = atoms.calc.dft.ibzwfs._wfs_u[0]
     psit_nsR = wfs.to_uniform_grid(0, 2)
     assert psit_nsR.data.shape[:2] == (2, 2)
-    assert np.all(np.isfinite(psit_nsR.data))
+    assert np.all(np.isfinite(as_np(psit_nsR.data)))
 
     orig_pmi = wfs.P_aMi
     wfs._P_ani = None

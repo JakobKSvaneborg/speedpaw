@@ -175,16 +175,14 @@ def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
     taut_dist = grid.zeros(xp=np)
     psit_dist.add_ked(occ_n, taut_dist)
     taut_g = taut_dist.gather()
-    if comm.rank == 0:
-        assert np.allclose(taut_g.data, taut_ref.data, atol=1e-12)
 
     # GPU PW add_ked parity (serial)
+    taut_gpu = None
     if _HAS_GPU_XP:
         xp_gpu = _GPU_XP
         psit_gpu = pw_ser.from_data(xp_gpu.asarray(psit_ser.data))
         taut_gpu = grid_ser.zeros(xp=xp_gpu)
         psit_gpu.add_ked(occ_n, taut_gpu)
-        assert np.allclose(as_np(taut_gpu.data), taut_ref.data, atol=1e-12)
 
     # UGArray.add_ked CPU vs GPU parity (taut is always real)
     grid_ug = UGDesc(cell=[5.0, 5.2, 5.4], size=[8, 8, 8],
@@ -198,14 +196,12 @@ def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
     taut_ug1 = grid_ug_real.zeros(xp=np)
     ug_dist.add_ked(occ_n, taut_ug1)
     taut_ug1_g = taut_ug1.gather()
+    taut_ug_cp = None
     if _HAS_GPU_XP:
         xp_gpu = _GPU_XP
         taut_ug_cp = grid_ug_real.new(comm=serial_comm).zeros(xp=xp_gpu)
         grid_ug.new(comm=serial_comm).from_data(
             xp_gpu.asarray(ug_ser.data)).add_ked(occ_n, taut_ug_cp)
-        if comm.rank == 0:
-            assert np.allclose(as_np(taut_ug_cp.data), taut_ug1_g.data,
-                               atol=1e-12)
 
     # PWHamiltonian.apply_mgga with comm > 1 and kpt != 0 caches plan3
     dedtaut_ser = grid_ser.empty(xp=np)
@@ -219,14 +215,21 @@ def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
     vt_dist = pw.zeros(nbands, xp=np)
     ham_ser.apply_mgga(dedtaut_ser, psit_ser, vt_ser)
     ham_dist.apply_mgga(dedtaut_dist, psit_dist, vt_dist)
-    assert ham_dist._mgga_plan is not None
     cached_plan = ham_dist._mgga_plan
     ham_dist.apply_mgga(dedtaut_dist, psit_dist, vt_dist)
-    assert ham_dist._mgga_plan is cached_plan
+    reused_plan = ham_dist._mgga_plan
 
     vt_g = vt_dist.gather()
+    assert cached_plan is not None
+    assert reused_plan is cached_plan
     if comm.rank == 0:
+        assert np.allclose(taut_g.data, taut_ref.data, atol=1e-12)
         assert np.allclose(vt_g.data, 2.0 * vt_ser.data, atol=1e-12)
+        if taut_ug_cp is not None:
+            assert np.allclose(as_np(taut_ug_cp.data), taut_ug1_g.data,
+                               atol=1e-12)
+    if taut_gpu is not None:
+        assert np.allclose(as_np(taut_gpu.data), taut_ref.data, atol=1e-12)
 
 
 @pytest.mark.gpu
