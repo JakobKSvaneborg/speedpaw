@@ -1308,39 +1308,84 @@ def find_reciprocal_vectors(ecut: float,
     real = np.issubdtype(dtype, np.floating)
     if real:
         size[2] = size[2] // 2 + 1
-        i_Qc = np.indices(size, np.int16).transpose((1, 2, 3, 0))
-        i_Qc[..., :2] += size[:2] // 2
-        i_Qc[..., :2] %= size[:2]
-        i_Qc[..., :2] -= size[:2] // 2
-    else:
-        i_Qc = np.indices(size, np.int16).transpose((1, 2, 3, 0))
-        half = [s // 2 for s in size]
-        i_Qc += half
-        i_Qc %= size
-        i_Qc -= half
+
+    def _wrapped_axis(s: int) -> np.ndarray:
+        arr = np.arange(s, dtype=np.int16)
+        h = s // 2
+        arr += h
+        arr %= s
+        arr -= h
+        return arr
+
+    s0, s1, s2 = int(size[0]), int(size[1]), int(size[2])
+    h0, h1, h2 = s0 // 2, s1 // 2, s2 // 2
+    i0 = _wrapped_axis(s0)
+    i1 = _wrapped_axis(s1)
+    i2 = np.arange(s2, dtype=np.int16) if real else _wrapped_axis(s2)
 
     # Calculate reciprocal lattice vectors:
     B_cv = 2.0 * pi * np.linalg.inv(cell).T
-    # i_Qc.shape = (-1, 3)
-    G_plus_k_Qv = (i_Qc + kpt) @ B_cv
-
-    ekin = 0.5 * (G_plus_k_Qv**2).sum(axis=3)
-    mask = ekin <= ecut
-
-    assert not mask[size[0] // 2].any()
-    assert not mask[:, size[1] // 2].any()
-    if not real:
-        assert not mask[:, :, size[2] // 2].any()
-    else:
-        assert not mask[:, :, -1].any()
+    kpt_arr = np.asarray(kpt, dtype=np.float64)
+    g0_v = (i0 + kpt_arr[0])[:, None] * B_cv[0]
+    g1_v = (i1 + kpt_arr[1])[:, None] * B_cv[1]
+    g2_v = (i2 + kpt_arr[2])[:, None] * B_cv[2]
 
     if real:
-        mask &= ((i_Qc[..., 2] > 0) |
-                 (i_Qc[..., 1] > 0) |
-                 ((i_Qc[..., 0] >= 0) & (i_Qc[..., 1] == 0)))
+        i1_pos = i1 > 0
+        i2_pos = i2 > 0
+        i1_zero = i1 == 0
 
-    indices = i_Qc[mask]
-    ekin = ekin[mask]
-    G_plus_k = G_plus_k_Qv[mask]
+    g_chunks = []
+    e_chunks = []
+    i0_chunks = []
+    i1_chunks = []
+    i2_chunks = []
 
-    return G_plus_k, ekin, indices.T
+    chunk = max(1, min(s0, 16))
+    for q0 in range(0, s0, chunk):
+        q1 = min(q0 + chunk, s0)
+        g01_v = g0_v[q0:q1, None, :] + g1_v[None, :, :]
+        G_blk = g01_v[:, :, None, :] + g2_v[None, None, :, :]
+        ekin_blk = 0.5 * (
+            G_blk[..., 0]**2 + G_blk[..., 1]**2 + G_blk[..., 2]**2)
+        mask_blk = ekin_blk <= ecut
+
+        if q0 <= h0 < q1:
+            assert not mask_blk[h0 - q0].any()
+        assert not mask_blk[:, h1, :].any()
+        if not real:
+            assert not mask_blk[:, :, h2].any()
+        else:
+            assert not mask_blk[:, :, -1].any()
+
+        if real:
+            i0_nonneg = i0[q0:q1] >= 0
+            mask_blk &= (
+                i2_pos[None, None, :] |
+                i1_pos[None, :, None] |
+                (i0_nonneg[:, None, None] & i1_zero[None, :, None]))
+
+        idx0, idx1, idx2 = np.nonzero(mask_blk)
+        if idx0.size > 0:
+            g_chunks.append(G_blk[idx0, idx1, idx2])
+            e_chunks.append(ekin_blk[idx0, idx1, idx2])
+            i0_chunks.append(i0[q0 + idx0])
+            i1_chunks.append(i1[idx1])
+            i2_chunks.append(i2[idx2])
+
+    if not g_chunks:
+        return (np.empty((0, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.float64),
+                np.empty((3, 0), dtype=np.int16))
+    if len(g_chunks) == 1:
+        G_plus_k = g_chunks[0]
+        ekin = e_chunks[0]
+        indices = np.vstack((i0_chunks[0], i1_chunks[0], i2_chunks[0]))
+    else:
+        G_plus_k = np.concatenate(g_chunks, axis=0)
+        ekin = np.concatenate(e_chunks, axis=0)
+        indices = np.vstack((np.concatenate(i0_chunks),
+                             np.concatenate(i1_chunks),
+                             np.concatenate(i2_chunks)))
+
+    return G_plus_k, ekin, indices

@@ -91,6 +91,9 @@ class XArray(Generic[DomainType], XP):
         super().__init__(xp)
         self._matrix: Matrix | None = None
         self._a2a_stuff: dict[int, tuple[Any, ...]] = {}
+        self._batch_a2a_stuff: dict[int, tuple[Any, ...]] = {}
+        self._a2a_send_buf: Any = None
+        self._a2a_recv_buf: Any = None
 
     def new(self, data=None, dims=None) -> XArray:
         raise NotImplementedError
@@ -161,33 +164,162 @@ class XArray(Generic[DomainType], XP):
         assert extra == prod(buffer_mX.mydims[1:])
         if extra > 1:
             raise NotImplementedError('TODO, but currently not needed.')
-        for m, start in enumerate(range(0, b, comm.size * nm)):
-            end = min(start + comm.size * nm, b)
+
+        xp = self.xp
+        P = comm.size
+        rank = comm.rank
+        ng = self.desc.shape[0]
+        myng = self.desc.myshape[0]
+        maxmyng = self.desc.maxmysize
+        n_full_g = (ng // maxmyng) if (maxmyng > 0 and ng > 0) else 0
+        rem_g = (ng - n_full_g * maxmyng) if (maxmyng > 0 and ng > 0) else 0
+        supports_64bit = (
+            getattr(comm, 'backend', None) == 'cgpaw' or
+            getattr(getattr(comm, 'comm', None), 'backend', None) == 'cgpaw')
+        itemsize = self.data.dtype.itemsize
+        limit_32 = 2**31 - 1
+
+        def _get_staging(attr: str, needed: int):
+            buf = getattr(self, attr)
+            if (buf is not None and buf.size >= needed and
+                    buf.dtype == self.data.dtype):
+                return buf[:needed]
+            new_buf = xp.empty(needed, dtype=self.data.dtype)
+            if needed * itemsize <= 256 * 1024 * 1024:
+                setattr(self, attr, new_buf)
+            return new_buf
+
+        for m, start in enumerate(range(0, b, P * nm)):
+            end = min(start + P * nm, b)
             in_data = self.data[start:end]
-            max_offset = min(nm, (b - start + comm.size - 1) // comm.size)
+            n_tile = end - start
+            max_offset = min(nm, (b - start + P - 1) // P)
 
-            for offset_index in range(0, max_offset):
-                tmp = in_data[
-                    offset_index * comm.size:(offset_index + 1) * comm.size]
-                ssize_r, soffset_r, rsize_r, roffset_r = \
-                    self.a2a_stuff(tmp.shape[0])
-                comm.alltoallv(tmp.ravel(), ssize_r, soffset_r,
-                               buffer_data[offset_index], rsize_r, roffset_r)
+            if (not supports_64bit and
+                    max(n_tile * myng, max_offset * ng) * itemsize > limit_32):
+                step = max(1, limit_32 // max(
+                    1, max(P * myng, ng) * itemsize))
+            else:
+                step = max_offset
 
-            mybands = np.arange(start + comm.rank, end, comm.size)
+            # Forward alltoallv(s)
+            o_dst = 0
+            for o0 in range(0, max_offset, step):
+                o1 = min(o0 + step, max_offset)
+                in_sub = in_data[o0 * P:o1 * P]
+                n_sub = in_sub.shape[0]
+                m_sub = o1 - o0
+                n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r = (
+                    self._batch_a2a_info(n_sub))
+
+                if m_sub <= 1 and in_sub.flags.c_contiguous:
+                    send_buf = in_sub.ravel()
+                elif n_sub == 0 or myng == 0:
+                    send_buf = in_sub.ravel()
+                else:
+                    send_buf = _get_staging('_a2a_send_buf', n_sub * myng)
+                    rem = n_sub % P
+                    if rem == 0:
+                        send_buf.reshape((P, m_sub, myng))[:] = xp.moveaxis(
+                            in_sub.reshape((m_sub, P, myng)), 0, 1)
+                    else:
+                        n_full_rows = (m_sub - 1) * P
+                        in_full = in_sub[:n_full_rows].reshape(
+                            (m_sub - 1, P, myng))
+                        p1 = send_buf[:rem * m_sub * myng].reshape(
+                            (rem, m_sub, myng))
+                        p1[:, :-1, :] = xp.moveaxis(
+                            in_full[:, :rem, :], 0, 1)
+                        p1[:, -1, :] = in_sub[n_full_rows:]
+                        p2 = send_buf[rem * m_sub * myng:].reshape(
+                            (P - rem, m_sub - 1, myng))
+                        p2[:] = xp.moveaxis(in_full[:, rem:, :], 0, 1)
+
+                if n_my_sub == 0:
+                    recv_buf = buffer_data[:0].ravel()
+                    comm.alltoallv(send_buf, ssize_r, soffset_r,
+                                   recv_buf, rsize_r, roffset_r)
+                elif (n_my_sub == 1 and
+                      buffer_data[o_dst:o_dst + 1].flags.c_contiguous):
+                    recv_buf = buffer_data[o_dst:o_dst + 1].ravel()
+                    comm.alltoallv(send_buf, ssize_r, soffset_r,
+                                   recv_buf, rsize_r, roffset_r)
+                else:
+                    recv_buf = _get_staging('_a2a_recv_buf', n_my_sub * ng)
+                    comm.alltoallv(send_buf, ssize_r, soffset_r,
+                                   recv_buf, rsize_r, roffset_r)
+                    dst = buffer_data[o_dst:o_dst + n_my_sub]
+                    off = n_full_g * n_my_sub * maxmyng
+                    if n_full_g > 0:
+                        dst[:, :n_full_g * maxmyng].reshape(
+                            (n_my_sub, n_full_g, maxmyng))[:] = xp.moveaxis(
+                                recv_buf[:off]
+                                .reshape((n_full_g, n_my_sub, maxmyng)),
+                                0, 1)
+                    if rem_g > 0:
+                        dst[:, n_full_g * maxmyng:] = recv_buf[off:].reshape(
+                            (n_my_sub, rem_g))
+                o_dst += n_my_sub
+
+            mybands = np.arange(start + rank, end, P)
             yield mybands, buffer_mX[:len(mybands)]
 
             if out_nX is None:
                 continue
 
             out_data = out_nX.data[start:end]
-            for offset_index in range(0, max_offset):
-                tmp = out_data[
-                    offset_index * comm.size:(offset_index + 1) * comm.size]
-                ssize_r, soffset_r, rsize_r, roffset_r = \
-                    self.a2a_stuff(tmp.shape[0])
-                comm.alltoallv(buffer_data[offset_index], rsize_r, roffset_r,
-                               tmp.ravel(), ssize_r, soffset_r)
+            o_src = 0
+            for o0 in range(0, max_offset, step):
+                o1 = min(o0 + step, max_offset)
+                out_sub = out_data[o0 * P:o1 * P]
+                n_sub = out_sub.shape[0]
+                m_sub = o1 - o0
+                n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r = (
+                    self._batch_a2a_info(n_sub))
+
+                if n_my_sub == 0:
+                    recv_buf = buffer_data[:0].ravel()
+                elif (n_my_sub == 1 and
+                      buffer_data[o_src:o_src + 1].flags.c_contiguous):
+                    recv_buf = buffer_data[o_src:o_src + 1].ravel()
+                else:
+                    recv_buf = _get_staging('_a2a_recv_buf', n_my_sub * ng)
+                    src = buffer_data[o_src:o_src + n_my_sub]
+                    off = n_full_g * n_my_sub * maxmyng
+                    if n_full_g > 0:
+                        recv_buf[:off].reshape(
+                            (n_full_g, n_my_sub, maxmyng))[:] = xp.moveaxis(
+                                src[:, :n_full_g * maxmyng]
+                                .reshape((n_my_sub, n_full_g, maxmyng)),
+                                0, 1)
+                    if rem_g > 0:
+                        recv_buf[off:] = src[:, n_full_g * maxmyng:].ravel()
+
+                if m_sub <= 1 and out_sub.flags.c_contiguous:
+                    comm.alltoallv(recv_buf, rsize_r, roffset_r,
+                                   out_sub.ravel(), ssize_r, soffset_r)
+                else:
+                    send_buf = _get_staging('_a2a_send_buf', n_sub * myng)
+                    comm.alltoallv(recv_buf, rsize_r, roffset_r,
+                                   send_buf, ssize_r, soffset_r)
+                    if n_sub > 0 and myng > 0:
+                        rem = n_sub % P
+                        if rem == 0:
+                            out_sub.reshape((m_sub, P, myng))[:] = xp.moveaxis(
+                                send_buf.reshape((P, m_sub, myng)), 0, 1)
+                        else:
+                            n_full_rows = (m_sub - 1) * P
+                            out_full = out_sub[:n_full_rows].reshape(
+                                (m_sub - 1, P, myng))
+                            p1 = send_buf[:rem * m_sub * myng].reshape(
+                                (rem, m_sub, myng))
+                            out_full[:, :rem, :] = xp.moveaxis(
+                                p1[:, :-1, :], 0, 1)
+                            out_sub[n_full_rows:] = p1[:, -1, :]
+                            p2 = send_buf[rem * m_sub * myng:].reshape(
+                                (P - rem, m_sub - 1, myng))
+                            out_full[:, rem:, :] = xp.moveaxis(p2, 0, 1)
+                o_src += n_my_sub
 
     def sanity_check(self) -> None:
         """Sanity check."""
@@ -440,6 +572,34 @@ class XArray(Generic[DomainType], XP):
             rsize_r[-1] = ng - roffset_r[-1]
         info = (ssize_r, soffset_r, rsize_r, roffset_r)
         self._a2a_stuff[N] = info
+        return info
+
+    def _batch_a2a_info(self, n_sub: int):
+        info = self._batch_a2a_stuff.get(n_sub)
+        if info is not None:
+            return info
+
+        comm = self.desc.comm
+        P = comm.size
+        myng = self.desc.myshape[0]
+        q, rem = divmod(n_sub, P)
+        counts_p = np.full(P, q, dtype=int)
+        if rem > 0:
+            counts_p[:rem] += 1
+        ssize_r = counts_p * myng
+        soffset_r = np.zeros(P, dtype=int)
+        if P > 1:
+            np.cumsum(ssize_r[:-1], out=soffset_r[1:])
+
+        n_my_sub = int(counts_p[comm.rank])
+        rsize_1_r = self.a2a_stuff(P)[2]
+        rsize_r = rsize_1_r * n_my_sub
+        roffset_r = np.zeros(P, dtype=int)
+        if P > 1:
+            np.cumsum(rsize_r[:-1], out=roffset_r[1:])
+
+        info = (n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r)
+        self._batch_a2a_stuff[n_sub] = info
         return info
 
 
