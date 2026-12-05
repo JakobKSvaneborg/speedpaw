@@ -416,8 +416,12 @@ def irfftn_patch(B, shape):
     A[..., :B.shape[-1]] = B
     n_neg = shape[-1] - B.shape[-1]
     if n_neg > 0:
-        inv_ind1 = (-xp.arange(B.shape[-3])) % B.shape[-3]
-        inv_ind2 = (-xp.arange(B.shape[-2])) % B.shape[-2]
+        inv_ind1 = xp.arange(B.shape[-3])
+        if B.shape[-3] > 1:
+            inv_ind1[1:] = B.shape[-3] - inv_ind1[1:]
+        inv_ind2 = xp.arange(B.shape[-2])
+        if B.shape[-2] > 1:
+            inv_ind2[1:] = B.shape[-2] - inv_ind2[1:]
         inv_ind3 = xp.arange(n_neg, 0, -1)
         A[..., B.shape[-1]:] = B[
             ..., inv_ind1[:, None, None], inv_ind2[None, :, None],

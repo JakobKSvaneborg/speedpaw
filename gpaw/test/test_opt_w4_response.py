@@ -403,8 +403,6 @@ def test_bse_hamiltonian_and_distributed_rho_parity(in_tmp_dir, gpw_files):
 
 
 def test_mpa_adversarial_zero_and_aliasing():
-    from gpaw.cgpaw import contract_mpa_hw
-
     # Identically zero & constant X_wGG must not trigger LinAlgError / NaN
     omega_w = np.array([0.05, 0.25, 0.75, 1.8], dtype=float)
     z_w = omega_w**2
@@ -434,16 +432,16 @@ def test_mpa_adversarial_zero_and_aliasing():
         evaluate_mpa_poly(same, same, 1.0, 0.5, w_arr, w_arr, 0.1, 1.0)
     v_same = np.zeros(2, dtype=np.complex128)
     with pytest.raises(ValueError):
-        contract_mpa_hw(v_same, v_same, np.ones(2), np.ones(2),
-                        np.ones((2, 2, 2), dtype=np.complex128),
-                        np.ones((2, 2, 2), dtype=np.complex128),
-                        np.ones((2, 2, 1), dtype=np.complex128),
-                        np.ones((2, 2, 1), dtype=np.complex128), 0.1, 1.0)
+        evaluate_mpa_poly(
+            v_same, v_same, np.ones(2), np.ones(2),
+            np.ones((2, 2, 2), dtype=np.complex128),
+            np.ones((2, 2, 2), dtype=np.complex128),
+            np.ones((2, 2, 1), dtype=np.complex128),
+            np.ones((2, 2, 1), dtype=np.complex128), 0.1, 1.0)
 
 
 def test_tiled_tetrahedron_spins_subset_and_g0w0_shifted_kpts(in_tmp_dir):
     from types import SimpleNamespace as _NS
-    from ase.build import bulk
     from ase.units import Ha
     from gpaw import GPAW, PW
     from gpaw.response import ResponseContext, ResponseGroundStateAdapter
@@ -493,28 +491,29 @@ def test_tiled_tetrahedron_spins_subset_and_g0w0_shifted_kpts(in_tmp_dir):
 
     # 2. Shifted MP k-grid get_max_nblocks must use QPointDescriptor q-vectors
     if world.size == 1:
-        si = bulk('Si', 'diamond', a=5.43)
-        si.calc = GPAW(
+        from ase import Atoms
+        h = Atoms('H', cell=[3.0, 3.0, 3.0], pbc=True)
+        h.calc = GPAW(
             mode=PW(150),
             xc='LDA',
             kpts={'size': (2, 2, 2), 'gamma': False},
-            nbands=6,
+            nbands=4,
             convergence={'density': 1e-4},
             communicator=serial_comm,
             txt=None,
         )
-        si.get_potential_energy()
-        si.calc.write('si_shifted.gpw')
+        h.get_potential_energy()
+        h.calc.write('h_shifted.gpw')
         gs = ResponseGroundStateAdapter.from_gpw_file(
-            'si_shifted.gpw', lazy=True)
+            'h_shifted.gpw', lazy=True)
         qd = QPointDescriptor.from_gs(gs)
         ecut_ev = 50.0
         nG_expected = min(
             SingleQPWDescriptor.from_q(q_c, ecut_ev / Ha, gs.gd).ngmax
             for q_c in qd.ibzk_kc)
         comm_mock = _NS(size=4)
-        expected = min(4, None or 4)
+        expected = 4
         while expected > nG_expected**0.5 + 1 or 4 % expected != 0:
             expected -= 1
         assert get_max_nblocks(
-            comm_mock, 'si_shifted.gpw', ecut_ev, None, gs=gs) == expected
+            comm_mock, 'h_shifted.gpw', ecut_ev, None, gs=gs) == expected

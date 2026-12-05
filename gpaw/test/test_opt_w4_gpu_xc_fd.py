@@ -560,21 +560,29 @@ def test_fd_precond_subnormal_and_nan_propagation(mpi):
 
 
 def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
+    import sys
     from ase import Atoms
     from gpaw.dft import DFT
+    from gpaw.gpu import cupyx
     import gpaw.new.pw.hamiltonian as pw_ham_mod
 
     # 1. fftw.irfftn_patch on size_c[2]==1 and even size_c[2]==6
     rng = np.random.default_rng(91)
-    b1 = rng.normal(size=(1, 4, 4, 1)) + 0j
-    rec1 = fftw.irfftn_patch(cpupy.asarray(b1), (1, 4, 4, 1))
-    assert np.allclose(rec1._data, np.fft.irfftn(
-        b1, s=(4, 4, 1), axes=(-3, -2, -1)), atol=1e-12)
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, 'cupy', cpupy)
+        m.setattr(
+            cupyx.scipy.fft, 'ifftn',
+            lambda a, axes=None: cpupy.asarray(
+                np.fft.ifftn(a._data, axes=axes)))
+        b1 = rng.normal(size=(1, 4, 4, 1)) + 0j
+        rec1 = fftw.irfftn_patch(cpupy.asarray(b1), (1, 4, 4, 1))
+        assert np.allclose(rec1._data, np.fft.irfftn(
+            b1, s=(4, 4, 1), axes=(-3, -2, -1)), atol=1e-12)
 
-    x6 = rng.normal(size=(2, 4, 4, 6))
-    spec6 = np.fft.rfftn(x6, axes=(-3, -2, -1))
-    rec6 = fftw.irfftn_patch(cpupy.asarray(spec6), (2, 4, 4, 6))
-    assert np.allclose(rec6._data, x6, atol=1e-12)
+        x6 = rng.normal(size=(2, 4, 4, 6))
+        spec6 = np.fft.rfftn(x6, axes=(-3, -2, -1))
+        rec6 = fftw.irfftn_patch(cpupy.asarray(spec6), (2, 4, 4, 6))
+        assert np.allclose(rec6._data, x6, atol=1e-12)
 
     # 2. SpinorPWHamiltonian with nb >= 2 and use_gpu_spinor=True path
     pw = PWDesc(ecut=12.0, cell=[4.5, 4.5, 4.5], kpt=[0.1, 0.2, 0.3],
@@ -593,7 +601,7 @@ def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
 
     def _fake_spinor_kernel():
         def _k(a, b, v, x, y, z, out0, out1):
-            called.append(a.flags.c_contiguous)
+            called.append(a._data.flags.c_contiguous)
             iy = y * 1j
             out0[:] = a * (v + z) + b * (x - iy)
             out1[:] = a * (x + iy) + b * (v - z)

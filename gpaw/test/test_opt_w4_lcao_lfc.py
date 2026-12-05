@@ -481,7 +481,6 @@ def test_lfc_adversarial_validation():
 def test_lcao_forces_global_ni_parity(monkeypatch):
     from gpaw.core.matrix import HAS_SCALAPACK
     import gpaw.cgpaw as cgpaw
-    from gpaw.dft import DFT
 
     # 1. Verify scalapack_redist rejects non-float64/complex128 dtypes
     if HAS_SCALAPACK:
@@ -495,14 +494,14 @@ def test_lcao_forces_global_ni_parity(monkeypatch):
     # Must not deadlock regardless of _MAX_TCI_CACHE_BYTES
     atoms = Atoms('H2', positions=[[0.5, 0.5, 0.5], [0.5, 0.5, 1.3]],
                   cell=[8.0, 8.0, 8.0], pbc=True)
-    dft_ref = DFT(atoms, mode={'name': 'lcao', 'basis': 'sz(dzp)'},
-                  xc='LDA', communicator=world, txt=None)
-    dft_ref.converge()
-    f_ref = dft_ref.forces()
+    a1 = atoms.copy()
+    a1.calc = GPAW(mode='lcao', basis='sz(dzp)', xc='LDA',
+                   communicator=world, txt=None)
+    f_ref = a1.get_forces()
 
     monkeypatch.setattr(lcao_forces, '_MAX_TCI_CACHE_BYTES', 1)
-    dft_stream = DFT(atoms, mode={'name': 'lcao', 'basis': 'sz(dzp)'},
-                     xc='LDA', communicator=world, txt=None)
-    dft_stream.converge()
-    f_stream = dft_stream.forces()
+    a2 = atoms.copy()
+    a2.calc = GPAW(mode='lcao', basis='sz(dzp)', xc='LDA',
+                   communicator=world, txt=None)
+    f_stream = a2.get_forces()
     assert np.allclose(f_stream, f_ref, atol=1e-11)

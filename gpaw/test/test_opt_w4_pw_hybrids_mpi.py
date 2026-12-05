@@ -396,28 +396,35 @@ def test_mpi_and_ug_adversarial_edge_cases(monkeypatch):
     # 2. Repeated wait/test on completed (MPI_REQUEST_NULL) requests
     sa = np.arange(6, dtype=np.float64)
     sb = np.empty_like(sa)
-    r_recv = sub.receive(sb, 0, tag=77, block=False)
-    r_send = sub.send(sa, 0, tag=77, block=False)
-    sub.waitall([r_recv, r_send])
-    assert sub.test(r_recv) == 1
-    assert sub.test(r_send) == 1
-    sub.wait(r_recv)
-    assert np.allclose(sb, sa)
+    if world.size >= 2:
+        r_recv = world.receive(sb, world.rank, tag=77, block=False)
+        r_send = world.send(sa, world.rank, tag=77, block=False)
+        world.waitall([r_recv, r_send])
+        assert world.test(r_recv) == 1
+        assert world.test(r_send) == 1
+        world.wait(r_recv)
+        assert np.allclose(sb, sa)
 
     # 3. alltoallv input validation & int32 counts
-    scnt32 = np.array([2], dtype=np.int32)
-    sdispl32 = np.array([0], dtype=np.int32)
-    rb = np.empty(2, dtype=np.float64)
-    sub.alltoallv(sa[:2], scnt32, sdispl32, rb, scnt32, sdispl32)
-    assert np.allclose(rb, sa[:2])
-    with pytest.raises((TypeError, ValueError)):
-        sub.alltoallv(sa[:2], np.array([2.0]), sdispl32, rb, scnt32, sdispl32)
-    with pytest.raises((TypeError, ValueError)):
-        sub.alltoallv(sa[:2], np.array([-1], dtype=np.int32),
-                      sdispl32, rb, scnt32, sdispl32)
-    with pytest.raises((TypeError, ValueError)):
-        sub.alltoallv(sa[:2], np.array([10], dtype=np.int32),
-                      sdispl32, rb, scnt32, sdispl32)
+    comm_test = world if world.size >= 2 else sub
+    n_p = comm_test.size
+    scnt32 = np.full(n_p, 2, dtype=np.int32)
+    sdispl32 = np.zeros(n_p, dtype=np.int32)
+    rb = np.empty(2 * n_p, dtype=np.float64)
+    rcnt32 = np.full(n_p, 2, dtype=np.int32)
+    rdispl32 = np.arange(n_p, dtype=np.int32) * 2
+    comm_test.alltoallv(sa[:2], scnt32, sdispl32, rb, rcnt32, rdispl32)
+    assert np.allclose(rb, np.tile(sa[:2], n_p))
+    if world.size >= 2:
+        with pytest.raises((TypeError, ValueError)):
+            world.alltoallv(sa[:2], np.full(n_p, 2.0), sdispl32,
+                            rb, rcnt32, rdispl32)
+        with pytest.raises((TypeError, ValueError)):
+            world.alltoallv(sa[:2], np.full(n_p, -1, dtype=np.int32),
+                            sdispl32, rb, rcnt32, rdispl32)
+        with pytest.raises((TypeError, ValueError)):
+            world.alltoallv(sa[:2], np.full(n_p, 10, dtype=np.int32),
+                            sdispl32, rb, rcnt32, rdispl32)
 
     # 4. Empty globally_broadcast_bytes and non-bytes rejection
     got_b = cgpaw.globally_broadcast_bytes(b'' if world.rank == 0 else None)

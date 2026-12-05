@@ -629,9 +629,10 @@ class PPCG(PWFDEigensolver):
                     # stability. Here, we use the exponent -0.25, which
                     # makes the diagonal elements closer to 1, by a
                     # factor of sqrt(X), with X being the previous diagonal.
-                    diag_s = xp.diag(S_bb)[block:]
-                    diag_scale_b = xp.where(
-                        diag_s > 1e-30, diag_s, 1.0)**(-0.25)
+                    diag_s = xp.real(xp.diag(S_bb)[block:])
+                    diag_scale_b = (
+                        0.5 * (diag_s + 1e-30 + xp.abs(diag_s - 1e-30))
+                    )**(-0.25)
                     S_bb[block:, :] *= diag_scale_b[:, None]
                     S_bb[block:, block:] *= diag_scale_b[None, :]
                     H_bb[block:, :] *= diag_scale_b[:, None]
