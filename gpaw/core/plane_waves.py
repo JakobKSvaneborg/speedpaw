@@ -1006,43 +1006,63 @@ class PWArray(XArray[PWDesc]):
         pw = psit_nG.desc
         xp = psit_nG.xp
         domain_comm = pw.comm
+        occ_arr = np.asarray(occ_n, dtype=float)
+        mask = np.abs(occ_arr) > 0.0
+        if not mask.any():
+            return
 
-        # Undistributed work arrays:
-        dpsit1_R = taut_R.desc.new(comm=None, dtype=pw.dtype).empty(xp=xp)
-        pw1 = pw.new(comm=None)
-        psit_xG = pw1.empty(1, xp=xp)
-        iGpsit1_G = pw1.empty(xp=xp)
-        taut1_R = taut_R.desc.new(comm=None).zeros(xp=xp)
-        Gplusk1_Gv = pw1.reciprocal_vectors()
-        from gpaw.gpu import as_xp
-        Gplusk1_Gv = as_xp(Gplusk1_Gv, xp=xp)
+        idx = np.flatnonzero(mask)
+        f_active = occ_arr[idx]
+        n_active = len(f_active)
+        if idx[-1] - idx[0] + 1 == n_active:
+            psit_active = psit_nG[int(idx[0]):int(idx[-1]) + 1]
+        else:
+            psit_active = pw.from_data(psit_nG.data[xp.asarray(idx)])
 
-        (N,) = psit_nG.mydims
-        for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG):
-            # TODO: Vectorize me
-            if len(y) == 0:
-                # This rank got no data
-                continue
+        B = min(n_active, 16 if xp is not np else 4)
+        desc0 = taut_R.desc.new(comm=None, dtype=pw.dtype)
+        pw0 = pw.new(comm=None)
+        plan = desc0.fft_plans(blocksize=3 * B, xp=xp)
+        Gplusk1_Gv = pw0.reciprocal_vectors(xp)
+        iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
+        nG = pw0.myshape[0]
+        iG_buf = xp.empty((3, B, nG), dtype=psit_nG.data.dtype)
 
-            f = occ_n[y][0]
-            psit1_G = psit_yG[0]
+        direct_local = (domain_comm.size == 1 and taut_R.desc.comm.size == 1)
+        taut_target = (taut_R if direct_local
+                       else taut_R.desc.new(comm=None).zeros(xp=xp))
 
-            if f == 0.0:
-                continue
-            for v in range(3):
-                iGpsit1_G.data[:] = psit1_G.data
-                iGpsit1_G.data *= 1j * Gplusk1_Gv[:, v]
-                iGpsit1_G.ifft(out=dpsit1_R)
-                if xp is np:
-                    add_to_density(0.5 * f, dpsit1_R.data, taut1_R.data)
-                else:
-                    add_to_density_gpu(cp.array([0.5 * f]),
-                                       dpsit1_R.data[np.newaxis],
-                                       taut1_R.data)
-        domain_comm.sum(taut1_R.data)
-        tmp_R = taut_R.new()
-        tmp_R.scatter_from(taut1_R)
-        taut_R.data += tmp_R.data
+        def _accum_batch(coef_yG, f_y):
+            ny = len(f_y)
+            ny3 = 3 * ny
+            tmp_3yG = iG_buf[:, :ny, :]
+            xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
+            plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw0)
+            dpsit_3yR = plan.tmp_R[:ny3]
+            if xp is np:
+                w_3y = np.tile(0.5 * f_y, 3)
+                for w, dpsit_R in zip(w_3y, dpsit_3yR):
+                    add_to_density(float(w), dpsit_R, taut_target.data)
+            else:
+                w_3y = xp.asarray(np.tile(0.5 * f_y, 3), dtype=float)
+                add_to_density_gpu(w_3y, dpsit_3yR, taut_target.data)
+
+        if domain_comm.size == 1:
+            for b0 in range(0, n_active, B):
+                b1 = min(b0 + B, n_active)
+                _accum_batch(psit_active.data[b0:b1], f_active[b0:b1])
+        else:
+            psit_yG = pw0.empty(B, xp=xp)
+            for n_x, psit_xG in psit_active.fullshape_iter_by_dims(psit_yG):
+                if len(n_x) == 0:
+                    continue
+                _accum_batch(psit_xG.data, f_active[n_x])
+
+        if not direct_local:
+            domain_comm.sum(taut_target.data)
+            tmp_R = taut_R.new()
+            tmp_R.scatter_from(taut_target)
+            taut_R.data += tmp_R.data
 
     def transform(self,
                   U_cc: np.ndarray,
@@ -1081,11 +1101,13 @@ class PWArray(XArray[PWDesc]):
                 mode='wrap')
             G1_G2[outside_G2] = G_Q[Q2_G]
         assert -1 not in G1_G2
-        data = np.ascontiguousarray(self.data[..., G1_G2])
+        data = self.xp.ascontiguousarray(
+            self.data[..., self.xp.asarray(G1_G2)])
         if pw1.dtype == float:
-            data.imag[..., outside_G2] = -data.imag[..., outside_G2]
+            outside_xp = self.xp.asarray(outside_G2)
+            data.imag[..., outside_xp] = -data.imag[..., outside_xp]
         if complex_conjugate:
-            np.negative(data.imag, data.imag)
+            data.imag *= -1
         return PWArray(pw2, self.dims, self.comm, data)
 
     def trace_inner_product(self, other: PWArray) -> float:

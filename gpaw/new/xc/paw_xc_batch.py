@@ -143,6 +143,8 @@ def pack_xc_batches(D_asii, V_aL, setups, *, functional,
         from gpaw.new.xc.lda_xc_batch import LDAXCCorrection as cls
     elif xc_type == 'GGA':
         from gpaw.new.xc.gga_xc_batch import GGAXCCorrection as cls
+    elif xc_type == 'MGGA':
+        from gpaw.new.xc.mgga_xc_batch import MGGAXCCorrection as cls
     else:
         raise ValueError(
             f'Unsupported XC functional for PAW batching: '

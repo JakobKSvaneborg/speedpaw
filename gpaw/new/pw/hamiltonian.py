@@ -257,9 +257,16 @@ class PWHamiltonian(Hamiltonian):
                 vt_nG.data[n1:n2] += vt_3yG.sum(axis=0)
             return
 
+        grid_local = dedtaut_R.desc.new(comm=None, dtype=pw.dtype)
+        plan3_key = (3, grid_local.dtype,
+                     tuple(int(s) for s in grid_local.size_c), xp)
+        if self._mgga_plan_key != plan3_key:
+            self._mgga_plan = grid_local.fft_plans(
+                xp=xp, blocksize=3, flags=MEASURE)
+            self._mgga_plan_key = plan3_key
+        plan3 = self._mgga_plan
+        assert plan3 is not None
         dpsit_3R = dedtaut_R.desc.new(dtype=pw.dtype).empty(3, xp=xp)
-        plan3 = dedtaut_R.desc.new(comm=None, dtype=pw.dtype).fft_plans(
-            xp=xp, blocksize=3)
         tmp_3G = pw.empty(3, xp=xp)
         is_master = dpsit_3R.desc.comm.rank == 0
         Q_G = (pw.indices(plan3.tmp_Q.shape[-3:], gpu=(xp is not np))
@@ -267,7 +274,7 @@ class PWHamiltonian(Hamiltonian):
         scale = 3.0 / plan3.tmp_R.size
         for psit_G, vt_G in zips(psit_nG, vt_nG):
             xp.multiply(psit_G.data[None, :], iG_vG, tmp_3G.data)
-            tmp_3G.ifft(out=dpsit_3R, plan=plan3)
+            tmp_3G.ifft(out=dpsit_3R, plan=plan3, periodic=True)
             dpsit_3R.data *= dedtaut_R.data
             gathered = dpsit_3R.gather()
             if is_master:

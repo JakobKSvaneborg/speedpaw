@@ -6,7 +6,7 @@ from collections.abc import Callable
 import numpy as np
 
 from gpaw.core import UGArray, UGDesc
-from gpaw.gpu import einsum
+from gpaw.gpu import as_np, cpupy, cupy_is_fake, einsum
 from gpaw.new import zips
 from gpaw.new.c import (add_to_density, add_to_density_gpu, evaluate_lda_gpu,
                         evaluate_pbe_gpu)
@@ -15,10 +15,10 @@ from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 from gpaw.typing import Array2D
 from gpaw.xc import XC
 from gpaw.xc.functional import XCFunctional as OldXCFunctional
-from gpaw.xc.gga import add_gradient_correction
+from gpaw.xc.gga import add_gradient_correction, get_gradient_ops
 from gpaw.xc.hybrid import HybridXC as OldHybridXC
 from gpaw.xc.libvdwxc import VDWXC
-from gpaw.xc.mgga import MGGA
+from gpaw.xc.mgga import MGGA, PurePython2DMGGAKernel
 from gpaw.xc.qna import QNA
 from gpaw.xc.vdw import VDWFunctionalBase
 from gpaw.mpi import serial_comm
@@ -51,7 +51,7 @@ def create_functional(xc: OldXCFunctional | str | dict,
     elif xc.type == 'GGA':
         functional = GGAFunctional(xc, grid, xp)
     elif xc.type == 'MGGA':
-        functional = MGGAFunctional(xc, grid)
+        functional = MGGAFunctional(xc, grid, xp)
     elif xc.type == 'GLLB':
         from gpaw.dft import LegacyGPAWError
         raise LegacyGPAWError
@@ -78,6 +78,8 @@ class Functional:
         self.name = self.xc.name
         self.type = self.xc.type
         self.xc.xp = xp
+        if isinstance(self.xc, VDWXC):
+            self.xc.semilocal_xc.xp = xp
         self.xc.set_grid_descriptor(grid._gd)
         self.exx_fraction = 0.0
         self.exx_omega = 0.0
@@ -100,17 +102,19 @@ class Functional:
     def calculate_paw_corrections(self, setups, D_asii, V_aL):
         """Calculate a local collection of PAW corrections.
 
-        Supports collinear LDA, GGA, and VDWXC (with GGA semilocal XC)
-        functionals.  Unsupported functionals and density layouts retain
-        the established atom loop.
+        Supports collinear LDA, GGA, MGGA, and VDWXC (with GGA/MGGA
+        semilocal XC) functionals.  Unsupported functionals and density
+        layouts retain the established atom loop.
         """
         xc = getattr(self, 'xc', None)
         if xc is None or not hasattr(D_asii, 'mydims'):
             return None
         xc_base = xc.semilocal_xc if isinstance(xc, VDWXC) else xc
+        kernel = getattr(xc_base, 'kernel', None)
         supported = (
-            getattr(xc_base, 'type', None) in {'LDA', 'GGA'}
-            and hasattr(xc_base, 'kernel')
+            getattr(xc_base, 'type', None) in {'LDA', 'GGA', 'MGGA'}
+            and kernel is not None
+            and not isinstance(kernel, PurePython2DMGGAKernel)
             and not isinstance(xc_base, QNA)
             and getattr(xc_base, 'name', None) != 'QNA'
             and D_asii.mydims[0] in {1, 2})
@@ -131,6 +135,64 @@ class Functional:
     def get_setup_name(self) -> str:
         return self.setup_name
 
+    def _evaluate_xc_cpu(self, args):
+        if 'vdW' not in self.name:
+            self.xc.kernel.calculate(*args)
+        elif isinstance(self.xc, VDWXC):
+            libvdwxc = self.xc.libvdwxc
+            nspins = args[1].shape[0]
+            if libvdwxc is None or self.xc._nspins != nspins:
+                self.xc._nspins = nspins
+                self.xc.initialize_backend(self.xc.gd)
+            self.xc.semilocal_xc.kernel.calculate(*args)
+            self.xc.calculate_vdw(*args[:5])
+        else:
+            assert isinstance(self.xc, VDWFunctionalBase)
+            self.xc.kernel.calculate(*args)
+            self.xc.calculate_correlation(*args[:5])
+
+    def _evaluate_xc_args(self, args_ug: list[UGArray]) -> None:
+        args = [a.data for a in args_ug]
+        if self.xp is np:
+            if len(args) == 3:
+                self.xc.kernel.calculate(*args)
+            else:
+                self._evaluate_xc_cpu(args)
+            return
+
+        real_gpu = (self.xp is not cpupy and not cupy_is_fake)
+        is_vdw = isinstance(self.xc, (VDWXC, VDWFunctionalBase))
+        if real_gpu and not is_vdw:
+            if len(args) == 3 and self.name == 'LDA':
+                evaluate_lda_gpu(args[1], args[2], args[0])
+                return
+            if len(args) == 5 and self.name == 'PBE':
+                evaluate_pbe_gpu(args[1], args[2], args[0], args[3], args[4])
+                return
+            kernel = getattr(self.xc, 'kernel', None)
+            if getattr(kernel, 'gpu_available', False):
+                kernel.calculate_gpu(*args)
+                return
+
+        # Host staging fallback for non-GPU kernels, VDWXC, or fake CuPy:
+        cpu_args = []
+        for idx, arr in enumerate(args):
+            if idx in (1, 3, 5):  # n_sg, sigma_xg, tau_sg (inputs)
+                cpu_args.append(np.ascontiguousarray(as_np(arr)))
+            elif idx == 0:  # e_r (output)
+                cpu_args.append(np.empty(arr.shape, dtype=arr.dtype))
+            else:  # dedn_sg, dedsigma_xg, dedtau_sg (outputs, zero-init)
+                cpu_args.append(np.zeros(arr.shape, dtype=arr.dtype))
+
+        if len(cpu_args) == 3:
+            self.xc.kernel.calculate(*cpu_args)
+        else:
+            self._evaluate_xc_cpu(cpu_args)
+
+        for idx in (0, 2, 4, 6):
+            if idx < len(args):
+                args[idx][:] = self.xp.asarray(cpu_args[idx])
+
     def stress_contribution(self,
                             ibzwfs,
                             density,
@@ -139,8 +201,8 @@ class Functional:
         args, kwargs = self._args(ibzwfs, density, interpolate)
         dist_dens = self.grid.comm.size != ibzwfs.domain_comm.size
         if ibzwfs.kpt_band_comm.rank == 0 or dist_dens:
-            if self.xp is np:
-                if isinstance(self.xc, VDWXC):
+            if isinstance(self.xc, VDWXC):
+                if self.xp is np:
                     xck = self.xc.semilocal_xc.kernel
                     xck.calculate(*[array.data for array in args])
                     wrapper = self.xc.redist_wrapper
@@ -148,18 +210,31 @@ class Functional:
                                                   args[2].data, args[4].data,
                                                   get_stress=True)[1]
                     return stress_vv + self._stress(*args, **kwargs)
-                else:
-                    self.xc.kernel.calculate(*[array.data for array in args])
-            # Special GPU cases:
-            elif self.name == 'LDA':
-                e_r, nt_sr, vt_sr = args
-                evaluate_lda_gpu(nt_sr.data, vt_sr.data, e_r.data)
-            elif self.name == 'PBE':
-                e_r, nt_sr, vt_sr, sigma_xr, dedsigma_xr = args
-                evaluate_pbe_gpu(nt_sr.data, vt_sr.data, e_r.data,
-                                 sigma_xr.data, dedsigma_xr.data)
-            else:
-                1 / 0
+                cpu_args = []
+                for idx, arr in enumerate(args):
+                    data = arr.data
+                    if idx in (1, 3, 5):
+                        cpu_args.append(np.ascontiguousarray(as_np(data)))
+                    elif idx == 0:
+                        cpu_args.append(np.empty(data.shape, dtype=data.dtype))
+                    else:
+                        cpu_args.append(np.zeros(data.shape, dtype=data.dtype))
+                libvdwxc = self.xc.libvdwxc
+                nspins = cpu_args[1].shape[0]
+                if libvdwxc is None or self.xc._nspins != nspins:
+                    self.xc._nspins = nspins
+                    self.xc.initialize_backend(self.xc.gd)
+                self.xc.semilocal_xc.kernel.calculate(*cpu_args)
+                wrapper = self.xc.redist_wrapper
+                stress_vv = wrapper.calculate(
+                    cpu_args[1], cpu_args[3], cpu_args[2], cpu_args[4],
+                    get_stress=True)[1]
+                for idx in (0, 2, 4, 6):
+                    if idx < len(args):
+                        args[idx].data[:] = self.xp.asarray(cpu_args[idx])
+                return self.xp.asarray(stress_vv) + self._stress(
+                    *args, **kwargs)
+            self._evaluate_xc_args(list(args))
             return self._stress(*args, **kwargs)
         return self.xp.zeros((3, 3))
 
@@ -180,15 +255,9 @@ class LDAFunctional(Functional):
                   taut_sr: UGArray | None = None) -> tuple[float,
                                                            UGArray,
                                                            UGArray | None]:
-        vxct_sr = nt_sr.new()
-        vxct_sr.data[:] = 0.0
+        vxct_sr = nt_sr.new(zeroed=True)
         e_r = nt_sr.desc.empty(xp=self.xp)
-        if self.xp is np:
-            self.xc.kernel.calculate(e_r.data, nt_sr.data, vxct_sr.data)
-        else:
-            if self.name != 'LDA':
-                raise ValueError(f'{self.name} not supported on GPU')
-            evaluate_lda_gpu(nt_sr.data, vxct_sr.data, e_r.data)
+        self._evaluate_xc_args([e_r, nt_sr, vxct_sr])
         exc = e_r.integrate()
         return exc, vxct_sr, None
 
@@ -221,22 +290,6 @@ class GGAFunctional(LDAFunctional):
         # xc already has Gradient.apply bound methods!!!
         self.grad_v = [grad.__self__ for grad in xc.grad_v]  # type: ignore
 
-    def _evaluate_xc_cpu(self, args):
-        if 'vdW' not in self.name:
-            self.xc.kernel.calculate(*args)
-        elif isinstance(self.xc, VDWXC):
-            libvdwxc = self.xc.libvdwxc
-            nspins = args[1].shape[0]
-            if libvdwxc is None or self.xc._nspins != nspins:
-                self.xc._nspins = nspins
-                self.xc.initialize_backend(self.xc.gd)
-            self.xc.semilocal_xc.kernel.calculate(*args)
-            self.xc.calculate_vdw(*args[:5])
-        else:
-            assert isinstance(self.xc, VDWFunctionalBase)
-            self.xc.kernel.calculate(*args)
-            self.xc.calculate_correlation(*args[:5])
-
     def calculate(self,
                   nt_sr: UGArray,
                   taut_sr: UGArray | None = None) -> tuple[float,
@@ -247,15 +300,8 @@ class GGAFunctional(LDAFunctional):
         vxct_sr = nt_sr.new(zeroed=True)
         dedsigma_xr = sigma_xr.new()
         e_r = self.grid.empty(xp=self.xp)
-        if self.xp is np:
-            args = [a.data
-                    for a in [e_r, nt_sr, vxct_sr, sigma_xr, dedsigma_xr]]
-            self._evaluate_xc_cpu(args)
-        else:
-            if self.name != 'PBE':
-                raise ValueError(f'{self.name} not supported on GPU')
-            evaluate_pbe_gpu(nt_sr.data, vxct_sr.data, e_r.data,
-                             sigma_xr.data, dedsigma_xr.data)
+        self._evaluate_xc_args(
+            [e_r, nt_sr, vxct_sr, sigma_xr, dedsigma_xr])
 
         add_gradient_correction([grad.apply for grad in self.grad_v],
                                 gradn_svr.data, sigma_xr.data,
@@ -346,6 +392,18 @@ def dot_product(a_vr, b_vr, out_r):
 
 
 class MGGAFunctional(GGAFunctional):
+    def __init__(self,
+                 xc: OldXCFunctional,
+                 grid: UGDesc,
+                 xp=np):
+        super().__init__(xc, grid, xp)
+        if xp is not np:
+            xc_mgga = xc.semilocal_xc if isinstance(xc, VDWXC) else xc
+            stencil = getattr(xc_mgga, 'stencil_range', 2)
+            self.grad_v = [
+                grad.__self__
+                for grad in get_gradient_ops(grid._gd, stencil, xp)]
+
     def get_setup_name(self):
         return 'PBE'
 
@@ -354,32 +412,22 @@ class MGGAFunctional(GGAFunctional):
                   taut_sr: UGArray | None = None) -> tuple[float,
                                                            UGArray,
                                                            UGArray | None]:
-        xp = nt_sr.xp
-        nt_sr = nt_sr.to_xp(np)
-
         gradn_svr, sigma_xr = gradient_and_sigma(self.grad_v, nt_sr)
         if isinstance(self.xc, VDWXC):
             assert isinstance(self.xc.semilocal_xc, MGGA), self.xc.semilocal_xc
         else:
             assert isinstance(self.xc, MGGA), self.xc
-        e_r = self.grid.empty()
+        e_r = self.grid.empty(xp=self.xp)
         if taut_sr is None:
             taut_sr = nt_sr.new(zeroed=True)
-        else:
-            taut_sr = taut_sr.to_xp(np)
         dedtaut_sr = taut_sr.new()
-        vxct_sr = taut_sr.new()
-        vxct_sr.data[:] = 0.0
+        vxct_sr = taut_sr.new(zeroed=True)
         dedsigma_xr = sigma_xr.new()
-        args = [e_r, nt_sr, vxct_sr, sigma_xr, dedsigma_xr,
-                taut_sr, dedtaut_sr]
-        args = [array.data for array in args]
-        self._evaluate_xc_cpu(args)
+        self._evaluate_xc_args([e_r, nt_sr, vxct_sr, sigma_xr, dedsigma_xr,
+                                taut_sr, dedtaut_sr])
         add_gradient_correction([grad.apply for grad in self.grad_v],
                                 gradn_svr.data, sigma_xr.data,
                                 dedsigma_xr.data, vxct_sr.data)
-        vxct_sr = vxct_sr.to_xp(xp)
-        dedtaut_sr = dedtaut_sr.to_xp(xp)
 
         return e_r.integrate(), vxct_sr, dedtaut_sr
 
@@ -388,7 +436,7 @@ class MGGAFunctional(GGAFunctional):
               density,
               interpolate: Callable[[UGArray], UGArray]):
         args, kwargs = super()._args(ibzwfs, density, interpolate)
-        taut_swR = _taut(ibzwfs, density.nt_sR.desc)
+        taut_swR = _taut(ibzwfs, density.nt_sR.desc, xp=self.xp)
 
         if not args:
             return (), {}
@@ -429,12 +477,12 @@ class MGGAFunctional(GGAFunctional):
         P = 0.0
         for taut_r, dedtaut_r in zip(taut_sr, dedtaut_sr):
             P -= taut_r.integrate(dedtaut_r, skip_sum=True)
-        stress_vv += P * np.eye(3)
+        stress_vv += float(P) * self.xp.eye(3)
 
         return stress_vv
 
 
-def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc) -> UGArray | None:
+def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
     """Calculate upper half of symmetric ked tensor.
 
     Returns ``taut_swR=taut_svvR``.  Mapping from ``w`` to ``vv``::
@@ -447,8 +495,8 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc) -> UGArray | None:
     return the uniform grids - other cores return None.
     """
     # "1" refers to undistributed arrays
-    dpsit1_vR = grid.new(comm=None, dtype=ibzwfs.dtype).empty(3)
-    taut1_swR = grid.new(comm=None).zeros((ibzwfs.nspins, 6))
+    dpsit1_vR = grid.new(comm=None, dtype=ibzwfs.dtype).empty(3, xp=xp)
+    taut1_swR = grid.new(comm=None).zeros((ibzwfs.nspins, 6), xp=xp)
     assert isinstance(taut1_swR, UGArray)  # Argggghhh!
 
     for wfs in ibzwfs:
@@ -457,9 +505,9 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc) -> UGArray | None:
         pw = psit_nG.desc
 
         pw1 = pw.new(comm=None)
-        psit_yG = pw1.empty(1)
-        iGpsit1_G = pw1.empty()
-        Gplusk1_Gv = pw1.reciprocal_vectors()
+        psit_yG = pw1.empty(1, xp=xp)
+        iGpsit1_G = pw1.empty(xp=xp)
+        Gplusk1_Gv = pw1.reciprocal_vectors(xp)
 
         occ_n = wfs.weight * wfs.spin_degeneracy * wfs.myocc_n
 
@@ -495,7 +543,7 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc) -> UGArray | None:
                                  if grid.comm.size < ibzwfs.comm.size
                                  else serial_comm)
     if domain_complementary_comm.rank == 0:
-        taut_swR = grid.empty((ibzwfs.nspins, 6))
+        taut_swR = grid.empty((ibzwfs.nspins, 6), xp=xp)
         taut_swR.scatter_from(taut1_swR)
         return taut_swR
     return None
