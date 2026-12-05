@@ -671,6 +671,10 @@ def test_gpu_nschse_and_mgga_dedtaut_parity(mpi, xc_base):
         pytest.skip('GPU/cpupy runtime not available')
     xp_gpu = _GPU_XP
     si = bulk('Si', 'diamond', a=5.43)
+    # Rigid translation moves inversion center off fine-grid nodes so LibXC
+    # HSE06 does not hit its sigma ~ 1e-33 singularity, while keeping full
+    # crystal symmetry.
+    si.positions += [0.13, 0.17, 0.21]
     si.calc = GPAW(
         mode=PW(220),
         kpts=(2, 2, 1),
