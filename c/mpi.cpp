@@ -2022,6 +2022,17 @@ PyObject* globally_broadcast_bytes(PyObject *self, PyObject *args)
         return NULL;
     }
 
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized) {
+        if (!PyBytes_Check(pybytes)) {
+            PyErr_SetString(PyExc_TypeError, "globally_broadcast_bytes requires a bytes object on rank 0.");
+            return NULL;
+        }
+        return PyBytes_FromStringAndSize(
+            PyBytes_AS_STRING(pybytes), PyBytes_GET_SIZE(pybytes));
+    }
+
     MPI_Comm comm = MPI_COMM_WORLD;
     int rank;
     MPI_Comm_rank(comm, &rank);

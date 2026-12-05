@@ -431,9 +431,8 @@ def test_mpi_and_ug_adversarial_edge_cases(monkeypatch):
     # 4. Empty globally_broadcast_bytes and non-bytes rejection
     got_b = cgpaw.globally_broadcast_bytes(b'' if world.rank == 0 else None)
     assert got_b == b''
-    if world.rank == 0:
-        with pytest.raises(TypeError):
-            cgpaw.globally_broadcast_bytes('not-bytes')
+    with pytest.raises(TypeError):
+        cgpaw.globally_broadcast_bytes('not-bytes' if world.rank == 0 else None)
 
     # 5. ROCm/HIP _local_irfft2 positive conjugate indices (even & odd N2)
     rng = np.random.default_rng(123)
@@ -442,7 +441,7 @@ def test_mpi_and_ug_adversarial_edge_cases(monkeypatch):
         spec = np.fft.rfftn(x, axes=(-2, -1))
         monkeypatch.setattr(ug_mod, 'is_hip', True)
         rec = ug_mod._local_irfft2(
-            spec, (5, n2), np, is_real=True) * (5 * n2)
+            spec, (5, n2), np, is_real=True) / (5 * n2)
         assert np.allclose(rec, x, atol=1e-12)
 
     # 6. _get_ug_fft_route cache isolation across distinct unit cells
