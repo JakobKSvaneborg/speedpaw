@@ -221,15 +221,17 @@ def pade_solve(X_wGG: Array3D, z_w: Array1D) -> tuple[Array3D, Array2D]:
 
         current_z = z_w[i - 1]
 
-        c_GGw[..., i:] = (
-            (cm1_GGw[..., i - 1, np.newaxis] - cm1_GGw[..., i:]) /
-            ((z_w[i:] - current_z) * cm1_GGw[..., i:]))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            c_GGw[..., i:] = (
+                (cm1_GGw[..., i - 1, np.newaxis] - cm1_GGw[..., i:]) /
+                ((z_w[i:] - current_z) * cm1_GGw[..., i:]))
 
         b_GGm -= current_z * c_GGw[..., i, np.newaxis] * bm2_GGm
         bm2_GGm[..., 1:] = c_GGw[..., i, np.newaxis] * bm2_GGm[..., :-1]
         b_GGm[..., 1:] += bm2_GGm[..., 1:]
 
-    b_GGm /= b_GGm[:, :, -1][..., None]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        b_GGm /= b_GGm[:, :, -1][..., None]
 
     def _companion_eigvals(b_sub):
         n_sub = len(b_sub)

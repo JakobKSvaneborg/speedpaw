@@ -397,13 +397,15 @@ def test_mpi_and_ug_adversarial_edge_cases(monkeypatch):
     sa = np.arange(6, dtype=np.float64)
     sb = np.empty_like(sa)
     if world.size >= 2:
-        r_recv = world.receive(sb, world.rank, tag=77, block=False)
-        r_send = world.send(sa, world.rank, tag=77, block=False)
+        dst = (world.rank + 1) % world.size
+        src = (world.rank - 1) % world.size
+        r_recv = world.receive(sb, src, tag=77, block=False)
+        r_send = world.send(sa + world.rank, dst, tag=77, block=False)
         world.waitall([r_recv, r_send])
         assert world.test(r_recv) == 1
         assert world.test(r_send) == 1
         world.wait(r_recv)
-        assert np.allclose(sb, sa)
+        assert np.allclose(sb, sa + src)
 
     # 3. alltoallv input validation & int32 counts
     comm_test = world if world.size >= 2 else sub

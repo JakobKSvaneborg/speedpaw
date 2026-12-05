@@ -417,13 +417,13 @@ def test_mpa_adversarial_zero_and_aliasing():
 
     # Extreme polynomial root radii in c/mpa.cpp
     b_extreme = np.array([
-        [1e-220, 0.0, 1.0],
-        [1e220, 1e110, 1.0],
+        [[1e-220, 0.0, 1.0]],
+        [[1e220, 1e110, 1.0]],
     ], dtype=np.complex128)
-    roots = np.empty((2, 2), dtype=np.complex128)
-    fb = np.empty(2, dtype=np.uint8)
+    roots = np.empty((2, 1, 2), dtype=np.complex128)
+    fb = np.empty((2, 1), dtype=np.uint8)
     evaluate_mpa_poly(b_extreme, roots, fb)
-    assert np.all((fb != 0) | np.all(np.isfinite(roots), axis=1))
+    assert np.all((fb != 0) | np.all(np.isfinite(roots), axis=2))
 
     # Aliased output arrays must be rejected
     w_arr = np.ones((2, 2, 1), dtype=np.complex128)
