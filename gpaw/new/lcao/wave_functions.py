@@ -157,14 +157,15 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             else:
                 S_MM.invcholesky()
             if self.band_comm.size == 1:
-                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex)
+                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex, xp=self.xp)
                 L_sMsM.data[:] = 0.0
                 L_sMsM.data[:M, :M] = S_MM.data
                 L_sMsM.data[M:, M:] = S_MM.data
             else:
                 S_full = S_MM.gather(broadcast=True)
                 L_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
-                                dist=(self.band_comm, self.band_comm.size, 1))
+                                dist=(self.band_comm, self.band_comm.size, 1),
+                                xp=self.xp)
                 L_sMsM.data[:] = 0.0
                 r1, r2 = L_sMsM.dist.my_row_range()
                 if r1 < M and r2 > 0:

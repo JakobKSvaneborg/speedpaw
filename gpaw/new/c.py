@@ -18,7 +18,7 @@ if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
     from gpaw.cgpaw import (add_to_density, pw_insert, pw_precond,
                             pwlfc_expand, symmetrize_ft)
 
-    if GPU_ENABLED:
+    if GPU_ENABLED and not cupy_is_fake:
         import functools
 
         from gpaw.cgpaw import (add_to_atomic_density_matrices_gpu,
