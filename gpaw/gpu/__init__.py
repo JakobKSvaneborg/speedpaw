@@ -44,6 +44,8 @@ else:
         except CUDAError:
             raise ImportError('No GPU backend')
         import cupyx
+        import cupyx.scipy.fft  # noqa: F401
+        import cupyx.scipy.linalg  # noqa: F401
         from cupy.cuda import runtime
         is_hip = runtime.is_hip
         cupy_is_fake = False

@@ -12,7 +12,7 @@ from gpaw.gpu import as_np, cupy as cp, cupy_is_fake
 from gpaw.gpu.diagonalization import suggest_diagonalizer
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm, world
-from gpaw.new.c import GPU_AWARE_MPI
+from gpaw.new.c import GPU_ENABLED, GPU_AWARE_MPI
 from gpaw.new.pw.hamiltonian import PWHamiltonian
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 from gpaw.old.grid_descriptor import GridDescriptor
@@ -312,7 +312,7 @@ def test_msr1_mix_parity_np_vs_cpupy():
     atoms_np.calc = GPAW(**common)
     e_np = atoms_np.get_potential_energy()
 
-    if cupy_is_fake:
+    if not GPU_ENABLED and cupy_is_fake:
         atoms_cp = atoms.copy()
         atoms_cp.calc = GPAW(**common, parallel={'gpu': True})
         e_cp = atoms_cp.get_potential_energy()

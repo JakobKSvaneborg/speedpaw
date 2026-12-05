@@ -545,6 +545,7 @@ class Matrix(XP):
                             d_idx = cp.arange(M_loc)
                             S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
                     if not cupy_is_fake:
+                        import cupyx.scipy.linalg as cpx_linalg
                         ok_dev = cp.isfinite(S.data).all()
                         if hasattr(cupyx, 'errstate'):
                             with cupyx.errstate(linalg='raise'):
@@ -553,7 +554,7 @@ class Matrix(XP):
                             L_nn = cp.linalg.cholesky(S.data)
                         ok_dev = (ok_dev & cp.isfinite(L_nn).all() &
                                   (cp.diag(L_nn).real > 0).all())
-                        S.data[:] = cupyx.scipy.linalg.solve_triangular(
+                        S.data[:] = cpx_linalg.solve_triangular(
                             L_nn, cp.eye(M_loc, dtype=S.dtype),
                             lower=True, overwrite_b=True, check_finite=False)
                         ok_dev = ok_dev & cp.isfinite(S.data).all()

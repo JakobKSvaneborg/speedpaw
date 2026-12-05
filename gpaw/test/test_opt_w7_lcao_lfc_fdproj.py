@@ -206,7 +206,7 @@ def test_lcao_ibzwfs_calculate_density_x_spinpol_scf(
                   pbc=True)
     atoms.set_initial_magnetic_moments([1.0, -1.0, 0.5, -0.5])
 
-    par = ({'band': 2, 'domain': 2, 'gpu': False} if world.size >= 4
+    par = ({'band': 2, 'gpu': False} if world.size >= 4
            else {'gpu': False})
     calc = GPAW(mode='lcao',
                 basis='sz(dzp)',
@@ -258,7 +258,7 @@ def test_lcao_forces_streaming_no_full_rho_parity(
         atoms = bulk('Si', 'diamond', a=5.43)
         basis = 'sz(dzp)'
 
-    par = ({'band': 2, 'domain': 2, 'gpu': False} if world.size >= 4
+    par = ({'band': 2, 'gpu': False} if world.size >= 4
            else {'gpu': False})
     calc = GPAW(mode='lcao',
                 basis=basis,
