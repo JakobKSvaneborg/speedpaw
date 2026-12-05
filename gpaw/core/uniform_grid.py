@@ -1071,84 +1071,99 @@ class UGArray(XArray[UGDesc]):
                 else None)
             ybounds = _slab_bounds(N1, P)
 
-            # 1) Coarse box -> X-slab -> 2D FFT along (y, z)
-            xslab1 = _box_to_xslab(in_flat, self.desc, xbounds1, xp)
-            xslab1_q = _local_rfft2(xslab1, xp, is_real)
-            # 2) X-slab -> Y-slab (coarse data) -> 1D FFT along x
-            yslab1_q = _xslab_to_yslab(
-                xslab1_q, comm, xbounds1, ybounds, N0, xp)
-            yslab1_k = _local_fft1(yslab1_q, axis=2, xp=xp)
+            # Chunk along band axis B to cap fine-grid scratch RAM (~32 MiB):
+            itemsize = np.dtype(
+                np.complex64 if self.desc.dtype in (np.float32, np.complex64)
+                else np.complex128).itemsize
+            bytes_per_band = max(1, (M0 * M1 * Q2_M // max(1, P)) * itemsize)
+            chunk_b = max(1, min(B, (32 * 1024**2) // bytes_per_band))
+            has_plan1 = bool(comm.sum_scalar(int(plan1 is not None)))
 
-            # Backward-compatibility with callers (e.g. PW pot_calc) that
-            # inspect plan1.tmp_Q on rank 0 after interpolate(plan1=...).
-            my_me = yslab1_k.shape[0]
-            if comm.sum_scalar(int(plan1 is not None)):
-                sbuf_p = xp.ascontiguousarray(yslab1_k[:, -1, :, :])
-                scnt_p = np.zeros(P, int)
-                scnt_p[0] = my_me * N0 * Q2_N
-                sdispl_p = np.zeros(P, int)
-                if comm.rank == 0:
-                    rcnt_p = np.array(
-                        [(ey_q - sy_q) * N0 * Q2_N
-                         for sy_q, ey_q in ybounds], int)
-                    rdispl_p = np.array(
-                        [sy_q * N0 * Q2_N for sy_q, _ in ybounds], int)
-                    rbuf_p = xp.empty(N1 * N0 * Q2_N, yslab1_k.dtype)
-                else:
-                    rcnt_p = np.zeros(P, int)
-                    rdispl_p = np.zeros(P, int)
-                    rbuf_p = xp.empty(0, yslab1_k.dtype)
-                _ug_alltoallv(comm, xp, sbuf_p, scnt_p, sdispl_p,
-                              rbuf_p, rcnt_p, rdispl_p)
-                if (comm.rank == 0 and plan1 is not None and
-                        plan1.tmp_Q.size > 0):
-                    q3 = xp.ascontiguousarray(
-                        xp.moveaxis(rbuf_p.reshape((N1, N0, Q2_N)), 0, 1))
-                    if plan1.tmp_Q.ndim == 3:
-                        plan1.tmp_Q[:] = q3
+            for b0 in range(0, B, chunk_b):
+                b1 = min(b0 + chunk_b, B)
+                nb = b1 - b0
+                # 1) Coarse box -> X-slab -> 2D FFT along (y, z)
+                xslab1 = _box_to_xslab(
+                    in_flat[b0:b1], self.desc, xbounds1, xp)
+                xslab1_q = _local_rfft2(xslab1, xp, is_real)
+                # 2) X-slab -> Y-slab (coarse data) -> 1D FFT along x
+                yslab1_q = _xslab_to_yslab(
+                    xslab1_q, comm, xbounds1, ybounds, N0, xp)
+                yslab1_k = _local_fft1(yslab1_q, axis=2, xp=xp)
+
+                # Backward-compatibility with callers (e.g. PW pot_calc) that
+                # inspect plan1.tmp_Q on rank 0 after interpolate(plan1=...).
+                my_me = yslab1_k.shape[0]
+                if has_plan1 and b1 == B:
+                    sbuf_p = xp.ascontiguousarray(yslab1_k[:, -1, :, :])
+                    scnt_p = np.zeros(P, int)
+                    scnt_p[0] = my_me * N0 * Q2_N
+                    sdispl_p = np.zeros(P, int)
+                    if comm.rank == 0:
+                        rcnt_p = np.array(
+                            [(ey_q - sy_q) * N0 * Q2_N
+                             for sy_q, ey_q in ybounds], int)
+                        rdispl_p = np.array(
+                            [sy_q * N0 * Q2_N for sy_q, _ in ybounds], int)
+                        rbuf_p = xp.empty(N1 * N0 * Q2_N, yslab1_k.dtype)
                     else:
-                        plan1.tmp_Q[0] = q3
+                        rcnt_p = np.zeros(P, int)
+                        rdispl_p = np.zeros(P, int)
+                        rbuf_p = xp.empty(0, yslab1_k.dtype)
+                    _ug_alltoallv(comm, xp, sbuf_p, scnt_p, sdispl_p,
+                                  rbuf_p, rcnt_p, rdispl_p)
+                    if (comm.rank == 0 and plan1 is not None and
+                            plan1.tmp_Q.size > 0):
+                        q3 = xp.ascontiguousarray(
+                            xp.moveaxis(rbuf_p.reshape((N1, N0, Q2_N)), 0, 1))
+                        if plan1.tmp_Q.ndim == 3:
+                            plan1.tmp_Q[:] = q3
+                        else:
+                            plan1.tmp_Q[0] = q3
 
-            # 3) Zero-pad / Nyquist-split along x (N0 -> M0) on Y-slab
-            yslab2_k = xp.zeros((my_me, B, M0, Q2_N), dtype=yslab1_k.dtype)
-            yslab2_k[:, :, :h0 + 1, :] = yslab1_k[:, :, :h0 + 1, :]
-            if h0 > 0:
-                yslab2_k[:, :, M0 - h0:M0, :] = yslab1_k[:, :, N0 - h0:N0, :]
-            if e0:
-                yslab2_k[:, :, h0, :] *= 0.5
-                yslab2_k[:, :, M0 - h0, :] *= 0.5
+                # 3) Zero-pad / Nyquist-split along x (N0 -> M0) on Y-slab
+                yslab2_k = xp.zeros(
+                    (my_me, nb, M0, Q2_N), dtype=yslab1_k.dtype)
+                yslab2_k[:, :, :h0 + 1, :] = yslab1_k[:, :, :h0 + 1, :]
+                if h0 > 0:
+                    yslab2_k[:, :, M0 - h0:M0, :] = (
+                        yslab1_k[:, :, N0 - h0:N0, :])
+                if e0:
+                    yslab2_k[:, :, h0, :] *= 0.5
+                    yslab2_k[:, :, M0 - h0, :] *= 0.5
 
-            # 4) 1D IFFT along x -> Y-slab -> X-slab (mx2, N1, Q2_N)
-            yslab2_x = _local_ifft1(yslab2_k, axis=2, xp=xp)
-            xslab2_yzq = _yslab_to_xslab(
-                yslab2_x, comm, xbounds2, ybounds, N1, xp)
+                # 4) 1D IFFT along x -> Y-slab -> X-slab (mx2, N1, Q2_N)
+                yslab2_x = _local_ifft1(yslab2_k, axis=2, xp=xp)
+                xslab2_yzq = _yslab_to_xslab(
+                    yslab2_x, comm, xbounds2, ybounds, N1, xp)
 
-            # 5) Zero-pad / Nyquist-split along (y, z) on fine X-slab
-            mx2_me = xslab2_yzq.shape[1]
-            xslab2_fq = xp.zeros((B, mx2_me, M1, Q2_M), dtype=xslab2_yzq.dtype)
-            s1_list = [(slice(0, h1 + 1), slice(0, h1 + 1))]
-            if h1 > 0:
-                s1_list.append((slice(M1 - h1, M1), slice(N1 - h1, N1)))
-            s2_list = [(slice(0, h2 + 1), slice(0, h2 + 1))]
-            if not is_real and h2 > 0:
-                s2_list.append((slice(M2 - h2, M2), slice(N2 - h2, N2)))
-            for b1s, a1s in s1_list:
-                for b2s, a2s in s2_list:
-                    xslab2_fq[:, :, b1s, b2s] = xslab2_yzq[:, :, a1s, a2s]
-            if e1:
-                xslab2_fq[:, :, h1, :] *= 0.5
-                xslab2_fq[:, :, M1 - h1, :] *= 0.5
-            if is_real:
-                if e2:
-                    xslab2_fq[:, :, :, h2] *= 0.5
-            else:
-                if e2:
-                    xslab2_fq[:, :, :, h2] *= 0.5
-                    xslab2_fq[:, :, :, M2 - h2] *= 0.5
+                # 5) Zero-pad / Nyquist-split along (y, z) on fine X-slab
+                mx2_me = xslab2_yzq.shape[1]
+                xslab2_fq = xp.zeros(
+                    (nb, mx2_me, M1, Q2_M), dtype=xslab2_yzq.dtype)
+                s1_list = [(slice(0, h1 + 1), slice(0, h1 + 1))]
+                if h1 > 0:
+                    s1_list.append((slice(M1 - h1, M1), slice(N1 - h1, N1)))
+                s2_list = [(slice(0, h2 + 1), slice(0, h2 + 1))]
+                if not is_real and h2 > 0:
+                    s2_list.append((slice(M2 - h2, M2), slice(N2 - h2, N2)))
+                for b1s, a1s in s1_list:
+                    for b2s, a2s in s2_list:
+                        xslab2_fq[:, :, b1s, b2s] = xslab2_yzq[:, :, a1s, a2s]
+                if e1:
+                    xslab2_fq[:, :, h1, :] *= 0.5
+                    xslab2_fq[:, :, M1 - h1, :] *= 0.5
+                if is_real:
+                    if e2:
+                        xslab2_fq[:, :, :, h2] *= 0.5
+                else:
+                    if e2:
+                        xslab2_fq[:, :, :, h2] *= 0.5
+                        xslab2_fq[:, :, :, M2 - h2] *= 0.5
 
-            # 6) 2D IFFT along (y, z) -> fine X-slab -> fine box
-            xslab2 = _local_irfft2(xslab2_fq, (M1, M2), xp, is_real)
-            out_flat[:] = _xslab_to_box(xslab2, out.desc, xbounds2, xp)
+                # 6) 2D IFFT along (y, z) -> fine X-slab -> fine box
+                xslab2 = _local_irfft2(xslab2_fq, (M1, M2), xp, is_real)
+                out_flat[b0:b1] = _xslab_to_box(xslab2, out.desc, xbounds2, xp)
             out_flat *= (1.0 / (N0 * N1 * N2))
             out.multiply_by_eikr()
             return out
@@ -1482,12 +1497,39 @@ class UGArray(XArray[UGDesc]):
     def add_ked(self,
                 occ_n: Array1D,
                 taut_R: UGArray) -> None:
-        grad_v = [self.desc.gradient_operator(v, n=3) for v in range(3)]
-        tmp_R = self.desc.empty()
-        for f, psit_R in zips(occ_n, self):
+        occ_arr = np.asarray(occ_n, dtype=float)
+        mask = np.abs(occ_arr) > 0.0
+        if not mask.any():
+            return
+
+        xp = self.xp
+        idx = np.flatnonzero(mask)
+        f_active = occ_arr[idx]
+        n_active = len(f_active)
+        if idx[-1] - idx[0] + 1 == n_active:
+            psit_active = self[int(idx[0]):int(idx[-1]) + 1]
+        else:
+            psit_active = self.desc.from_data(self.data[xp.asarray(idx)])
+
+        grad_v = [self.desc.gradient_operator(v, n=3, xp=xp)
+                  for v in range(3)]
+        B = min(n_active, 16)
+        tmp_buf = self.desc.empty(B, xp=xp)
+        for b0 in range(0, n_active, B):
+            b1 = min(b0 + B, n_active)
+            ny = b1 - b0
+            psit_bR = psit_active[b0:b1]
+            tmp_bR = tmp_buf[:ny]
+            f_b = f_active[b0:b1]
             for grad in grad_v:
-                grad(psit_R, tmp_R)
-                add_to_density(0.5 * f, tmp_R.data, taut_R.data)
+                grad(psit_bR, tmp_bR)
+                if xp is np:
+                    for f, tmp_R in zip(f_b, tmp_bR.data):
+                        add_to_density(0.5 * float(f), tmp_R, taut_R.data)
+                else:
+                    add_to_density_gpu(
+                        xp.asarray(0.5 * f_b, dtype=float),
+                        tmp_bR.data, taut_R.data)
 
     def redist(self,
                domain: UGDesc,

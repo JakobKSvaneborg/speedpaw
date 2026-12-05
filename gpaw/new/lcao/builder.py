@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 from gpaw.core.atom_arrays import (AtomArraysLayout, AtomDistribution,
-                                   block_diag_product)
+                                   SparseAtomProjectors, block_diag_product)
 from gpaw.core.matrix import Matrix, MatrixWithNoData
 from gpaw.dft import Parameters
 from gpaw.lcao.tci import TCIExpansions
@@ -217,8 +217,6 @@ def tci_helper(basis,
         np.negative(S0_qMM.imag, S0_qMM.imag)
         np.negative(T0_qMM.imag, T0_qMM.imag)
 
-    P_aqMi = manytci.P_aqMi(my_atom_indices)
-
     atomdist = AtomDistribution.from_atom_indices(
         my_atom_indices,
         domain_comm,
@@ -227,13 +225,63 @@ def tci_helper(basis,
                               atomdist=atomdist,
                               dtype=dtype)
     nao = setups.nao
+    nq = len(S0_qMM)
 
-    P_qaMi = []
-    for q in range(len(S0_qMM)):
-        P_aMi = layout.empty(nao)
-        for a, P_Mi in P_aMi.items():
-            P_Mi[:] = P_aqMi[a][q]
-        P_qaMi.append(P_aMi)
+    a1a2 = manytci.tci.a1a2
+    Mindices = manytci.Mindices
+    P_fn = manytci.tci.P
+    pairs_a: dict[int, list[tuple[int, int, np.ndarray]]] = {}
+    col_counts_a: dict[int, int] = {}
+    local_active = 0
+    for a1 in my_atom_indices:
+        pairs: list[tuple[int, int, np.ndarray]] = []
+        n_act = 0
+        for a2 in a1a2.get_neighbors(a1):
+            P_qim = P_fn(a1, a2)
+            if P_qim is not None:
+                N1, N2 = Mindices[a2]
+                pairs.append((int(N1), int(N2), P_qim))
+                n_act += int(N2 - N1)
+        pairs.sort(key=lambda item: item[0])
+        pairs_a[a1] = pairs
+        col_counts_a[a1] = n_act
+        local_active += n_act
+
+    total_active = domain_comm.sum_scalar(local_active)
+    use_sparse = (nao >= 64) and (total_active <= 0.65 * len(setups) * nao)
+
+    if use_sparse:
+        col_idx_a: dict[int, np.ndarray] = {}
+        for a1, pairs in pairs_a.items():
+            if pairs:
+                col_idx_a[a1] = np.concatenate(
+                    [np.arange(N1, N2, dtype=np.intc) for N1, N2, _ in pairs])
+            else:
+                col_idx_a[a1] = np.empty(0, dtype=np.intc)
+
+        P_qaMi = []
+        for q in range(nq):
+            blocks_a: dict[int, np.ndarray] = {}
+            for a1 in my_atom_indices:
+                ni = setups[a1].ni
+                n_act = col_counts_a[a1]
+                P_loc = np.empty((n_act, ni), dtype=dtype)
+                off = 0
+                for N1, N2, P_qim in pairs_a[a1]:
+                    nm = N2 - N1
+                    P_loc[off:off + nm] = P_qim[q].T.conj()
+                    off += nm
+                blocks_a[a1] = P_loc
+            P_qaMi.append(
+                SparseAtomProjectors(layout, nao, col_idx_a, blocks_a))
+    else:
+        P_qaMi = []
+        for q in range(nq):
+            P_aMi = layout.zeros(nao)
+            for a1, P_Mi in P_aMi.items():
+                for N1, N2, P_qim in pairs_a[a1]:
+                    P_Mi[N1:N2] = P_qim[q].T.conj()
+            P_qaMi.append(P_aMi)
 
     S_qMM = [Matrix(nao, nao, data=S_MM,
                     dist=(band_comm, band_comm.size, 1)) for S_MM in S0_qMM]

@@ -435,21 +435,279 @@ class Domain:
         return tesselation, tesselated_domains
 
 
+_KUHN_CORNERS = np.array([
+    [[0, 0, 0], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
+    [[0, 0, 0], [1, 0, 0], [1, 0, 1], [1, 1, 1]],
+    [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 1, 1]],
+    [[0, 0, 0], [0, 1, 0], [0, 1, 1], [1, 1, 1]],
+    [[0, 0, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1]],
+    [[0, 0, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]],
+], dtype=np.int32)
+
+
+def _try_kuhn_decomposition(kpts: np.ndarray):
+    """Detect a regular 3D parallelepiped grid and return (simplices, vol).
+
+    Returns ``None`` for irregular/symmetry-reduced meshes so caller falls
+    back to Qhull ``Delaunay``.
+    """
+    kpts = np.asarray(kpts, dtype=float)
+    if kpts.ndim != 2 or kpts.shape[1] != 3 or len(kpts) < 8:
+        return None
+    nk = len(kpts)
+
+    p_center = kpts.mean(axis=0)
+    ref_idx = int(np.argmin(np.sum((kpts - p_center)**2, axis=1)))
+    diffs = kpts - kpts[ref_idx]
+    dists2 = np.sum(diffs**2, axis=1)
+    nz = np.flatnonzero(dists2 > 1e-16)
+    if len(nz) < 3:
+        return None
+
+    v0 = diffs[nz[int(np.argmin(dists2[nz]))]]
+    v0_norm2 = float(np.dot(v0, v0))
+
+    cross0 = np.sum(np.cross(diffs, v0)**2, axis=1)
+    cand1_idx = np.flatnonzero(cross0 > 1e-12 * dists2 * v0_norm2)
+    if len(cand1_idx) == 0:
+        return None
+    cand1_idx = cand1_idx[np.argsort(dists2[cand1_idx])[:6]]
+
+    def _check_basis(V_mat):
+        det = float(np.linalg.det(V_mat))
+        if abs(det) <= 1e-12:
+            return None
+        coords = diffs @ np.linalg.inv(V_mat)
+        icoords = np.round(coords).astype(int)
+        if not np.allclose(coords, icoords, atol=1e-6):
+            return None
+        icoords -= icoords.min(axis=0)
+        N_c = icoords.max(axis=0) + 1
+        if np.any(N_c < 2) or int(np.prod(N_c)) != nk:
+            return None
+        flat = (
+            (icoords[:, 0] * N_c[1] + icoords[:, 1]) * N_c[2] + icoords[:, 2])
+        grid_to_k = np.full(nk, -1, dtype=np.int32)
+        grid_to_k[flat] = np.arange(nk, dtype=np.int32)
+        if np.any(grid_to_k < 0):
+            return None
+        return grid_to_k.reshape(tuple(int(n) for n in N_c)), abs(det) / 6.0
+
+    for i1 in cand1_idx:
+        v1 = diffs[i1]
+        n_plane = np.cross(v0, v1)
+        n_norm2 = float(np.dot(n_plane, n_plane))
+        proj = np.abs(diffs @ n_plane)
+        cand2_idx = np.flatnonzero(proj**2 > 1e-12 * dists2 * n_norm2)
+        if len(cand2_idx) == 0:
+            continue
+        cand2_idx = cand2_idx[np.argsort(dists2[cand2_idx])[:6]]
+        for v1_try in (v1, v1 - v0, v1 + v0):
+            for i2 in cand2_idx:
+                v2 = diffs[i2]
+                res = _check_basis(np.array([v0, v1_try, v2]))
+                if res is not None:
+                    grid_to_k, vol = res
+                    N0, N1, N2 = grid_to_k.shape
+                    g0, g1, g2 = np.meshgrid(
+                        np.arange(N0 - 1, dtype=np.int32),
+                        np.arange(N1 - 1, dtype=np.int32),
+                        np.arange(N2 - 1, dtype=np.int32),
+                        indexing='ij')
+                    base = np.stack(
+                        [g0.ravel(), g1.ravel(), g2.ravel()], axis=1)
+                    pts = (base[:, np.newaxis, np.newaxis, :]
+                           + _KUHN_CORNERS[np.newaxis, :, :, :])
+                    simplices = grid_to_k[
+                        pts[..., 0], pts[..., 1], pts[..., 2]].reshape(-1, 4)
+                    return simplices, vol
+    return None
+
+
+def tetrahedron_weights_batch(local_K: int,
+                              local_simplices: np.ndarray,
+                              vol_s: np.ndarray,
+                              teteps_act: np.ndarray,
+                              omegas: np.ndarray) -> np.ndarray:
+    """Vectorized Bloechl tetrahedron weights for active transitions.
+
+    Computes ``W_wM`` of shape ``(len(omegas), len(teteps_act))`` using only
+    the neighbor-kpoint slice ``teteps_act``, matching
+    ``cgpaw.tetrahedron_weight`` to machine precision.
+    """
+    M_act = len(teteps_act)
+    nw = len(omegas)
+    W_wM = np.zeros((nw, M_act), dtype=float)
+    if M_act == 0 or nw == 0 or len(local_simplices) == 0:
+        return W_wM
+
+    n_s = len(local_simplices)
+    et_ms4 = teteps_act[:, local_simplices].copy()
+    ek_m = teteps_act[:, local_K]
+    relk_ms = (et_ms4 < ek_m[:, np.newaxis, np.newaxis]).sum(axis=2)
+    et_ms4.sort(axis=2)
+
+    et0 = et_ms4[..., 0].ravel()
+    et1 = et_ms4[..., 1].ravel()
+    et2 = et_ms4[..., 2].ravel()
+    et3 = et_ms4[..., 3].ravel()
+    relk = relk_ms.ravel()
+    m_idx_all = np.repeat(np.arange(M_act, dtype=np.int32), n_s)
+    vol_all = np.tile(vol_s, M_act)
+
+    delta = et3 - et0
+    o_min = float(omegas[0])
+    o_max = float(omegas[-1])
+    keep = (delta > 0.0) & (et3 >= o_min) & (et0 <= o_max)
+    if not np.any(keep):
+        return W_wM
+
+    et0 = et0[keep]
+    et1 = et1[keep]
+    et2 = et2[keep]
+    et3 = et3[keep]
+    relk = relk[keep]
+    m_idx_all = m_idx_all[keep]
+    vol_all = vol_all[keep]
+    delta = delta[keep]
+
+    inv_30 = 1.0 / delta
+    inv_10 = np.divide(1.0, et1 - et0, out=np.zeros_like(et0),
+                       where=(et1 != et0))
+    inv_20 = np.divide(1.0, et2 - et0, out=np.zeros_like(et0),
+                       where=(et2 != et0))
+    inv_21 = np.divide(1.0, et2 - et1, out=np.zeros_like(et0),
+                       where=(et2 != et1))
+    inv_31 = np.divide(1.0, et3 - et1, out=np.zeros_like(et0),
+                       where=(et3 != et1))
+    inv_32 = np.divide(1.0, et3 - et2, out=np.zeros_like(et0),
+                       where=(et3 != et2))
+
+    for iw, omega in enumerate(omegas):
+        idx_w = np.flatnonzero((omega >= et0) & (omega <= et3))
+        if len(idx_w) == 0:
+            continue
+        e0 = et0[idx_w]
+        e1 = et1[idx_w]
+        e2 = et2[idx_w]
+        e3 = et3[idx_w]
+        rk_w = relk[idx_w]
+        v_w = vol_all[idx_w]
+        m_w = m_idx_all[idx_w]
+        i30 = inv_30[idx_w]
+        i10 = inv_10[idx_w]
+        i20 = inv_20[idx_w]
+        i21 = inv_21[idx_w]
+        i31 = inv_31[idx_w]
+        i32 = inv_32[idx_w]
+
+        contrib = np.zeros(len(idx_w), dtype=float)
+        b1 = (e1 != e0) & (omega <= e1)
+        b2 = (~b1) & (e1 != e2) & (e1 < omega) & (omega < e2)
+        b3 = (~b1) & (~b2) & (e2 != e3) & (e2 <= omega)
+
+        if np.any(b1):
+            f10 = (omega - e0[b1]) * i10[b1]
+            f20 = (omega - e0[b1]) * i20[b1]
+            f30 = (omega - e0[b1]) * i30[b1]
+            gw = 3.0 * f20 * f30 * i10[b1]
+            r = rk_w[b1]
+            Iw = np.empty_like(gw)
+            m0 = r == 0
+            m1 = r == 1
+            m2 = r == 2
+            m3 = r == 3
+            Iw[m0] = ((1.0 - f10[m0]) + (1.0 - f20[m0])
+                      + (1.0 - f30[m0])) / 3.0
+            Iw[m1] = f10[m1] / 3.0
+            Iw[m2] = f20[m2] / 3.0
+            Iw[m3] = f30[m3] / 3.0
+            contrib[b1] = v_w[b1] * Iw * gw
+
+        if np.any(b2):
+            f20 = (omega - e0[b2]) * i20[b2]
+            f21 = (omega - e1[b2]) * i21[b2]
+            f30 = (omega - e0[b2]) * i30[b2]
+            f31 = (omega - e1[b2]) * i31[b2]
+            f02 = 1.0 - f20
+            f03 = 1.0 - f30
+            f12 = 1.0 - f21
+            f13 = 1.0 - f31
+            gw = 3.0 * i30[b2] * (f12 * f20 + f21 * f13)
+            inv_gw_delta = i30[b2] / gw
+            r = rk_w[b2]
+            Iw = np.empty_like(gw)
+            m0 = r == 0
+            m1 = r == 1
+            m2 = r == 2
+            m3 = r == 3
+            Iw[m0] = (f03[m0] / 3.0
+                      + f02[m0] * f20[m0] * f12[m0] * inv_gw_delta[m0])
+            Iw[m1] = (f12[m1] / 3.0
+                      + f13[m1] * f13[m1] * f21[m1] * inv_gw_delta[m1])
+            Iw[m2] = (f21[m2] / 3.0
+                      + f20[m2] * f20[m2] * f12[m2] * inv_gw_delta[m2])
+            Iw[m3] = (f30[m3] / 3.0
+                      + f31[m3] * f13[m3] * f21[m3] * inv_gw_delta[m3])
+            contrib[b2] = v_w[b2] * Iw * gw
+
+        if np.any(b3):
+            f30 = (omega - e0[b3]) * i30[b3]
+            f31 = (omega - e1[b3]) * i31[b3]
+            f32 = (omega - e2[b3]) * i32[b3]
+            f03 = 1.0 - f30
+            f13 = 1.0 - f31
+            f23 = 1.0 - f32
+            gw = 3.0 * f03 * f13 * i32[b3]
+            r = rk_w[b3]
+            Iw = np.empty_like(gw)
+            m0 = r == 0
+            m1 = r == 1
+            m2 = r == 2
+            m3 = r == 3
+            Iw[m0] = f03[m0] / 3.0
+            Iw[m1] = f13[m1] / 3.0
+            Iw[m2] = f23[m2] / 3.0
+            Iw[m3] = (f30[m3] + f31[m3] + f32[m3]) / 3.0
+            contrib[b3] = v_w[b3] * Iw * gw
+
+        W_wM[iw] = np.bincount(m_w, weights=contrib, minlength=M_act)
+
+    return W_wM
+
+
 class KPointTesselation:
-    def __init__(self, kpts):
-        self._td = Delaunay(kpts)
+    def __init__(self, kpts, use_kuhn: bool = True):
+        kpts_arr = np.asarray(kpts, dtype=float)
+        kuhn = _try_kuhn_decomposition(kpts_arr) if use_kuhn else None
+        if kuhn is not None:
+            self._td = None
+            self._points = kpts_arr
+            self.simplices, self._kuhn_vol = kuhn
+            self.is_kuhn = True
+        else:
+            self._td = Delaunay(kpts_arr)
+            self._points = self._td.points
+            self.simplices = self._td.simplices
+            self._kuhn_vol = None
+            self.is_kuhn = False
 
     @property
     def bzk_kc(self):
-        return self._td.points
+        return self._points
 
     @cached_property
     def _simplex_dets(self):
-        k_skc = self._td.points[self._td.simplices]
+        if self.is_kuhn:
+            return np.full(len(self.simplices), 6.0 * self._kuhn_vol,
+                           dtype=float)
+        k_skc = self._points[self.simplices]
         return np.linalg.det(k_skc[:, 1:] - k_skc[:, :1])
 
     @cached_property
     def simplex_volumes(self):
+        if self.is_kuhn:
+            return np.full(len(self.simplices), self._kuhn_vol, dtype=float)
         return np.abs(self._simplex_dets) / 6.
 
     def tetrahedron_weight(self, K, deps_k, omega_w, _cached=None):
@@ -462,15 +720,29 @@ class KPointTesselation:
             simplices_s, vol_s = _cached
         W_w = np.zeros(len(omega_w), float)
         cgpaw.tetrahedron_weight(
-            deps_k, self._td.simplices, K, simplices_s, W_w, omega_w, vol_s)
+            deps_k, self.simplices, K, simplices_s, W_w, omega_w, vol_s)
         return W_w
+
+    def local_tessellation(self, K: int):
+        """Return (neigh, local_K, local_simplices, vol_s) for vertex K."""
+        neigh = self.neighbours_k[K]
+        simplices_s = self.pts_k[K]
+        vol_s = self.simplex_volumes[simplices_s]
+        local_simplices = np.searchsorted(
+            neigh, self.simplices[simplices_s]).astype(np.int32)
+        local_K = int(np.searchsorted(neigh, K))
+        return neigh, local_K, local_simplices, vol_s
 
     @cached_property
     def pts_k(self):
         if self.nkpts == 0:
             return []
-        valid_s = np.flatnonzero(np.abs(self._simplex_dets) >= 1e-10)
-        valid_simplices = self._td.simplices[valid_s]
+        if self.is_kuhn:
+            valid_s = np.arange(len(self.simplices))
+            valid_simplices = self.simplices
+        else:
+            valid_s = np.flatnonzero(np.abs(self._simplex_dets) >= 1e-10)
+            valid_simplices = self.simplices[valid_s]
         flat_K = valid_simplices.ravel()
         flat_s = np.repeat(valid_s, 4)
         order = np.argsort(flat_K, kind='stable')
@@ -481,11 +753,11 @@ class KPointTesselation:
 
     @property
     def nkpts(self):
-        return self._td.npoints
+        return len(self._points)
 
     @cached_property
     def neighbours_k(self):
-        return [np.unique(self._td.simplices[self.pts_k[k]])
+        return [np.unique(self.simplices[self.pts_k[k]])
                 for k in range(self.nkpts)]
 
 
@@ -507,6 +779,8 @@ class TetrahedronIntegrator(Integrator):
 
         tesselation, alldomains = domain.tesselation()
         mydomain = self.mydomain(alldomains)
+        spins = sorted({point.spin for point in alldomains})
+        spin_to_idx = {spin: idx for idx, spin in enumerate(spins)}
 
         with self.context.timer('eigenvalues'):
             npts = len(alldomains)
@@ -519,16 +793,16 @@ class TetrahedronIntegrator(Integrator):
                 eig_comm = self.kncomm
 
             if npts == 0:
-                deps_tMk = np.zeros([alldomains.nspins, 0, tesselation.nkpts],
+                deps_tMk = np.zeros([len(spins), 0, tesselation.nkpts],
                                     float)
             elif eig_comm.size == 1:
                 deps_tMk = None
                 for point in alldomains:
                     deps_M = -integrand.eigenvalues(point)
                     if deps_tMk is None:
-                        deps_tMk = np.zeros([alldomains.nspins, *deps_M.shape,
+                        deps_tMk = np.zeros([len(spins), *deps_M.shape,
                                              tesselation.nkpts], float)
-                    deps_tMk[point.spin, :, point.K] = deps_M
+                    deps_tMk[spin_to_idx[point.spin], :, point.K] = deps_M
             else:
                 blocks = Blocks1D(eig_comm, npts)
                 if eig_comm.rank == 0:
@@ -540,39 +814,63 @@ class TetrahedronIntegrator(Integrator):
                 # Broadcast shape via a small fixed-rank buffer or object bcast
                 from gpaw.mpi import broadcast
                 deps_shape = broadcast(deps_shape, 0, comm=eig_comm)
-                deps_tMk = np.zeros([alldomains.nspins, *deps_shape,
+                deps_tMk = np.zeros([len(spins), *deps_shape,
                                      tesselation.nkpts], float)
                 if eig_comm.rank == 0 and blocks.nlocal > 0:
                     p0 = alldomains[0]
-                    deps_tMk[p0.spin, :, p0.K] = deps0
+                    deps_tMk[spin_to_idx[p0.spin], :, p0.K] = deps0
                 start_idx = (max(blocks.a, 1)
                              if eig_comm.rank == 0 else blocks.a)
                 for idx in range(start_idx, blocks.b):
                     point = alldomains[idx]
-                    deps_tMk[point.spin, :, point.K] = -integrand.eigenvalues(
-                        point)
+                    deps_tMk[spin_to_idx[point.spin], :, point.K] = (
+                        -integrand.eigenvalues(point))
                 eig_comm.sum(deps_tMk)
 
         # Calculate integrations weight
         pb = ProgressBar(self.context.fd)
+        use_batched = hasattr(task, 'run_wM') and hasattr(
+            tesselation, 'local_tessellation')
         for _, point in pb.enumerate(mydomain):
-            deps_Mk = deps_tMk[point.spin]
-            teteps_Mk = deps_Mk[:, tesselation.neighbours_k[point.K]]
+            deps_Mk = deps_tMk[spin_to_idx[point.spin]]
+            neigh = tesselation.neighbours_k[point.K]
+            teteps_MN = deps_Mk[:, neigh]
             n_MG = integrand.matrix_element(point)
 
             # Generate frequency weights
-            i0_M, i1_M = wd.get_index_range(teteps_Mk.min(1), teteps_Mk.max(1))
-            with self.context.timer('tetrahedron weight'):
-                simplices_s = tesselation.pts_k[point.K]
-                vol_s = tesselation.simplex_volumes[simplices_s]
-                cached = (simplices_s, vol_s)
-                W_Mw = [
-                    tesselation.tetrahedron_weight(
-                        point.K, deps_k, wd.omega_w[i0:i1], _cached=cached)
-                    for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M)
-                ]
+            i0_M, i1_M = wd.get_index_range(teteps_MN.min(1), teteps_MN.max(1))
+            if use_batched:
+                active_m = np.flatnonzero(i0_M < i1_M)
+                if len(active_m) > 0:
+                    _, local_K, local_simplices, vol_s = (
+                        tesselation.local_tessellation(point.K))
+                    w_min = int(i0_M[active_m].min())
+                    w_max = int(i1_M[active_m].max())
+                    nw_act = w_max - w_min
+                    wchunk = max(
+                        1, min(nw_act,
+                               (32 * 1024 * 1024)
+                               // max(1, len(active_m) * 8)))
+                    teteps_act = teteps_MN[active_m]
+                    for wc0 in range(w_min, w_max, wchunk):
+                        wc1 = min(wc0 + wchunk, w_max)
+                        with self.context.timer('tetrahedron weight'):
+                            W_wM = tetrahedron_weights_batch(
+                                local_K, local_simplices, vol_s,
+                                teteps_act, wd.omega_w[wc0:wc1])
+                        task.run_wM(n_MG, active_m, wc0, W_wM, out_wxx)
+            else:
+                with self.context.timer('tetrahedron weight'):
+                    simplices_s = tesselation.pts_k[point.K]
+                    vol_s = tesselation.simplex_volumes[simplices_s]
+                    cached = (simplices_s, vol_s)
+                    W_Mw = [
+                        tesselation.tetrahedron_weight(
+                            point.K, deps_k, wd.omega_w[i0:i1], _cached=cached)
+                        for deps_k, i0, i1 in zip(deps_Mk, i0_M, i1_M)
+                    ]
 
-            task.run(n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx)
+                task.run(n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx)
 
         self.kncomm.sum(out_wxx)
 
@@ -636,39 +934,62 @@ class HilbertTetrahedron:
     def __init__(self, blockcomm):
         self.blockcomm = blockcomm
 
+    @staticmethod
+    def _contract_freq(blocks1d, n_sub, weights, out_xx):
+        if blocks1d.blockcomm.size > 1:
+            wn_Gm = np.ascontiguousarray(
+                (n_sub[:, blocks1d.myslice] * weights[:, np.newaxis]).T)
+            n_Gm = np.ascontiguousarray(n_sub.T)
+            mmm(1.0, wn_Gm, 'N', n_Gm, 'C', 1.0, out_xx)
+        elif np.all(weights >= 0):
+            rk(1.0, n_sub.conj() * np.sqrt(weights)[:, np.newaxis],
+               1.0, out_xx, 'n')
+        else:
+            wn_Gm = np.ascontiguousarray(
+                (n_sub * weights[:, np.newaxis]).T)
+            n_Gm = np.ascontiguousarray(n_sub.T)
+            mmm(1.0, wn_Gm, 'N', n_Gm, 'C', 1.0, out_xx)
+
     def run(self, n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxx):
         """Update output array with dissipative part."""
         blocks1d = Blocks1D(self.blockcomm, out_wxx.shape[2])
 
         for w, m_idx, weights in _iter_tetrahedron_frequency_batches(
                 W_Mw, i0_M, i1_M):
-            n_sub = n_MG[m_idx]
-            if blocks1d.blockcomm.size > 1:
-                wn_Gm = np.ascontiguousarray(
-                    (n_sub[:, blocks1d.myslice] * weights[:, np.newaxis]).T)
-                n_Gm = np.ascontiguousarray(n_sub.T)
-                mmm(1.0, wn_Gm, 'N', n_Gm, 'C', 1.0, out_wxx[w])
-            elif np.all(weights >= 0):
-                rk(1.0, n_sub.conj() * np.sqrt(weights)[:, np.newaxis],
-                   1.0, out_wxx[w], 'n')
-            else:
-                wn_Gm = np.ascontiguousarray(
-                    (n_sub * weights[:, np.newaxis]).T)
-                n_Gm = np.ascontiguousarray(n_sub.T)
-                mmm(1.0, wn_Gm, 'N', n_Gm, 'C', 1.0, out_wxx[w])
+            self._contract_freq(blocks1d, n_MG[m_idx], weights, out_wxx[w])
+
+    def run_wM(self, n_MG, active_m, w0, W_wM, out_wxx):
+        """Update output array directly from batched ``W_wM`` weights."""
+        blocks1d = Blocks1D(self.blockcomm, out_wxx.shape[2])
+        for iw, row in enumerate(W_wM):
+            nz = np.flatnonzero(row)
+            if len(nz) > 0:
+                self._contract_freq(
+                    blocks1d, n_MG[active_m[nz]], row[nz], out_wxx[w0 + iw])
 
 
 class HilbertOpticalLimitTetrahedron:
     kind = 'spectral function wings'
     symmetrizable_unless_blocked = False
 
+    @staticmethod
+    def _contract_freq(n_sub, weights, out_xvG):
+        wn_mv = n_sub[:, :3] * weights[:, np.newaxis]
+        x_vG = wn_mv.T @ n_sub.conj()
+        out_xvG[0] += x_vG
+        out_xvG[1] += x_vG.conj()
+
     def run(self, n_MG, deps_Mk, W_Mw, i0_M, i1_M, out_wxvG):
         """Update optical limit output array with dissipative part of the head
         and wings."""
         for w, m_idx, weights in _iter_tetrahedron_frequency_batches(
                 W_Mw, i0_M, i1_M):
-            n_sub = n_MG[m_idx]
-            wn_mv = n_sub[:, :3] * weights[:, np.newaxis]
-            x_vG = wn_mv.T @ n_sub.conj()
-            out_wxvG[w, 0] += x_vG
-            out_wxvG[w, 1] += x_vG.conj()
+            self._contract_freq(n_MG[m_idx], weights, out_wxvG[w])
+
+    def run_wM(self, n_MG, active_m, w0, W_wM, out_wxvG):
+        """Update optical limit output directly from batched ``W_wM``."""
+        for iw, row in enumerate(W_wM):
+            nz = np.flatnonzero(row)
+            if len(nz) > 0:
+                self._contract_freq(
+                    n_MG[active_m[nz]], row[nz], out_wxvG[w0 + iw])

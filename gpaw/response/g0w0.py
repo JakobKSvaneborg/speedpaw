@@ -21,7 +21,7 @@ from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.chi0 import Chi0Calculator, get_frequency_descriptor
 from gpaw.response.coulomb_kernels import CoulombKernel
 from gpaw.response.mpa_sampling import mpa_frequency_sampling
-from gpaw.response.pair import KPointPair, phase_shifted_fft_indices
+from gpaw.response.pair import KPoint, KPointPair, phase_shifted_fft_indices
 from gpaw.response.pw_parallelization import Blocks1D
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.screened_interaction import (GammaIntegrationMode,
@@ -329,7 +329,14 @@ def get_max_nblocks(world, calc, ecut, max_nblocks, gs=None):
         qpts_qc = QPointDescriptor.from_gs(gs).ibzk_kc
     else:
         qpts_qc = kd.ibzk_kc
-    ecut_min = np.min(ecut) / Ha if not isinstance(ecut, dict) else ecut
+    if isinstance(ecut, dict):
+        ecut_min = ecut
+    else:
+        ecut_arr = np.asarray(ecut)
+        if ecut_arr.dtype == object and isinstance(ecut_arr.flat[0], dict):
+            ecut_min = ecut_arr.flat[0]
+        else:
+            ecut_min = float(np.min(ecut_arr)) / Ha
     if isinstance(ecut_min, dict):
         nG = min(
             SingleQPWDescriptor.from_q(q_c, ecut_min, gd).ngmax
@@ -348,11 +355,15 @@ def get_max_nblocks(world, calc, ecut, max_nblocks, gs=None):
                  <= cutoff2).sum())
             for q_c in qpts_qc)
 
-    while nblocks > nG**0.5 + 1 or world.size % nblocks != 0:
+    while nblocks > 1 and (
+            nblocks > nG**0.5 + 1
+            or world.size % nblocks != 0
+            or ((nG + nblocks - 1) // nblocks) * (nblocks - 1) >= nG):
         nblocks -= 1
 
-    mynG = (nG + nblocks - 1) // nblocks
-    assert mynG * (nblocks - 1) < nG
+    if nG > 0:
+        mynG = (nG + nblocks - 1) // nblocks
+        assert mynG * (nblocks - 1) < nG
     return nblocks
 
 
@@ -480,6 +491,72 @@ def distribute_k_points_and_bands(chi0_body_calc, band1, band2, kpts=None):
 
     return PairDistribution(
         chi0_body_calc.kptpair_factory, blockcomm, mysKn1n2)
+
+
+_MAX_G0W0_TILE_BYTES = 32 * 1024 * 1024
+
+
+def _iter_g0w0_m_tiles(kpt2, blockcomm, B_m):
+    """Yield right-band ``(kpt2_tile, m_m, eps2_m, f2_m)`` tiles.
+
+    Aligned with ``blockcomm`` distribution so ``get_pair_density`` takes
+    the batched FFT + 2-GEMM PAW path without gather gaps.
+    """
+    M = kpt2.n2 - kpt2.n1
+    if M <= 0:
+        return
+    nblocks = blockcomm.size
+    if nblocks == 1:
+        if M <= B_m:
+            yield kpt2, np.arange(kpt2.n1, kpt2.n2), kpt2.eps_n, kpt2.f_n
+            return
+        for m0 in range(0, M, B_m):
+            m1 = min(m0 + B_m, M)
+            bm = m1 - m0
+            eps2_m = kpt2.eps_n[m0:m1]
+            f2_m = kpt2.f_n[m0:m1]
+            kpt2_tile = KPoint(
+                kpt2.s, kpt2.K, kpt2.n1 + m0, kpt2.n1 + m1, bm,
+                kpt2.n1 + m0, kpt2.n1 + m1,
+                kpt2.ut_nR[m0:m1], eps2_m, f2_m,
+                [P_mi[m0:m1] for P_mi in kpt2.P_ani], kpt2.k_c)
+            yield (kpt2_tile, np.arange(kpt2_tile.n1, kpt2_tile.n2),
+                   eps2_m, f2_m)
+        return
+
+    b_loc = max(1, B_m // nblocks)
+    if b_loc >= kpt2.blocksize:
+        yield kpt2, np.arange(kpt2.n1, kpt2.n2), kpt2.eps_n, kpt2.f_n
+        return
+
+    loc_len = kpt2.nb - kpt2.na
+    for t0 in range(0, kpt2.blocksize, b_loc):
+        t1 = min(t0 + b_loc, kpt2.blocksize)
+        cur_b = t1 - t0
+        m_idx_parts = []
+        for p in range(nblocks):
+            p_na = min(p * kpt2.blocksize, M)
+            p_nb = min(p_na + kpt2.blocksize, M)
+            s0 = min(p_na + t0, p_nb)
+            s1 = min(p_na + t1, p_nb)
+            if s1 > s0:
+                m_idx_parts.append(np.arange(s0, s1))
+        m_idx = (np.concatenate(m_idx_parts) if m_idx_parts
+                 else np.empty(0, int))
+        M_tile = len(m_idx)
+        if M_tile == 0:
+            continue
+        loc0 = min(t0, loc_len)
+        loc1 = min(t1, loc_len)
+        na_tile = min(blockcomm.rank * cur_b, M_tile)
+        nb_tile = min(na_tile + cur_b, M_tile)
+        eps2_m = kpt2.eps_n[m_idx]
+        f2_m = kpt2.f_n[m_idx]
+        kpt2_tile = KPoint(
+            kpt2.s, kpt2.K, 0, M_tile, cur_b, na_tile, nb_tile,
+            kpt2.ut_nR[loc0:loc1], eps2_m, f2_m,
+            [P_mi[loc0:loc1] for P_mi in kpt2.P_ani], kpt2.k_c)
+        yield kpt2_tile, np.arange(0, M_tile), eps2_m, f2_m
 
 
 class G0W0Calculator:
@@ -830,76 +907,86 @@ class G0W0Calculator:
             return
 
         M = kpt2.n2 - kpt2.n1
+        if M <= 0:
+            return
         nG = len(I_G)
-        max_chunk_bytes = 32 * 1024 * 1024
-        B_n = max(1, min(16, max_chunk_bytes // max(1, M * nG * 16)))
+        max_chunk_bytes = _MAX_G0W0_TILE_BYTES
+        bytes_per_G = max(1, nG * 16)
+        B_n = min(n_left, 16)
+        if B_n * bytes_per_G > max_chunk_bytes:
+            B_n = max(1, max_chunk_bytes // bytes_per_G)
+        B_m = max(1, min(M, max_chunk_bytes // (B_n * bytes_per_G)))
 
         pair_calc = self.chi0calc.pair_calc
-        kptpair = KPointPair(kpt1, kpt2, I_G)
-        m_m = np.arange(kpt2.n1, kpt2.n2)
-        f_m = kpt2.f_n
-
         assert set(Wdict) == set(sigmas)
 
-        for n0 in range(0, n_left, B_n):
-            n1 = min(n0 + B_n, n_left)
-            bn = n1 - n0
-            n_n = np.arange(kpt1.n1 + n0, kpt1.n1 + n1)
+        for kpt2_tile, m_m_tile, eps2_m, f2_m in _iter_g0w0_m_tiles(
+                kpt2, pair_calc.blockcomm, B_m):
+            Bm_cur = len(m_m_tile)
+            kptpair = KPointPair(kpt1, kpt2_tile, I_G)
 
-            self.context.timer.start('get_nmG')
-            n_nmG = pair_calc.get_pair_density(
-                qpd, kptpair, n_n, m_m, pawcorr=mypawcorr, block=True)
-            self.context.timer.stop('get_nmG')
+            for n0 in range(0, n_left, B_n):
+                n1 = min(n0 + B_n, n_left)
+                bn = n1 - n0
+                n_n = np.arange(kpt1.n1 + n0, kpt1.n1 + n1)
 
-            if symop.sign == 1:
-                np.conjugate(n_nmG, out=n_nmG)
+                self.context.timer.start('get_nmG')
+                n_nmG = pair_calc.get_pair_density(
+                    qpd, kptpair, n_n, m_m_tile, pawcorr=mypawcorr, block=True)
+                self.context.timer.stop('get_nmG')
 
-            eps1_n = kpt1.eps_n[n0:n1]
-            deps_nm = eps1_n[:, np.newaxis] - kpt2.eps_n[np.newaxis, :]
-            deps_flat = deps_nm.ravel()
-            f_flat = np.broadcast_to(f_m[np.newaxis, :], (bn, M)).ravel()
-            n_KG = n_nmG.reshape((bn * M, nG))
+                if symop.sign == 1:
+                    np.conjugate(n_nmG, out=n_nmG)
 
-            nn0 = kpt1.n1 + n0 - self.bands[0]
-            nn1 = nn0 + bn
+                eps1_n = kpt1.eps_n[n0:n1]
+                deps_nm = eps1_n[:, np.newaxis] - eps2_m[np.newaxis, :]
+                deps_flat = deps_nm.ravel()
+                f_flat = np.broadcast_to(
+                    f2_m[np.newaxis, :], (bn, Bm_cur)).ravel()
+                n_KG = n_nmG.reshape((bn * Bm_cur, nG))
 
-            for fxc_mode in self.fxc_modes:
-                sigma = sigmas[fxc_mode]
-                Wmodel = Wdict[fxc_mode]
+                nn0 = kpt1.n1 + n0 - self.bands[0]
+                nn1 = nn0 + bn
 
-                if len(self.evaluate_sigma) > 0:
-                    # m is band index of all (both unoccupied and occupied)
-                    # wave functions in G
-                    for j in range(bn):
-                        eps1 = eps1_n[j]
-                        nn = nn0 + j
-                        for deps, f, n_G in zip(deps_nm[j], f_m, n_nmG[j]):
-                            nc_G = n_G.conj()
-                            myn_G = n_G[blocks1d.myslice]
-                            for w, omega in enumerate(self.evaluate_sigma):
-                                S_gG, _ = Wmodel.get_HW(
-                                    deps - eps1 + omega, f)
-                                if S_gG is None:
-                                    continue
-                                sigma.sigma_eskwn[ie, kpt1.s, k, w, nn] += \
-                                    myn_G @ S_gG @ nc_G
+                for fxc_mode in self.fxc_modes:
+                    sigma = sigmas[fxc_mode]
+                    Wmodel = Wdict[fxc_mode]
 
-                self.context.timer.start('Wmodel.contract_HW')
-                sigma_K, dsigma_K = Wmodel.contract_HW(
-                    deps_flat, f_flat, n_KG, blocks1d.myslice)
-                self.context.timer.stop('Wmodel.contract_HW')
+                    if len(self.evaluate_sigma) > 0:
+                        # m is band index of all (both unoccupied and
+                        # occupied) wave functions in G
+                        for j in range(bn):
+                            eps1 = eps1_n[j]
+                            nn = nn0 + j
+                            for deps, f, n_G in zip(
+                                    deps_nm[j], f2_m, n_nmG[j]):
+                                nc_G = n_G.conj()
+                                myn_G = n_G[blocks1d.myslice]
+                                for w, omega in enumerate(self.evaluate_sigma):
+                                    S_gG, _ = Wmodel.get_HW(
+                                        deps - eps1 + omega, f)
+                                    if S_gG is None:
+                                        continue
+                                    sigma.sigma_eskwn[
+                                        ie, kpt1.s, k, w, nn] += (
+                                        myn_G @ S_gG @ nc_G)
 
-                # ie: ecut index for extrapolation
-                # kpt1.s: spin index of *
-                # k: k-point index of *
-                # nn: band index of *
-                # * wave function, where the sigma expectation value is
-                # evaluated
-                slot = ie, kpt1.s, k, slice(nn0, nn1)
-                sigma.sigma_eskn[slot] += sigma_K.reshape(bn, M).real.sum(
-                    axis=1)
-                sigma.dsigma_eskn[slot] += dsigma_K.reshape(bn, M).real.sum(
-                    axis=1)
+                    self.context.timer.start('Wmodel.contract_HW')
+                    sigma_K, dsigma_K = Wmodel.contract_HW(
+                        deps_flat, f_flat, n_KG, blocks1d.myslice)
+                    self.context.timer.stop('Wmodel.contract_HW')
+
+                    # ie: ecut index for extrapolation
+                    # kpt1.s: spin index of *
+                    # k: k-point index of *
+                    # nn: band index of *
+                    # * wave function, where the sigma expectation value is
+                    # evaluated
+                    slot = ie, kpt1.s, k, slice(nn0, nn1)
+                    sigma.sigma_eskn[slot] += sigma_K.reshape(
+                        bn, Bm_cur).real.sum(axis=1)
+                    sigma.dsigma_eskn[slot] += dsigma_K.reshape(
+                        bn, Bm_cur).real.sum(axis=1)
 
     def check(self, ie, i_cG, shift0_c, N_c, Q_c, pawcorr):
         # Can we delete this check? XXX
@@ -1370,17 +1457,17 @@ class G0W0(G0W0Calculator):
 
         context.print(gs.gs_info)
 
+        kpts = list(select_kpts(kpts, gs.kd))
+
+        ecut, ecut_e = choose_ecut_things(ecut, ecut_extrapolation)
+
         # Check if nblocks is compatible, adjust if not
         if nblocksmax:
             max_nblocks = mpa['npoles'] if mpa else None
             if ppa:
                 max_nblocks = 1
             nblocks = get_max_nblocks(
-                context.comm, gpwfile, ecut, max_nblocks, gs=gs)
-
-        kpts = list(select_kpts(kpts, gs.kd))
-
-        ecut, ecut_e = choose_ecut_things(ecut, ecut_extrapolation)
+                context.comm, gpwfile, ecut_e, max_nblocks, gs=gs)
 
         if nbands is None:
             if gs.is_planewave:

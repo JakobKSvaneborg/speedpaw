@@ -31,42 +31,55 @@ class WignerSeitzTruncatedCoulomb:
         L_c = (np.linalg.inv(bigcell_cv)**2).sum(0)**-0.5
 
         self.rc = 0.5 * L_c.min()
-        self.a = 5 / self.rc
-
-        nr_c = [get_efficient_fft_size(2 * int(L * self.a * 3.0))
-                for L in L_c]
+        a0 = 5.0 / self.rc
         max_pts = 16 * 1024 * 1024
-        total_pts = int(np.prod(nr_c))
-        if total_pts > max_pts:
+        # Smooth continuous budget below 2^24 so get_efficient_fft_size()
+        # rounding never pushes prod(nr_c) over max_pts or induces staircase
+        # jumps in self.a / erfc(a * rc) under strain or slab-vacuum changes.
+        m_budget = 0.80 * max_pts
+        ideal_vol = float(np.prod(np.maximum(12.0, 6.0 * a0 * L_c)))
+        if ideal_vol > m_budget:
+            lo = 0.0
+            hi = a0
+            for _ in range(48):
+                mid = 0.5 * (lo + hi)
+                vol = float(np.prod(np.maximum(12.0, 6.0 * mid * L_c)))
+                if vol > m_budget:
+                    hi = mid
+                else:
+                    lo = mid
+            self.a = lo
+        else:
+            self.a = a0
+
+        nr_c = [get_efficient_fft_size(max(12, int(np.ceil(6.0 * self.a * L))))
+                for L in L_c]
+        if int(np.prod(nr_c)) > max_pts:
             nr_arr = np.array(nr_c, dtype=float)
-            while True:
+            while int(np.prod(nr_c)) > max_pts:
                 free = nr_arr > 12.0
                 if not free.any():
                     break
                 cur_total = float(np.prod(nr_arr))
-                if cur_total > max_pts:
-                    s = (max_pts / cur_total) ** (1.0 / int(free.sum()))
-                    nr_arr[free] = np.maximum(12.0, nr_arr[free] * s)
+                s = (max_pts / cur_total) ** (1.0 / int(free.sum()))
+                nr_arr[free] = np.maximum(12.0, nr_arr[free] * s)
                 cand = [get_efficient_fft_size(max(12, int(n)))
                         for n in nr_arr]
                 if int(np.prod(cand)) <= max_pts:
                     nr_c = cand
                     break
-                # Account for get_efficient_fft_size rounding up:
                 s_adj = (max_pts / float(np.prod(cand))) * 0.99
                 biggest = int(np.argmax(np.where(free, nr_arr, 0.0)))
                 nr_arr[biggest] = max(12.0, nr_arr[biggest] * s_adj)
-                if nr_arr[biggest] <= 12.0:
-                    nr_c = cand
-                    break
+                nr_c = cand
             a_nyq6 = min(n / (6.0 * L) for n, L in zip(nr_c, L_c))
-            # Strictly preserve Nyquist decay (erf(a*r)/r <= ~2e-10 at Nyquist)
             self.a = min(self.a, a_nyq6)
-            if erfc(self.a * self.rc) > 1e-3:
-                warnings.warn(
-                    f'Wigner-Seitz truncated Coulomb grid capped at '
-                    f'{int(np.prod(nr_c))} points; '
-                    f'erfc(a * rc)={erfc(self.a * self.rc):.2e} > 1e-3.')
+
+        if erfc(self.a * self.rc) > 1e-3:
+            warnings.warn(
+                f'Wigner-Seitz truncated Coulomb grid capped at '
+                f'{int(np.prod(nr_c))} points; '
+                f'erfc(a * rc)={erfc(self.a * self.rc):.2e} > 1e-3.')
 
         self.gd = GridDescriptor(nr_c, bigcell_cv, comm=mpi.serial_comm)
         v_ijk = self.gd.empty()
@@ -88,6 +101,7 @@ class WignerSeitzTruncatedCoulomb:
 
         nr0, nr1, nr2 = nr_c
         K_r = np.fft.rfftn(v_ijk).real * self.gd.dv
+        del v_ijk
         K_Q = np.empty(nr_c, dtype=float)
         nhalf = nr2 // 2 + 1
         K_Q[:, :, :nhalf] = K_r

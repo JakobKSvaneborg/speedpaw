@@ -983,6 +983,122 @@ class LocalizedFunctionsCollection(BaseLFC):
         return self.sphere_a[a].get_function_count()
 
 
+_MAX_DENSE_VXMM_BYTES = 128 * 1024 * 1024
+
+
+def _coalesce_mask_slices(
+        mask_1d: np.ndarray
+) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
+    idx = np.flatnonzero(mask_1d)
+    n = len(idx)
+    if n == 0:
+        return np.empty(0, dtype=np.intc), []
+    breaks = np.flatnonzero(np.diff(idx) > 1)
+    starts = np.concatenate(([0], breaks + 1))
+    ends = np.concatenate((breaks + 1, [n]))
+    slices = [(int(idx[s]), int(idx[e - 1]) + 1, int(s), int(e))
+              for s, e in zip(starts, ends)]
+    return idx.astype(np.intc), slices
+
+
+class SparseDisplacedPotentialMatrices:
+    """Memory-bounded potential matrix storage for displaced periodic images.
+
+    Stores ``V_0`` (``x = 0``) densely of shape ``(Mloc, Mmax)`` and each
+    active ``x > 0`` slice compressed to only its active ``(rows_x, cols_x)``
+    submatrix.
+    """
+
+    def __init__(self,
+                 V_0: np.ndarray,
+                 V_sub: list[np.ndarray | None],
+                 row_slices_x: list[list[tuple[int, int, int, int]]],
+                 col_slices_x: list[list[tuple[int, int, int, int]]],
+                 sdisp_xc: np.ndarray,
+                 Mloc: int,
+                 Mmax: int,
+                 xp=np):
+        self.V_0 = V_0
+        self.V_sub = V_sub
+        self.row_slices_x = row_slices_x
+        self.col_slices_x = col_slices_x
+        self.sdisp_xc = sdisp_xc
+        self.Mloc = Mloc
+        self.Mmax = Mmax
+        self.xp = xp
+        self.shape = (len(sdisp_xc), Mloc, Mmax)
+        self.dtype = V_0.dtype
+
+    def __len__(self) -> int:
+        return len(self.sdisp_xc)
+
+    def __getitem__(self, x: int) -> np.ndarray:
+        if x == 0:
+            return self.V_0
+        out = np.zeros((self.Mloc, self.Mmax), dtype=self.dtype)
+        V_sub = self.V_sub[x]
+        if V_sub is not None and V_sub.size > 0:
+            for r0, r1, ri0, ri1 in self.row_slices_x[x]:
+                dst_r = out[r0:r1]
+                src_r = V_sub[ri0:ri1]
+                for c0, c1, ci0, ci1 in self.col_slices_x[x]:
+                    dst_r[:, c0:c1] = src_r[:, ci0:ci1]
+        return out
+
+    def to_dense(self) -> np.ndarray:
+        out = np.zeros(self.shape, dtype=self.dtype)
+        out[0] = self.V_0
+        for x in range(1, len(self.sdisp_xc)):
+            if self.V_sub[x] is not None and self.V_sub[x].size > 0:
+                out[x] = self[x]
+        return out
+
+    def accumulate_kpt(self, kpt_c: np.ndarray, out_MM_data) -> None:
+        if self.Mloc == 0 or self.Mmax == 0:
+            return
+        if self.xp is np:
+            out_MM_data.real[:] = self.V_0
+            out_MM_data.imag[:] = 0.0
+            if len(self.sdisp_xc) <= 1:
+                return
+            phase_x = np.exp(-2j * np.pi * (self.sdisp_xc[1:] @ kpt_c))
+            for x in range(1, len(self.sdisp_xc)):
+                V_sub = self.V_sub[x]
+                if V_sub is None or V_sub.size == 0:
+                    continue
+                ph = 2.0 * phase_x[x - 1]
+                r_slices = self.row_slices_x[x]
+                c_slices = self.col_slices_x[x]
+                if len(r_slices) == 1 and len(c_slices) == 1:
+                    r0, r1, ri0, ri1 = r_slices[0]
+                    c0, c1, ci0, ci1 = c_slices[0]
+                    out_MM_data[r0:r1, c0:c1] += ph * V_sub[ri0:ri1, ci0:ci1]
+                else:
+                    scaled = ph * V_sub
+                    for r0, r1, ri0, ri1 in r_slices:
+                        dst_r = out_MM_data[r0:r1]
+                        src_r = scaled[ri0:ri1]
+                        for c0, c1, ci0, ci1 in c_slices:
+                            dst_r[:, c0:c1] += src_r[:, ci0:ci1]
+        else:
+            xp = self.xp
+            out_MM_data[:] = xp.asarray(self.V_0)
+            if len(self.sdisp_xc) <= 1:
+                return
+            phase_x = np.exp(-2j * np.pi * (self.sdisp_xc[1:] @ kpt_c))
+            for x in range(1, len(self.sdisp_xc)):
+                V_sub = self.V_sub[x]
+                if V_sub is None or V_sub.size == 0:
+                    continue
+                ph = 2.0 * phase_x[x - 1]
+                scaled = xp.asarray(ph * V_sub)
+                for r0, r1, ri0, ri1 in self.row_slices_x[x]:
+                    dst_r = out_MM_data[r0:r1]
+                    src_r = scaled[ri0:ri1]
+                    for c0, c1, ci0, ci1 in self.col_slices_x[x]:
+                        dst_r[:, c0:c1] += src_r[:, ci0:ci1]
+
+
 class BasisFunctions(LocalizedFunctionsCollection):
     def __init__(self,
                  gd: GridDescriptor,
@@ -996,15 +1112,18 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self.Mstop = None
         self.grid: UGDesc
         self.kpt_band_comm: MPIComm
+        self._x_sparse_cache = None
 
     @trace
     def set_positions(self, spos_ac):
         super().set_positions(spos_ac)
         self.Mstart = 0
         self.Mstop = self.Mmax
+        self._x_sparse_cache = None
 
     def _update(self, spos_ac):
         sdisp_Wc = super()._update(spos_ac)
+        self._x_sparse_cache = None
 
         if not self.gamma or self.dtype == complex:
             x_W, sdisp_xc = self.create_displacement_arrays(sdisp_Wc)
@@ -1052,6 +1171,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
         assert self.Mmax is not None
         self.Mstart = Mstart
         self.Mstop = Mstop
+        self._x_sparse_cache = None
 
     def add_to_density(self, nt_sG, f_asi):
         r"""Add linear combination of squared localized functions to density.
@@ -1118,6 +1238,44 @@ class BasisFunctions(LocalizedFunctionsCollection):
         for idx in np.ndindex(xshape):
             self.lfc.integrate(np.ascontiguousarray(a_xG[idx]), c_xM[idx], q)
 
+    def _get_x_sparse_layout(self):
+        Mstart = self.Mstart
+        Mstop = self.Mstop
+        Mloc = Mstop - Mstart
+        n_x = len(self.sdisp_xc)
+        key = (Mstart, Mstop, n_x, self.Mmax)
+        if self._x_sparse_cache is not None and self._x_sparse_cache[0] == key:
+            return self._x_sparse_cache[1]
+
+        x_map = getattr(self, '_x_map', None)
+        if x_map is not None:
+            row_mask, col_mask = self.lfc.active_x_masks(
+                self.x_W, n_x, Mstart, Mstop, self.Mmax, x_map)
+        else:
+            row_mask, col_mask = self.lfc.active_x_masks(
+                self.x_W, n_x, Mstart, Mstop, self.Mmax)
+
+        row_map = np.full((n_x, Mloc), -1, dtype=np.intc)
+        col_map = np.full((n_x, self.Mmax), -1, dtype=np.intc)
+        row_slices_x: list[list[tuple[int, int, int, int]]] = [[]]
+        col_slices_x: list[list[tuple[int, int, int, int]]] = [[]]
+        sub_shapes: list[tuple[int, int]] = [(Mloc, self.Mmax)]
+        for x in range(1, n_x):
+            r_idx, r_sl = _coalesce_mask_slices(row_mask[x])
+            c_idx, c_sl = _coalesce_mask_slices(col_mask[x])
+            if len(r_idx) > 0 and len(c_idx) > 0:
+                row_map[x, r_idx] = np.arange(len(r_idx), dtype=np.intc)
+                col_map[x, c_idx] = np.arange(len(c_idx), dtype=np.intc)
+                sub_shapes.append((len(r_idx), len(c_idx)))
+            else:
+                sub_shapes.append((0, 0))
+            row_slices_x.append(r_sl)
+            col_slices_x.append(c_sl)
+
+        layout = (row_map, col_map, row_slices_x, col_slices_x, sub_shapes)
+        self._x_sparse_cache = (key, layout)
+        return layout
+
     def calculate_potential_matrices(self, vt_G):
         """Calculate lower part of potential matrix.
 
@@ -1138,9 +1296,37 @@ class BasisFunctions(LocalizedFunctionsCollection):
             self.lfc.calculate_potential_matrix(vt_G, Vt_xMM[0], -1,
                                                 self.Mstart, self.Mstop)
         else:
-            Vt_xMM = np.zeros((len(self.sdisp_xc),
-                               self.Mstop - self.Mstart,
-                               self.Mmax))
+            Mloc = self.Mstop - self.Mstart
+            n_x = len(self.sdisp_xc)
+            rest_bytes = max(0, n_x - 1) * Mloc * self.Mmax * 8
+            if (n_x > 1 and
+                    rest_bytes > _MAX_DENSE_VXMM_BYTES and
+                    hasattr(self.lfc,
+                            'calculate_potential_matrices_sparse') and
+                    hasattr(self.lfc, 'active_x_masks')):
+                row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
+                    self._get_x_sparse_layout())
+                Vt_0 = np.zeros((Mloc, self.Mmax))
+                V_sub_list: list[np.ndarray | None] = [None]
+                for nr, nc in sub_shapes[1:]:
+                    if nr > 0 and nc > 0:
+                        V_sub_list.append(np.zeros((nr, nc)))
+                    else:
+                        V_sub_list.append(None)
+                x_map = getattr(self, '_x_map', None)
+                if x_map is not None:
+                    self.lfc.calculate_potential_matrices_sparse(
+                        vt_G, Vt_0, V_sub_list, row_map, col_map,
+                        self.x_W, self.Mstart, self.Mstop, x_map)
+                else:
+                    self.lfc.calculate_potential_matrices_sparse(
+                        vt_G, Vt_0, V_sub_list, row_map, col_map,
+                        self.x_W, self.Mstart, self.Mstop)
+                return SparseDisplacedPotentialMatrices(
+                    Vt_0, V_sub_list, row_slices_x, col_slices_x,
+                    self.sdisp_xc, Mloc, self.Mmax, xp=self.xp)
+
+            Vt_xMM = np.zeros((n_x, Mloc, self.Mmax))
             if getattr(self, '_x_map', None) is not None:
                 self.lfc.calculate_potential_matrices(
                     vt_G, Vt_xMM, self.x_W,

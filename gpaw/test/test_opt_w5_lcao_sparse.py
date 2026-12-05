@@ -1,0 +1,398 @@
+import math
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.build import bulk
+
+import gpaw.lfc as lfc_mod
+import gpaw.new.lcao.builder as lcao_builder
+import gpaw.new.lcao.forces as lcao_forces
+from gpaw import GPAW
+from gpaw.core.atom_arrays import (AtomArraysLayout, AtomDistribution,
+                                   SparseAtomProjectors, block_diag_product)
+from gpaw.core.matrix import Matrix
+from gpaw.lfc import BasisFunctions, SparseDisplacedPotentialMatrices
+from gpaw.mpi import serial_comm, world
+from gpaw.old.grid_descriptor import GridDescriptor
+from gpaw.old.kpt_descriptor import KPointDescriptor
+from gpaw.spline import Spline
+from gpaw.utilities.tools import tri2full
+
+
+@pytest.mark.parametrize('dtype', [np.float64, np.complex128])
+def test_cpp_sparse_block_diag_product_parity(dtype):
+    """Verify C++ sparse_block_diag_product vs dense reference."""
+    nao = 36
+    nat = 10
+    rng = np.random.default_rng(17 if dtype == np.float64 else 29)
+    ni_a = [3 + (a % 4) for a in range(nat)]
+    atomdist = AtomDistribution.from_number_of_atoms(nat, world)
+    layout = AtomArraysLayout(ni_a, atomdist=atomdist, dtype=dtype)
+    dH_layout = AtomArraysLayout([(ni, ni) for ni in ni_a],
+                                 atomdist=atomdist, dtype=dtype)
+    dH_aii = dH_layout.empty()
+
+    col_idx_a = {}
+    blocks_a = {}
+    P_dense = layout.zeros(nao)
+    for a in atomdist.indices:
+        cols = np.sort(rng.choice(nao, size=14, replace=False)).astype(np.intc)
+        ni = ni_a[a]
+        P_loc = rng.normal(size=(len(cols), ni))
+        dH = rng.normal(size=(ni, ni))
+        if dtype == np.complex128:
+            P_loc = P_loc + 1j * rng.normal(size=(len(cols), ni))
+            dH = dH + 1j * rng.normal(size=(ni, ni))
+        dH = 0.5 * (dH + dH.T.conj())
+        col_idx_a[a] = cols
+        blocks_a[a] = np.ascontiguousarray(P_loc, dtype=dtype)
+        dH_aii[a][:] = dH
+        P_dense[a][cols] = P_loc
+
+    P_sparse = SparseAtomProjectors(layout, nao, col_idx_a, blocks_a)
+
+    for dist in [(serial_comm, 1, 1), (world, world.size, 1)]:
+        out_sp = Matrix(nao, nao, dtype=dtype, dist=dist)
+        out_de = Matrix(nao, nao, dtype=dtype, dist=dist)
+        out_sp.data[:] = 0.0
+        out_de.data[:] = 0.0
+
+        block_diag_product(P_sparse, dH_aii, out_sp)
+        block_diag_product(P_dense, dH_aii, out_de)
+        assert np.allclose(out_sp.data, out_de.data, rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize('Mstart_frac,Mstop_frac', [(0.0, 1.0), (0.25, 0.75)])
+def test_lfc_potential_matrices_omp_and_sparse_x_parity(
+        monkeypatch, Mstart_frac, Mstop_frac):
+    """Verify (x, M_block) OpenMP locking and sparse V_sxMM."""
+    a = 9.0
+    gd = GridDescriptor((24, 24, 24), [a, a, a], pbc_c=True, comm=world)
+    kpts = np.array([[0.15, -0.25, 0.35], [0.0, 0.5, 0.0]])
+    kd = KPointDescriptor(kpts)
+    splines = [Spline.from_data(l, 2.3, np.linspace(1.0, 0.0, 35)**2)
+               for l in range(3)]  # 9 functions per atom
+    natoms = 8
+    spos_ac = np.array([
+        [0.05 + 0.12 * i,
+         0.08 + 0.11 * ((i * 3) % 7),
+         0.1 + 0.1 * ((i * 5) % 8)]
+        for i in range(natoms)
+    ]) % 1.0
+    basis = BasisFunctions(gd, [splines] * natoms, kd=kd, dtype=complex)
+    basis.set_positions(spos_ac)
+    Mstart = int(Mstart_frac * basis.Mmax)
+    Mstop = int(Mstop_frac * basis.Mmax)
+    basis.set_matrix_distribution(Mstart, Mstop)
+
+    rng = np.random.default_rng(42)
+    vt_G = rng.uniform(0.3, 1.7, size=gd.n_c)
+
+    # Dense path (exercising (x, M_block) OpenMP locking)
+    Vt_dense = basis.calculate_potential_matrices(vt_G)
+    assert isinstance(Vt_dense, np.ndarray)
+
+    # Sparse x>0 path
+    monkeypatch.setattr(lfc_mod, '_MAX_DENSE_VXMM_BYTES', 1)
+    Vt_sparse = basis.calculate_potential_matrices(vt_G)
+    if len(basis.sdisp_xc) > 1:
+        assert isinstance(Vt_sparse, SparseDisplacedPotentialMatrices)
+        assert np.allclose(Vt_sparse.to_dense(), Vt_dense,
+                           rtol=1e-12, atol=1e-12)
+
+    # Full matrix reconstruction parity vs calculate_potential_matrix
+    if Mstart == 0 and Mstop == basis.Mmax:
+        for q, kpt_c in enumerate(kpts):
+            V_ref = np.zeros((basis.Mmax, basis.Mmax), dtype=complex)
+            basis.calculate_potential_matrix(vt_G, V_ref, q)
+            tri2full(V_ref)
+
+            phases = np.exp(-2j * np.pi * (basis.sdisp_xc[1:] @ kpt_c))
+            V_rec = Vt_dense[0].astype(complex)
+            if len(phases) > 0:
+                V_rec = V_rec + 2.0 * np.einsum('x,xmn->mn',
+                                                phases, Vt_dense[1:])
+            V_rec = 0.5 * (V_rec + V_rec.T.conj())
+            assert np.allclose(V_rec, V_ref.conj(), rtol=1e-11, atol=1e-11)
+
+            if isinstance(Vt_sparse, SparseDisplacedPotentialMatrices):
+                V_sp = np.empty((basis.Mmax, basis.Mmax), dtype=complex)
+                Vt_sparse.accumulate_kpt(kpt_c, V_sp)
+                V_sp = 0.5 * (V_sp + V_sp.T.conj())
+                assert np.allclose(V_sp, V_ref.conj(), rtol=1e-11, atol=1e-11)
+
+
+def _run_lcao(atoms, monkeypatch=None, *,
+              force_sparse_v=False, force_stream_f=False,
+              kpts=(1, 1, 1), magmoms=None, parallel=None,
+              basis='dzp', h=0.25, convergence=None):
+    if monkeypatch is not None:
+        if force_sparse_v:
+            monkeypatch.setattr(lfc_mod, '_MAX_DENSE_VXMM_BYTES', 1)
+        if force_stream_f:
+            monkeypatch.setattr(lcao_forces, '_MAX_TCI_CACHE_BYTES', 1)
+            monkeypatch.setattr(lcao_forces, '_MAX_SINGLE_Q_CACHE_BYTES', 1)
+
+    kw = dict(mode='lcao',
+              basis=basis,
+              h=h,
+              symmetry='off',
+              xc='LDA',
+              parallel=parallel or {'gpu': False},
+              communicator=world,
+              txt=None)
+    if kpts != (1, 1, 1):
+        kw['kpts'] = kpts
+    if magmoms is not None:
+        kw['magmoms'] = magmoms
+    if convergence is not None:
+        kw['convergence'] = convergence
+    a = atoms.copy()
+    a.calc = GPAW(**kw)
+    e = a.get_potential_energy()
+    f = a.get_forces()
+    return e, f, a.calc
+
+
+def test_sparse_p_qami_chain_gamma_and_kpts_parity(monkeypatch):
+    """Sparse P_qaMi + sparse V_sxMM + streaming forces on sparse 1D chain."""
+    # 14-atom H chain along x with dzp (nao=70 >= 64, well below 0.65 active)
+    n_at = 14
+    atoms = Atoms('H' * n_at,
+                  positions=[[1.8 + 1.5 * i, 3.0, 3.0] for i in range(n_at)],
+                  cell=[1.5 * n_at + 3.6, 6.0, 6.0],
+                  pbc=[True, False, False])
+
+    # Run sparse P_qaMi (default for nao >= 64 & sparse)
+    e_sp, f_sp, calc_sp = _run_lcao(atoms, kpts=(2, 1, 1), basis='dzp', h=0.28)
+    wfs_sp = calc_sp.dft.ibzwfs._wfs_u[0]
+    assert isinstance(wfs_sp.P_aMi, SparseAtomProjectors)
+
+    # Also test sparse P_qaMi with forced sparse V_sxMM & streaming forces
+    e_sp2, f_sp2, _ = _run_lcao(atoms, monkeypatch, force_sparse_v=True,
+                                force_stream_f=True, kpts=(2, 1, 1),
+                                basis='dzp', h=0.28)
+    assert abs(e_sp - e_sp2) < 1e-10
+    assert np.allclose(f_sp, f_sp2, rtol=1e-9, atol=1e-9)
+
+    # Verify against dense P_qaMi constructed from SparseAtomProjectors
+    for u, wfs in enumerate(calc_sp.dft.ibzwfs):
+        if len(wfs.P_aMi) > 0:
+            for a_idx in wfs.P_aMi:
+                P_dense = wfs.P_aMi[a_idx]
+                P_loc, cols = wfs.P_aMi.get_sparse(a_idx)
+                assert P_dense.shape == (wfs.setups.nao, wfs.setups[a_idx].ni)
+                assert np.allclose(P_dense[cols], P_loc)
+                mask = np.ones(wfs.setups.nao, dtype=bool)
+                mask[cols] = False
+                assert np.all(P_dense[mask] == 0.0)
+
+
+def test_sparse_p_qami_dense_vs_sparse_exact_parity(monkeypatch):
+    """Exact SCF energy + force parity between dense and sparse P_qaMi."""
+    n_at = 14
+    atoms = Atoms('H' * n_at,
+                  positions=[[1.8 + 1.5 * i, 3.0 + 0.05 * (i % 2), 3.0]
+                             for i in range(n_at)],
+                  cell=[1.5 * n_at + 3.6, 6.0, 6.0],
+                  pbc=True)
+
+    # 1. Sparse P_qaMi (auto-enabled: nao=70 >= 64 and sparse)
+    e_sp, f_sp, calc_sp = _run_lcao(atoms, basis='dzp', h=0.28)
+    wfs_sp = calc_sp.dft.ibzwfs._wfs_u[0]
+    assert isinstance(wfs_sp.P_aMi, SparseAtomProjectors)
+
+    orig_tci_helper = lcao_builder.tci_helper
+
+    def dense_tci_helper(*args, **kwargs):
+        S_qMM, T_qMM, P_qaMi, tciexp, tcider = orig_tci_helper(*args, **kwargs)
+        dense_P = []
+        for P in P_qaMi:
+            if isinstance(P, SparseAtomProjectors):
+                aa = P.layout.zeros(P.nao)
+                for a_idx in P:
+                    aa[a_idx][:] = P[a_idx]
+                dense_P.append(aa)
+            else:
+                dense_P.append(P)
+        return S_qMM, T_qMM, dense_P, tciexp, tcider
+
+    monkeypatch.setattr(lcao_builder, 'tci_helper', dense_tci_helper)
+    e_de, f_de, calc_de = _run_lcao(atoms, basis='dzp', h=0.28)
+    assert not isinstance(calc_de.dft.ibzwfs._wfs_u[0].P_aMi,
+                          SparseAtomProjectors)
+
+    assert abs(e_sp - e_de) < 1e-10
+    assert np.allclose(f_sp, f_de, rtol=1e-9, atol=1e-9)
+
+
+def test_sparse_small_cell_self_image_overlap():
+    """Small periodic cell with self-image overlaps and nao >= 64."""
+    # Bulk Si 2x2x1 (8 atoms, sz(dzp) nao=72 >= 64) with self-image overlaps
+    atoms = bulk('Si', 'diamond', a=5.43).repeat((2, 2, 1))
+    e, f, calc = _run_lcao(atoms, kpts=(2, 1, 1), basis='sz(dzp)')
+    assert np.isfinite(e)
+    assert np.all(np.isfinite(f))
+    # Finite-difference check on atom 0 z-force
+    eps = 1e-4
+    pos0 = atoms.get_positions().copy()
+    a_p = atoms.copy()
+    a_p.set_positions(pos0 + np.array([[0, 0, eps]] + [[0, 0, 0]] * 7))
+    ep, _, _ = _run_lcao(a_p, kpts=(2, 1, 1), basis='sz(dzp)')
+    a_m = atoms.copy()
+    a_m.set_positions(pos0 - np.array([[0, 0, eps]] + [[0, 0, 0]] * 7))
+    em, _, _ = _run_lcao(a_m, kpts=(2, 1, 1), basis='sz(dzp)')
+    fz_fd = -(ep - em) / (2.0 * eps)
+    assert abs(fz_fd - f[0, 2]) < 5e-4
+
+
+def test_vacuum_slab_mpi_zero_atom_ranks(monkeypatch):
+    """Vacuum slab in MPI-4 where at least one rank owns 0 atoms."""
+    # Place 8 C atoms on one side of a large cell so domain ranks on the vacuum
+    # side receive 0 atoms in atomdist.
+    atoms = Atoms('C' * 8,
+                  positions=[[1.2 + 1.3 * i, 1.5, 1.5] for i in range(8)],
+                  cell=[14.0, 12.0, 12.0],
+                  pbc=True)
+    e_sp, f_sp, calc_sp = _run_lcao(
+        atoms, basis='sz(dzp)',
+        parallel={'domain': world.size, 'gpu': False})
+    assert np.isfinite(e_sp)
+    assert f_sp.shape == (8, 3)
+
+    # Also test streaming forces + sparse V_sxMM on vacuum slab
+    e_st, f_st, _ = _run_lcao(
+        atoms, monkeypatch, force_sparse_v=True, force_stream_f=True,
+        kpts=(2, 1, 1), basis='sz(dzp)',
+        parallel={'domain': world.size, 'gpu': False})
+    assert np.isfinite(e_st)
+    assert f_st.shape == (8, 3)
+
+
+def test_spin_polarized_and_noncollinear_lcao_density_parity(monkeypatch):
+    """Spin-polarized and noncollinear LCAO SCF + forces parity."""
+    # Spin-polarized O2
+    atoms_sp = Atoms('O2', [[0, 0, 0], [0, 0, 1.24]],
+                     cell=[6.0, 6.0, 7.0], pbc=True)
+    atoms_sp.center()
+    e1, f1, _ = _run_lcao(atoms_sp, kpts=(2, 1, 1), magmoms=[1.0, 1.0],
+                          basis='sz(dzp)')
+    e2, f2, _ = _run_lcao(atoms_sp, monkeypatch, force_sparse_v=True,
+                          force_stream_f=True, kpts=(2, 1, 1),
+                          magmoms=[1.0, 1.0], basis='sz(dzp)')
+    assert abs(e1 - e2) < 1e-10
+    assert np.allclose(f1, f2, rtol=1e-9, atol=1e-9)
+
+    # Non-collinear O2: fast lcao_to_grid spinor density vs construct_density
+    from gpaw.new.lcao.ibzwfs import LCAOIBZWaveFunctions
+
+    def _fixed_norm(self, density):
+        pseudo_charge = density.nt_sR[:density.ndensities].integrate().sum()
+        ccc_aL = density.calculate_compensation_charge_coefficients()
+        comp_charge = (4 * math.pi)**0.5 * sum(
+            float(ccc_L[0]) for ccc_L in ccc_aL.values())
+        comp_charge = ccc_aL.layout.atomdist.comm.sum_scalar(comp_charge)
+        density.nt_sR.data *= (-comp_charge - density.charge) / pseudo_charge
+
+    monkeypatch.setattr(LCAOIBZWaveFunctions, 'normalize_density', _fixed_norm)
+    atoms_nc = Atoms('O2', [[0, 0, 0], [0, 0, 1.25]],
+                     cell=[5.5, 5.5, 6.5], pbc=False)
+    atoms_nc.center()
+    e_nc, f_nc, calc_nc = _run_lcao(
+        atoms_nc, magmoms=[[0.3, 0.4, 0.8], [-0.2, 0.5, 0.7]],
+        basis='sz(dzp)')
+    wfs0 = calc_nc.dft.ibzwfs._wfs_u[0]
+    M = wfs0.T_MM.shape[0]
+    nt_ref = np.zeros((4,) + tuple(wfs0.basis.gd.n_c))
+    rho_MM = wfs0.calculate_density_matrix()
+    wfs0.basis.construct_density(rho_MM[:M, :M] + rho_MM[M:, M:],
+                                 nt_ref[0], q=wfs0.q)
+    wfs0.basis.construct_density(rho_MM[:M, M:] + rho_MM[M:, :M],
+                                 nt_ref[1], q=wfs0.q)
+    wfs0.basis.construct_density(-1j * (rho_MM[:M, M:] - rho_MM[M:, :M]),
+                                 nt_ref[2], q=wfs0.q)
+    wfs0.basis.construct_density(rho_MM[:M, :M] - rho_MM[M:, M:],
+                                 nt_ref[3], q=wfs0.q)
+
+    nt_fast = np.zeros_like(nt_ref)
+    D_dummy = calc_nc.dft.density.D_asii.new()
+    D_dummy.data[:] = 0.0
+    nt_arr = calc_nc.dft.density.nt_sR.new()
+    nt_arr.data[:] = 0.0
+    wfs0.add_to_density(nt_arr, D_dummy)
+    nt_fast[:] = nt_arr.data
+    assert np.allclose(nt_fast, nt_ref, rtol=1e-13, atol=1e-13)
+    assert np.isfinite(e_nc)
+    assert np.all(np.isfinite(f_nc))
+
+
+@pytest.mark.parametrize('kpts', [(1, 1, 1), (2, 1, 1)])
+@pytest.mark.parametrize('spinpol', [False, True])
+def test_lcao_band_comm_parallel_parity(kpts, spinpol):
+    """Verify clean band_comm > 1 support in LCAO SCF and forces."""
+    if world.size < 2:
+        pytest.skip('band_comm > 1 test requires MPI size >= 2')
+
+    if spinpol:
+        atoms = Atoms('O2', [[0, 0, 0], [0, 0, 1.24]],
+                      cell=[5.5, 5.5, 6.5], pbc=True)
+        atoms.center()
+        magmoms = [1.0, 1.0]
+    else:
+        atoms = Atoms('C' * 6,
+                      positions=[[1.5 + 1.4 * i, 3.0, 3.0] for i in range(6)],
+                      cell=[10.5, 6.0, 6.0],
+                      pbc=True)
+        magmoms = None
+
+    conv = {'energy': 1e-10, 'density': 1e-9}
+    e_ref, f_ref, _ = _run_lcao(
+        atoms, kpts=kpts, magmoms=magmoms, basis='sz(dzp)',
+        parallel={'domain': world.size, 'gpu': False}, convergence=conv)
+
+    band_sz = 2
+    dom_sz = world.size // band_sz
+    e_bc, f_bc, calc_bc = _run_lcao(
+        atoms, kpts=kpts, magmoms=magmoms, basis='sz(dzp)',
+        parallel={'band': band_sz, 'domain': dom_sz, 'gpu': False},
+        convergence=conv)
+
+    assert calc_bc.dft.ibzwfs.band_comm.size == band_sz
+    assert abs(e_bc - e_ref) < 1e-9
+    assert np.allclose(f_bc, f_ref, rtol=1e-8, atol=1e-8)
+
+
+def test_lcao_band_comm_noncollinear_parity(monkeypatch):
+    """Verify band_comm > 1 support for non-collinear LCAO SCF + forces."""
+    if world.size < 2:
+        pytest.skip('band_comm > 1 test requires MPI size >= 2')
+
+    from gpaw.new.lcao.ibzwfs import LCAOIBZWaveFunctions
+
+    def _fixed_norm(self, density):
+        pseudo_charge = density.nt_sR[:density.ndensities].integrate().sum()
+        ccc_aL = density.calculate_compensation_charge_coefficients()
+        comp_charge = (4 * math.pi)**0.5 * sum(
+            float(ccc_L[0]) for ccc_L in ccc_aL.values())
+        comp_charge = ccc_aL.layout.atomdist.comm.sum_scalar(comp_charge)
+        density.nt_sR.data *= (-comp_charge - density.charge) / pseudo_charge
+
+    monkeypatch.setattr(LCAOIBZWaveFunctions, 'normalize_density', _fixed_norm)
+    atoms = Atoms('O2', [[0, 0, 0], [0, 0, 1.25]],
+                  cell=[5.5, 5.5, 6.5], pbc=False)
+    atoms.center()
+    magmoms = [[0.3, 0.4, 0.8], [-0.2, 0.5, 0.7]]
+    e_ref, f_ref, _ = _run_lcao(
+        atoms, magmoms=magmoms, basis='sz(dzp)',
+        parallel={'domain': world.size, 'gpu': False})
+
+    band_sz = 2
+    dom_sz = world.size // band_sz
+    e_bc, f_bc, calc_bc = _run_lcao(
+        atoms, magmoms=magmoms, basis='sz(dzp)',
+        parallel={'band': band_sz, 'domain': dom_sz, 'gpu': False})
+
+    assert calc_bc.dft.ibzwfs.band_comm.size == band_sz
+    assert abs(e_bc - e_ref) < 1e-10
+    assert np.allclose(f_bc, f_ref, rtol=1e-9, atol=1e-9)

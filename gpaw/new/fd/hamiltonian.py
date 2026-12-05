@@ -5,10 +5,35 @@ from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArraysLayout
 from gpaw.external import ConstantElectricField, ExternalPotential
 from gpaw.fd_operators import Gradient, Laplace
+from gpaw.gpu import cupy_is_fake
 from gpaw.new import zips
 from gpaw.new.fd.pot_calc import FDPotentialCalculator
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
+
+_GPU_FD_VT_KERNELS: dict[tuple, object] = {}
+
+
+def _get_gpu_fd_vt_kernel(xp, p_dtype, vt_dtype):
+    key = (xp, p_dtype, vt_dtype)
+    kernel = _GPU_FD_VT_KERNELS.get(key)
+    if kernel is None:
+        if p_dtype == np.complex128:
+            ctype = 'complex128'
+        elif p_dtype == np.complex64:
+            ctype = 'complex64'
+        elif p_dtype == np.float32:
+            ctype = 'float32'
+        else:
+            ctype = 'float64'
+        vtype = 'float32' if vt_dtype == np.float32 else 'float64'
+        kernel = xp.ElementwiseKernel(
+            f'{ctype} p, raw {vtype} vt, int64 nxyz',
+            f'{ctype} out',
+            'out += p * vt[i % nxyz];',
+            f'gpaw_fd_add_vt_{ctype}_{vtype}')
+        _GPU_FD_VT_KERNELS[key] = kernel
+    return kernel
 
 
 class FDHamiltonian(Hamiltonian):
@@ -44,6 +69,26 @@ class FDHamiltonian(Hamiltonian):
                                     psit_nR.desc.phase_factor_cd, vt_data)
             return
         self.kin(psit_nR, out)
+        xp = self.kin.xp
+        if (xp is not np and not cupy_is_fake
+                and hasattr(xp, 'ElementwiseKernel')
+                and psit_data.flags.c_contiguous
+                and out_data.flags.c_contiguous
+                and vt_data.flags.c_contiguous
+                and psit_data.shape == out_data.shape
+                and psit_data.shape[-3:] == vt_data.shape
+                and vt_data.size > 0
+                and psit_data.dtype in (
+                    np.float32, np.float64, np.complex64, np.complex128)
+                and vt_data.dtype in (np.float32, np.float64)):
+            kernel = _get_gpu_fd_vt_kernel(
+                xp, psit_data.dtype, vt_data.dtype)
+            kernel(psit_data.ravel(), vt_data.ravel(), vt_data.size,
+                   out_data.ravel())
+            return
+        if psit_data.shape[-3:] == vt_data.shape:
+            out_data += psit_data * vt_data
+            return
         for p, o in zips(psit_data, out_data):
             o += p * vt_data
 
@@ -110,10 +155,18 @@ class FDHamiltonian(Hamiltonian):
                 kin_b = kin_buf[:nb]
                 psit_b = psit_occ[b0:b1]
                 self.kin(psit_b, kin_b)
-                p2d = psit_b.data.reshape(nb, -1)
-                k2d = kin_b.data.reshape(nb, -1)
-                for f, p, k in zip(f_occ[b0:b1], p2d, k2d):
-                    e_kin += float(f) * float(xp.vdot(p, k).real)
+                p2d = psit_b.data.reshape((nb, -1))
+                k2d = kin_b.data.reshape((nb, -1))
+                if hasattr(xp, 'sum') and hasattr(xp, 'einsum'):
+                    if np.issubdtype(p2d.dtype, np.complexfloating):
+                        e_b = xp.sum(p2d.conj() * k2d, axis=1).real
+                    else:
+                        e_b = xp.sum(p2d * k2d, axis=1)
+                    e_kin += float(
+                        xp.asarray(f_occ[b0:b1], dtype=e_b.dtype) @ e_b)
+                else:
+                    for f, p, k in zip(f_occ[b0:b1], p2d, k2d):
+                        e_kin += float(f) * float(xp.vdot(p, k).real)
             e_kin *= desc.dv
         if not skip_sum:
             e_kin = wfs.psit_nX.desc.comm.sum_scalar(e_kin)

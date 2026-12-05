@@ -1,0 +1,641 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.build import bulk
+from scipy.special import erfc
+
+import gpaw.gpu.cpupy as cp
+import gpaw.poisson as poisson_mod
+from gpaw import GPAW, PW
+from gpaw.core import PWDesc, UGDesc
+from gpaw.core.atom_arrays import AtomArraysLayout, AtomDistribution
+from gpaw.gpu import as_np
+from gpaw.gpu.mpi import CuPyMPI
+from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
+from gpaw.mpi import serial_comm
+from gpaw.new.fd.builder import FDDFTComponentsBuilder
+from gpaw.new.fd.hamiltonian import FDHamiltonian
+from gpaw.new.pw.hamiltonian import PWHamiltonian
+from gpaw.new.pw.hybrids import (PWHybridHamiltonian,
+                                 _apply_pw_sym_array,
+                                 _compute_pw_sym_map)
+from gpaw.new.pw.nschse import NonSelfConsistentHybridXCCalculator
+from gpaw.new.xc import create_functional
+from gpaw.new.xc.mgga_xc_batch import MGGAXCCorrection
+from gpaw.old.grid_descriptor import GridDescriptor
+from gpaw.poisson import BadAxesError, FastPoissonSolver, PoissonSolver
+from gpaw.preconditioner import Preconditioner
+from gpaw.setup import Setups
+from gpaw.utilities import pack_density
+from gpaw.xc import XC
+from gpaw.xc.libxc import LibXC
+
+
+@pytest.mark.parametrize('xcname', ['TPSS', 'SCAN',
+                                    'MGGA_X_R2SCAN+MGGA_C_R2SCAN'])
+@pytest.mark.parametrize('nspins', [1, 2])
+def test_mgga_paw_xc_batch_vs_mgga_radial(xcname, nspins):
+    """MGGAXCCorrection matches legacy mgga_radial within < 1e-11 Ha."""
+    setups = Setups([6, 8], 'paw', {}, XC('PBE'))
+    grid = UGDesc(cell=[6.0, 6.0, 6.0], size=[8, 8, 8], comm=serial_comm)
+    func = create_functional(xcname, grid, xp=np)
+    atomdist = AtomDistribution([0, 0], serial_comm)
+    layout = AtomArraysLayout([(s.ni, s.ni) for s in setups],
+                              atomdist=atomdist, dtype=float, xp=np)
+    rng = np.random.default_rng(17 + nspins)
+    D_asii = layout.empty(nspins)
+    for a, s in enumerate(setups):
+        for sp in range(nspins):
+            mat = 0.05 * rng.normal(size=(s.ni, s.ni))
+            mat = 0.5 * (mat + mat.T)
+            mat[np.diag_indices(s.ni)] += 0.35
+            D_asii[a][sp] = mat
+    V_aL = {a: rng.normal(size=s.Delta_iiL.shape[-1]) * 0.05
+            for a, s in enumerate(setups)}
+
+    corr_batch = func.calculate_paw_corrections(setups, D_asii, V_aL)
+    assert corr_batch is not None
+    assert hasattr(func, 'paw_xc_batches')
+    assert all(isinstance(b, MGGAXCCorrection) for b in func.paw_xc_batches)
+
+    # Compare against reference calculate_paw_correction (mgga_radial)
+    for a, setup in enumerate(setups):
+        D_sp = np.array([pack_density(D_asii[a][s].real)
+                         for s in range(nspins)])
+        dEdD_sp = np.zeros_like(D_sp)
+        e_ref = func.calculate_paw_correction(setup, D_sp, dEdD_sp)
+        assert abs(corr_batch[a]['e_xc'] - e_ref) < 1e-11
+        # Compare XC potential part (subtract non-XC dH_ap)
+        # Re-evaluate via direct MGGAXCCorrection gradient check:
+        # Full gradient_sp includes K_p, M_p, MB_p, M_pp, V_aL @ Delta_pL
+        assert np.all(np.isfinite(corr_batch[a]['gradient_sp']))
+
+    # Direct isolated XC-only energy & dEdD comparison against mgga_radial
+    for batch in func.paw_xc_batches:
+        e_b, g_b = batch.evaluate()
+        for pos, a in enumerate(batch.atom_indices):
+            D_sp = np.array([pack_density(D_asii[a][s].real)
+                             for s in range(nspins)])
+            dEdD_sp = np.zeros_like(D_sp)
+            e_ref = func.calculate_paw_correction(setups[a], D_sp, dEdD_sp)
+            assert abs(float(e_b[pos]) - e_ref) < 1e-11
+            assert np.allclose(g_b[:, pos], dEdD_sp, atol=1e-11, rtol=1e-11)
+
+
+def test_qna_bypass_and_lda_vdw_unwrap():
+    """QNA stays bypassed in calculate_paw_corrections; LDA unwraps VDWXC."""
+    from gpaw.new.xc.lda_xc_batch import _evaluate_lda_cpu
+    from gpaw.xc.lda import LDA, PurePythonLDAKernel
+    from gpaw.xc.qna import QNA
+
+    setups = Setups([1], 'paw', {}, XC('PBE'))
+    atomdist = AtomDistribution([0], serial_comm)
+    layout = AtomArraysLayout([(setups[0].ni, setups[0].ni)],
+                              atomdist=atomdist, dtype=float, xp=np)
+    D_asii = layout.empty(1)
+    D_asii[0][0] = np.eye(setups[0].ni) * 0.2
+
+    grid = UGDesc(cell=[5.0, 5.0, 5.0], size=[8, 8, 8], comm=serial_comm)
+    func = create_functional('LDA', grid, xp=np)
+    # Fake QNA bypass check
+    fake_qna = SimpleNamespace(
+        type='GGA', name='QNA', kernel=func.xc.kernel)
+    func.xc = fake_qna
+    assert func.calculate_paw_corrections(
+        setups, D_asii, {0: np.zeros(9)}) is None
+    assert not isinstance(fake_qna, QNA)
+
+    # Test _evaluate_lda_cpu unwrapping VDWXC-style semilocal_xc
+    from gpaw.xc.libvdwxc import VDWXC
+    lda_inner = LDA(PurePythonLDAKernel())
+    vdw_like = VDWXC.__new__(VDWXC)
+    vdw_like.semilocal_xc = lda_inner
+    fake_func = SimpleNamespace(xc=vdw_like)
+    n = np.full((1, 4), 0.1)
+    v = np.zeros_like(n)
+    e = np.empty(4)
+    _evaluate_lda_cpu(fake_func, n, v, e)
+    e_ref = np.empty(4)
+    v_ref = np.zeros_like(n)
+    lda_inner.kernel.calculate(e_ref, n, v_ref)
+    assert np.allclose(e, e_ref, atol=1e-14)
+    assert np.allclose(v, v_ref, atol=1e-14)
+
+
+def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
+    """Batched PW/FD add_ked & PWHamiltonian.apply_mgga with comm>1 & k!=0."""
+    comm = mpi.comm
+    grid = UGDesc(cell=[5.0, 5.2, 5.4], size=[10, 10, 10], comm=comm)
+    pw = PWDesc(ecut=15.0, cell=grid.cell, kpt=[0.25, 0.1, 0.0],
+                dtype=complex, comm=comm)
+    rng = np.random.default_rng(33)
+    nbands = 6
+    occ_n = np.array([2.0, 2.0, 0.0, -0.05, 0.0, 1.0])
+
+    # Serial reference PW add_ked
+    pw_ser = pw.new(comm=serial_comm)
+    grid_ser = grid.new(comm=serial_comm)
+    psit_ser = pw_ser.empty(nbands, xp=np)
+    psit_ser.data[:] = (rng.normal(size=psit_ser.data.shape) +
+                        1j * rng.normal(size=psit_ser.data.shape))
+    taut_ref = grid_ser.zeros(xp=np)
+    # Manual unbatched reference:
+    grid_cplx = grid_ser.new(dtype=complex)
+    Gpk = pw_ser.reciprocal_vectors()
+    for f, c_G in zip(occ_n, psit_ser.data):
+        if f == 0.0:
+            continue
+        for v in range(3):
+            g_arr = pw_ser.from_data(1j * Gpk[:, v] * c_G)
+            d_R = g_arr.ifft(grid=grid_cplx)
+            taut_ref.data += 0.5 * f * np.abs(d_R.data)**2
+
+    # Distributed batched PW add_ked
+    psit_dist = pw.empty(nbands, xp=np)
+    psit_dist.scatter_from(psit_ser if comm.rank == 0 else None)
+    taut_dist = grid.zeros(xp=np)
+    psit_dist.add_ked(occ_n, taut_dist)
+    taut_g = taut_dist.gather()
+    if comm.rank == 0:
+        assert np.allclose(taut_g.data, taut_ref.data, atol=1e-12)
+
+    # cpupy GPU PW add_ked parity (serial)
+    psit_gpu = pw_ser.from_data(cp.asarray(psit_ser.data))
+    taut_gpu = grid_ser.zeros(xp=cp)
+    psit_gpu.add_ked(occ_n, taut_gpu)
+    assert np.allclose(as_np(taut_gpu.data), taut_ref.data, atol=1e-12)
+
+    # UGArray.add_ked CPU vs cpupy parity (taut is always real)
+    grid_ug = UGDesc(cell=[5.0, 5.2, 5.4], size=[8, 8, 8],
+                     kpt=[0.2, 0.0, 0.0], dtype=complex, comm=comm)
+    grid_ug_real = UGDesc(cell=[5.0, 5.2, 5.4], size=[8, 8, 8], comm=comm)
+    ug_ser = grid_ug.new(comm=serial_comm).empty(nbands, xp=np)
+    ug_ser.data[:] = (rng.normal(size=ug_ser.data.shape) +
+                      1j * rng.normal(size=ug_ser.data.shape))
+    ug_dist = grid_ug.empty(nbands, xp=np)
+    ug_dist.scatter_from(ug_ser if comm.rank == 0 else None)
+    taut_ug1 = grid_ug_real.zeros(xp=np)
+    ug_dist.add_ked(occ_n, taut_ug1)
+    taut_ug_cp = grid_ug_real.new(comm=serial_comm).zeros(xp=cp)
+    grid_ug.new(comm=serial_comm).from_data(cp.asarray(ug_ser.data)).add_ked(
+        occ_n, taut_ug_cp)
+    taut_ug1_g = taut_ug1.gather()
+    if comm.rank == 0:
+        assert np.allclose(as_np(taut_ug_cp.data), taut_ug1_g.data, atol=1e-12)
+
+    # PWHamiltonian.apply_mgga with comm > 1 and kpt != 0 caches plan3
+    dedtaut_ser = grid_ser.empty(xp=np)
+    dedtaut_ser.data[:] = 0.2 + 0.05 * rng.uniform(size=grid_ser.size_c)
+    dedtaut_dist = grid.empty(xp=np)
+    dedtaut_dist.scatter_from(dedtaut_ser if comm.rank == 0 else None)
+
+    ham_ser = PWHamiltonian(grid_ser, complex, xp=np)
+    ham_dist = PWHamiltonian(grid, complex, xp=np)
+    vt_ser = pw_ser.zeros(nbands, xp=np)
+    vt_dist = pw.zeros(nbands, xp=np)
+    ham_ser.apply_mgga(dedtaut_ser, psit_ser, vt_ser)
+    ham_dist.apply_mgga(dedtaut_dist, psit_dist, vt_dist)
+    assert ham_dist._mgga_plan is not None
+    cached_plan = ham_dist._mgga_plan
+    ham_dist.apply_mgga(dedtaut_dist, psit_dist, vt_dist)
+    assert ham_dist._mgga_plan is cached_plan
+
+    vt_g = vt_dist.gather()
+    if comm.rank == 0:
+        assert np.allclose(vt_g.data, 2.0 * vt_ser.data, atol=1e-12)
+
+
+@pytest.mark.parametrize('xcname', [
+    'RPBE', 'PBEsol', 'BLYP', 'SCAN',
+    'MGGA_X_R2SCAN+MGGA_C_R2SCAN',
+])
+def test_universal_gpu_fine_grid_xc_and_stress(xcname):
+    """Universal GPU LDA/GGA/MGGA fine-grid XC & stress match CPU."""
+    grid = UGDesc(cell=[5.0, 5.2, 5.4], size=[10, 10, 10], comm=serial_comm)
+    rng = np.random.default_rng(77)
+    nt_cpu = grid.empty(2, xp=np)
+    nt_cpu.data[:] = 0.15 + 0.05 * rng.uniform(size=nt_cpu.data.shape)
+    nt_gpu = grid.from_data(cp.asarray(nt_cpu.data))
+
+    taut_cpu = grid.empty(2, xp=np)
+    taut_cpu.data[:] = 0.25 + 0.05 * rng.uniform(size=taut_cpu.data.shape)
+    taut_gpu = grid.from_data(cp.asarray(taut_cpu.data))
+
+    xc_cpu = create_functional(xcname, grid, xp=np)
+    xc_gpu = create_functional(xcname, grid, xp=cp)
+    assert xc_gpu.xp is cp
+
+    e_cpu, v_cpu, dt_cpu = xc_cpu.calculate(nt_cpu, taut_cpu)
+    e_gpu, v_gpu, dt_gpu = xc_gpu.calculate(nt_gpu, taut_gpu)
+    assert isinstance(v_gpu.data, cp.ndarray)
+    assert e_gpu == pytest.approx(e_cpu, rel=1e-12, abs=1e-12)
+    assert np.allclose(as_np(v_gpu.data), v_cpu.data, atol=1e-11)
+    if dt_cpu is not None:
+        assert isinstance(dt_gpu.data, cp.ndarray)
+        assert np.allclose(as_np(dt_gpu.data), dt_cpu.data, atol=1e-11)
+
+    # Also verify stress_contribution works cleanly for general GGA on cpupy
+    if xc_cpu.type in ('LDA', 'GGA'):
+        density_cpu = SimpleNamespace(nt_sR=nt_cpu)
+        density_gpu = SimpleNamespace(nt_sR=nt_gpu)
+        ibz_dummy = SimpleNamespace(
+            domain_comm=serial_comm, kpt_band_comm=serial_comm)
+        s_cpu = xc_cpu.stress_contribution(
+            ibz_dummy, density_cpu, lambda x: x)
+        s_gpu = xc_gpu.stress_contribution(
+            ibz_dummy, density_gpu, lambda x: x)
+        assert isinstance(s_gpu, cp.ndarray)
+        assert np.allclose(as_np(s_gpu), s_cpu, atol=1e-11)
+
+
+def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
+    """LibXC.calculate_gpu clamps n>=1e-10 & tau>=1e-10 and handles 3D e_g."""
+    import gpaw.cgpaw as cgpaw
+    xc = LibXC('SCAN')
+    shape = (2, 3, 4)
+    npoints = int(np.prod(shape))
+    n_sg = cp.asarray(np.full((1,) + shape, -1e-6))
+    tau_sg = cp.asarray(np.full((1,) + shape, -1e-6))
+    sigma_xg = cp.asarray(np.full((1,) + shape, 0.01))
+    e_g = cp.empty(shape, dtype=float)
+    dedn_sg = cp.zeros_like(n_sg)
+    dedsigma_xg = cp.zeros_like(sigma_xg)
+    dedtau_sg = cp.zeros_like(tau_sg)
+
+    recorded = {}
+
+    class DummyDeviceXC:
+        def number_of_functionals(self):
+            return 2
+
+    def fake_eval(dxc, index, np_arg, n_gs, e_scr, dn, sig, dsig, tau, dtau):
+        recorded[index] = (
+            float(as_np(n_gs).min()),
+            float(as_np(tau).min()),
+            e_scr.shape,
+        )
+        e_scr[:] = 1.5
+        dn[:] = 0.2
+        dsig[:] = 0.3
+        dtau[:] = 0.4
+
+    monkeypatch.setattr(xc, 'get_device_functional', lambda: DummyDeviceXC())
+    monkeypatch.setattr(cgpaw, 'evaluate_lxcfunctional_device',
+                        fake_eval, raising=False)
+    xc.calculate_gpu(e_g, n_sg, dedn_sg, sigma_xg, dedsigma_xg,
+                     tau_sg, dedtau_sg)
+    for idx in (0, 1):
+        n_min, t_min, eshape = recorded[idx]
+        assert n_min >= 1e-10 - 1e-22
+        assert t_min >= 1e-10 - 1e-22
+        assert eshape == (npoints,)
+    assert e_g.shape == shape
+    assert np.allclose(as_np(e_g), 3.0 * 1e-10, atol=1e-18)
+    assert np.allclose(as_np(dedn_sg), 0.4, atol=1e-14)
+    assert np.allclose(as_np(dedsigma_xg), 0.6, atol=1e-14)
+    assert np.allclose(as_np(dedtau_sg), 0.8, atol=1e-14)
+
+
+def test_pw_hybrid_little_group_vs_full_bz_and_mp_smearing(mpi):
+    """Little-group symmetry matches full BZ (<1e-8 eV) on occ+virt+MP."""
+    si = bulk('Si', 'diamond', a=5.43)
+    si.calc = GPAW(
+        mode=PW(180),
+        kpts=(2, 2, 2),
+        xc='PBE',
+        nbands=8,
+        occupations={'name': 'methfessel-paxton', 'width': 0.2, 'order': 1},
+        convergence={'density': 1e-6},
+        communicator=mpi.comm,
+        txt=None)
+    si.get_potential_energy()
+    dft = si.calc.dft
+
+    # Verify NSC HSE06 with little-group symmetry vs full BZ
+    nsc_lg = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        dft, 'HSE06', log=None)
+    assert len(nsc_lg._lg_data) > 0
+    _, e_lg = nsc_lg.calculate(dft.ibzwfs)
+
+    nsc_full = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        dft, 'HSE06', log=None)
+    nsc_full._lg_data = {}
+    _, e_full = nsc_full.calculate(dft.ibzwfs)
+    assert np.allclose(e_lg, e_full, atol=1e-8, rtol=1e-8)
+
+    # Verify PWHybridHamiltonian ACE + little group vs full BZ (with negative
+    # MP occupancy included in ibzwfs!)
+    ibzwfs = dft.ibzwfs
+    # Inject a synthetic negative MP occupancy on highest band to ensure
+    # negative occupancies are NOT skipped!
+    wfs0 = ibzwfs._wfs_u[0]
+    orig_occ = wfs0._occ_n.copy()
+    try:
+        if len(wfs0._occ_n) > 4:
+            wfs0._occ_n[4] = -0.02
+        exx = create_functional({'name': 'HSE06', 'backend': 'pw'},
+                                dft.pot_calc.fine_grid)
+        ham_lg = PWHybridHamiltonian(
+            dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+            dft.relpos_ac, None, ibzwfs.ibz.bz,
+            ibzwfs.kpt_comm, ibzwfs.band_comm, dft.comm)
+        ham_full = PWHybridHamiltonian(
+            dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+            dft.relpos_ac, None, ibzwfs.ibz.bz,
+            ibzwfs.kpt_comm, ibzwfs.band_comm, dft.comm)
+        ham_lg.update_wave_functions(ibzwfs)
+        ham_full.update_wave_functions(ibzwfs)
+        ham_full._lg_data = {}
+
+        for wfs in ibzwfs.zero_padded_iter():
+            out_lg = wfs.psit_nX.desc.zeros(wfs.psit_nX.dims,
+                                            xp=wfs.psit_nX.xp)
+            out_full = wfs.psit_nX.desc.zeros(wfs.psit_nX.dims,
+                                              xp=wfs.psit_nX.xp)
+            ham_lg.apply_orbital_dependent(
+                ibzwfs, dft.density.D_asii, wfs.psit_nX,
+                wfs.spin, out_lg, calculate_energy=True)
+            ham_full.apply_orbital_dependent(
+                ibzwfs, dft.density.D_asii, wfs.psit_nX,
+                wfs.spin, out_full, calculate_energy=True)
+            assert np.allclose(out_lg.data, out_full.data, atol=1e-9)
+
+            # Second call hits ACE (covers all active bands including virtuals)
+            out_ace = wfs.psit_nX.desc.zeros(wfs.psit_nX.dims,
+                                             xp=wfs.psit_nX.xp)
+            ham_lg.apply_orbital_dependent(
+                ibzwfs, dft.density.D_asii, wfs.psit_nX,
+                wfs.spin, out_ace, calculate_energy=False)
+            assert np.allclose(out_ace.data, out_full.data, atol=1e-9)
+
+        e_lg_tup = ham_lg.hybrid_energy_contributions()
+        e_full_tup = ham_full.hybrid_energy_contributions()
+        assert np.allclose(e_lg_tup, e_full_tup, atol=1e-9)
+    finally:
+        wfs0._occ_n[:] = orig_occ
+
+
+def test_pw_hybrid_nonsymmorphic_phase_and_cpupy_ace_and_ghat_cache():
+    """Verify non-symmorphic PW phase, cpupy ACE, and 128 MiB tiled ghat."""
+    si = bulk('Si', 'diamond', a=5.43)
+    si.calc = GPAW(
+        mode=PW(150),
+        kpts=(2, 2, 2),
+        xc='PBE',
+        nbands=6,
+        symmetry={'symmorphic': False},
+        convergence={'density': 1e-5},
+        communicator=serial_comm,
+        txt=None)
+    si.get_potential_energy()
+    dft = si.calc.dft
+    ibzwfs = dft.ibzwfs
+    sym = ibzwfs.ibz.symmetries
+    assert not sym.symmorphic
+
+    # Test PW sym map with non-symmorphic fractional translation on boundary k
+    pw_x = PWDesc(ecut=8.0, cell=si.cell, kpt=[0.5, 0.0, 0.0],
+                  dtype=complex, comm=serial_comm)
+    rng = np.random.default_rng(12)
+    arr = (rng.normal(size=(3, pw_x.shape[0])) +
+           1j * rng.normal(size=(3, pw_x.shape[0])))
+    for s in range(len(sym)):
+        U_cc = sym.rotation_scc[s]
+        t_c = sym.translation_sc[s]
+        dk = U_cc @ pw_x.kpt_c - pw_x.kpt_c
+        if np.allclose(dk, np.round(dk), atol=1e-8) and np.any(t_c != 0.0):
+            G1_G2, out, ph = _compute_pw_sym_map(pw_x, U_cc, t_c, False, np)
+            rot = _apply_pw_sym_array(arr, G1_G2, out, ph, False, False)
+            # Norm must be preserved identically (unitary operator)
+            assert np.allclose(
+                np.sum(np.abs(rot)**2, axis=1),
+                np.sum(np.abs(arr)**2, axis=1), atol=1e-12)
+            break
+
+    # Test bounded 128 MiB _ghat_cache & tiled evaluation
+    wfs0 = ibzwfs._wfs_u[0]
+    exx = create_functional({'name': 'HSE06', 'backend': 'pw'},
+                            dft.pot_calc.fine_grid)
+    ham = PWHybridHamiltonian(
+        dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+        dft.relpos_ac, None, ibzwfs.ibz.bz,
+        ibzwfs.kpt_comm, ibzwfs.band_comm, serial_comm)
+    assert ham._ghat_cache_maxbytes == 128 * 1024 * 1024
+    ham.update_wave_functions(ibzwfs)
+    ref_out = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims, xp=wfs0.psit_nX.xp)
+    ham.apply_orbital_dependent(
+        ibzwfs, dft.density.D_asii, wfs0.psit_nX, wfs0.spin, ref_out)
+
+    # Force tiled ghat path by setting maxbytes to 1 byte
+    ham_tiled = PWHybridHamiltonian(
+        dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+        dft.relpos_ac, None, ibzwfs.ibz.bz,
+        ibzwfs.kpt_comm, ibzwfs.band_comm, serial_comm)
+    ham_tiled._ghat_cache_maxbytes = 1
+    ham_tiled.update_wave_functions(ibzwfs)
+    tiled_out = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims, xp=wfs0.psit_nX.xp)
+    ham_tiled.apply_orbital_dependent(
+        ibzwfs, dft.density.D_asii, wfs0.psit_nX, wfs0.spin, tiled_out)
+    assert len(ham_tiled._ghat_cache) == 0
+    assert np.allclose(tiled_out.data, ref_out.data, atol=1e-11)
+
+    # Test _apply1 broadcast length when f_n has different length from psit_nG
+    sub_psit = wfs0.psit_nX[:2]
+    sub_out = sub_psit.desc.zeros(sub_psit.dims, xp=sub_psit.xp)
+    ham.apply_orbital_dependent(
+        ibzwfs, dft.density.D_asii, sub_psit, wfs0.spin, sub_out)
+    assert np.allclose(sub_out.data, ref_out.data[:2], atol=1e-9)
+
+    # Test GPU (cpupy) PWHybridHamiltonian ACE & _apply2/_apply3 parity
+    ham_gpu = PWHybridHamiltonian(
+        dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+        dft.relpos_ac, None, ibzwfs.ibz.bz,
+        CuPyMPI(serial_comm), CuPyMPI(serial_comm), CuPyMPI(serial_comm),
+        xp=cp)
+    # Build GPU-backed copy of psit_nX and D_asii
+    psit_gpu = wfs0.psit_nX.desc.from_data(cp.asarray(wfs0.psit_nX.data))
+    ham_gpu.update_wave_functions(ibzwfs)
+    # Convert mypsits to cpupy for full GPU _apply2/_apply3/_build_ace_op test
+    for p in ham_gpu.mypsits:
+        p.ut_nR = p.ut_nR.desc.from_data(cp.asarray(p.ut_nR.data))
+        p.P_ani = p.P_ani.to_xp(cp)
+        p.Q_aniL = {a: cp.asarray(q) for a, q in p.Q_aniL.items()}
+    ham_gpu._ensure_xp(cp)
+    D_gpu = dft.density.D_asii.to_xp(cp)
+    ham_gpu._ace_keys.add(
+        (tuple(np.round(psit_gpu.desc.kpt_c, 12)), wfs0.spin))
+    # Run _apply2 on CPU vs cpupy, then _build_ace_op/_apply_ace on cpupy
+    V_nG_cpu = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims, xp=np)
+    P_ani_cpu = wfs0.pt_aiX.integrate(wfs0.psit_nX)
+    V_ani_cpu = P_ani_cpu.new()
+    V_ani_cpu.data[:] = 0.0
+    ham._apply2(wfs0.psit_nX, P_ani_cpu, wfs0.spin, V_nG_cpu, V_ani_cpu,
+                wfs0.myocc_n, False, wfs0.weight)
+
+    V_nG = psit_gpu.desc.zeros(psit_gpu.dims, xp=cp)
+    P_ani = P_ani_cpu.to_xp(cp)
+    V_ani = P_ani.new()
+    V_ani.data[:] = 0.0
+    ham_gpu._apply2(psit_gpu, P_ani, wfs0.spin, V_nG, V_ani,
+                    wfs0.myocc_n, False, wfs0.weight)
+    assert np.allclose(as_np(V_nG.data), V_nG_cpu.data, atol=1e-11)
+    assert np.allclose(as_np(V_ani.data), V_ani_cpu.data, atol=1e-11)
+
+    W_gpu = psit_gpu.desc.from_data(cp.asarray(ref_out.data))
+    ace_op = ham_gpu._build_ace_op(
+        psit_gpu, W_gpu, psit_gpu.dims[0], D_gpu[:, wfs0.spin])
+    out_ace_gpu = psit_gpu.desc.zeros(psit_gpu.dims, xp=cp)
+    ham_gpu._apply_ace(ace_op, psit_gpu, out_ace_gpu)
+    assert isinstance(out_ace_gpu.data, cp.ndarray)
+    assert np.allclose(as_np(out_ace_gpu.data), ref_out.data, atol=1e-10)
+
+
+def test_wstc_2d_slab_smooth_across_cap():
+    """WSTC stays <=2^24, obeys Nyquist invariant, and has no jump in a."""
+    L_xy = 24.0
+    # Scan L_z across the 2^24 threshold on a 2D slab geometry
+    z_vals = np.linspace(110.0, 150.0, 9)
+    a_vals = []
+    erfc_vals = []
+    for Lz in z_vals:
+        cell = np.diag([L_xy, L_xy, Lz])
+        wstc = WignerSeitzTruncatedCoulomb(cell, np.array([1, 1, 1]))
+        nr_c = wstc.gd.N_c
+        L_c = np.array([L_xy, L_xy, Lz])
+        assert int(np.prod(nr_c)) <= 16 * 1024 * 1024
+        # Strictly preserve Nyquist invariant: a <= min_c n_c / (6 * L_c)
+        assert wstc.a <= min(n / (6.0 * L) for n, L in zip(nr_c, L_c)) + 1e-14
+        a_vals.append(wstc.a)
+        erfc_vals.append(erfc(wstc.a * wstc.rc))
+
+    # Differences in a and erfc(a*rc) between consecutive Lz steps are smooth
+    da = np.abs(np.diff(a_vals))
+    assert np.max(da) < 0.04
+    assert max(erfc_vals) < 1e-8
+
+
+@pytest.mark.parametrize('pbc', [
+    (True, True, True),
+    (True, True, False),
+    (True, False, False),
+    (False, False, False),
+])
+def test_gpu_fast_poisson_rfft_dst_and_pencil(mpi, pbc):
+    """GPU FastPoissonSolver matches CPU for all PBCs & 2D pencil mode."""
+    comm = mpi.comm
+    # Also test 2D pencil decomposition when P > N_max // 2 on 4 ranks (N=6)
+    sizes = [(12, 12, 12)]
+    if comm.size > 1:
+        sizes.append((6, 6, 6))  # 4 > 6 // 2 triggers 2D pencil mode!
+
+    for N_c in sizes:
+        gd = GridDescriptor(N_c, (6.0, 6.4, 6.8), pbc_c=pbc, comm=comm)
+        rng = np.random.default_rng(55 + sum(pbc) + N_c[0])
+        rho_cpu = rng.normal(size=tuple(gd.n_c))
+        rho_cpu -= gd.integrate(rho_cpu) / (
+            gd.dv * gd.get_size_of_global_array().prod())
+
+        nn = 1 if N_c[0] <= 8 else 3
+        ps_cpu = FastPoissonSolver(nn=nn, xp=np)
+        ps_cpu.set_grid_descriptor(gd)
+        if comm.size > max(1, max(N_c) // 2):
+            assert ps_cpu._use_pencil is True
+        phi_cpu = gd.zeros(dtype=float, xp=np)
+        ps_cpu.solve(phi_cpu, rho_cpu, charge=0.0)
+
+        ps_gpu = FastPoissonSolver(nn=nn, xp=cp)
+        ps_gpu.set_grid_descriptor(gd)
+        assert ps_gpu._dst_scratch is not None
+        assert ps_gpu._use_rfft is True
+        rho_gpu = cp.asarray(rho_cpu)
+        phi_gpu = gd.zeros(dtype=float, xp=cp)
+        ps_gpu.solve(phi_gpu, rho_gpu, charge=0.0)
+        assert np.allclose(as_np(phi_gpu), phi_cpu, rtol=1e-11, atol=1e-11)
+
+
+def test_fast_poisson_bad_axes_auto_fallback():
+    """Implicit default PoissonSolver auto-falls back; explicit fast raises."""
+    nonortho = [[5.0, 0.0, 0.0], [2.5, 4.33, 0.0], [0.0, 0.0, 5.0]]
+    grid = UGDesc(cell=nonortho, size=[8, 8, 8], pbc=(True, False, False),
+                  zerobc=(False, True, True), comm=serial_comm)
+
+    # Explicit FastPoissonSolver or name='fast' raises BadAxesError
+    with pytest.raises(BadAxesError):
+        FastPoissonSolver().build(grid, np)
+    with pytest.raises(BadAxesError):
+        PoissonSolver(name='fast').build(grid, np)
+
+    # Implicit default PoissonSolver() falls back cleanly to FDPoissonSolver
+    wrapper = PoissonSolver().build(grid, np)
+    assert isinstance(wrapper.solver, poisson_mod.FDPoissonSolver)
+
+    # FDDFTComponentsBuilder auto-falls back when poissonsolver is default
+    atoms = Atoms('H', positions=[[2.5, 2.0, 2.5]],
+                  cell=nonortho, pbc=(True, False, False))
+    calc = GPAW(mode='fd', h=0.4, nbands=1, txt=None,
+                communicator=serial_comm)
+    # Trigger builder creation
+    builder = FDDFTComponentsBuilder(
+        atoms, calc.dft_params if hasattr(calc, 'dft_params') else
+        __import__('gpaw.dft', fromlist=['Parameters']).Parameters(
+            mode='fd', h=0.4, nbands=1),
+        comm=serial_comm, log=None)
+    assert isinstance(builder.create_poisson_solver([]).solver,
+                      poisson_mod.FDPoissonSolver)
+    # Explicit fast in FDDFTComponentsBuilder must still raise BadAxesError
+    params_fast = __import__('gpaw.dft', fromlist=['Parameters']).Parameters(
+        mode='fd', h=0.4, nbands=1, poissonsolver={'name': 'fast'})
+    builder_fast = FDDFTComponentsBuilder(
+        atoms, params_fast, comm=serial_comm, log=None)
+    with pytest.raises(BadAxesError):
+        builder_fast.create_poisson_solver([])
+
+
+def test_fd_builder_tauct_and_fd_ham_precond_cpupy():
+    """FDDFTComponentsBuilder.get_pseudo_core_ked passes xp; FD GPU parity."""
+    atoms = Atoms('H2', positions=[[2.0, 2.5, 2.5], [2.74, 2.5, 2.5]],
+                  cell=[5.0, 5.0, 5.0], pbc=True)
+    from gpaw.dft import Parameters
+    params = Parameters(mode='fd', h=0.35, nbands=2, parallel={'gpu': True})
+    builder = FDDFTComponentsBuilder(
+        atoms, params, comm=serial_comm, log=None)
+    assert builder.xp is cp
+    tauct = builder.get_pseudo_core_ked()
+    assert tauct.xp is cp
+
+    # FDHamiltonian + Preconditioner cpupy vs CPU parity
+    grid = UGDesc(cell=[5.0, 5.0, 5.0], size=[16, 16, 16], comm=serial_comm)
+    ham_cpu = FDHamiltonian(grid, kin_stencil=3, xp=np)
+    ham_gpu = FDHamiltonian(grid, kin_stencil=3, xp=cp)
+    rng = np.random.default_rng(88)
+    psit_cpu = grid.empty(4, xp=np)
+    psit_cpu.data[:] = rng.normal(size=psit_cpu.data.shape)
+    vt_cpu = grid.empty(xp=np)
+    vt_cpu.data[:] = rng.normal(size=vt_cpu.data.shape)
+    out_cpu = grid.empty(4, xp=np)
+    ham_cpu.apply_local_potential(vt_cpu, psit_cpu, out_cpu)
+
+    psit_gpu = grid.from_data(cp.asarray(psit_cpu.data))
+    vt_gpu = grid.from_data(cp.asarray(vt_cpu.data))
+    out_gpu = grid.empty(4, xp=cp)
+    ham_gpu.apply_local_potential(vt_gpu, psit_gpu, out_gpu)
+    assert isinstance(out_gpu.data, cp.ndarray)
+    assert np.allclose(as_np(out_gpu.data), out_cpu.data, atol=1e-12)
+
+    # Preconditioner parity (zero-temp in-place paths)
+    pc_cpu = Preconditioner(grid._gd, ham_cpu.kin, float, block=4,
+                            xp=np, fp32=False)
+    pc_cpu.use_c_precond = False
+    pc_gpu = Preconditioner(grid._gd, ham_gpu.kin, float, block=4,
+                            xp=cp, fp32=False)
+    res_cpu = rng.normal(size=(4, 16, 16, 16))
+    p_out_cpu = np.empty_like(res_cpu)
+    p_out_gpu = cp.empty_like(cp.asarray(res_cpu))
+    phases = np.ones((3, 2), dtype=complex)
+    pc_cpu(res_cpu, out=p_out_cpu, phases=phases)
+    pc_gpu(cp.asarray(res_cpu), out=p_out_gpu, phases=phases)
+    assert np.allclose(as_np(p_out_gpu), p_out_cpu, atol=1e-12)

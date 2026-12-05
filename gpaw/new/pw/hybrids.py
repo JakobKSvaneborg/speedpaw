@@ -18,10 +18,13 @@ from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution)
 from gpaw.core.pwacf import PWAtomCenteredFunctions
+from gpaw.gpu import as_np, gpu_gemm
+from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm
+from gpaw.new.c import GPU_AWARE_MPI
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.logger import Logger
-from gpaw.new.pw.hamiltonian import PWHamiltonian
+from gpaw.new.pw.hamiltonian import PWHamiltonian, _gpu_free_vram_bytes
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 from gpaw.new.xc import create_functional
@@ -33,6 +36,176 @@ if TYPE_CHECKING:
     from gpaw.dft import DFT
 
 
+def _xp_mmm(xp, alpha, a, opa, b, opb, beta, c) -> None:
+    if a.size == 0 or b.size == 0 or c.size == 0:
+        if c.size > 0:
+            if beta == 0.0:
+                c[:] = 0.0
+            elif beta != 1.0:
+                c *= beta
+        return
+    if xp is np:
+        mmm(alpha, a, opa, b, opb, beta, c)
+    else:
+        gpu_gemm(opa.replace('C', 'H'), opb.replace('C', 'H'),
+                 a, b, c, alpha, beta)
+
+
+def _ghat_forward(ghat_aLG, ghat_GA, Q_data, rhot_data,
+                  dv: float, is_real: bool, xp, beta: float = 0.0) -> None:
+    if ghat_GA is not None:
+        if is_real:
+            _xp_mmm(xp, 1.0 / dv, Q_data, 'N', ghat_GA, 'T',
+                    beta, rhot_data.view(float))
+        else:
+            _xp_mmm(xp, 1.0 / dv, Q_data, 'N', ghat_GA, 'C',
+                    beta, rhot_data)
+        return
+
+    lfc = ghat_aLG._lfc
+    if beta == 0.0:
+        rhot_data[:] = 0.0
+    elif beta != 1.0:
+        rhot_data *= beta
+    for G1, G2 in lfc.block():
+        f_GI = lfc._expand_buffered(G1, G2, cc=not is_real)
+        if is_real:
+            _xp_mmm(xp, 1.0 / dv, Q_data, 'N', f_GI, 'T',
+                    1.0, rhot_data[:, G1:G2].view(float))
+        else:
+            _xp_mmm(xp, 1.0 / dv, Q_data, 'N', f_GI, 'C',
+                    1.0, rhot_data[:, G1:G2])
+
+
+def _ghat_backward(ghat_aLG, ghat_GA, rhot_data, Q_data,
+                   is_real: bool, xp) -> None:
+    if ghat_GA is not None:
+        if is_real:
+            ghat_GA[0] *= 0.5
+            try:
+                _xp_mmm(xp, 2.0, rhot_data.view(float), 'N', ghat_GA, 'N',
+                        0.0, Q_data)
+            finally:
+                ghat_GA[0] *= 2.0
+        else:
+            _xp_mmm(xp, 1.0, rhot_data, 'N', ghat_GA, 'N', 0.0, Q_data)
+        return
+
+    lfc = ghat_aLG._lfc
+    Q_data[:] = 0.0
+    for G1, G2 in lfc.block():
+        f_GI = lfc._expand_buffered(G1, G2, cc=not is_real)
+        if is_real:
+            if G1 == 0 and f_GI.shape[0] > 0:
+                f_GI[0] *= 0.5
+            try:
+                _xp_mmm(xp, 2.0, rhot_data[:, G1:G2].view(float), 'N',
+                        f_GI, 'N', 1.0, Q_data)
+            finally:
+                if G1 == 0 and f_GI.shape[0] > 0:
+                    f_GI[0] *= 2.0
+        else:
+            _xp_mmm(xp, 1.0, rhot_data[:, G1:G2], 'N',
+                    f_GI, 'N', 1.0, Q_data)
+
+
+def build_little_group_data(
+    ibz,
+) -> dict[tuple[float, ...], tuple[dict[int, int], list]]:
+    """Build stabilizer ops and BZ k1 orbit weights per IBZ k-point."""
+    if ibz is None:
+        return {}
+    bz2bz_Ks = getattr(ibz, 'bz2bz_Ks', None)
+    if bz2bz_Ks is None or len(ibz.bz) <= 1:
+        return {}
+    # Restrict to symmetry operations that preserve the discrete BZ mesh
+    # (columns with -1 map at least one k-point outside the mesh, e.g., on
+    # shifted Monkhorst-Pack grids in non-orthogonal cells).
+    valid_s = np.all(bz2bz_Ks >= 0, axis=0)
+    if not np.any(valid_s):
+        return {}
+    nbzk = len(ibz.bz)
+    symmetries = ibz.symmetries
+    U_scc = symmetries.rotation_scc
+    t_sc = symmetries.translation_sc
+    nsym = len(U_scc)
+    lg_data: dict[tuple[float, ...], tuple[dict[int, int], list]] = {}
+    has_reduction = False
+    for k_ibz in range(len(ibz)):
+        K2 = int(ibz.ibz2bz_k[k_ibz])
+        kkey = tuple(np.round(ibz.kpt_kc[k_ibz], 12))
+        stab = np.flatnonzero((bz2bz_Ks[K2] == K2) & valid_s)
+        if len(stab) == 0:
+            continue
+        if len(stab) > 1:
+            has_reduction = True
+        visited = np.zeros(nbzk, dtype=bool)
+        orbit_weights: dict[int, int] = {}
+        for K1 in range(nbzk):
+            if visited[K1]:
+                continue
+            orbit = np.unique(bz2bz_Ks[K1, stab])
+            visited[orbit] = True
+            orbit_weights[int(K1)] = int(len(orbit))
+        stab_ops = [
+            (int(s_idx), U_scc[int(s_idx) % nsym],
+             t_sc[int(s_idx) % nsym], bool(int(s_idx) >= nsym))
+            for s_idx in stab]
+        lg_data[kkey] = (orbit_weights, stab_ops)
+    return lg_data if has_reduction else {}
+
+
+def _compute_pw_sym_map(pw: PWDesc,
+                        U_cc: np.ndarray,
+                        t_c: np.ndarray,
+                        complex_conjugate: bool,
+                        xp):
+    """Precompute G-index permutation and phase for stabilizer op on pw."""
+    is_real = np.issubdtype(pw.dtype, np.floating)
+    U_eff = -np.asarray(U_cc) if complex_conjugate else np.asarray(U_cc)
+    dk_c = np.round(U_eff @ pw.kpt_c - pw.kpt_c).astype(int)
+    assert np.allclose(U_eff @ pw.kpt_c - pw.kpt_c, dk_c, atol=1e-8)
+
+    g1_cG = U_eff @ pw.indices_cG + dk_c[:, None]
+    g2_cG = pw.indices_cG
+    gmax = np.maximum(np.max(np.abs(g1_cG), axis=1),
+                      np.max(np.abs(g2_cG), axis=1))
+    size_c = 2 * gmax + 2
+    Q1_G = np.ravel_multi_index(g1_cG, size_c, mode='wrap')
+    Q2_G = np.ravel_multi_index(g2_cG, size_c, mode='wrap')
+    G_Q = np.full(int(np.prod(size_c)), -1, dtype=int)
+    G_Q[Q1_G] = np.arange(len(Q1_G), dtype=int)
+    G1_G2 = G_Q[Q2_G]
+    outside_G2 = None
+    if is_real:
+        outside_G2 = G1_G2 == -1
+        Q2_neg = np.ravel_multi_index(
+            -g2_cG[:, outside_G2], size_c, mode='wrap')
+        G1_G2[outside_G2] = G_Q[Q2_neg]
+    assert -1 not in G1_G2
+
+    phase_G_xp = None
+    if np.any(t_c != 0.0):
+        phase_G = np.exp(-2j * pi * ((g2_cG.T + pw.kpt_c) @ t_c))
+        phase_G_xp = xp.asarray(phase_G)
+
+    return (xp.asarray(G1_G2),
+            None if outside_G2 is None else xp.asarray(outside_G2),
+            phase_G_xp)
+
+
+def _apply_pw_sym_array(arr_nG, G1_G2_xp, outside_xp, phase_G_xp,
+                        is_real: bool, complex_conjugate: bool):
+    out = arr_nG[:, G1_G2_xp].copy()
+    if is_real and outside_xp is not None:
+        out.imag[:, outside_xp] = -out.imag[:, outside_xp]
+    if complex_conjugate:
+        out.imag *= -1
+    if phase_G_xp is not None:
+        out *= phase_G_xp
+    return out
+
+
 @dataclass
 class Psit:
     ut_nR: UGArray
@@ -42,6 +215,7 @@ class Psit:
     Q_aniL: dict[int, np.ndarray]
     spin: int
     dP_anvi: AtomArrays | None = None  # used for forces
+    k_bz: int = -1
 
 
 def truncated_coulomb(cell_cv,
@@ -92,7 +266,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
            log: Logger | None = None,
            forces: bool = False) -> tuple[list[Psit], int]:
     """Compute BZ from IBZ and distribute."""
-    log = log or Logger(None, None)
+    log = log or Logger(None, ibzwfs.comm)
     nocc_s = ibzwfs.highest_occupied_bands()
     nocc = int(np.max(nocc_s))
 
@@ -105,6 +279,9 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
     t1 = time()
     nbzk = len(ibz.bz)
     comm = ibzwfs.comm
+    xp = getattr(ibzwfs, 'xp', np)
+    if xp is not np and not GPU_AWARE_MPI and not isinstance(comm, CuPyMPI):
+        comm = CuPyMPI(comm)
     symmetries = ibzwfs.ibz.symmetries
     rank_Ks = np.zeros((nbzk, nspins), int)
     kpt_Kc = np.zeros((nbzk, 3))
@@ -119,11 +296,18 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
             rank_Ks[K, wfs.spin] = comm.rank
             s = ibz.s_K[K]
             U_cc = symmetries.rotation_scc[s]
+            t_c = symmetries.translation_sc[s]
             complex_conjugate = ibz.time_reversal_K[K]
             assert isinstance(wfs, PWFDWaveFunctions)
             psit1_nG = wfs.psit_nX
             assert isinstance(psit1_nG, PWArray)
             psit2_nG = psit1_nG.transform(U_cc, complex_conjugate)
+            if np.any(t_c != 0.0):
+                phase_G = np.exp(
+                    -2j * pi * (
+                        (psit2_nG.desc.indices_cG.T + psit2_nG.desc.kpt_c)
+                        @ t_c))
+                psit2_nG.data *= psit2_nG.xp.asarray(phase_G)
             if wfs.spin == 0:
                 kpt_Kc[K] = psit2_nG.desc.kpt_c
             dk_c = psit2_nG.desc.kpt_c - ibz.bz.kpt_Kc[K]
@@ -163,6 +347,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
     occ_skn = ibzwfs.get_all_occs(broadcast=True)
 
     pw = ibzwfs._wfs_u[0].psit_nX.desc.new(comm=None)
+    delta_xp = [xp.asarray(setup.Delta_iiL) for setup in setups]
 
     mypsits = []
     for rank, K, (na, nb) in blocks:
@@ -173,21 +358,22 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
             if rank_Ks[K, spin] == rank:
                 psit_nG = psit_KsnG[(K, spin)][na:nb]
             else:
-                psit_nG = pw.new(kpt=kpt_Kc[K]).empty(nb - na)
+                psit_nG = pw.new(kpt=kpt_Kc[K]).empty(nb - na, xp=xp)
                 tag = (K * nspins + spin) % 32767
                 comm.receive(psit_nG.data, rank_Ks[K, spin],
                              tag=tag)
             pt_aiG = pt_aiG or psit_nG.desc.atom_centered_functions(
                 [setup.pt_j for setup in setups],
-                relpos_ac)
+                relpos_ac, xp=xp)
             P_ani = pt_aiG.integrate(psit_nG)
             psit_nR = psit_nG.ifft(grid=grid, plan=plan, periodic=False)
-            Q_aniL = {a: np.einsum('ijL, nj -> niL',
-                                   setup.Delta_iiL, P_ani[a].conj())
-                      for a, setup in enumerate(setups)}
+            Q_aniL = {a: xp.einsum('ijL, nj -> niL',
+                                   delta_xp[a], P_ani[a].conj())
+                      for a in range(len(setups))}
             k = ibz.bz2ibz_K[K]
             f_n = occ_skn[spin, k, na:nb]
-            psit = Psit(psit_nR, P_ani, f_n, psit_nG.desc.kpt_c, Q_aniL, spin)
+            psit = Psit(psit_nR, P_ani, f_n, psit_nG.desc.kpt_c, Q_aniL, spin,
+                        k_bz=K)
             if forces:
                 psit.dP_anvi = pt_aiG.derivative(psit_nG)
             mypsits.append(psit)
@@ -213,8 +399,10 @@ class PWHybridHamiltonian(PWHamiltonian):
                  bz,
                  kpt_comm,
                  band_comm,
-                 comm):
-        super().__init__(grid, pw.dtype, blocksize=1)
+                 comm,
+                 xp=np):
+        super().__init__(grid, pw.dtype, xp=xp,
+                         blocksize=(1 if xp is np else None))
         self.pw = pw
         self.exx_fraction = xc.exx_fraction
         self.xc = xc
@@ -251,18 +439,56 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         self._batch_plan = None
         self._ghat_cache: OrderedDict[tuple, tuple] = OrderedDict()
-        self._ghat_cache_maxsize = 512
         self._ghat_cache_bytes = 0
-        self._ghat_cache_maxbytes = 256 * 1024 * 1024
+        self._ghat_cache_maxbytes = 128 * 1024 * 1024
         self._serial_atom_layout = AtomArraysLayout(
             [setup.ni for setup in setups],
             AtomDistribution.from_number_of_atoms(len(setups), serial_comm),
-            dtype=pw.dtype)
+            dtype=pw.dtype, xp=xp)
         self._ace_ops: dict[tuple[tuple[float, ...], int], tuple] = {}
         self._ace_keys: set[tuple[tuple[float, ...], int]] = set()
         self._ace_ibzwfs_ref: weakref.ref | None = None
         self._ace_has_occs = False
         self._ace_enabled = True
+        self._lg_data: dict[
+            tuple[float, ...], tuple[dict[int, int], list]] = {}
+        self._pw_sym_cache: dict[tuple, tuple] = {}
+        self._coulomb_xp_cache: dict[tuple, object] = {}
+
+    def _ensure_xp(self, xp) -> None:
+        if xp is not np and not GPU_AWARE_MPI:
+            if not isinstance(self.comm, CuPyMPI):
+                self.comm = CuPyMPI(self.comm)
+            if not isinstance(self.kpt_comm, CuPyMPI):
+                self.kpt_comm = CuPyMPI(self.kpt_comm)
+            if not isinstance(self.band_comm, CuPyMPI):
+                self.band_comm = CuPyMPI(self.band_comm)
+        if xp is self._xp:
+            return
+        self._xp = xp
+        self._plan = None
+        self._batch_plan = None
+        self._ghat_cache.clear()
+        self._ghat_cache_bytes = 0
+        self._ace_ops.clear()
+        self._pw_sym_cache.clear()
+        self._coulomb_xp_cache.clear()
+        self._serial_atom_layout = AtomArraysLayout(
+            [setup.ni for setup in self.setups],
+            AtomDistribution.from_number_of_atoms(
+                len(self.setups), serial_comm),
+            dtype=self.pw.dtype, xp=xp)
+        if xp is np:
+            self.blocksize = 1
+        else:
+            bytes_per_grid = max(
+                1,
+                int(np.prod(self.grid.size_c)) *
+                np.dtype(self.pw.dtype).itemsize)
+            gpu_fft_budget = min(
+                1024 * 1024**2,
+                max(256 * 1024**2, _gpu_free_vram_bytes(xp) // 16))
+            self.blocksize = max(1, min(16, gpu_fft_budget // bytes_per_grid))
 
     def _get_batch_plan(self):
         if self._batch_plan is None:
@@ -278,36 +504,121 @@ class PWHybridHamiltonian(PWHamiltonian):
                     xp=self._xp, blocksize=batch_b)
         return self._batch_plan
 
+    def _get_coulomb_xp(self, pw: PWDesc):
+        if self._xp is np:
+            return self.coulomb(pw)
+        key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype)
+        v_xp = self._coulomb_xp_cache.get(key)
+        if v_xp is None:
+            v_xp = self._xp.asarray(self.coulomb(pw))
+            if len(self._coulomb_xp_cache) > 256:
+                self._coulomb_xp_cache.clear()
+            self._coulomb_xp_cache[key] = v_xp
+        return v_xp
+
     def _get_ghat(self, pw: PWDesc):
         key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype)
         cached = self._ghat_cache.get(key)
         if cached is not None:
             self._ghat_cache.move_to_end(key)
             return cached
-        ghat_aLG = self.setups.create_compensation_charges(pw, self.relpos_ac)
+        ghat_aLG = self.setups.create_compensation_charges(
+            pw, self.relpos_ac, xp=self._xp)
         ghat_aLG._lazy_init()
-        ghat_GA = ghat_aLG._lfc.expand(cc=not self.real)
-        cached = (ghat_aLG, ghat_GA)
-        entry_bytes = int(ghat_GA.nbytes)
+        nG = pw.myshape[0]
+        nI = ghat_aLG._lfc.nI
+        itemsize = np.dtype(float if self.real else complex).itemsize
+        entry_bytes = int(nG) * int(nI) * itemsize
         if entry_bytes <= self._ghat_cache_maxbytes:
-            self._ghat_cache[key] = cached
-            self._ghat_cache_bytes += entry_bytes
-            while self._ghat_cache and (
-                    len(self._ghat_cache) > self._ghat_cache_maxsize or
-                    self._ghat_cache_bytes > self._ghat_cache_maxbytes):
-                _, (_, old_GA) = self._ghat_cache.popitem(last=False)
-                self._ghat_cache_bytes = max(
-                    0, self._ghat_cache_bytes - int(old_GA.nbytes))
+            ghat_GA = ghat_aLG._lfc.expand(cc=not self.real)
+            entry_bytes = int(ghat_GA.nbytes)
+            cached = (ghat_aLG, ghat_GA)
+            if entry_bytes <= self._ghat_cache_maxbytes:
+                self._ghat_cache[key] = cached
+                self._ghat_cache_bytes += entry_bytes
+                while (self._ghat_cache and
+                       self._ghat_cache_bytes > self._ghat_cache_maxbytes):
+                    _, (_, old_GA) = self._ghat_cache.popitem(last=False)
+                    self._ghat_cache_bytes = max(
+                        0, self._ghat_cache_bytes - int(old_GA.nbytes))
+        else:
+            tile_bytes = 32 * 1024 * 1024
+            row_bytes = max(1, int(nI) * itemsize * (2 if self.real else 1))
+            ghat_aLG._lfc.blocksize = max(1, tile_bytes // row_bytes)
+            cached = (ghat_aLG, None)
         return cached
+
+    def _get_pw_sym_map(self, pw: PWDesc, s_idx: int, U_cc: np.ndarray,
+                        t_c: np.ndarray, complex_conjugate: bool, xp):
+        key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype,
+               s_idx, complex_conjugate)
+        cached = self._pw_sym_cache.get(key)
+        if cached is None:
+            cached = _compute_pw_sym_map(pw, U_cc, t_c, complex_conjugate, xp)
+            self._pw_sym_cache[key] = cached
+        return cached
+
+    def _symmetrize_W_littlegroup(self,
+                                  pw: PWDesc,
+                                  psit_all_data,
+                                  W_all_data,
+                                  stab_ops: list,
+                                  xp):
+        """Symmetrize W = V_x |psit> over the little-group stabilizer."""
+        if len(stab_ops) <= 1 or psit_all_data.shape[0] == 0:
+            return W_all_data
+        is_real = np.issubdtype(pw.dtype, np.floating)
+        if is_real:
+            p_f = psit_all_data.view(float)
+            M_pw = 2.0 * (p_f @ p_f.T) - p_f[:, :1] @ p_f[:, :1].T
+        else:
+            M_pw = psit_all_data.conj() @ psit_all_data.T
+        M_pw_inv = xp.linalg.inv(M_pw)
+        M_pw_inv_conj = M_pw_inv if is_real else M_pw_inv.conj()
+
+        W_acc = xp.zeros_like(W_all_data)
+        eye3 = np.eye(3, dtype=int)
+        for s_idx, U_cc, t_c, complex_conjugate in stab_ops:
+            if ((U_cc == eye3).all() and not complex_conjugate and
+                    not np.any(t_c != 0.0)):
+                W_acc += W_all_data
+                continue
+            G1_G2_xp, outside_xp, phase_G_xp = self._get_pw_sym_map(
+                pw, s_idx, U_cc, t_c, complex_conjugate, xp)
+            psit_rot = _apply_pw_sym_array(
+                psit_all_data, G1_G2_xp, outside_xp, phase_G_xp,
+                is_real, complex_conjugate)
+            W_rot = _apply_pw_sym_array(
+                W_all_data, G1_G2_xp, outside_xp, phase_G_xp,
+                is_real, complex_conjugate)
+            if is_real:
+                pr_f = psit_rot.view(float)
+                O_mn = 2.0 * (pr_f @ p_f.T) - pr_f[:, :1] @ p_f[:, :1].T
+            else:
+                O_mn = psit_rot.conj() @ psit_all_data.T
+            if complex_conjugate and not is_real:
+                C_eff = M_pw_inv_conj @ O_mn
+            else:
+                C_eff = M_pw_inv @ O_mn
+            if is_real:
+                _xp_mmm(xp, 1.0, xp.ascontiguousarray(C_eff.T), 'N',
+                        W_rot.view(float), 'N', 1.0, W_acc.view(float))
+            else:
+                _xp_mmm(xp, 1.0, xp.ascontiguousarray(C_eff.T), 'N',
+                        W_rot, 'N', 1.0, W_acc)
+        W_acc *= (1.0 / len(stab_ops))
+        return W_acc
 
     def update_wave_functions(self,
                               ibzwfs: PWFDIBZWaveFunctions,
                               forces=False) -> None:
         """Compute BZ from IBZ and distribute over the entire world!"""
+        self._ensure_xp(getattr(ibzwfs, 'xp', np))
         self.mypsits, _ = ibz2bz(
             ibzwfs, self.setups, self.relpos_ac, self.grid_local,
             self._get_batch_plan(),
             self.log if self.nupdates == 0 else None, forces)
+        self._lg_data = build_little_group_data(ibzwfs.ibz)
         self._ace_ops.clear()
         self._ace_keys.clear()
         self._ace_ibzwfs_ref = None
@@ -346,84 +657,94 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._ace_keys.clear()
         self._ace_ibzwfs_ref = None
 
+    def _gather_band_pair(self, psit_nG: PWArray, W_nG: PWArray,
+                          n_ace: int) -> tuple[PWArray, PWArray]:
+        bcomm = psit_nG.comm
+        xp = psit_nG.xp
+        if bcomm.size == 1:
+            return psit_nG[:n_ace], W_nG[:n_ace]
+        dims0 = psit_nG.dims[0]
+        mydims0 = (dims0 + bcomm.size - 1) // bcomm.size
+        counts = []
+        for r in range(bcomm.size):
+            d1 = min(r * mydims0, dims0)
+            d2 = min((r + 1) * mydims0, dims0)
+            counts.append(max(0, min(d2, n_ace) - d1))
+        max_c = max(counts)
+        my_c = counts[bcomm.rank]
+        my_nG = psit_nG.myshape[0]
+        s_psi = xp.zeros((max_c, my_nG), dtype=psit_nG.data.dtype)
+        s_W = xp.zeros((max_c, my_nG), dtype=W_nG.data.dtype)
+        if my_c > 0:
+            s_psi[:my_c] = psit_nG.data[:my_c]
+            s_W[:my_c] = W_nG.data[:my_c]
+        all_psi = xp.empty((bcomm.size, max_c, my_nG),
+                           dtype=psit_nG.data.dtype)
+        all_W = xp.empty((bcomm.size, max_c, my_nG),
+                         dtype=W_nG.data.dtype)
+        bcomm.all_gather(s_psi, all_psi)
+        bcomm.all_gather(s_W, all_W)
+        psi_list = [all_psi[r, :c] for r, c in enumerate(counts) if c > 0]
+        W_list = [all_W[r, :c] for r, c in enumerate(counts) if c > 0]
+        psi_data = (xp.concatenate(psi_list, axis=0) if psi_list
+                    else xp.empty((0, my_nG), dtype=psit_nG.data.dtype))
+        W_data = (xp.concatenate(W_list, axis=0) if W_list
+                  else xp.empty((0, my_nG), dtype=W_nG.data.dtype))
+        return psit_nG.desc.from_data(psi_data), W_nG.desc.from_data(W_data)
+
     def _build_ace_op(self,
                       psit_nG: PWArray,
                       W_nG: PWArray,
                       n_ace: int,
-                      D_aii) -> tuple:
+                      D_aii,
+                      gathered_pair: tuple[PWArray, PWArray] | None = None
+                      ) -> tuple:
         """Build ACE operator from exact V_EXX |psit> via Hermitian eigh."""
-        bcomm = psit_nG.comm
+        xp = psit_nG.xp
         domain_comm = psit_nG.desc.comm
-        if bcomm.size == 1:
-            psit_ace = psit_nG[:n_ace]
-            W_ace = W_nG[:n_ace]
+        if gathered_pair is not None:
+            psit_ace, W_ace = gathered_pair
         else:
-            dims0 = psit_nG.dims[0]
-            mydims0 = (dims0 + bcomm.size - 1) // bcomm.size
-            counts = []
-            for r in range(bcomm.size):
-                d1 = min(r * mydims0, dims0)
-                d2 = min((r + 1) * mydims0, dims0)
-                counts.append(max(0, min(d2, n_ace) - d1))
-            max_c = max(counts)
-            my_c = counts[bcomm.rank]
-            my_nG = psit_nG.myshape[0]
-            s_psi = np.zeros((max_c, my_nG), dtype=psit_nG.data.dtype)
-            s_W = np.zeros((max_c, my_nG), dtype=W_nG.data.dtype)
-            if my_c > 0:
-                s_psi[:my_c] = psit_nG.data[:my_c]
-                s_W[:my_c] = W_nG.data[:my_c]
-            all_psi = np.empty((bcomm.size, max_c, my_nG),
-                               dtype=psit_nG.data.dtype)
-            all_W = np.empty((bcomm.size, max_c, my_nG),
-                             dtype=W_nG.data.dtype)
-            bcomm.all_gather(s_psi, all_psi)
-            bcomm.all_gather(s_W, all_W)
-            psi_list = [all_psi[r, :c] for r, c in enumerate(counts) if c > 0]
-            W_list = [all_W[r, :c] for r, c in enumerate(counts) if c > 0]
-            psi_data = (np.concatenate(psi_list, axis=0) if psi_list
-                        else np.empty((0, my_nG), dtype=psit_nG.data.dtype))
-            W_data = (np.concatenate(W_list, axis=0) if W_list
-                      else np.empty((0, my_nG), dtype=W_nG.data.dtype))
-            psit_ace = psit_nG.desc.from_data(psi_data)
-            W_ace = W_nG.desc.from_data(W_data)
+            psit_ace, W_ace = self._gather_band_pair(psit_nG, W_nG, n_ace)
 
         M_mm = psit_ace.matrix_elements(W_ace, cc=False, domain_sum=True)
         M = 0.5 * (M_mm.data + M_mm.data.T.conj())
         real_dtype = np.empty(0, dtype=M.dtype).real.dtype
         if domain_comm.rank == 0:
-            evals, Q = np.linalg.eigh(M)
+            evals, Q = xp.linalg.eigh(M)
         else:
-            evals = np.empty(n_ace, dtype=real_dtype)
-            Q = np.empty((n_ace, n_ace), dtype=M.dtype)
+            evals = xp.empty(n_ace, dtype=real_dtype)
+            Q = xp.empty((n_ace, n_ace), dtype=M.dtype)
         if domain_comm.size > 1:
             domain_comm.broadcast(evals, 0)
             domain_comm.broadcast(Q, 0)
 
-        max_abs = float(np.max(np.abs(evals))) if evals.size else 0.0
+        evals_np = as_np(evals)
+        max_abs = float(np.max(np.abs(evals_np))) if evals_np.size else 0.0
         tol = max(1e-12 * max_abs, 1e-14)
-        keep = np.abs(evals) > tol
-        if not np.any(keep):
-            U_kG = psit_ace.desc.empty(0)
-            sign_k = np.empty(0, dtype=np.float64)
+        keep_np = np.abs(evals_np) > tol
+        if not bool(np.any(keep_np)):
+            U_kG = psit_ace.desc.empty(0, xp=xp)
+            sign_k = xp.empty(0, dtype=np.float64)
         else:
-            evals_k = evals[keep]
-            Q_k = Q[:, keep]
-            sign_k = np.sign(evals_k).astype(np.float64)
-            C_nk = np.ascontiguousarray(
-                Q_k / np.sqrt(np.abs(evals_k))[None, :])
+            evals_k_np = evals_np[keep_np]
+            Q_k = Q if bool(np.all(keep_np)) else Q[:, xp.asarray(keep_np)]
+            sign_k = xp.asarray(np.sign(evals_k_np), dtype=np.float64)
+            inv_sqrt = xp.asarray(
+                1.0 / np.sqrt(np.abs(evals_k_np)), dtype=Q_k.dtype)
+            C_nk = xp.ascontiguousarray(Q_k * inv_sqrt[None, :])
             is_real = np.issubdtype(psit_nG.desc.dtype, np.floating)
-            U_kG = psit_ace.desc.empty(len(sign_k))
+            U_kG = psit_ace.desc.empty(len(sign_k), xp=xp)
             if U_kG.myshape[0] > 0:
                 if is_real:
-                    mmm(1.0, np.ascontiguousarray(C_nk.T), 'N',
-                        W_ace.data.view(float), 'N',
-                        0.0, U_kG.data.view(float))
+                    _xp_mmm(xp, 1.0, xp.ascontiguousarray(C_nk.T), 'N',
+                            W_ace.data.view(float), 'N',
+                            0.0, U_kG.data.view(float))
                 else:
-                    mmm(1.0, np.ascontiguousarray(C_nk.T), 'N',
-                        W_ace.data, 'N', 0.0, U_kG.data)
+                    _xp_mmm(xp, 1.0, xp.ascontiguousarray(C_nk.T), 'N',
+                            W_ace.data, 'N', 0.0, U_kG.data)
         meta = (float(psit_nG.desc.ecut), psit_nG.desc.dtype,
-                psit_nG.desc.comm.size, D_aii.data.copy())
+                psit_nG.desc.comm.size, as_np(D_aii.data).copy())
         return (U_kG, sign_k, meta)
 
     def _apply_ace(self,
@@ -433,19 +754,20 @@ class PWHybridHamiltonian(PWHamiltonian):
         U_kG, sign_k, _ = ace_op
         if len(sign_k) == 0 or psit2_nG.mydims[0] == 0:
             return
+        xp = psit2_nG.xp
         phi_local = psit2_nG.desc.from_data(psit2_nG.data)
         X_km = U_kG.matrix_elements(phi_local, cc=False, domain_sum=True)
         X_km.data *= sign_k[:, None]
-        X_mk = np.ascontiguousarray(X_km.data.T)
+        X_mk = xp.ascontiguousarray(X_km.data.T)
         if U_kG.myshape[0] == 0:
             return
         is_real = np.issubdtype(psit2_nG.desc.dtype, np.floating)
         if is_real:
-            mmm(1.0, X_mk, 'N', U_kG.data.view(float), 'N',
-                1.0, Htpsit2_nG.data.view(float))
+            _xp_mmm(xp, 1.0, X_mk, 'N', U_kG.data.view(float), 'N',
+                    1.0, Htpsit2_nG.data.view(float))
         else:
-            mmm(1.0, X_mk, 'N', U_kG.data, 'N',
-                1.0, Htpsit2_nG.data)
+            _xp_mmm(xp, 1.0, X_mk, 'N', U_kG.data, 'N',
+                    1.0, Htpsit2_nG.data)
 
     def apply_orbital_dependent(self,
                                 ibzwfs: IBZWaveFunctions,
@@ -460,6 +782,8 @@ class PWHybridHamiltonian(PWHamiltonian):
         assert isinstance(psit2_nG, PWArray)
         assert Htpsit2_nG is None or isinstance(Htpsit2_nG, PWArray)
         assert isinstance(ibzwfs, PWFDIBZWaveFunctions)
+        self._ensure_xp(psit2_nG.xp)
+        xp = self._xp
 
         if D_asii.layout.atomdist.comm.size != ibzwfs.atomdist.comm.size:
             D_asii = D_asii.redist(
@@ -490,10 +814,11 @@ class PWHybridHamiltonian(PWHamiltonian):
         # PAW-corrections:
         V_aii = D_aii.new()
         for a, D_ii in D_aii.items():
-            VV_ii = pawexxvv(self.VV_app[a], D_ii)
+            D_ii_cpu = as_np(D_ii)
+            VV_ii = pawexxvv(self.VV_app[a], D_ii_cpu)
             VC_ii = self.VC_aii[a]
             V_ii = -VC_ii - 2 * VV_ii
-            V_aii[a] = V_ii
+            V_aii[a] = xp.asarray(V_ii)
             if not calculate_energy:
                 continue
             if wfs.k > 0 or self.band_comm.rank > 0:
@@ -502,8 +827,8 @@ class PWHybridHamiltonian(PWHamiltonian):
             if wfs.weight == 0.0:
                 # zero-padding
                 continue
-            ec = (D_ii * VC_ii).sum()
-            ev = (D_ii * VV_ii).sum()
+            ec = float((D_ii_cpu * VC_ii).sum())
+            ev = float((D_ii_cpu * VV_ii).sum())
             self.devv -= ev * ibzwfs.spin_degeneracy
             self.devc -= ec * ibzwfs.spin_degeneracy
 
@@ -526,7 +851,8 @@ class PWHybridHamiltonian(PWHamiltonian):
             psit2_nG.desc.ecut == ace_op[2][0] and
             psit2_nG.desc.dtype == ace_op[2][1] and
             psit2_nG.desc.comm.size == ace_op[2][2] and
-            np.allclose(D_aii.data, ace_op[2][3], atol=1e-13, rtol=0.0))
+            np.allclose(as_np(D_aii.data), ace_op[2][3],
+                        atol=1e-13, rtol=0.0))
 
         if (not calculate_energy and F1_av is None and
                 Htpsit2_nG is not None and self.comm.size > 1):
@@ -545,16 +871,38 @@ class PWHybridHamiltonian(PWHamiltonian):
             psit2_nG.dims == wfs.psit_nX.dims and
             psit2_nG.desc.comm.size == wfs.psit_nX.desc.comm.size)
 
-        evv, W_nG = self._apply1(
+        lg_entry = self._lg_data.get(kkey)
+        use_lg = (
+            F1_av is None and
+            lg_entry is not None and
+            'update_wave_functions' not in self.__dict__ and
+            psit2_nG.dims == wfs.psit_nX.dims and
+            (should_build_ace or
+             (calculate_energy and Htpsit2_nG is None)))
+
+        n_my = psit2_nG.mydims[0]
+        if len(wfs.myocc_n) == n_my:
+            f_n = wfs.myocc_n
+        elif len(wfs.occ_n) == n_my:
+            f_n = wfs.occ_n
+        else:
+            f_n = np.zeros(n_my, dtype=np.float64)
+            n_copy = min(n_my, len(wfs.myocc_n))
+            f_n[:n_copy] = wfs.myocc_n[:n_copy]
+
+        evv, ace_payload = self._apply1(
             spin, D_aii, pt_aiG,
             psit2_nG, Htpsit2_nG,
-            kweight, wfs.myocc_n, V_aii,
+            kweight, f_n, V_aii,
             calculate_energy, F1_av,
-            return_exx=should_build_ace)
+            return_exx=should_build_ace,
+            use_little_group=use_lg)
 
-        if should_build_ace and W_nG is not None:
+        if should_build_ace and ace_payload is not None:
+            W_nG, gathered_pair = ace_payload
             self._ace_ops[ace_key] = self._build_ace_op(
-                psit2_nG, W_nG, psit2_nG.dims[0], D_aii)
+                psit2_nG, W_nG, psit2_nG.dims[0], D_aii,
+                gathered_pair=gathered_pair)
 
         evv *= 0.5 * ibzwfs.spin_degeneracy
         if calculate_energy:
@@ -580,20 +928,22 @@ class PWHybridHamiltonian(PWHamiltonian):
             for spin, D_ii in enumerate(D_sii):
                 if spin_degeneracy == 2:
                     D_ii = 0.5 * D_ii
-                VV_ii = pawexxvv(self.VV_app[a], D_ii)
+                VV_ii = pawexxvv(self.VV_app[a], as_np(D_ii))
                 VC_ii = self.VC_aii[a]
                 V_ii = -VC_ii - 2 * VV_ii
-                V_asii[a][spin] = V_ii
+                V_asii[a][spin] = self._xp.asarray(V_ii)
 
         V_asii = V_asii.gather(broadcast=True)
         for a, V_sii in V_asii.items():
+            V_sii_cpu = as_np(V_sii)
             for psit in self.mypsits:
                 dP_anvi = psit.dP_anvi
                 assert dP_anvi is not None
-                force_v = np.einsum('ni, nvi, n -> v',
-                                    psit.P_ani[a] @ V_sii[psit.spin],
-                                    dP_anvi[a].conj(),
-                                    psit.f_n).real
+                force_v = np.einsum(
+                    'ni, nvi, n -> v',
+                    as_np(psit.P_ani[a]) @ V_sii_cpu[psit.spin],
+                    as_np(dP_anvi[a]).conj(),
+                    psit.f_n).real
                 F_av[a] += 2 * spin_degeneracy / self.nbzk * force_v
 
         for wfs in ibzwfs.zero_padded_iter():
@@ -615,10 +965,12 @@ class PWHybridHamiltonian(PWHamiltonian):
                 V_aii,
                 calculate_energy: bool,
                 F1_av=None,
-                return_exx: bool = False):
+                return_exx: bool = False,
+                use_little_group: bool = False):
         comm = self.comm
         band_comm = self.band_comm
         domain_comm = psit_nG.desc.comm
+        xp = psit_nG.xp
 
         P_ani = pt_aiG.integrate(psit_nG)
 
@@ -638,11 +990,18 @@ class PWHybridHamiltonian(PWHamiltonian):
                     P2_ani = AtomArrays(P_ani.layout,
                                         dims=(len(P_ani.data),),
                                         data=P_ani.data)
-                    f2_n = f_n if need_f2 else np.empty(0, dtype=np.float64)
+                    n_loc = len(psit2_nG)
+                    if need_f2:
+                        f2_n = np.zeros(n_loc, dtype=np.float64)
+                        nc = min(n_loc, len(f_n))
+                        f2_n[:nc] = f_n[:nc]
+                    else:
+                        f2_n = np.empty(0, dtype=np.float64)
                     s = spin
                     w = kweight
+                    use_lg = use_little_group
                 else:
-                    meta = np.empty(7, dtype=np.float64)
+                    meta = np.empty(8, dtype=np.float64)
                     psit2_nG = None
                     P2_ani = None
                     if krank == self.kpt_comm.rank and brank == band_comm.rank:
@@ -653,35 +1012,48 @@ class PWHybridHamiltonian(PWHamiltonian):
                             P2_ani = AtomArrays(
                                 P_g.layout,
                                 dims=(len(P_g.data),),
-                                data=np.ascontiguousarray(P_g.data))
+                                data=xp.ascontiguousarray(P_g.data))
                             kpt_c = psit2_nG.desc.kpt_c
                             meta[0] = float(len(psit2_nG))
                             meta[1:4] = kpt_c
                             meta[4] = float(spin)
                             meta[5] = float(kweight)
                             meta[6] = float(psit2_nG.desc.ecut)
+                            meta[7] = 1.0 if use_little_group else 0.0
                     comm.broadcast(meta, rank)
                     n_loc = int(round(meta[0]))
                     kpt_c = meta[1:4]
                     s = int(round(meta[4]))
                     w = float(meta[5])
                     ecut = float(meta[6])
+                    use_lg = bool(meta[7] > 0.5)
                     if comm.rank != rank:
                         pw_b = psit_nG.desc.new(
                             ecut=ecut, kpt=kpt_c, comm=serial_comm)
-                        psit2_nG = pw_b.empty(n_loc)
+                        psit2_nG = pw_b.empty(n_loc, xp=xp)
                         P2_ani = self._serial_atom_layout.empty(n_loc)
                         f2_n = (np.empty(n_loc, dtype=np.float64)
                                 if need_f2 else np.empty(0, dtype=np.float64))
                     else:
-                        f2_n = (np.ascontiguousarray(f_n, dtype=np.float64)
-                                if need_f2 else np.empty(0, dtype=np.float64))
+                        if need_f2:
+                            f2_n = np.zeros(n_loc, dtype=np.float64)
+                            nc = min(n_loc, len(f_n))
+                            f2_n[:nc] = np.asarray(f_n[:nc], dtype=np.float64)
+                        else:
+                            f2_n = np.empty(0, dtype=np.float64)
                     assert psit2_nG is not None and P2_ani is not None
                     if n_loc > 0:
                         comm.broadcast(psit2_nG.data, rank)
                         comm.broadcast(P2_ani.data, rank)
                         if need_f2:
                             comm.broadcast(f2_n, rank)
+
+                orbit_weights = None
+                if use_lg:
+                    kkey = tuple(np.round(psit2_nG.desc.kpt_c, 12))
+                    lg_entry = self._lg_data.get(kkey)
+                    if lg_entry is not None:
+                        orbit_weights = lg_entry[0]
 
                 need_potential = Htpsit_nG is not None or F1_av is not None
                 V_nG = psit2_nG.new()
@@ -690,7 +1062,8 @@ class PWHybridHamiltonian(PWHamiltonian):
                 V_ani.data[:] = 0.0
                 e += self._apply2(psit2_nG, P2_ani, s, V_nG, V_ani, f2_n,
                                   calculate_energy, w, F1_av,
-                                  need_potential=need_potential) * w
+                                  need_potential=need_potential,
+                                  orbit_weights=orbit_weights) * w
                 if Htpsit_nG is None:
                     continue
                 if comm.size > 1:
@@ -706,12 +1079,46 @@ class PWHybridHamiltonian(PWHamiltonian):
                         if return_exx:
                             W_out_nG = V2_nG.copy()
                             pt_aiG.add_to(W_out_nG, V2_ani)
-                            Htpsit_nG.data += W_out_nG.data
                         else:
                             Htpsit_nG.data += V2_nG.data
                             pt_aiG.add_to(Htpsit_nG, V2_ani)
-        if return_exx:
-            return e, W_out_nG
+
+        if return_exx and W_out_nG is not None:
+            assert Htpsit_nG is not None
+            n_ace = psit_nG.dims[0]
+            kkey = tuple(np.round(psit_nG.desc.kpt_c, 12))
+            lg_entry = self._lg_data.get(kkey) if use_little_group else None
+            gathered_pair = None
+            if lg_entry is not None and len(lg_entry[1]) > 1:
+                stab_ops = lg_entry[1]
+                psit_ace, W_ace = self._gather_band_pair(
+                    psit_nG, W_out_nG, n_ace)
+                if domain_comm.size == 1:
+                    W_sym = self._symmetrize_W_littlegroup(
+                        psit_ace.desc, psit_ace.data, W_ace.data,
+                        stab_ops, xp)
+                    W_ace = W_ace.desc.from_data(W_sym)
+                else:
+                    psit_full = psit_ace.gather()
+                    W_full = W_ace.gather()
+                    if domain_comm.rank == 0:
+                        assert psit_full is not None and W_full is not None
+                        W_sym = self._symmetrize_W_littlegroup(
+                            psit_full.desc, psit_full.data, W_full.data,
+                            stab_ops, xp)
+                        W_full = W_full.desc.from_data(W_sym)
+                    W_ace.scatter_from(W_full)
+                if band_comm.size == 1:
+                    W_out_nG.data[:] = W_ace.data
+                else:
+                    mydims0 = (n_ace + band_comm.size - 1) // band_comm.size
+                    b1 = min(band_comm.rank * mydims0, n_ace)
+                    b2 = min((band_comm.rank + 1) * mydims0, n_ace)
+                    if b2 > b1:
+                        W_out_nG.data[:] = W_ace.data[b1:b2]
+                gathered_pair = (psit_ace, W_ace)
+            Htpsit_nG.data += W_out_nG.data
+            return e, (W_out_nG, gathered_pair)
         return e, None
 
     def _apply2(self,
@@ -724,28 +1131,37 @@ class PWHybridHamiltonian(PWHamiltonian):
                 calculate_energy: bool,
                 w: float,
                 F1_av=None,
-                need_potential: bool = True) -> float:
+                need_potential: bool = True,
+                orbit_weights: dict[int, int] | None = None) -> float:
+        xp = psit2_nG.xp
         batch_plan = self._get_batch_plan()
-        ut2_nR = self.grid_local.empty(len(psit2_nG))
+        ut2_nR = self.grid_local.empty(len(psit2_nG), xp=xp)
         psit2_nG.ifft(out=ut2_nR, plan=batch_plan, periodic=False)
 
         e = 0.0
         pw2 = psit2_nG.desc
         for psit1 in self.mypsits:
-            if psit1.spin == spin and np.any(psit1.f_n != 0.0):
+            if psit1.spin == spin and np.any(np.abs(psit1.f_n) > 0.0):
+                if orbit_weights is not None:
+                    w_k1 = orbit_weights.get(psit1.k_bz, 0)
+                    if w_k1 == 0:
+                        continue
+                else:
+                    w_k1 = 1
                 pw = pw2.new(kpt=pw2.kpt_c - psit1.kpt_c)
-                v_G = self.coulomb(pw)
+                v_G = self._get_coulomb_xp(pw)
                 e += self._apply3(
                     pw, v_G, psit1, ut2_nR, P2_ani, Htpsit2_nG, V2_ani, f2_n,
                     calculate_energy, F1_av, w,
-                    need_potential=need_potential)
+                    need_potential=need_potential,
+                    weight_k1=float(w_k1))
 
         e *= -self.exx_fraction / self.nbzk
         return self.comm.sum_scalar(e)
 
     def _apply3(self,
                 pw: PWDesc,
-                v_G: np.ndarray,
+                v_G,
                 psit1: Psit,
                 ut2_nR: UGArray,
                 P2_ani: AtomArrays,
@@ -755,7 +1171,11 @@ class PWHybridHamiltonian(PWHamiltonian):
                 calculate_energy: bool,
                 F1_av: np.ndarray | None,
                 w: float,
-                need_potential: bool = True) -> float:
+                need_potential: bool = True,
+                weight_k1: float = 1.0) -> float:
+        xp = ut2_nR.xp
+        v_G_xp = xp.asarray(v_G) if (xp is not np and isinstance(
+            v_G, np.ndarray)) else v_G
         ut1_nR = psit1.ut_nR
         Q1_aniL = psit1.Q_aniL
         f1_n = psit1.f_n
@@ -764,7 +1184,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         if N2 == 0:
             return 0.0
         Q_anL = ghat_aLG.layout.empty(N2)
-        rhot2_nG = pw.empty(N2)
+        rhot2_nG = pw.empty(N2, xp=xp)
         batch_plan = self._get_batch_plan()
         B = batch_plan.blocksize or 1
         tmp_Q = batch_plan.tmp_Q
@@ -774,10 +1194,12 @@ class PWHybridHamiltonian(PWHamiltonian):
         pw2 = Htpsit2_nG.desc
         NR = int(np.prod(tmp_R.shape[-3:]))
         NG = pw.myshape[0]
-        tmp_yG_buf = (np.empty((min(B, N2), NG), complex)
+        tmp_yG_buf = (xp.empty((min(B, N2), NG), complex)
                       if calculate_energy else None)
-        Q_G = pw.indices(grid_shape)
-        Q2_G = pw2.indices(grid_shape)
+        f2_n_xp = (xp.asarray(f2_n, dtype=float)
+                   if calculate_energy else None)
+        Q_G = pw.indices(grid_shape, gpu=(xp is not np))
+        Q2_G = pw2.indices(grid_shape, gpu=(xp is not np))
         e = 0.0
         for n1, ut1_R in enumerate(ut1_nR.data):
             f1 = f1_n[n1]
@@ -785,12 +1207,8 @@ class PWHybridHamiltonian(PWHamiltonian):
                 continue
             for a, Q1_niL in Q1_aniL.items():
                 Q_anL[a] = P2_ani[a] @ Q1_niL[n1] * eikR_a[a].conj()
-            if self.real:
-                mmm(1.0 / pw.dv, Q_anL.data, 'N', ghat_GA, 'T',
-                    0.0, rhot2_nG.data.view(float))
-            else:
-                mmm(1.0 / pw.dv, Q_anL.data, 'N', ghat_GA, 'C',
-                    0.0, rhot2_nG.data)
+            _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot2_nG.data,
+                          pw.dv, self.real, xp, beta=0.0)
             ut1_conj = ut1_R if self.real else ut1_R.conj()
             has_bs = batch_plan.blocksize is not None
             for b1 in range(0, N2, B):
@@ -805,19 +1223,19 @@ class PWHybridHamiltonian(PWHamiltonian):
                 rhot_yG = rhot2_nG.data[b1:b2]
                 rhot_yG += (1.0 / NR) * a_yG
                 if not calculate_energy:
-                    rhot_yG *= v_G
+                    rhot_yG *= v_G_xp
                 else:
-                    assert tmp_yG_buf is not None
+                    assert tmp_yG_buf is not None and f2_n_xp is not None
                     tmp_yG = tmp_yG_buf[:ny]
                     tmp_yG[:] = rhot_yG
-                    rhot_yG *= v_G
-                    e12_y = np.einsum('nG, nG -> n',
+                    rhot_yG *= v_G_xp
+                    e12_y = xp.einsum('nG, nG -> n',
                                       tmp_yG.view(float),
                                       rhot_yG.view(float))
                     if self.real and NG > 0:
                         e12_y = (2.0 * e12_y -
                                  (tmp_yG[:, 0] * rhot_yG[:, 0]).real)
-                    e += float(e12_y @ f2_n[b1:b2]) * f1 * pw.dv
+                    e += float(e12_y @ f2_n_xp[b1:b2]) * f1 * weight_k1 * pw.dv
             if not need_potential:
                 continue
             if F1_av is not None:
@@ -827,16 +1245,9 @@ class PWHybridHamiltonian(PWHamiltonian):
                        psit1.dP_anvi,
                        n1, eikR_a, F1_av, w, self.exx_fraction)
                 continue
-            if self.real:
-                ghat_GA[0] *= 0.5
-                try:
-                    mmm(2.0, rhot2_nG.data.view(float), 'N', ghat_GA, 'N',
-                        0.0, Q_anL.data)
-                finally:
-                    ghat_GA[0] *= 2.0
-            else:
-                mmm(1.0, rhot2_nG.data, 'N', ghat_GA, 'N', 0.0, Q_anL.data)
-            x = self.exx_fraction * f1 / self.nbzk
+            _ghat_backward(ghat_aLG, ghat_GA, rhot2_nG.data, Q_anL.data,
+                           self.real, xp)
+            x = self.exx_fraction * f1 * weight_k1 / self.nbzk
             scale_x = -x / NR
             for b1 in range(0, N2, B):
                 b2 = min(b1 + B, N2)
@@ -845,7 +1256,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                 tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
                 batch_plan.ifft_sphere(
                     rhot2_nG.data[b1:b2] if has_bs else rhot2_nG.data[b1], pw)
-                tmp_yR *= ut1_R.data
+                tmp_yR *= ut1_R
                 batch_plan.fft(ny if has_bs else None)
                 v2_yG = tmp_yQ.reshape((ny, -1))[:, Q2_G]
                 Htpsit2_nG.data[b1:b2] += scale_x * v2_yG
@@ -859,17 +1270,19 @@ def forces(ghat_aLG, vrhot2_nG, P2_ani, Q2_anL, f1, f2_n, nbzk, delta_aiiL,
     f12_n = f1 * f2_n
     w *= 1 / nbzk * exx_fraction * 4
     for a, F_nvL in ghat_aLG.derivative(vrhot2_nG).items():
-        F_av[a] -= 0.25 * w * np.einsum('n, nL, nvL -> v',
-                                        f12_n,
-                                        (Q2_anL[a] * eikR_a[a]).conj(),
-                                        F_nvL).real
+        F_av[a] -= 0.25 * w * np.einsum(
+            'n, nL, nvL -> v',
+            f12_n,
+            (as_np(Q2_anL[a]) * as_np(eikR_a[a])).conj(),
+            as_np(F_nvL)).real
     for a, F_nL in ghat_aLG.integrate(vrhot2_nG).items():
-        F_iin = delta_aiiL[a] @ F_nL.T
-        F_av[a] -= 0.5 * w * np.einsum('ijn, vi, nj, n -> v',
-                                       F_iin,
-                                       dP_anvi[a][n1],
-                                       P2_ani[a].conj(),
-                                       f12_n).real
+        F_iin = delta_aiiL[a] @ as_np(F_nL).T
+        F_av[a] -= 0.5 * w * np.einsum(
+            'ijn, vi, nj, n -> v',
+            F_iin,
+            as_np(dP_anvi[a][n1]),
+            as_np(P2_ani[a]).conj(),
+            f12_n).real
 
 
 def non_self_consistent_hybrid_xc_energy(
@@ -953,11 +1366,12 @@ def _semilocal_xc_energy(dft: DFT,
     from gpaw.hybrids import parse_name
     semilocal_xc_name, exx_fraction, exx_omega, yukawa = parse_name(xc)
     fine_grid = dft.pot_calc.fine_grid
-    slxc = create_functional(semilocal_xc_name, fine_grid)
+    xp = dft.density.nt_sR.xp
+    slxc = create_functional(semilocal_xc_name, fine_grid, xp=xp)
     nt_sr = dft.density.nt_sR.interpolate(grid=fine_grid)
     energy = 0.0
     for a, D_sii in dft.density.D_asii.items():
-        D_sp = np.array([pack_density(D_ii.real) for D_ii in D_sii])
+        D_sp = np.array([pack_density(as_np(D_ii).real) for D_ii in D_sii])
         energy += slxc.calculate_paw_correction(dft.setups[a], D_sp)
     energy = dft.density.comm.sum_scalar(energy)
     energy += slxc.calculate(nt_sr)[0]

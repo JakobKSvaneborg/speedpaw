@@ -102,7 +102,12 @@ class LDAXCCorrection(PAWXCBatch):
 
 def _evaluate_lda_cpu(functional, density_sx, potential_sx, energy_x):
     """Adapt GPAW's CPU LDA evaluator to the batch convention."""
+    from gpaw.xc.libvdwxc import VDWXC
+
     density_sx = getattr(density_sx, '_data', density_sx)
     potential_sx = getattr(potential_sx, '_data', potential_sx)
     energy_x = getattr(energy_x, '_data', energy_x)
-    functional.xc.kernel.calculate(energy_x, density_sx, potential_sx)
+    xc = getattr(functional, 'xc', None)
+    if isinstance(xc, VDWXC):
+        xc = xc.semilocal_xc
+    xc.kernel.calculate(energy_x, density_sx, potential_sx)

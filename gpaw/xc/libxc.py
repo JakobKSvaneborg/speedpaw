@@ -35,7 +35,7 @@ def _to_libxc_layout(array_sg):
     """Libxc wants spin as the last index. This converts a GPAW '_sg'/'_xg'
     array to Libxc layout as a C-contiguous copy."""
     nchannels = array_sg.shape[0]
-    return cp.ascontiguousarray(array_sg.reshape(nchannels, -1).T)
+    return cp.ascontiguousarray(array_sg.reshape((nchannels, -1)).T)
 
 
 def _from_libxc_layout(array_gs, shape):
@@ -152,13 +152,24 @@ class LibXC(XCKernel):
 
         device_xc = self.get_device_functional()
 
-        n_gs = cp.maximum(_to_libxc_layout(n_sg), 1e-10)
+        if hasattr(cp, 'maximum'):
+            n_gs = cp.maximum(_to_libxc_layout(n_sg), 1e-10)
+            tau_gs = (
+                None if tau_sg is None
+                else cp.maximum(_to_libxc_layout(tau_sg), 1e-10))
+        else:
+            n_gs = _to_libxc_layout(n_sg).copy()
+            n_gs[n_gs < 1e-10] = 1e-10
+            if tau_sg is None:
+                tau_gs = None
+            else:
+                tau_gs = _to_libxc_layout(tau_sg).copy()
+                tau_gs[tau_gs < 1e-10] = 1e-10
         sigma_gx = None if sigma_xg is None else _to_libxc_layout(sigma_xg)
-        tau_gs = None if tau_sg is None else _to_libxc_layout(tau_sg)
 
         # Accumulate results over each functional type. Scratch space for
         # holding individual results:
-        e_g_scratch = cp.empty_like(e_g)
+        e_g_scratch = cp.empty(npoints, dtype=e_g.dtype)
         dedn_gs_scratch = cp.empty_like(n_gs)
         # Derivatives are technically optional for libxc but here we always
         # pass de/dn. Hence, must always pass other first derivatives too.
@@ -183,16 +194,17 @@ class LibXC(XCKernel):
                 dedtau_gs_scratch)
 
             # Accumulate
+            e_weighted = (density_g_total * e_g_scratch).reshape(e_g.shape)
             if index == 0:
                 # Our e_g is energy density, libxc returns energy per particle
-                e_g[:] = density_g_total * e_g_scratch
+                e_g[:] = e_weighted
                 if dedsigma_xg is not None:
                     dedsigma_xg[:] = _from_libxc_layout(
                         dedsigma_gx_scratch, shape)
                 if dedtau_sg is not None:
                     dedtau_sg[:] = _from_libxc_layout(dedtau_gs_scratch, shape)
             else:
-                e_g += density_g_total * e_g_scratch
+                e_g += e_weighted
                 if dedsigma_xg is not None:
                     dedsigma_xg += _from_libxc_layout(
                         dedsigma_gx_scratch, shape)

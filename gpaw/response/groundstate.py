@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -13,8 +16,10 @@ import gpaw.mpi as mpi
 from gpaw.ibz2bz import IBZ2BZMaps
 from gpaw.new.ase_interface import ASECalculator as NewGPAW
 from gpaw.old.calculator import GPAW as OldGPAW
+from gpaw.old.projections import Projections
 from gpaw.response.paw import LeanPAWDataset
 from gpaw.utilities.gpts import pw_ecut_from_lcao_grid
+from gpaw.utilities.partition import AtomPartition
 
 if TYPE_CHECKING:
     from gpaw.setup import LeanSetup, Setups
@@ -50,6 +55,264 @@ GPWFilename = Union[Path, str]
 ResponseGroundStateAdaptable = Union['ResponseGroundStateAdapter',
                                      GPAWCalculator,
                                      GPWFilename]
+
+
+class _LazyMatrixMeta:
+    """Lightweight metadata stand-in for Projections.matrix."""
+
+    def __init__(self, shape: tuple[int, int], dtype):
+        self.shape = shape
+        self.dtype = np.dtype(dtype)
+
+
+class _LazyProjectionsStore:
+    """Bounded-LRU lazy reader for PAW projections stored in a .gpw file."""
+
+    def __init__(self, gpw, max_entries: int = 8,
+                 max_bytes: int = 64 * 1024 * 1024):
+        self._gpw = str(gpw)
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._reader = None
+        self._cache: OrderedDict[tuple[int, ...], np.ndarray] = OrderedDict()
+        self._cached_bytes = 0
+
+    def _ensure_reader(self):
+        if self._reader is None:
+            from ase.io.ulm import Reader
+            self._reader = Reader(self._gpw)
+        return self._reader
+
+    def get_array(self, index: tuple[int, ...],
+                  myshape: tuple[int, ...], dtype) -> np.ndarray:
+        arr = self._cache.get(index)
+        if arr is not None:
+            self._cache.move_to_end(index)
+            return arr
+
+        reader = self._ensure_reader()
+        proxy = reader.wave_functions.proxy('projections', *index)
+        arr = np.asarray(proxy[:], dtype=dtype).reshape(myshape)
+
+        nbytes = arr.nbytes
+        while self._cache and (
+                len(self._cache) >= self._max_entries
+                or self._cached_bytes + nbytes > self._max_bytes):
+            _, evicted = self._cache.popitem(last=False)
+            self._cached_bytes -= evicted.nbytes
+        if nbytes <= self._max_bytes:
+            self._cache[index] = arr
+            self._cached_bytes += nbytes
+        return arr
+
+    def read_slice(self, index: tuple[int, ...], item,
+                   myshape: tuple[int, ...], dtype) -> np.ndarray:
+        arr = self._cache.get(index)
+        if arr is not None:
+            self._cache.move_to_end(index)
+            return arr[item]
+
+        k_bytes = int(np.prod(myshape)) * np.dtype(dtype).itemsize
+        if k_bytes > self._max_bytes // 2 and isinstance(item, (int, slice)):
+            reader = self._ensure_reader()
+            proxy = reader.wave_functions.proxy('projections', *index)
+            sub = np.asarray(proxy[item], dtype=dtype)
+            if isinstance(item, slice):
+                return sub.reshape((-1, *myshape[1:]))
+            return sub.reshape(myshape[1:])
+
+        return self.get_array(index, myshape, dtype)[item]
+
+    def close(self):
+        self._cache.clear()
+        self._cached_bytes = 0
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+
+    def __del__(self):
+        self.close()
+
+
+class _LazyProjectionsArray:
+    """Array-like view over lazy PAW projections for one (s, k)."""
+
+    def __init__(self, store: _LazyProjectionsStore, index: tuple[int, ...],
+                 shape: tuple[int, ...], dtype):
+        self._store = store
+        self._index = index
+        self.shape = shape
+        self.dtype = np.dtype(dtype)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, item):
+        return self._store.read_slice(
+            self._index, item, self.shape, self.dtype)
+
+    def __array__(self, dtype=None, copy=None):
+        arr = self._store.get_array(self._index, self.shape, self.dtype)
+        return arr if dtype is None else arr.astype(dtype)
+
+
+class _LazyProjections(Mapping):
+    """Lazy drop-in replacement for gpaw.old.projections.Projections."""
+
+    def __init__(self, nbands: int, nproj_a, atom_partition: AtomPartition,
+                 *, collinear: bool, spin: int, dtype,
+                 store: _LazyProjectionsStore, index: tuple[int, ...]):
+        self.bcomm = mpi.serial_comm
+        self.bdist = (mpi.serial_comm, 1, 1)
+        self.nproj_a = np.asarray(nproj_a)
+        self.atom_partition = atom_partition
+        self.collinear = collinear
+        self.spin = spin
+        self.nbands = nbands
+
+        self.indices = []
+        self.map = {}
+        I1 = 0
+        for a in self.atom_partition.my_indices:
+            ni = self.nproj_a[a]
+            I2 = I1 + ni
+            self.indices.append((a, I1, I2))
+            self.map[a] = (I1, I2)
+            I1 = I2
+        if not collinear:
+            I1 *= 2
+
+        self.matrix = _LazyMatrixMeta((nbands, I1), dtype)
+        if collinear:
+            self.myshape = (nbands, I1)
+        else:
+            self.myshape = (nbands, 2, I1 // 2)
+        self._store = store
+        self._index = index
+        self.array = _LazyProjectionsArray(store, index, self.myshape, dtype)
+
+    def new(self, bcomm='inherit', nbands=None, atom_partition=None):
+        if bcomm == 'inherit':
+            bdist = self.bdist
+            return Projections(
+                nbands if nbands is not None else self.nbands,
+                self.nproj_a,
+                self.atom_partition if atom_partition is None
+                else atom_partition,
+                collinear=self.collinear,
+                spin=self.spin,
+                dtype=self.matrix.dtype,
+                bdist=bdist)
+        elif bcomm is None:
+            bcomm = mpi.serial_comm
+        return Projections(
+            nbands if nbands is not None else self.nbands,
+            self.nproj_a,
+            self.atom_partition if atom_partition is None else atom_partition,
+            bcomm, self.collinear, self.spin, self.matrix.dtype)
+
+    def view(self, n1: int, n2: int) -> Projections:
+        data = self.array[n1:n2]
+        return Projections(
+            n2 - n1, self.nproj_a, self.atom_partition,
+            self.bcomm, self.collinear, self.spin,
+            self.matrix.dtype, data)
+
+    def __getitem__(self, a):
+        I1, I2 = self.map[a]
+        return self.array[..., I1:I2]
+
+    def __iter__(self):
+        return iter(self.map)
+
+    def __len__(self):
+        return len(self.map)
+
+
+class _LazyKPT:
+    """Lightweight KPT proxy exposing lazy projections and P_ani."""
+
+    def __init__(self, kpt, projections: _LazyProjections):
+        self._kpt = kpt
+        self.projections = projections
+
+    @property
+    def P_ani(self):
+        return {a: P_ni for a, P_ni in self.projections.items()}
+
+    def __getattr__(self, name):
+        return getattr(self._kpt, name)
+
+
+def _should_defer_projections(gpw, lazy: bool) -> bool:
+    from ase.io.ulm import Reader
+    try:
+        reader = Reader(str(gpw))
+    except Exception:
+        return False
+    try:
+        if 'wave_functions' not in reader:
+            return False
+        wfs = reader.wave_functions
+        if 'projections' not in wfs:
+            return False
+        mode = 'fd'
+        if 'parameters' in reader:
+            params = reader.parameters.asdict()
+            m = params.get('mode', 'fd')
+            mode = m.get('name', 'fd') if isinstance(m, dict) else (m or 'fd')
+        if mode == 'lcao':
+            return False
+        if lazy:
+            return True
+        proxy = wfs.proxy('projections')
+        proj_bytes = int(np.prod(proxy.shape)) * np.dtype(proxy.dtype).itemsize
+        return proj_bytes > 16 * 1024 * 1024
+    finally:
+        reader.close()
+
+
+class _DeferredAtomArrays:
+    """Placeholder preventing eager integration during lazy .gpw reads."""
+
+    @property
+    def layout(self):
+        raise RuntimeError('Projections are deferred for lazy loading')
+
+
+@contextmanager
+def _defer_gpw_projections():
+    from gpaw.new.builder import DFTComponentsBuilder
+    from gpaw.old.wavefunctions.base import WaveFunctions
+
+    orig_new = DFTComponentsBuilder.read_wavefunction_values
+    orig_old = WaveFunctions.read_projections
+
+    def _new_read_values_lazy(self, reader, ibzwfs):
+        ha = reader.ha
+        eig_skn = reader.wave_functions.eigenvalues
+        occ_skn = reader.wave_functions.occupations
+        for wfs in ibzwfs:
+            index = (wfs.spin, wfs.k) if self.ncomponents < 4 else (wfs.k,)
+            wfs.eig_n = eig_skn[index] / ha
+            wfs._occ_n = occ_skn[index]
+            wfs._P_ani = _DeferredAtomArrays()
+        try:
+            ibzwfs.fermi_levels = reader.wave_functions.fermi_levels / ha
+        except AttributeError:
+            ibzwfs.fermi_levels = np.array(
+                [reader.occupations.fermilevel / ha])
+
+    def _old_read_proj_noop(self, reader):
+        return None
+
+    DFTComponentsBuilder.read_wavefunction_values = _new_read_values_lazy
+    WaveFunctions.read_projections = _old_read_proj_noop
+    try:
+        yield
+    finally:
+        DFTComponentsBuilder.read_wavefunction_values = orig_new
+        WaveFunctions.read_projections = orig_old
 
 
 class ResponseGroundStateAdapter:
@@ -128,9 +391,36 @@ class ResponseGroundStateAdapter:
         """Initiate the ground state adapter directly from a .gpw file."""
         from gpaw import GPAW, disable_dry_run
         assert Path(gpw).is_file()
+        defer = _should_defer_projections(gpw, lazy)
         with disable_dry_run():
-            calc = GPAW(gpw, communicator=mpi.serial_comm)
-        return cls(calc, lazy=lazy)
+            if defer:
+                with _defer_gpw_projections():
+                    calc = GPAW(gpw, communicator=mpi.serial_comm)
+            else:
+                calc = GPAW(gpw, communicator=mpi.serial_comm)
+        gs = cls(calc, lazy=lazy)
+        if defer:
+            store = _LazyProjectionsStore(gpw)
+            gs._lazy_proj_store = store
+            nproj_a = [setup.ni for setup in calc.setups]
+            atom_partition = AtomPartition(
+                mpi.serial_comm, np.zeros(len(nproj_a), int))
+            collinear = calc.wfs.collinear
+            nbands = calc.wfs.bd.nbands
+            dtype = calc.wfs.dtype
+            wrapped = []
+            for kpt in gs.kpt_u:
+                index = (kpt.s, kpt.k) if collinear else (kpt.k,)
+                spin = 0 if kpt.s is None else kpt.s
+                lp = _LazyProjections(
+                    nbands, nproj_a, atom_partition,
+                    collinear=collinear, spin=spin, dtype=dtype,
+                    store=store, index=index)
+                kpt.projections = lp
+                wrapped.append(lp if calc.old else _LazyKPT(kpt, lp))
+            if not calc.old:
+                gs.kpt_u = wrapped
+        return gs
 
     @cached_property
     def kpt_ks(self):

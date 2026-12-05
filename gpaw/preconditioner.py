@@ -138,23 +138,30 @@ class Preconditioner:
                                  residuals, None, step, phases, 0)
             return d0
         d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
-        self.restrictor0(-residuals, r1, phases)
-        d1[:] = 4 * step * r1
+        self.restrictor0(residuals, r1, phases)
+        r1 *= -1.0
+        d1[:] = r1
+        d1 *= 4 * step
         self.kin1.apply(d1, q1, phases)
         q1 -= r1
         self.restrictor1(q1, r2, phases)
-        d2 = 16 * step * r2
+        d2[:] = r2
+        d2 *= 16 * step
         self.kin2.apply(d2, q2, phases)
         q2 -= r2
-        d2 -= 16 * step * q2
+        q2 *= 16 * step
+        d2 -= q2
         self.interpolator2(d2, q1, phases)
         d1 -= q1
         self.kin1.apply(d1, q1, phases)
         q1 -= r1
-        d1 -= 4 * step * q1
-        self.interpolator1(-d1, d0, phases)
+        q1 *= 4 * step
+        d1 -= q1
+        d1 *= -1.0
+        self.interpolator1(d1, d0, phases)
         self.kin0.apply(d0, q0, phases)
         q0 -= residuals
-        d0 -= step * q0
+        q0 *= step
+        d0 -= q0
         d0 *= -1.0
         return d0
