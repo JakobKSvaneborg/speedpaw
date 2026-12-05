@@ -420,7 +420,8 @@ def test_paw_xc_batch_falls_back_for_mgga_and_qna():
     V_aL = AtomArraysLayout([setup.Delta_pL.shape[1]], xp=np).zeros()
 
     func_mgga = Functional(xc_mgga, grid, xp=np)
-    assert func_mgga.calculate_paw_corrections(setups, D_asii, V_aL) is not None
+    assert func_mgga.calculate_paw_corrections(
+        setups, D_asii, V_aL) is not None
 
     from ase import Atoms
     atoms = Atoms('N', cell=[4, 4, 4])
