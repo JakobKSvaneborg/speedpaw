@@ -432,7 +432,8 @@ def test_mpi_and_ug_adversarial_edge_cases(monkeypatch):
     got_b = cgpaw.globally_broadcast_bytes(b'' if world.rank == 0 else None)
     assert got_b == b''
     with pytest.raises(TypeError):
-        cgpaw.globally_broadcast_bytes('not-bytes' if world.rank == 0 else None)
+        cgpaw.globally_broadcast_bytes(
+            'not-bytes' if world.rank == 0 else None)
 
     # 5. ROCm/HIP _local_irfft2 positive conjugate indices (even & odd N2)
     rng = np.random.default_rng(123)
