@@ -75,7 +75,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                     nz_idx_stream = nz_idx
                     result = (sdisp_rest[nz_idx], None)
         else:
-            result = (sdisp_rest, V_rest.reshape(len(sdisp_rest), -1))
+            result = (sdisp_rest, V_rest.reshape((len(sdisp_rest), -1)))
 
         while self._V_rest_cache and (
                 self._V_rest_cache_bytes + cached_bytes

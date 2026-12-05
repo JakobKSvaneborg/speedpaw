@@ -110,7 +110,7 @@ class LCAOEigensolver(Eigensolver):
                     if cnt_m > 0:
                         wfs.C_nM.data[:, mq1:mq2] = rbuf[
                             rdispls[q]:rdispls[q] + rcounts[q]].reshape(
-                                myN, cnt_m)
+                                (myN, cnt_m))
         else:
             C_Mn = C_Mn.gather(broadcast=True)
             n1, n2 = wfs.C_nM.dist.my_row_range()

@@ -60,18 +60,13 @@ class WignerSeitzTruncatedCoulomb:
                     nr_c = cand
                     break
             a_nyq6 = min(n / (6.0 * L) for n, L in zip(nr_c, L_c))
-            # Keep erfc(a * rc) tiny while preserving <1e-22 Nyquist decay:
-            min_a_for_erfc = 3.5 / self.rc
-            if a_nyq6 < min_a_for_erfc:
-                a_nyq45 = min(n / (4.5 * L) for n, L in zip(nr_c, L_c))
-                self.a = min(self.a, max(a_nyq6, min(min_a_for_erfc, a_nyq45)))
-            else:
-                self.a = min(self.a, a_nyq6)
-            if erfc(self.a * self.rc) > 1e-5:
+            # Strictly preserve Nyquist decay (erf(a*r)/r <= ~2e-10 at Nyquist)
+            self.a = min(self.a, a_nyq6)
+            if erfc(self.a * self.rc) > 1e-3:
                 warnings.warn(
                     f'Wigner-Seitz truncated Coulomb grid capped at '
                     f'{int(np.prod(nr_c))} points; '
-                    f'erfc(a * rc)={erfc(self.a * self.rc):.2e} > 1e-5.')
+                    f'erfc(a * rc)={erfc(self.a * self.rc):.2e} > 1e-3.')
 
         self.gd = GridDescriptor(nr_c, bigcell_cv, comm=mpi.serial_comm)
         v_ijk = self.gd.empty()

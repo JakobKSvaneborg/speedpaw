@@ -47,7 +47,7 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
 
         Basis functions may extend outside box!
         """
-        pseudo_charge = density.nt_sR.integrate().sum()
+        pseudo_charge = density.nt_sR[:density.ndensities].integrate().sum()
         ccc_aL = density.calculate_compensation_charge_coefficients()
         comp_charge = (4 * pi)**0.5 * sum(float(ccc_L[0])
                                           for ccc_L in ccc_aL.values())
