@@ -15,8 +15,8 @@ from gpaw import debug
 from gpaw.gpu import XP, gpu_gemm
 from gpaw.gpu import cupy as cp
 from gpaw.gpu.diagonalization import suggest_diagonalizer
-from gpaw.gpu.mpi import (copy_from_host_buffer, copy_to_host_buffer,
-                          get_pinned_staging_buffer)
+from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
+                          copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
 from gpaw.typing import Array1D, Array2D, ArrayLike1D, ArrayLike2D
 from gpaw.utilities import compiled_with_sl
@@ -41,6 +41,12 @@ def _tril_mask(xp, n: int):
 
 
 _global_blacs_context_store: dict[tuple[_Communicator, int, int], int] = {}
+
+
+def _unwrap_cpu_comm(comm):
+    while isinstance(comm, CuPyMPI):
+        comm = comm.comm
+    return comm
 
 
 def suggest_blocking(N: int, ncpus: int) -> tuple[int, int, int]:
@@ -431,18 +437,22 @@ class Matrix(XP):
                 comm.size >= _MULTI_GPU_SCALAPACK_MIN_RANKS and
                 HAS_SCALAPACK and
                 self.dtype in (np.float64, np.complex128)):
-            cpu_comm = getattr(comm, 'comm', comm)
-            h_host = get_pinned_staging_buffer(
-                self.data.shape, self.dtype, slot=0)
-            copy_to_host_buffer(self.data, h_host)
+            cpu_comm = _unwrap_cpu_comm(comm)
             cpu_dist = create_distribution(
                 M, M, cpu_comm,
                 self.dist.rows, self.dist.columns,
                 self.dist.br, self.dist.bc, xp=np)
+            if (self.data.size > 0
+                    and cpu_dist.shape[0] * cpu_dist.shape[1] > 0):
+                h_host = get_pinned_staging_buffer(
+                    self.data.shape, self.dtype, slot=0)
+                copy_to_host_buffer(self.data, h_host)
+            else:
+                h_host = np.empty(cpu_dist.shape, dtype=self.dtype)
             S_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
                            dist=cpu_dist, xp=np)
             S_cpu.invcholesky()
-            if self.data.size > 0:
+            if self.data.size > 0 and h_host.size > 0:
                 copy_from_host_buffer(self.data, h_host)
             return
 
@@ -537,31 +547,39 @@ class Matrix(XP):
                 self.dist.comm.size >= _MULTI_GPU_SCALAPACK_MIN_RANKS and
                 HAS_SCALAPACK and
                 self.dtype in (np.float64, np.complex128)):
-            cpu_comm = getattr(self.dist.comm, 'comm', self.dist.comm)
-            h_host = get_pinned_staging_buffer(
-                self.data.shape, self.dtype, slot=0)
-            copy_to_host_buffer(self.data, h_host)
+            cpu_comm = _unwrap_cpu_comm(self.dist.comm)
             h_cpu_dist = create_distribution(
                 M, M, cpu_comm,
                 self.dist.rows, self.dist.columns,
                 self.dist.br, self.dist.bc, xp=np)
+            if (self.data.size > 0
+                    and h_cpu_dist.shape[0] * h_cpu_dist.shape[1] > 0):
+                h_host = get_pinned_staging_buffer(
+                    self.data.shape, self.dtype, slot=0)
+                copy_to_host_buffer(self.data, h_host)
+            else:
+                h_host = np.empty(h_cpu_dist.shape, dtype=self.dtype)
             H_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
                            dist=h_cpu_dist, xp=np)
             if S is not None:
-                s_host = get_pinned_staging_buffer(
-                    S.data.shape, S.dtype, slot=1)
-                copy_to_host_buffer(S.data, s_host)
                 s_cpu_dist = create_distribution(
-                    M, M, cpu_comm,
+                    M, M, _unwrap_cpu_comm(S.dist.comm),
                     S.dist.rows, S.dist.columns,
                     S.dist.br, S.dist.bc, xp=np)
+                if (S.data.size > 0
+                        and s_cpu_dist.shape[0] * s_cpu_dist.shape[1] > 0):
+                    s_host = get_pinned_staging_buffer(
+                        S.data.shape, S.dtype, slot=1)
+                    copy_to_host_buffer(S.data, s_host)
+                else:
+                    s_host = np.empty(s_cpu_dist.shape, dtype=S.dtype)
                 S_cpu = Matrix(M, M, dtype=S.dtype, data=s_host,
                                dist=s_cpu_dist, xp=np)
             else:
                 S_cpu = None
 
             if rows * columns > 1:
-                sl_cpu = (getattr(slcomm, 'comm', slcomm)
+                sl_cpu = (_unwrap_cpu_comm(slcomm)
                           if slcomm is not None else cpu_comm)
                 sl_params = (sl_cpu, rows, columns, blocksize)
             else:
@@ -570,7 +588,7 @@ class Matrix(XP):
 
             eigs_cpu = H_cpu.eigh(
                 S_cpu, cc=cc, scalapack=sl_params, limit=limit)
-            if self.data.size > 0:
+            if self.data.size > 0 and h_host.size > 0:
                 copy_from_host_buffer(self.data, h_host)
             eigs[:] = cp.asarray(eigs_cpu)
             return eigs
@@ -595,15 +613,12 @@ class Matrix(XP):
             S = H.new()
             S0.redist(S)
 
-        if self.dist.comm.rank < rows * columns:
+        if slcomm.rank < rows * columns:
             eigh_parallel(H, S, eigs, cc, limit)
 
-        # necessary to broadcast eps when some ranks are not used
-        # in current scalapack parameter set
-        # eg. (2, 1, 2) with 4 processes
-        if 1:  # rows * columns < self.dist.comm.size:
-            # looks like scalapack_general_diagonalize_dc needs this
-            # always!  Not sure about scalapack_diagonalize_dc?
+        if slcomm.size > 1:
+            slcomm.broadcast(eigs, 0)
+        if self.dist.comm is not slcomm and self.dist.comm.size > 1:
             self.dist.comm.broadcast(eigs, 0)
 
         H.redist(self)
@@ -1330,6 +1345,7 @@ class CuPyDistribution(MatrixDistribution):
         self.bc = bc
         assert bc == max(1, N)
         row = comm.rank // c
+        col = comm.rank % c
         if br >= M:
             m = M if row == 0 else 0
         elif br == (M + r - 1) // r:
@@ -1337,7 +1353,10 @@ class CuPyDistribution(MatrixDistribution):
             self.all_data_on_rank_zero = False
         else:
             raise ValueError
-        self.shape = (m, N)
+        n = N if col == 0 else 0
+        if col > 0:
+            self.all_data_on_rank_zero = False
+        self.shape = (m, n)
 
     def __str__(self):
         M, N = self.full_shape

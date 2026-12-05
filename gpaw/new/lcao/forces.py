@@ -271,6 +271,7 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
             dO_ii = setups[a].dO_ii
             if is_sparse_p:
                 P_Mi, col_idx = wfs.P_aMi.get_sparse(a)
+                col_idx = as_np(col_idx)
             else:
                 P_Mi = wfs.P_aMi[a]
                 col_idx = None
@@ -331,6 +332,7 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
         if is_sparse_p:
             for b, _, _ in wfs.P_aMi.layout.myindices:
                 P_loc, cols = wfs.P_aMi.get_sparse(b)
+                cols = as_np(cols)
                 if len(cols) == 0:
                     continue
                 P_conj = as_np(P_loc).conj()
@@ -483,6 +485,7 @@ def add_den_mat_paw_term(b, dO_ii, P_Mi, dPdR_vMi, erhoT_MM,
     P_Mi = as_np(P_Mi)
     dtype = P_Mi.dtype
     if col_idx is not None:
+        col_idx = as_np(col_idx)
         if len(col_idx) == 0:
             return
         ep = erhoT_MM[:, col_idx] @ P_Mi.conj()
@@ -525,6 +528,7 @@ def add_atomic_density_term(b, dH_ii, P_Mi, dPdR_vMi, rhoT_MM,
     dH_ii = as_np(dH_ii)
     dtype = P_Mi.dtype
     if col_idx is not None:
+        col_idx = as_np(col_idx)
         if len(col_idx) == 0:
             return
         rp = rhoT_MM[:, col_idx] @ P_Mi.conj()

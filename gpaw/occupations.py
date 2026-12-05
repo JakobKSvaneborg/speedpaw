@@ -522,12 +522,14 @@ def distribute_occupation_numbers(f_Un: np.ndarray,  # input
     """
     if bd.comm.size == 1:
         if kpt_comm.size == 1:
-            if len(f_un):
+            if len(f_un) and f_Un is not None:
                 f_un[:] = f_Un
             return
         nU = int(nu_r.sum())
         if nU > 0:
             nbands = kpt_comm.max_scalar(f_un.shape[1] if len(f_un) else 0)
+            if nbands == 0:
+                return
             if nU * nbands * 8 <= 32 * 1024 * 1024:
                 U1 = int(nu_r[:kpt_comm.rank].sum())
                 U2 = U1 + len(f_un)

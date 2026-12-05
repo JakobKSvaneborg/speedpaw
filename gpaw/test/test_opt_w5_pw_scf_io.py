@@ -405,3 +405,105 @@ def test_bloechl_poisson_vectorized_parity(use_cpupy):
 
     assert e_vec == pytest.approx(e_ref, abs=1e-12)
     assert np.allclose(dV_vec.data, dV_ref.data, atol=1e-12)
+
+
+def test_pwlfc_atom_blocking_consistent_across_ranks_critical1(monkeypatch):
+    """PWLFC atom-blocking & tile caps must match across uneven nG ranks."""
+    pw = PWDesc(ecut=10.0, cell=[6.0, 6.2, 6.4], dtype=complex, comm=world)
+    s0 = Spline.from_data(0, 1.3, np.linspace(1.0, 0.0, 21))
+    p0 = Spline.from_data(1, 1.2, np.linspace(0.8, 0.0, 21))
+    splines = [[s0, p0] for _ in range(4)]
+    relpos = np.array([
+        [0.1, 0.2, 0.3],
+        [0.4, 0.5, 0.6],
+        [0.7, 0.3, 0.2],
+        [0.2, 0.8, 0.7],
+    ])
+    atomdist = AtomDistribution([a % world.size for a in range(4)], world)
+    acf = pw.atom_centered_functions(splines, relpos, atomdist=atomdist)
+    acf._lazy_init()
+    lfc = acf._lfc
+
+    # Lower threshold so maxmysize exceeds window even when trailing rank has 0
+    monkeypatch.setattr(pwacf_mod, '_ATOM_WINDOW_MAX_BYTES', 512)
+    dec_arr = np.empty(world.size, dtype=int)
+    world.all_gather(np.array([int(lfc._use_atom_blocking(1))], dtype=int),
+                     dec_arr)
+    cap_arr = np.empty(world.size, dtype=int)
+    world.all_gather(
+        np.array([int(lfc._tile_cap_nI(stress=True))], dtype=int), cap_arr)
+    assert len(set(dec_arr.tolist())) == 1
+    assert len(set(cap_arr.tolist())) == 1
+
+    # Also simulate empty trailing rank directly (Y_GL rows = 0) with maxmysize
+    orig_Y = lfc.Y_GL
+    lfc.Y_GL = orig_Y[:0]
+    try:
+        assert lfc._use_atom_blocking(1) == bool(dec_arr[0])
+        assert lfc._tile_cap_nI(stress=True) == int(cap_arr[0])
+    finally:
+        lfc.Y_GL = orig_Y
+
+
+def test_cupy_distribution_shape_and_nested_unwrap_critical2():
+    """CuPyDistribution col > 0 has 0 columns and unwraps nested CuPyMPI."""
+    c_nested = CuPyMPI(CuPyMPI(world))
+    assert matrix_mod._unwrap_cpu_comm(c_nested) is world
+
+    cols = max(2, world.size)
+    fake_c = type('_Comm', (), {'rank': 0, 'size': cols})()
+    d0 = matrix_mod.CuPyDistribution(8, 8, fake_c, 1, cols, 8, 8)
+    assert d0.shape == (8, 8)
+
+    fake_c1 = type('_Comm', (), {'rank': 1, 'size': cols})()
+    d1 = matrix_mod.CuPyDistribution(8, 8, fake_c1, 1, cols, 8, 8)
+    assert d1.shape == (8, 0)
+    if world.size >= 2:
+        real_d = matrix_mod.CuPyDistribution(8, 8, world, 1, world.size, 8, 8)
+        assert real_d.to_xp(np).shape == (8, 8 if world.rank == 0 else 0)
+
+
+def test_cupympi_gather_waitall_and_new_comm_high7():
+    """Verify CuPyMPI gather(b=None), new_communicator, waitall, reductions."""
+    import math
+    from gpaw.gpu import cupy_is_fake
+    from gpaw.new.c import GPU_ENABLED
+
+    c = CuPyMPI(world)
+    if world.rank == 0:
+        b_out = np.empty(world.size, dtype=float)
+        c.gather(np.array([0.0]), 0, b_out)
+        np.testing.assert_allclose(b_out, np.arange(world.size, dtype=float))
+    else:
+        c.gather(np.array([float(world.rank)]), 0)
+
+    sub = c.new_communicator([0])
+    if world.rank == 0:
+        assert isinstance(sub, CuPyMPI)
+    else:
+        assert sub is None
+
+    c.waitall([])
+    assert bool(c.testall([]))
+
+    if (not GPU_ENABLED) and cupy_is_fake:
+        arr_min = cp.array([float(world.rank + 1)])
+        c.min(arr_min, root=-1)
+        assert float(as_np(arr_min)[0]) == pytest.approx(1.0)
+
+        arr_prod = cp.array([float(world.rank + 1)])
+        c.product(arr_prod, root=-1)
+        assert float(as_np(arr_prod)[0]) == pytest.approx(
+            float(math.factorial(world.size)))
+
+
+def test_distribute_occupation_numbers_empty_bands_medium12():
+    """distribute_occupation_numbers handles nbands==0 / f_Un=None cleanly."""
+    from gpaw.occupations import distribute_occupation_numbers
+    from gpaw.old.band_descriptor import BandDescriptor
+
+    bd = BandDescriptor(0)
+    f_un = np.empty((1, 0), dtype=float)
+    nu_r = np.ones(world.size, dtype=int)
+    distribute_occupation_numbers(None, f_un, nu_r, bd, world)
+    assert f_un.shape == (1, 0)

@@ -775,7 +775,7 @@ class SparseAtomProjectors:
                                           dtype=self.dtype)
             col_flat = np.ascontiguousarray(np.concatenate(c_parts),
                                             dtype=np.intc)
-            meta = np.ascontiguousarray(meta_rows, dtype=np.intc)
+            meta = np.ascontiguousarray(meta_rows, dtype=np.int64)
             res = (active_atoms, P_flat, col_flat, meta, d_off)
         self._cpp_cache[key] = res
         return res

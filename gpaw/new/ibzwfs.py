@@ -557,25 +557,13 @@ class IBZWaveFunctions(Generic[WFT]):
 
         for spin in range(self.nspins):
             for k, rank in enumerate(self.rank_ks[:, spin]):
-                coef_lcao_full = None
-                if rank == self.kpt_comm.rank and self.mode == 'lcao':
-                    wfs = self._get_wfs(k, spin)
-                    coef_lcao_full = wfs.gather_wave_function_coefficients()
-                    if coef_lcao_full is not None:
-                        coef_lcao_full = as_np(coef_lcao_full)
-
                 for n1 in range(0, self.nbands, B_io):
                     n2 = min(n1 + B_io, self.nbands)
                     n_chunk = n2 - n1
                     if rank == self.kpt_comm.rank:
-                        if self.mode == 'lcao':
-                            coef_nX = (coef_lcao_full[n1:n2]
-                                       if coef_lcao_full is not None
-                                       else None)
-                        else:
-                            wfs = self._get_wfs(k, spin)
-                            coef_nX = wfs.gather_wave_function_coefficients(
-                                n1, n2)
+                        wfs = self._get_wfs(k, spin)
+                        coef_nX = wfs.gather_wave_function_coefficients(
+                            n1, n2)
                         if wfs.domain_band_comm.rank == 0:
                             coef_nX = as_np(coef_nX)
                             if self.mode == 'pw':

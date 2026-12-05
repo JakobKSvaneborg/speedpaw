@@ -2112,7 +2112,7 @@ PyObject* scalapack_inverse_cholesky(PyObject *self, PyObject *args)
 
   PyArrayObject* a; // overlap matrix
   PyArrayObject* desca; // symmetric matrix description vector
-  int info;
+  int info = 0;
   double d_zero = 0.0;
   double_complex c_zero = 0.0;
   int one = 1;
@@ -2127,14 +2127,12 @@ PyObject* scalapack_inverse_cholesky(PyObject *self, PyObject *args)
   CHK_ARRAY(a);
   CHK_ARRAY(desca);
 
-  // adesc
-  // int a_ConTxt = INTP(desca)[1];
+  int a_ConTxt = INTP(desca)[1];
   int n = INTP(desca)[2];
+  if (n <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
   assert(n == INTP(desca)[3]); // Only square matrices
   int p = n - 1;
-
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -2144,12 +2142,15 @@ PyObject* scalapack_inverse_cholesky(PyObject *self, PyObject *args)
         {
           pdtrtri_(uplo, &diag, &n, DOUBLEP(a), &one, &one,
                    INTP(desca), &info);
-          if (*uplo == 'L')
-            pdlaset_("U", &p, &p, &d_zero, &d_zero, DOUBLEP(a),
-                     &one, &two, INTP(desca));
-          else
-            pdlaset_("L", &p, &p, &d_zero, &d_zero, DOUBLEP(a),
-                 &two, &one, INTP(desca));
+          if (p > 0)
+            {
+              if (*uplo == 'L')
+                pdlaset_("U", &p, &p, &d_zero, &d_zero, DOUBLEP(a),
+                         &one, &two, INTP(desca));
+              else
+                pdlaset_("L", &p, &p, &d_zero, &d_zero, DOUBLEP(a),
+                         &two, &one, INTP(desca));
+            }
         }
     }
   else
@@ -2160,12 +2161,15 @@ PyObject* scalapack_inverse_cholesky(PyObject *self, PyObject *args)
         {
           pztrtri_(uplo, &diag, &n, (void*)COMPLEXP(a), &one, &one,
                    INTP(desca), &info);
-          if (*uplo == 'L')
-            pzlaset_("U", &p, &p, (void*)&c_zero, (void*)&c_zero,
-                     (void*)COMPLEXP(a), &one, &two, INTP(desca));
-          else
-            pzlaset_("L", &p, &p, (void*)&c_zero, (void*)&c_zero,
-                     (void*)COMPLEXP(a), &two, &one, INTP(desca));
+          if (p > 0)
+            {
+              if (*uplo == 'L')
+                pzlaset_("U", &p, &p, (void*)&c_zero, (void*)&c_zero,
+                         (void*)COMPLEXP(a), &one, &two, INTP(desca));
+              else
+                pzlaset_("L", &p, &p, (void*)&c_zero, (void*)&c_zero,
+                         (void*)COMPLEXP(a), &two, &one, INTP(desca));
+            }
         }
     }
 
@@ -2273,6 +2277,8 @@ PyObject* scalapack_solve(PyObject *self, PyObject *args) {
 
   assert(n == INTP(descb)[2]);  // Equation valid
   int nrhs = INTP(descb)[3];
+  if (n <= 0 || nrhs <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   int nprow, npcol, myrow, mycol, locM;
 

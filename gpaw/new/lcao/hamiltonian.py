@@ -226,7 +226,8 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         _, M = V_sMM[0].shape
         if wfs.band_comm.size == 1:
             v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
-            H_sMsM = Matrix(2 * M, 2 * M, dtype=complex, dist=(wfs.band_comm,))
+            H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                            dist=(wfs.band_comm,), xp=wfs.xp)
             H_sMsM.data[:M, :M] = v_MM + z_MM
             H_sMsM.data[:M, M:] = x_MM + 1j * y_MM
             H_sMsM.data[M:, :M] = x_MM - 1j * y_MM
@@ -236,7 +237,8 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         v_MM, x_MM, y_MM, z_MM = (
             V_MM.gather(broadcast=True).data for V_MM in V_sMM)
         H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
-                        dist=(wfs.band_comm, wfs.band_comm.size, 1))
+                        dist=(wfs.band_comm, wfs.band_comm.size, 1),
+                        xp=wfs.xp)
         r1, r2 = H_sMsM.dist.my_row_range()
         if r1 < M and r2 > 0:
             a1 = max(r1, 0)
@@ -261,7 +263,8 @@ class LCAOHamiltonian(Hamiltonian):
     def create_hamiltonian_matrix_calculator(self,
                                              potential
                                              ) -> HamiltonianMatrixCalculator:
-        V_sxMM = [self.basis.calculate_potential_matrices(vt_R.data)
+        V_sxMM = [self.basis.calculate_potential_matrices(vt_R.data,
+                                                          allow_sparse=True)
                   for vt_R in potential.vt_sR]
 
         dH_asii = potential.dH_asii
@@ -293,7 +296,8 @@ class LCAOKickHamiltonian(LCAOHamiltonian):
 
         self.nspins = ibzwfs.nspins
 
-        V_MM = self.basis.calculate_potential_matrices(vext_R.data)
+        V_MM = self.basis.calculate_potential_matrices(vext_R.data,
+                                                       allow_sparse=True)
 
         W_aL = pot_calc.ghat_aLr.integrate(vext_r)
 

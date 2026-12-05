@@ -494,9 +494,6 @@ class DFTComponentsBuilder:
         domain_comm = self.communicators['d']
         band_comm = self.communicators['b']
 
-        eig_skn = reader.wave_functions.eigenvalues
-        occ_skn = reader.wave_functions.occupations
-
         for wfs in ibzwfs:
             index: tuple[int, ...]
             if self.ncomponents < 4:
@@ -506,8 +503,10 @@ class DFTComponentsBuilder:
                 dims = [self.nbands, 2]
                 index = (wfs.k,)
 
-            wfs.eig_n = eig_skn[index] / ha
-            wfs._occ_n = occ_skn[index]
+            wfs.eig_n = np.asarray(
+                reader.wave_functions.proxy('eigenvalues', *index)[:]) / ha
+            wfs._occ_n = np.asarray(
+                reader.wave_functions.proxy('occupations', *index)[:])
             layout = AtomArraysLayout([(setup.ni,) for setup in self.setups],
                                       atomdist=self.wf_atomdist,
                                       dtype=self.dtype)
@@ -757,9 +756,7 @@ def create_communicators(comm: MPIComm,
              for key, comm in comms.items()}
 
     if xp is not np and not GPU_AWARE_MPI:
-        # comms = {key: comm if isinstance(comm, CuPyMPI) else CuPyMPI(comm)
-        #          for key, comm in comms.items()}
-        comms = {key: CuPyMPI(comm)
+        comms = {key: comm if isinstance(comm, CuPyMPI) else CuPyMPI(comm)
                  for key, comm in comms.items()}
 
     return comms

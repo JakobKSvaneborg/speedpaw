@@ -280,7 +280,8 @@ class TetrahedronMethod(OccupationNumberCalculator):
             else:
                 f_in = None
         else:
-            f_in = None
+            f_in = (np.empty((len(eig_in), 0), dtype=float)
+                    if self.kpt_comm.rank == 0 else None)
             fermi_level = nan
 
         distribute_occupation_numbers(f_in, f_qn, nkpts_r,

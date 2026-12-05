@@ -665,13 +665,13 @@ class PWLFC:  # (BaseLFC)
             return True
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
-        nrows_blk = (self.blocksize or self.Y_GL.shape[0]) * (
+        nrows_blk = (self.blocksize or self.pw.maxmysize) * (
             2 if self.real else 1)
         if nrows_blk * self.nI * np.dtype(fdtype).itemsize > (
                 _ATOM_WINDOW_MAX_BYTES):
             return True
         if stress:
-            max_nG = self.blocksize or self.Y_GL.shape[0]
+            max_nG = self.blocksize or self.pw.maxmysize
             csize = np.dtype(as_complex_dtype(self.dtype)).itemsize
             if 3 * self.nI * max_nG * csize > _ATOM_WINDOW_MAX_BYTES:
                 return True
@@ -880,7 +880,7 @@ class PWLFC:  # (BaseLFC)
     def _tile_cap_nI(self, *, stress: bool = False) -> int:
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
-        max_nG = max(1, self.blocksize or self.Y_GL.shape[0])
+        max_nG = max(1, self.blocksize or self.pw.maxmysize)
         nrows_blk = max_nG * (2 if self.real else 1)
         cap = min(
             _ATOM_TILE_MAX_NI,
@@ -951,7 +951,7 @@ class PWLFC:  # (BaseLFC)
 
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
-        max_nG = max(1, self.blocksize or self.Y_GL.shape[0])
+        max_nG = max(1, self.blocksize or self.pw.maxmysize)
         max_nrows = max_nG * (2 if self.real else 1)
         f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
 
@@ -1067,7 +1067,7 @@ class PWLFC:  # (BaseLFC)
 
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
-        max_nG = max(1, self.blocksize or self.Y_GL.shape[0])
+        max_nG = max(1, self.blocksize or self.pw.maxmysize)
         max_nrows = max_nG * (2 if self.real else 1)
         f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
 
@@ -1191,7 +1191,7 @@ class PWLFC:  # (BaseLFC)
 
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
-        max_nG = max(1, self.blocksize or self.Y_GL.shape[0])
+        max_nG = max(1, self.blocksize or self.pw.maxmysize)
         max_nrows = max_nG * (2 if self.real else 1)
         f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
 
@@ -1440,7 +1440,7 @@ class PWLFC:  # (BaseLFC)
         Y_LG = self.Y_GL.T
 
         b_reduce_buf = xp.empty(15 * win_nx * max_tile_nI, dtype=self.pw.dtype)
-        max_nG = max(1, self.blocksize or self.Y_GL.shape[0])
+        max_nG = max(1, self.blocksize or self.pw.maxmysize)
         f1_buf = xp.empty(max_tile_nI * max_nG, dtype=complex_dtype)
         f2_buf = xp.empty(3 * max_tile_nI * max_nG, dtype=complex_dtype)
         a_buf_dtype = real_dtype if self.real else complex_dtype

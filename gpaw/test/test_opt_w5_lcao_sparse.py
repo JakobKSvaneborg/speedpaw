@@ -95,7 +95,7 @@ def test_lfc_potential_matrices_omp_and_sparse_x_parity(
 
     # Sparse x>0 path
     monkeypatch.setattr(lfc_mod, '_MAX_DENSE_VXMM_BYTES', 1)
-    Vt_sparse = basis.calculate_potential_matrices(vt_G)
+    Vt_sparse = basis.calculate_potential_matrices(vt_G, allow_sparse=True)
     if len(basis.sdisp_xc) > 1:
         assert isinstance(Vt_sparse, SparseDisplacedPotentialMatrices)
         assert np.allclose(Vt_sparse.to_dense(), Vt_dense,
@@ -396,3 +396,189 @@ def test_lcao_band_comm_noncollinear_parity(monkeypatch):
     assert calc_bc.dft.ibzwfs.band_comm.size == band_sz
     assert abs(e_bc - e_ref) < 1e-10
     assert np.allclose(f_bc, f_ref, rtol=1e-9, atol=1e-9)
+
+
+def test_sparse_forces_cpupy_and_noncollinear_gpu_ham():
+    """Verify SparseAtomProjectors + GPU cols & NonCollinearHamiltonian xp."""
+    from gpaw.gpu import as_np, cupy as real_cupy, cupy_is_fake
+    from gpaw.new.c import GPU_ENABLED
+    from gpaw.new.lcao.hamiltonian import (
+        NonCollinearHamiltonianMatrixCalculator)
+
+    if GPU_ENABLED and not cupy_is_fake:
+        try:
+            has_gpu = bool(real_cupy.cuda.is_available())
+        except Exception:
+            has_gpu = False
+        if not has_gpu:
+            pytest.skip('CUDA driver unavailable on host')
+    xp = real_cupy
+
+    # 1. CRITICAL-3: SparseAtomProjectors with device col_idx in forces
+    nao = 6
+    ni = 3
+    rng = np.random.default_rng(7)
+    P_np = rng.normal(size=(4, ni))
+    dO_ii = rng.normal(size=(ni, ni))
+    dH_ii = rng.normal(size=(ni, ni))
+    dPdR = rng.normal(size=(3, nao, ni))
+    erhoT = rng.normal(size=(nao, nao))
+    rhoT = rng.normal(size=(nao, nao))
+    cols_np = np.array([0, 2, 3, 5], dtype=np.intc)
+    cols_gpu = xp.asarray(cols_np)
+    P_gpu = xp.asarray(P_np)
+    indices = [(0, 0, nao)]
+
+    F_ref = np.zeros((1, 3))
+    F_gpu = np.zeros((1, 3))
+    lcao_forces.add_den_mat_paw_term(
+        0, dO_ii, P_np, dPdR, erhoT, indices, F_ref, (0, nao),
+        col_idx=cols_np)
+    lcao_forces.add_den_mat_paw_term(
+        0, dO_ii, P_gpu, dPdR, erhoT, indices, F_gpu, (0, nao),
+        col_idx=cols_gpu)
+    np.testing.assert_allclose(F_gpu, F_ref, atol=1e-12)
+
+    F_ref2 = np.zeros((1, 3))
+    F_gpu2 = np.zeros((1, 3))
+    lcao_forces.add_atomic_density_term(
+        0, dH_ii, P_np, dPdR, rhoT, indices, F_ref2, (0, nao),
+        col_idx=cols_np)
+    lcao_forces.add_atomic_density_term(
+        0, dH_ii, P_gpu, dPdR, xp.asarray(rhoT), indices, F_gpu2, (0, nao),
+        col_idx=cols_gpu)
+    np.testing.assert_allclose(F_gpu2, F_ref2, atol=1e-12)
+
+    # 2. HIGH-9: NonCollinearHamiltonianMatrixCalculator keeps wfs.xp
+    M = 4
+    T_MM = Matrix(M, M, dtype=float, xp=xp)
+    t_raw = rng.normal(size=(M, M))
+    T_MM.data[:] = xp.asarray(0.5 * (t_raw + t_raw.T))
+    V_sMM = [Matrix(M, M, dtype=float, xp=xp) for _ in range(4)]
+    for V in V_sMM:
+        v_raw = rng.normal(size=(M, M))
+        V.data[:] = xp.asarray(0.5 * (v_raw + v_raw.T))
+
+    class _DummyCollinearCalc:
+        V_sxMM = [[V] for V in V_sMM]
+        dH_asii = np.empty((1, 4), dtype=object)
+
+        def _calculate_matrix_without_kinetic(self, wfs, V_xMM, dH_aii):
+            return V_xMM[0].copy()
+
+    wfs_dummy = type('_W', (), {
+        'T_MM': T_MM, 'dtype': float, 'xp': xp,
+        'domain_comm': serial_comm, 'band_comm': serial_comm,
+    })()
+    ncc = NonCollinearHamiltonianMatrixCalculator(_DummyCollinearCalc())
+    H_sMsM = ncc.calculate_matrix(wfs_dummy)
+    assert H_sMsM.xp is xp
+    v0 = as_np(V_sMM[0].data + T_MM.data)
+    z0 = as_np(V_sMM[3].data)
+    np.testing.assert_allclose(
+        as_np(H_sMsM.data[:M, :M]), v0 + z0, atol=1e-12)
+
+
+def test_basis_allow_sparse_and_slice_indexing_critical4(monkeypatch):
+    """BasisFunctions.calculate_potential_matrices defaults to dense."""
+    s0 = Spline.from_data(0, 2.3, np.linspace(1.0, 0.0, 21))
+    gd = GridDescriptor([12, 12, 12], [6.5, 6.5, 6.5],
+                        pbc_c=(True, True, True), comm=serial_comm)
+    kd = KPointDescriptor([[0.1, 0.2, 0.0]])
+    bfs = BasisFunctions(gd, [[s0]] * 4, kd, dtype=complex)
+    bfs.set_positions(np.array([
+        [0.1, 0.1, 0.1],
+        [0.4, 0.4, 0.4],
+        [0.7, 0.7, 0.7],
+        [0.85, 0.2, 0.5],
+    ]))
+    vt_G = np.ones(tuple(gd.n_c)) * 0.25
+
+    monkeypatch.setattr(lfc_mod, '_MAX_DENSE_VXMM_BYTES', 1)
+    Vt_dense = bfs.calculate_potential_matrices(vt_G)
+    assert isinstance(Vt_dense, np.ndarray)
+
+    Vt_sparse = bfs.calculate_potential_matrices(vt_G, allow_sparse=True)
+    assert len(bfs.sdisp_xc) > 1
+    assert isinstance(Vt_sparse, SparseDisplacedPotentialMatrices)
+    np.testing.assert_allclose(Vt_sparse[1:], Vt_dense[1:], atol=1e-13)
+    np.testing.assert_allclose(Vt_sparse[-1], Vt_dense[-1], atol=1e-13)
+    np.testing.assert_allclose(Vt_sparse.to_dense(), Vt_dense, atol=1e-13)
+
+
+def test_lcao_band_comm_collect_gpw_and_convert_critical5_high10(in_tmp_dir):
+    """Test LCAO band_comm > 1 collect_bands, chunked gather & convert_to."""
+    from ase.units import Bohr
+    from gpaw.core import PWDesc
+
+    if world.size < 2:
+        pytest.skip('Requires MPI size >= 2')
+
+    atoms = Atoms('C' * 6,
+                  positions=[[1.5 + 1.4 * i, 3.0, 3.0] for i in range(6)],
+                  cell=[10.5, 6.0, 6.0], pbc=True)
+    _, _, calc = _run_lcao(
+        atoms, basis='sz(dzp)',
+        parallel={'band': 2, 'domain': world.size // 2, 'gpu': False},
+        convergence={'energy': 1e-8, 'density': 1e-7})
+
+    ibzwfs = calc.dft.ibzwfs
+    wfs = ibzwfs._wfs_u[0]
+    assert wfs.band_comm.size == 2
+
+    C_full = wfs.gather_wave_function_coefficients()
+    C_sub = wfs.gather_wave_function_coefficients(1, 5)
+    if wfs.band_comm.rank == 0:
+        np.testing.assert_allclose(C_sub, C_full[1:5], atol=1e-13)
+
+    w_col = wfs.collect_bands(1, 5)
+    if wfs.band_comm.rank == 0:
+        assert w_col is not None
+        assert w_col.nbands == 4
+        np.testing.assert_allclose(w_col.C_nM.data, C_full[1:5], atol=1e-13)
+
+    psit_ug = wfs.to_uniform_grid(1, 5)
+    assert psit_ug.dims == (4,)
+
+    pw = PWDesc(ecut=8.0, cell=atoms.cell / Bohr, comm=wfs.domain_comm)
+    pw_ibz = ibzwfs.convert_to('pw', pw=pw, nbands=wfs.nbands + 2)
+    assert pw_ibz.nbands == wfs.nbands + 2
+
+    calc.write('lcao_stream_test.gpw', mode='all')
+    world.barrier()
+    calc2 = GPAW('lcao_stream_test.gpw', parallel={'gpu': False}, txt=None)
+    assert abs(calc2.get_potential_energy()
+               - calc.get_potential_energy()) < 1e-9
+
+
+def test_sparse_block_diag_product_bounds_and_int64_high6():
+    """C++ sparse_block_diag_product uses int64 meta and validates bounds."""
+    from gpaw.core.atom_arrays import _get_sparse_block_diag_product_fn
+
+    fn = _get_sparse_block_diag_product_fn()
+    if fn is None:
+        pytest.skip('sparse_block_diag_product C++ helper unavailable')
+
+    P_flat = np.ones(6, dtype=np.float64)
+    dH_flat = np.eye(2, dtype=np.float64).ravel()
+    cols = np.array([0, 1, 2], dtype=np.intc)
+    out = np.zeros((3, 3), dtype=np.float64)
+
+    # Wrong meta dtype (int32) rejected with TypeError
+    with pytest.raises(TypeError):
+        fn(P_flat, dH_flat, cols,
+           np.array([[0, 0, 0, 3, 2, 0, 3]], dtype=np.intc), 0, out)
+
+    # Out-of-bounds p_off / column index rejected with ValueError
+    with pytest.raises(ValueError):
+        fn(P_flat, dH_flat, cols,
+           np.array([[99, 0, 0, 3, 2, 0, 3]], dtype=np.int64), 0, out)
+    bad_cols = np.array([0, 99, 2], dtype=np.intc)
+    with pytest.raises(ValueError):
+        fn(P_flat, dH_flat, bad_cols,
+           np.array([[0, 0, 0, 3, 2, 0, 3]], dtype=np.int64), 0, out)
+
+    # Valid int64 call succeeds
+    fn(P_flat, dH_flat, cols,
+       np.array([[0, 0, 0, 3, 2, 0, 3]], dtype=np.int64), 0, out)
+    np.testing.assert_allclose(out, 2.0, atol=1e-13)

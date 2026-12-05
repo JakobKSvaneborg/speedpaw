@@ -105,18 +105,29 @@ class CuPyMPI:
         self.rank = comm.rank
         self.size = comm.size
 
+    @property
+    def parent(self):
+        p = getattr(self.comm, 'parent', None)
+        if p is not None and not isinstance(p, CuPyMPI):
+            return CuPyMPI(p)
+        return p
+
     def __repr__(self):
         return f'CuPyMPI({self.comm})'
 
-    def sum(self, array, root=-1):
+    def _reduce_op(self, op_name: str, array, root=-1):
+        fn = getattr(self.comm, op_name)
         if isinstance(array, np.ndarray):
-            self.comm.sum(array, root)
+            fn(array, root)
             return
         a = get_pinned_staging_buffer(array.shape, array.dtype, slot=0)
         copy_to_host_buffer(array, a)
-        self.comm.sum(a, root)
+        fn(a, root)
         if root == -1 or root == self.rank:
             copy_from_host_buffer(array, a)
+
+    def sum(self, array, root=-1):
+        self._reduce_op('sum', array, root)
 
     def sum_scalar(self, a, root=-1):
         return self.comm.sum_scalar(a, root)
@@ -128,14 +139,13 @@ class CuPyMPI:
         return self.comm.max_scalar(a, root)
 
     def max(self, array, root=-1):
-        if isinstance(array, np.ndarray):
-            self.comm.max(array, root)
-            return
-        a = get_pinned_staging_buffer(array.shape, array.dtype, slot=0)
-        copy_to_host_buffer(array, a)
-        self.comm.max(a, root)
-        if root == -1 or root == self.rank:
-            copy_from_host_buffer(array, a)
+        self._reduce_op('max', array, root)
+
+    def min(self, array, root=-1):
+        self._reduce_op('min', array, root)
+
+    def product(self, array, root=-1):
+        self._reduce_op('product', array, root)
 
     def all_gather(self, a, b):
         if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
@@ -152,32 +162,44 @@ class CuPyMPI:
         if not isinstance(b, np.ndarray):
             copy_from_host_buffer(b, b_host)
 
-    def gather(self, a, rank, b):
-        if isinstance(a, np.ndarray):
+    def gather(self, a, rank, b=None):
+        if isinstance(a, np.ndarray) and (
+                b is None or isinstance(b, np.ndarray)):
             self.comm.gather(a, rank, b)
+            return
+        if isinstance(a, np.ndarray):
+            a_host = a
         else:
             a_host = get_pinned_staging_buffer(a.shape, a.dtype, slot=0)
             copy_to_host_buffer(a, a_host)
-            if rank == self.rank:
-                c = get_pinned_staging_buffer(b.shape, b.dtype, slot=1)
-            else:
-                c = None
-            self.comm.gather(a_host, rank, c)
-            if rank == self.rank:
-                copy_from_host_buffer(b, c)
+        if rank == self.rank and b is not None:
+            c = (b if isinstance(b, np.ndarray)
+                 else get_pinned_staging_buffer(b.shape, b.dtype, slot=1))
+        else:
+            c = None
+        self.comm.gather(a_host, rank, c)
+        if rank == self.rank and b is not None and not isinstance(
+                b, np.ndarray):
+            copy_from_host_buffer(b, c)
 
     def scatter(self, fro, to, root=0):
-        if isinstance(to, np.ndarray):
+        if (fro is None or isinstance(fro, np.ndarray)) and isinstance(
+                to, np.ndarray):
             self.comm.scatter(fro, to, root)
             return
-        b = get_pinned_staging_buffer(to.shape, to.dtype, slot=1)
+        b = (to if isinstance(to, np.ndarray)
+             else get_pinned_staging_buffer(to.shape, to.dtype, slot=1))
         if self.rank == root:
-            a = get_pinned_staging_buffer(fro.shape, fro.dtype, slot=0)
-            copy_to_host_buffer(fro, a)
+            if isinstance(fro, np.ndarray):
+                a = fro
+            else:
+                a = get_pinned_staging_buffer(fro.shape, fro.dtype, slot=0)
+                copy_to_host_buffer(fro, a)
         else:
             a = None
         self.comm.scatter(a, b, root)
-        copy_from_host_buffer(to, b)
+        if not isinstance(to, np.ndarray):
+            copy_from_host_buffer(to, b)
 
     def broadcast(self, a, root):
         if isinstance(a, np.ndarray):
@@ -241,27 +263,87 @@ class CuPyMPI:
         if not isinstance(to, np.ndarray):
             copy_from_host_buffer(to, to_host)
 
+    def sendreceive(self, a, dest, b, src, sendtag=123, recvtag=123):
+        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+            return self.comm.sendreceive(
+                a, dest, b, src, sendtag=sendtag, recvtag=recvtag)
+        if isinstance(a, np.ndarray):
+            a_host = a
+        else:
+            a_host = get_pinned_staging_buffer(a.shape, a.dtype, slot=0)
+            copy_to_host_buffer(a, a_host)
+        b_host = (b if isinstance(b, np.ndarray)
+                  else get_pinned_staging_buffer(b.shape, b.dtype, slot=1))
+        res = self.comm.sendreceive(
+            a_host, dest, b_host, src, sendtag=sendtag, recvtag=recvtag)
+        if not isinstance(b, np.ndarray):
+            copy_from_host_buffer(b, b_host)
+        return res
+
     def wait(self, request):
         if not isinstance(request, CuPyRequest):
             return self.comm.wait(request)
         self.comm.wait(request.request)
         if request.target is not None:
             request.target.set(request.buffer)
+            request.target = None
 
     def waitall(self, requests):
-        self.comm.waitall([request.request for request in requests])
+        raw = [r.request if isinstance(r, CuPyRequest) else r
+               for r in requests]
+        self.comm.waitall(raw)
         for request in requests:
-            if request.target is not None:
+            if isinstance(request, CuPyRequest) and request.target is not None:
                 request.target.set(request.buffer)
+                request.target = None
+
+    def test(self, request):
+        if not isinstance(request, CuPyRequest):
+            return self.comm.test(request)
+        done = self.comm.test(request.request)
+        if done and request.target is not None:
+            request.target.set(request.buffer)
+            request.target = None
+        return done
+
+    def testall(self, requests):
+        raw = [r.request if isinstance(r, CuPyRequest) else r
+               for r in requests]
+        done = self.comm.testall(raw)
+        if done:
+            for request in requests:
+                if isinstance(request, CuPyRequest) and (
+                        request.target is not None):
+                    request.target.set(request.buffer)
+                    request.target = None
+        return done
 
     def barrier(self):
         self.comm.barrier()
+
+    def abort(self, errcode):
+        return self.comm.abort(errcode)
+
+    def name(self):
+        return self.comm.name()
+
+    def compare(self, othercomm):
+        other = othercomm.comm if isinstance(othercomm, CuPyMPI) else othercomm
+        return self.comm.compare(other)
+
+    def translate_ranks(self, other, ranks):
+        other = other.comm if isinstance(other, CuPyMPI) else other
+        return self.comm.translate_ranks(other, ranks)
+
+    def get_members(self):
+        return self.comm.get_members()
 
     def get_c_object(self):
         return self.comm.get_c_object()
 
     def new_communicator(self, ranks):
-        return self.comm.new_communicator(ranks)
+        sub = self.comm.new_communicator(ranks)
+        return CuPyMPI(sub) if sub is not None else None
 
 
 class CuPyRequest:

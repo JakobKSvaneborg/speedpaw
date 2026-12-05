@@ -73,13 +73,16 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
             else:
                 raise ValueError(f'Illegal mode: {mode}')
 
-            mylcaonbands, nao = lcaowfs.C_nM.dist.shape
             mynbands = len(psit_nX.data)
             eig_n = np.empty(nbands)
             eig_n[:self.nbands] = lcaowfs.eig_n[:nbands]
             eig_n[self.nbands:] = 100.0  # set high value for random wfs.
-            if mylcaonbands < mynbands:
-                psit_nX[mylcaonbands:].randomize(
+            b_new = (nbands + lcaowfs.band_comm.size - 1) // (
+                lcaowfs.band_comm.size)
+            r1 = min(lcaowfs.band_comm.rank * b_new, nbands)
+            valid_local = max(0, min(self.nbands - r1, mynbands))
+            if valid_local < mynbands:
+                psit_nX[valid_local:].randomize(
                     seed=self.comm.rank)
             wfs = PWFDWaveFunctions(
                 psit_nX=psit_nX,

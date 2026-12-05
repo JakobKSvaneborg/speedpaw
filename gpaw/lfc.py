@@ -1,4 +1,5 @@
 from math import pi
+import numbers
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -1032,7 +1033,26 @@ class SparseDisplacedPotentialMatrices:
     def __len__(self) -> int:
         return len(self.sdisp_xc)
 
-    def __getitem__(self, x: int) -> np.ndarray:
+    def __getitem__(self, x):
+        if isinstance(x, slice):
+            start, stop, step = x.indices(len(self.sdisp_xc))
+            indices = range(start, stop, step)
+            if not indices:
+                out = np.empty((0, self.Mloc, self.Mmax), dtype=self.dtype)
+            else:
+                out = np.stack([self._get_single(i) for i in indices], axis=0)
+            return out if self.xp is np else self.xp.asarray(out)
+        if isinstance(x, numbers.Integral):
+            out = self._get_single(int(x))
+            return out if self.xp is np else self.xp.asarray(out)
+        raise TypeError(f'Unsupported index type: {type(x)!r}')
+
+    def _get_single(self, x: int) -> np.ndarray:
+        nx = len(self.sdisp_xc)
+        if x < 0:
+            x += nx
+        if x < 0 or x >= nx:
+            raise IndexError(f'index {x} out of range for length {nx}')
         if x == 0:
             return self.V_0
         out = np.zeros((self.Mloc, self.Mmax), dtype=self.dtype)
@@ -1045,13 +1065,13 @@ class SparseDisplacedPotentialMatrices:
                     dst_r[:, c0:c1] = src_r[:, ci0:ci1]
         return out
 
-    def to_dense(self) -> np.ndarray:
+    def to_dense(self):
         out = np.zeros(self.shape, dtype=self.dtype)
         out[0] = self.V_0
         for x in range(1, len(self.sdisp_xc)):
             if self.V_sub[x] is not None and self.V_sub[x].size > 0:
-                out[x] = self[x]
-        return out
+                out[x] = self._get_single(x)
+        return out if self.xp is np else self.xp.asarray(out)
 
     def accumulate_kpt(self, kpt_c: np.ndarray, out_MM_data) -> None:
         if self.Mloc == 0 or self.Mmax == 0:
@@ -1276,7 +1296,10 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self._x_sparse_cache = (key, layout)
         return layout
 
-    def calculate_potential_matrices(self, vt_G):
+    def calculate_potential_matrices(self,
+                                     vt_G,
+                                     *,
+                                     allow_sparse: bool = False):
         """Calculate lower part of potential matrix.
 
         ::
@@ -1299,7 +1322,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
             Mloc = self.Mstop - self.Mstart
             n_x = len(self.sdisp_xc)
             rest_bytes = max(0, n_x - 1) * Mloc * self.Mmax * 8
-            if (n_x > 1 and
+            if (allow_sparse and
+                    n_x > 1 and
                     rest_bytes > _MAX_DENSE_VXMM_BYTES and
                     hasattr(self.lfc,
                             'calculate_potential_matrices_sparse') and

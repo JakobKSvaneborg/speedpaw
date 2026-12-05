@@ -278,6 +278,22 @@ PyObject * NewLFCObject(PyObject *obj, PyObject *args)
   return (PyObject*)self;
 }
 
+#ifdef _OPENMP
+struct alignas(64) LFCLock {
+  omp_lock_t lock;
+};
+static inline void lfc_lock_init(LFCLock* l) { omp_init_lock(&l->lock); }
+static inline void lfc_lock_destroy(LFCLock* l) { omp_destroy_lock(&l->lock); }
+static inline void lfc_lock_set(LFCLock* l) { omp_set_lock(&l->lock); }
+static inline void lfc_lock_unset(LFCLock* l) { omp_unset_lock(&l->lock); }
+#else
+struct alignas(64) LFCLock {};
+static inline void lfc_lock_init(LFCLock*) {}
+static inline void lfc_lock_destroy(LFCLock*) {}
+static inline void lfc_lock_set(LFCLock*) {}
+static inline void lfc_lock_unset(LFCLock*) {}
+#endif
+
 #ifndef GPAW_WITHOUT_BLAS
 static void build_unique_shells(
     int nW, const LFVolume* volume_W, int Mstart, int Mstop,
@@ -305,20 +321,6 @@ static void build_unique_shells(
     shell_nm1p.push_back(nm1p);
   }
 }
-
-#ifdef _OPENMP
-typedef omp_lock_t LFCLock;
-static inline void lfc_lock_init(LFCLock* l) { omp_init_lock(l); }
-static inline void lfc_lock_destroy(LFCLock* l) { omp_destroy_lock(l); }
-static inline void lfc_lock_set(LFCLock* l) { omp_set_lock(l); }
-static inline void lfc_lock_unset(LFCLock* l) { omp_unset_lock(l); }
-#else
-struct LFCLock {};
-static inline void lfc_lock_init(LFCLock*) {}
-static inline void lfc_lock_destroy(LFCLock*) {}
-static inline void lfc_lock_set(LFCLock*) {}
-static inline void lfc_lock_unset(LFCLock*) {}
-#endif
 
 struct LFCSegRef {
   int Ga;
@@ -1302,6 +1304,7 @@ static PyObject* calculate_potential_matrices_impl(
     double* Vt_xMM,
     double* Vt_0,
     double* const* V_sub_ptrs,
+    const int* sub_nrows,
     const int* sub_ncols,
     const int* row_map_xM,
     const int* col_map_xM)
@@ -1495,6 +1498,7 @@ static PyObject* calculate_potential_matrices_impl(
                                 continue;
                             const int* rmap = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
                             const int* cmap = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
+                            const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
                             const int sub_nc = sparse_x ? sub_ncols[x] : nM;
                             for (size_t k1 = g1.w_beg; k1 < g1.w_end; k1++) {
                                 int W1 = ws.batch_W[k1];
@@ -1537,13 +1541,13 @@ static PyObject* calculate_potential_matrices_impl(
                                         const int* cm2 = cmap + M2;
                                         for (int m1 = 0; m1 < nm1p; m1++) {
                                             int rm = rmap[r_off_local + m1];
-                                            if (rm < 0)
+                                            if ((unsigned)rm >= (unsigned)sub_nr)
                                                 continue;
                                             double* dst = Vt_x + (size_t)rm * sub_nc;
                                             const double* src = B_mm + (size_t)m1 * c_tot;
                                             for (int m2 = 0; m2 < nm2; m2++) {
                                                 int cm = cm2[m2];
-                                                if (cm >= 0)
+                                                if ((unsigned)cm < (unsigned)sub_nc)
                                                     dst[cm] += src[m2];
                                             }
                                         }
@@ -1649,6 +1653,7 @@ static PyObject* calculate_potential_matrices_impl(
                         double* Vt_sub = V_sub_ptrs[x];
                         if (!Vt_sub)
                             continue;
+                        int sub_nr = sub_nrows[x];
                         int sub_nc = sub_ncols[x];
                         const int* rmap = row_map_xM + (size_t)x * Mloc + (M1p - Mstart);
                         const int* cmap = col_map_xM + (size_t)x * nM + M2;
@@ -1657,12 +1662,12 @@ static PyObject* calculate_potential_matrices_impl(
                             int gnm2 = g * nm2;
                             for (int m1 = 0; m1 < nm1p; m1++) {
                                 int rm = rmap[m1];
-                                if (rm < 0)
+                                if ((unsigned)rm >= (unsigned)sub_nr)
                                     continue;
                                 double* dst = Vt_sub + (size_t)rm * sub_nc;
                                 for (int m2 = 0; m2 < nm2; m2++) {
                                     int cm = cmap[m2];
-                                    if (cm >= 0)
+                                    if ((unsigned)cm < (unsigned)sub_nc)
                                         dst[cm] += (A2_gm[gnm2 + m2] *
                                                     work_gm[gnm1 + m1]);
                                 }
@@ -1748,7 +1753,7 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
     const int* x_W = (const int*)PyArray_DATA(x_W_obj);
     return calculate_potential_matrices_impl(
         lfc, vt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
-        Vt_xMM, nullptr, nullptr, nullptr, nullptr, nullptr);
+        Vt_xMM, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
@@ -1836,6 +1841,7 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
     }
 
     std::vector<double*> V_sub_ptrs(n_x_out, nullptr);
+    std::vector<int> sub_nrows(n_x_out, 0);
     std::vector<int> sub_ncols(n_x_out, 0);
     std::vector<PyObject*> borrowed_refs;
     for (int x = 1; x < n_x_out; x++) {
@@ -1859,6 +1865,7 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
         PyArrayObject* arr = (PyArrayObject*)item;
         if (PyArray_SIZE(arr) > 0) {
             V_sub_ptrs[x] = (double*)PyArray_DATA(arr);
+            sub_nrows[x] = (int)PyArray_DIMS(arr)[0];
             sub_ncols[x] = (int)PyArray_DIMS(arr)[1];
         }
     }
@@ -1871,7 +1878,8 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
 
     PyObject* res = calculate_potential_matrices_impl(
         lfc, vt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
-        nullptr, Vt_0, V_sub_ptrs.data(), sub_ncols.data(), row_map, col_map);
+        nullptr, Vt_0, V_sub_ptrs.data(), sub_nrows.data(), sub_ncols.data(),
+        row_map, col_map);
     for (PyObject* r : borrowed_refs) Py_DECREF(r);
     return res;
 }
@@ -1902,7 +1910,7 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
         PyArray_TYPE(dH_flat_obj) != dtype ||
         PyArray_TYPE(out_obj) != dtype ||
         PyArray_TYPE(col_flat_obj) != NPY_INT ||
-        PyArray_TYPE(meta_obj) != NPY_INT ||
+        PyArray_TYPE(meta_obj) != NPY_INT64 ||
         !PyArray_ISCARRAY_RO(P_flat_obj) ||
         !PyArray_ISCARRAY_RO(dH_flat_obj) ||
         !PyArray_ISCARRAY_RO(col_flat_obj) ||
@@ -1925,8 +1933,44 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
     if (nat == 0 || Mloc <= 0 || nM <= 0)
         Py_RETURN_NONE;
 
-    const int* meta = (const int*)PyArray_DATA(meta_obj);
+    const npy_int64* meta = (const npy_int64*)PyArray_DATA(meta_obj);
     const int* col_flat = (const int*)PyArray_DATA(col_flat_obj);
+    npy_intp P_size = PyArray_SIZE(P_flat_obj);
+    npy_intp dH_size = PyArray_SIZE(dH_flat_obj);
+    npy_intp col_size = PyArray_SIZE(col_flat_obj);
+
+    for (int a = 0; a < nat; a++) {
+        const npy_int64* m = meta + (size_t)a * 7;
+        npy_int64 p_off = m[0], d_off = m[1], c_off = m[2];
+        npy_int64 nM_a = m[3], ni = m[4], i1 = m[5], i2 = m[6];
+        if (nM_a < 0 || ni < 0 || i1 < 0 || i2 < i1 || i2 > nM_a ||
+            p_off < 0 || p_off > P_size ||
+            (ni > 0 && nM_a > (P_size - p_off) / ni) ||
+            d_off < 0 || d_off > dH_size ||
+            (ni > 0 && ni > (dH_size - d_off) / ni) ||
+            c_off < 0 || c_off > col_size || nM_a > col_size - c_off) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Invalid metadata or buffer bounds in sparse_block_diag_product.");
+            return NULL;
+        }
+        const int* cols = col_flat + c_off;
+        for (npy_int64 c = 0; c < nM_a; c++) {
+            int col = cols[c];
+            if (col < 0 || col >= nM) {
+                PyErr_SetString(PyExc_ValueError,
+                                "Column index out of bounds in sparse_block_diag_product.");
+                return NULL;
+            }
+            if (c >= i1 && c < i2) {
+                int row = col - M1;
+                if (row < 0 || row >= Mloc) {
+                    PyErr_SetString(PyExc_ValueError,
+                                    "Row index out of bounds in sparse_block_diag_product.");
+                    return NULL;
+                }
+            }
+        }
+    }
 
     int max_threads = 1;
 #ifdef _OPENMP
@@ -1948,9 +1992,10 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
 
         auto run_atom = [&](int a, std::vector<double>& PB_buf,
                             std::vector<double>& C_buf, LFCLock* lk) {
-            const int* m = meta + (size_t)a * 7;
-            int p_off = m[0], d_off = m[1], c_off = m[2];
-            int nM_a = m[3], ni = m[4], i1 = m[5], i2 = m[6];
+            const npy_int64* m = meta + (size_t)a * 7;
+            npy_int64 p_off = m[0], d_off = m[1], c_off = m[2];
+            int nM_a = (int)m[3], ni = (int)m[4];
+            int i1 = (int)m[5], i2 = (int)m[6];
             int nM_row = i2 - i1;
             if (nM_row <= 0 || nM_a <= 0 || ni <= 0)
                 return;
@@ -2017,9 +2062,10 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
         auto run_atom_c = [&](int a, std::vector<double_complex>& P1_conj,
                               std::vector<double_complex>& PB_buf,
                               std::vector<double_complex>& C_buf, LFCLock* lk) {
-            const int* m = meta + (size_t)a * 7;
-            int p_off = m[0], d_off = m[1], c_off = m[2];
-            int nM_a = m[3], ni = m[4], i1 = m[5], i2 = m[6];
+            const npy_int64* m = meta + (size_t)a * 7;
+            npy_int64 p_off = m[0], d_off = m[1], c_off = m[2];
+            int nM_a = (int)m[3], ni = (int)m[4];
+            int i1 = (int)m[5], i2 = (int)m[6];
             int nM_row = i2 - i1;
             if (nM_row <= 0 || nM_a <= 0 || ni <= 0)
                 return;
