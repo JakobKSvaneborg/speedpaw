@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
-                                   AtomDistribution)
+                                   AtomDistribution, SparseAtomProjectors)
 from gpaw.core.matrix import Matrix
 from gpaw.gpu import XP, as_np
 from gpaw.mpi import MPIComm, receive, send, serial_comm
@@ -156,10 +156,26 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 self.domain_comm.broadcast(S_MM.data, 0)
             else:
                 S_MM.invcholesky()
-            L_sMsM = Matrix(2 * M, 2 * M, dtype=complex)
-            L_sMsM.data[:] = 0.0
-            L_sMsM.data[:M, :M] = S_MM.data
-            L_sMsM.data[M:, M:] = S_MM.data
+            if self.band_comm.size == 1:
+                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex)
+                L_sMsM.data[:] = 0.0
+                L_sMsM.data[:M, :M] = S_MM.data
+                L_sMsM.data[M:, M:] = S_MM.data
+            else:
+                S_full = S_MM.gather(broadcast=True)
+                L_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                                dist=(self.band_comm, self.band_comm.size, 1))
+                L_sMsM.data[:] = 0.0
+                r1, r2 = L_sMsM.dist.my_row_range()
+                if r1 < M and r2 > 0:
+                    a1 = max(r1, 0)
+                    a2 = min(r2, M)
+                    L_sMsM.data[a1 - r1:a2 - r1, :M] = S_full.data[a1:a2]
+                if r2 > M:
+                    b1 = max(r1, M)
+                    b2 = min(r2, 2 * M)
+                    L_sMsM.data[b1 - r1:b2 - r1, M:] = (
+                        S_full.data[b1 - M:b2 - M])
             self._L_MM = L_sMsM
         return self._L_MM
 
@@ -204,7 +220,14 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             else:
                 out = self._P_ani.data
 
-            if self.xp is np:
+            if isinstance(self.P_aMi, SparseAtomProjectors):
+                for a, I1, I2 in self.P_aMi.layout.myindices:
+                    P_loc, cols = self.P_aMi.get_sparse(a)
+                    if len(cols) == 0:
+                        out[:, I1:I2] = 0.0
+                    else:
+                        out[:, I1:I2] = C_nM[:, cols] @ P_loc
+            elif self.xp is np:
                 mmm(1.0, C_nM, 'N', self.P_aMi.data, 'N', 0.0, out)
             else:
                 out[:] = C_nM @ self.P_aMi.data
@@ -218,26 +241,65 @@ class LCAOWaveFunctions(WaveFunctions, XP):
 
         Adds to ``nt_sR`` and ``D_asii``.
         """
-        rho_MM = self.calculate_density_matrix()
+        f_n = self.weight * self.spin_degeneracy * self.myocc_n
         if self.ncomponents < 4:
+            rho_MM = self.calculate_density_matrix()
             self.basis.construct_density(
                 rho_MM, nt_sR.data[self.spin], q=self.q)
         else:
-            assert self.band_comm.size == 1
             M = self.T_MM.shape[0]
-            rho00_MM = rho_MM[:M, :M]
-            rho01_MM = rho_MM[:M, M:]
-            rho10_MM = rho_MM[M:, :M]
-            rho11_MM = rho_MM[M:, M:]
-            self.basis.construct_density(
-                rho00_MM + rho11_MM, nt_sR.data[0], q=self.q)
-            self.basis.construct_density(
-                rho01_MM + rho10_MM, nt_sR.data[1], q=self.q)
-            self.basis.construct_density(
-                -1j * (rho01_MM - rho10_MM), nt_sR.data[2], q=self.q)
-            self.basis.construct_density(
-                rho00_MM - rho11_MM, nt_sR.data[3], q=self.q)
-        f_n = self.weight * self.spin_degeneracy * self.myocc_n
+            mask = f_n != 0.0
+            n_occ_global = self.band_comm.sum_scalar(int(mask.sum()))
+            if (self.xp is np and
+                    np.dtype(self.dtype) in (np.float64, np.complex128) and
+                    (n_occ_global <= 1.5 * M or self.band_comm.size > 1)):
+                if mask.any():
+                    C_occ = np.ascontiguousarray(self.C_nM.data[mask])
+                    f_occ = f_n[mask]
+                    B = 16
+                    nb_max = min(B, len(f_occ))
+                    psit_b2R = np.empty(
+                        (2 * nb_max,) + tuple(self.basis.gd.n_c),
+                        dtype=self.dtype)
+                    for b0 in range(0, len(f_occ), B):
+                        b1 = min(b0 + B, len(f_occ))
+                        nb = b1 - b0
+                        buf = psit_b2R[:2 * nb]
+                        buf[:] = 0.0
+                        C_b2M = np.ascontiguousarray(
+                            C_occ[b0:b1]).reshape(2 * nb, M)
+                        self.basis.lcao_to_grid(
+                            C_b2M, buf, q=self.q, block_size=min(16, 2 * nb))
+                        p = buf.reshape((nb, 2) + tuple(self.basis.gd.n_c))
+                        p0 = p[:, 0]
+                        p1 = p[:, 1]
+                        fb = f_occ[b0:b1]
+                        p0_sq = p0.real * p0.real + p0.imag * p0.imag
+                        p1_sq = p1.real * p1.real + p1.imag * p1.imag
+                        p01 = p0.conj() * p1
+                        nt_sR.data[0] += np.einsum(
+                            'b, b... -> ...', fb, p0_sq + p1_sq)
+                        nt_sR.data[3] += np.einsum(
+                            'b, b... -> ...', fb, p0_sq - p1_sq)
+                        nt_sR.data[1] += 2.0 * np.einsum(
+                            'b, b... -> ...', fb, p01.real)
+                        nt_sR.data[2] += 2.0 * np.einsum(
+                            'b, b... -> ...', fb, p01.imag)
+            else:
+                assert self.band_comm.size == 1
+                rho_MM = self.calculate_density_matrix()
+                rho00_MM = rho_MM[:M, :M]
+                rho01_MM = rho_MM[:M, M:]
+                rho10_MM = rho_MM[M:, :M]
+                rho11_MM = rho_MM[M:, M:]
+                self.basis.construct_density(
+                    rho00_MM + rho11_MM, nt_sR.data[0], q=self.q)
+                self.basis.construct_density(
+                    rho01_MM + rho10_MM, nt_sR.data[1], q=self.q)
+                self.basis.construct_density(
+                    -1j * (rho01_MM - rho10_MM), nt_sR.data[2], q=self.q)
+                self.basis.construct_density(
+                    rho00_MM - rho11_MM, nt_sR.data[3], q=self.q)
         self._add_to_atomic_density_matrices_occ(f_n, D_asii)
 
     def _add_to_atomic_density_matrices_occ(self,
@@ -264,7 +326,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 'Can not calculate projections due to '
                 'wave function collapse!')
 
-        if self.P_aMi.data.shape[1] == 0:
+        if self.P_aMi.layout.mysize == 0:
             return
 
         idx = np.flatnonzero(mask)
@@ -274,6 +336,16 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             C_occ = np.ascontiguousarray(self.C_nM.data[mask])
 
         f_occ = f_n[mask]
+        if isinstance(self.P_aMi, SparseAtomProjectors):
+            for D_sii, a in zips(
+                    D_asii.values(), self.P_aMi.layout.atomdist.indices):
+                P_loc, cols = self.P_aMi.get_sparse(a)
+                if len(cols) == 0:
+                    continue
+                P_ni = C_occ[:, cols] @ P_loc
+                D_sii[self.spin] += ((P_ni.T.conj() * f_occ) @ P_ni).real
+            return
+
         P_occ_data = np.empty(
             (len(f_occ), self.P_aMi.data.shape[1]), dtype=self.dtype)
         mmm(1.0, C_occ, 'N', self.P_aMi.data, 'N', 0.0, P_occ_data)
@@ -308,7 +380,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         """
         M = self.C_nM.shape[1]
         if (self.xp is np and self.band_comm.size == 1 and
-                self.dtype in (np.float64, np.complex128)):
+                np.dtype(self.dtype) in (np.float64, np.complex128)):
             f_n = self.weight * self.spin_degeneracy * self.myocc_n
             if eigs:
                 f_n *= self.myeig_n
@@ -342,6 +414,36 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 rho_MM_data = self.xp.empty((M, M), dtype=self.dtype)
             self.domain_comm.broadcast(rho_MM_data, 0)
             return rho_MM_data
+
+        if (self.xp is np and self.band_comm.size > 1 and
+                np.dtype(self.dtype) in (np.float64, np.complex128)):
+            rho_MM = Matrix(M, M, dtype=self.dtype,
+                            dist=(self.band_comm, self.band_comm.size, 1))
+            if self.domain_comm.rank == 0:
+                f_n = self.weight * self.spin_degeneracy * self.myocc_n
+                if eigs:
+                    f_n = f_n * self.myeig_n
+                occ_idx = np.flatnonzero(f_n != 0.0)
+                C_occ = self.C_nM.data[occ_idx]
+                f_occ = f_n[occ_idx]
+                P = self.band_comm.size
+                b = (M + P - 1) // P
+                for r in range(P):
+                    Mr1 = min(r * b, M)
+                    Mr2 = min(Mr1 + b, M)
+                    if Mr2 <= Mr1:
+                        continue
+                    if len(occ_idx) > 0:
+                        buf = (C_occ[:, Mr1:Mr2].T.conj() * f_occ) @ C_occ
+                    else:
+                        buf = np.zeros((Mr2 - Mr1, M), dtype=self.dtype)
+                    self.band_comm.sum(buf, root=r)
+                    if self.band_comm.rank == r:
+                        rho_MM.data[:] = buf
+                if transposed:
+                    rho_MM.complex_conjugate()
+            self.domain_comm.broadcast(rho_MM.data, 0)
+            return rho_MM.data
 
         if self.domain_comm.rank == 0:
             f_n = self.weight * self.spin_degeneracy * self.myocc_n

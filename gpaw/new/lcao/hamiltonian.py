@@ -102,6 +102,16 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
     def _calculate_potential_matrix(self,
                                     wfs: LCAOWaveFunctions,
                                     V_xMM: Array3D) -> Matrix:
+        if hasattr(V_xMM, 'accumulate_kpt'):
+            myM, M = V_xMM.Mloc, V_xMM.Mmax
+            if np.issubdtype(wfs.dtype, np.complexfloating):
+                V_MM = Matrix(M, M, dtype=complex,
+                              dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
+                V_xMM.accumulate_kpt(wfs.kpt_c, V_MM.data)
+                return V_MM
+            return Matrix(M, M, data=V_xMM.V_0,
+                          dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
+
         data = V_xMM[0]
         myM, M = data.shape
         if np.issubdtype(wfs.dtype, np.complexfloating):
@@ -204,9 +214,6 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
 
         V_sMM[0] += wfs.T_MM
 
-        # assert wfs.domain_comm.size == 1
-        assert wfs.band_comm.size == 1
-
         for V_MM in V_sMM:
             wfs.domain_comm.sum(V_MM.data, 0)
 
@@ -216,13 +223,33 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                 else:
                     V_MM.tril2full()
 
-        _, M = V_MM.shape
-        v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
-        H_sMsM = Matrix(2 * M, 2 * M, dtype=complex, dist=(wfs.band_comm,))
-        H_sMsM.data[:M, :M] = v_MM + z_MM
-        H_sMsM.data[:M, M:] = x_MM + 1j * y_MM
-        H_sMsM.data[M:, :M] = x_MM - 1j * y_MM
-        H_sMsM.data[M:, M:] = v_MM - z_MM
+        _, M = V_sMM[0].shape
+        if wfs.band_comm.size == 1:
+            v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
+            H_sMsM = Matrix(2 * M, 2 * M, dtype=complex, dist=(wfs.band_comm,))
+            H_sMsM.data[:M, :M] = v_MM + z_MM
+            H_sMsM.data[:M, M:] = x_MM + 1j * y_MM
+            H_sMsM.data[M:, :M] = x_MM - 1j * y_MM
+            H_sMsM.data[M:, M:] = v_MM - z_MM
+            return H_sMsM
+
+        v_MM, x_MM, y_MM, z_MM = (
+            V_MM.gather(broadcast=True).data for V_MM in V_sMM)
+        H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                        dist=(wfs.band_comm, wfs.band_comm.size, 1))
+        r1, r2 = H_sMsM.dist.my_row_range()
+        if r1 < M and r2 > 0:
+            a1 = max(r1, 0)
+            a2 = min(r2, M)
+            H_sMsM.data[a1 - r1:a2 - r1, :M] = v_MM[a1:a2] + z_MM[a1:a2]
+            H_sMsM.data[a1 - r1:a2 - r1, M:] = x_MM[a1:a2] + 1j * y_MM[a1:a2]
+        if r2 > M:
+            b1 = max(r1, M)
+            b2 = min(r2, 2 * M)
+            H_sMsM.data[b1 - r1:b2 - r1, :M] = (
+                x_MM[b1 - M:b2 - M] - 1j * y_MM[b1 - M:b2 - M])
+            H_sMsM.data[b1 - r1:b2 - r1, M:] = (
+                v_MM[b1 - M:b2 - M] - z_MM[b1 - M:b2 - M])
         return H_sMsM
 
 

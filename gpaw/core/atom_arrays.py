@@ -607,7 +607,224 @@ class AtomArrays:
                                    ni_a, self.data, out_ani.data)
 
 
-def block_diag_product(P_aMi: AtomArrays,
+_SPARSE_BDP_FN = None
+_SPARSE_BDP_CHECKED = False
+
+
+def _get_sparse_block_diag_product_fn():
+    global _SPARSE_BDP_FN, _SPARSE_BDP_CHECKED
+    if _SPARSE_BDP_CHECKED:
+        return _SPARSE_BDP_FN
+    _SPARSE_BDP_CHECKED = True
+    try:
+        import gpaw.cgpaw as cgpaw
+        lfc_factory = getattr(cgpaw, 'LFC', None)
+        if lfc_factory is not None:
+            dummy = lfc_factory(
+                [],
+                np.empty(0, dtype=np.intc),
+                np.empty(0, dtype=np.intc),
+                np.empty(0, dtype=np.intc),
+                1.0,
+                np.empty((0, 0), dtype=complex),
+                False)
+            _SPARSE_BDP_FN = getattr(
+                type(dummy), 'sparse_block_diag_product', None)
+    except Exception:
+        _SPARSE_BDP_FN = None
+    return _SPARSE_BDP_FN
+
+
+class SparseAtomProjectors:
+    """Neighbor-column-sparse representation of LCAO projector matrices P_aMi.
+
+    For each local atom ``a``, stores only the active basis column indices
+    ``col_idx_a[a]`` (within ``rcut_proj(a) + rcut_basis(M)``) and the
+    corresponding compact contiguous array ``blocks_a[a]`` of shape
+    ``(len(col_idx_a[a]), ni_a)``.
+    """
+
+    def __init__(self,
+                 layout: AtomArraysLayout,
+                 nao: int,
+                 col_idx_a: dict[int, np.ndarray],
+                 blocks_a: dict[int, np.ndarray],
+                 col_idx_xp_a: dict[int, np.ndarray] | None = None):
+        self.layout = layout
+        self.nao = nao
+        self.col_idx_a = col_idx_a
+        self.blocks_a = blocks_a
+        self.dtype = layout.dtype
+        self.xp = layout.xp
+        self.dims = (nao,)
+        self.mydims = (nao,)
+        self.comm = serial_comm
+        self.domain_comm = layout.atomdist.comm
+        if col_idx_xp_a is not None:
+            self._col_idx_xp_a = col_idx_xp_a
+        elif self.xp is np:
+            self._col_idx_xp_a = col_idx_a
+        else:
+            self._col_idx_xp_a = {
+                a: self.xp.asarray(cols) for a, cols in col_idx_a.items()}
+        self._cpp_cache: dict[tuple[int, int], tuple] = {}
+
+    def __len__(self) -> int:
+        return len(self.layout)
+
+    def __contains__(self, a: int) -> bool:
+        return a in self.blocks_a
+
+    def keys(self):
+        return self.blocks_a.keys()
+
+    def __iter__(self):
+        return iter(self.blocks_a)
+
+    def _dense_atom(self, a: int):
+        P_loc = self.blocks_a[a]
+        cols = self._col_idx_xp_a[a]
+        out = self.xp.zeros((self.nao, P_loc.shape[1]), dtype=self.dtype)
+        if len(cols) > 0:
+            out[cols] = P_loc
+        return out
+
+    def __getitem__(self, a: int):
+        return self._dense_atom(a)
+
+    def get(self, a: int):
+        if a not in self.blocks_a:
+            return None
+        return self._dense_atom(a)
+
+    def values(self):
+        for a in self.blocks_a:
+            yield self._dense_atom(a)
+
+    def items(self):
+        for a in self.blocks_a:
+            yield a, self._dense_atom(a)
+
+    def get_sparse(self, a: int):
+        return self.blocks_a[a], self._col_idx_xp_a[a]
+
+    def items_sparse(self):
+        for a in self.blocks_a:
+            yield a, self._col_idx_xp_a[a], self.blocks_a[a]
+
+    @property
+    def data(self):
+        out = self.xp.zeros((self.nao, self.layout.mysize), dtype=self.dtype)
+        for a, I1, I2 in self.layout.myindices:
+            cols = self._col_idx_xp_a[a]
+            if len(cols) > 0:
+                out[cols, I1:I2] = self.blocks_a[a]
+        return out
+
+    def to_xp(self, xp):
+        if self.xp is xp:
+            return self
+        layout = self.layout.new(xp=xp)
+        if xp is np:
+            blocks = {a: cp.asnumpy(b) for a, b in self.blocks_a.items()}
+            col_xp = self.col_idx_a
+        else:
+            blocks = {a: cp.asarray(b) for a, b in self.blocks_a.items()}
+            col_xp = {a: cp.asarray(c) for a, c in self.col_idx_a.items()}
+        return SparseAtomProjectors(
+            layout, self.nao, self.col_idx_a, blocks, col_idx_xp_a=col_xp)
+
+    def _get_cpp_buffers(self, M1: int, M2: int):
+        key = (M1, M2)
+        cached = self._cpp_cache.get(key)
+        if cached is not None:
+            return cached
+
+        active_atoms: list[int] = []
+        p_parts: list[np.ndarray] = []
+        c_parts: list[np.ndarray] = []
+        meta_rows: list[tuple[int, int, int, int, int, int, int]] = []
+        p_off = 0
+        d_off = 0
+        c_off = 0
+        for a in self.layout.atomdist.indices:
+            cols = self.col_idx_a[a]
+            if len(cols) == 0:
+                continue
+            i1 = int(np.searchsorted(cols, M1, side='left'))
+            i2 = int(np.searchsorted(cols, M2, side='left'))
+            if i1 >= i2:
+                continue
+            P_loc = np.ascontiguousarray(self.blocks_a[a], dtype=self.dtype)
+            nM_a, ni = P_loc.shape
+            if ni == 0:
+                continue
+            cols_i = np.ascontiguousarray(cols, dtype=np.intc)
+            active_atoms.append(a)
+            p_parts.append(P_loc.ravel())
+            c_parts.append(cols_i)
+            meta_rows.append((p_off, d_off, c_off, nM_a, ni, i1, i2))
+            p_off += nM_a * ni
+            d_off += ni * ni
+            c_off += nM_a
+
+        if not active_atoms:
+            res = (active_atoms, None, None, None, 0)
+        else:
+            P_flat = np.ascontiguousarray(np.concatenate(p_parts),
+                                          dtype=self.dtype)
+            col_flat = np.ascontiguousarray(np.concatenate(c_parts),
+                                            dtype=np.intc)
+            meta = np.ascontiguousarray(meta_rows, dtype=np.intc)
+            res = (active_atoms, P_flat, col_flat, meta, d_off)
+        self._cpp_cache[key] = res
+        return res
+
+    def block_diag_product(self,
+                           block_aii: AtomArrays,
+                           out_MM: Matrix) -> None:
+        M1, M2 = out_MM.dist.my_row_range()
+        if M2 <= M1 or self.layout.mysize == 0:
+            return
+
+        fn = _get_sparse_block_diag_product_fn()
+        if (fn is not None and
+                self.xp is np and
+                out_MM.xp is np and
+                self.dtype in (np.float64, np.complex128) and
+                out_MM.data.flags.c_contiguous):
+            active_atoms, P_flat, col_flat, meta, d_tot = (
+                self._get_cpp_buffers(M1, M2))
+            if active_atoms:
+                dH_flat = np.empty(d_tot, dtype=self.dtype)
+                off = 0
+                for a in active_atoms:
+                    dH = np.asarray(block_aii[a], dtype=self.dtype)
+                    sz = dH.size
+                    dH_flat[off:off + sz] = dH.ravel()
+                    off += sz
+                fn(P_flat, dH_flat, col_flat, meta, M1, out_MM.data)
+            return
+
+        xp = out_MM.xp
+        for a in self.layout.atomdist.indices:
+            cols_np = self.col_idx_a[a]
+            if len(cols_np) == 0:
+                continue
+            i1 = int(np.searchsorted(cols_np, M1, side='left'))
+            i2 = int(np.searchsorted(cols_np, M2, side='left'))
+            if i1 >= i2:
+                continue
+            P_loc = self.blocks_a[a]
+            cols = self._col_idx_xp_a[a]
+            P1 = P_loc[i1:i2]
+            dH = xp.asarray(block_aii[a], dtype=self.dtype)
+            C = (P1.conj() @ dH) @ P_loc.T
+            rows = cols[i1:i2] - M1
+            out_MM.data[rows[:, None], cols[None, :]] += C
+
+
+def block_diag_product(P_aMi: AtomArrays | SparseAtomProjectors,
                        block_aii: AtomArrays,
                        out_MM: Matrix) -> None:
     """Perform out += P*blocks*P.T operation.
@@ -616,6 +833,9 @@ def block_diag_product(P_aMi: AtomArrays,
 
         out_MM += P_aMi[a].conj() @ block_aii[a] @ P_aMi[a].T for all a
     """
+    if isinstance(P_aMi, SparseAtomProjectors):
+        P_aMi.block_diag_product(block_aii, out_MM)
+        return
     M1, M2 = out_MM.dist.my_row_range()
     P1_aMi = P_aMi[:, M1:M2]
     PB_aMi = P1_aMi.new()
