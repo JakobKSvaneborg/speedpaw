@@ -753,8 +753,18 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         grid = self.basis.grid.new(kpt=self.kpt_c, dtype=self.dtype)
         pw = pw.new(kpt=self.kpt_c)
 
-        if np.issubdtype(self.dtype, np.complexfloating):
+        apply_emikr = (np.issubdtype(self.dtype, np.complexfloating) and
+                       bool(np.any(self.kpt_c)))
+        if apply_emikr:
             emikr_R = grid.eikr(-self.kpt_c)
+
+        has_zerobc = bool(grid.zerobc_c.any())
+        pbc_grid = grid.new(zerobc=False) if has_zerobc else grid
+        fft_grid = (pbc_grid.new(dtype=pw.dtype)
+                    if pbc_grid.dtype != pw.dtype else pbc_grid)
+        fft_plan = (fft_grid.fft_plans(xp=np)
+                    if (fft_grid.comm.size == 1 and fft_grid.comm.rank == 0)
+                    else None)
 
         C_loc = self._redist_C_nM_for_bands(0, nbands)
         mynbands, M = C_loc.shape
@@ -762,42 +772,63 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             psit_nG = pw.empty(nbands, self.band_comm)
             assert mynbands <= psit_nG.data.shape[0]
 
-            # In order to save memory for the wave functions in real-space,
-            # we do maximum 30 bands at a time:
-            B = max(min(mynbands, 30), 1)
+            band_bytes = int(np.prod(grid.mysize_c)) * np.dtype(
+                self.dtype).itemsize
+            b_cap = max(30, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
+            B = max(min(mynbands, b_cap), 1)
             psit_bR = grid.empty(B)
 
-            if grid.dtype != pw.dtype:
-                psit0_bR = grid.new(dtype=pw.dtype).empty(B)
+            need_copy_buf = has_zerobc or (grid.dtype != pw.dtype)
+            if need_copy_buf:
+                pbc_bR = fft_grid.empty(B)
+                if has_zerobc:
+                    pbc_bR.data[:] = 0.0
+                *_, gi, gj, gk = psit_bR.data.shape
+
             for n1 in range(0, mynbands, B):
-                n2 = n1 + B
-                if n2 > mynbands:
-                    n2 = mynbands
-                    psit_bR = psit_bR[:n2 - n1]
-                    if grid.dtype != pw.dtype:
-                        psit0_bR = psit0_bR[:n2 - n1]
+                n2 = min(n1 + B, mynbands)
+                nb = n2 - n1
+                psit_cur = psit_bR[:nb] if nb < B else psit_bR
                 C_bM = C_loc[n1:n2]
-                psit_bR.data[:] = 0.0
-                self.basis.lcao_to_grid(C_bM, psit_bR.data, self.q,
-                                        block_size=n2 - n1)
-                if np.issubdtype(self.dtype, np.complexfloating):
-                    psit_bR.data *= emikr_R
-                if grid.dtype != pw.dtype:
-                    psit0_bR.data[:] = psit_bR.data
-                    psit0_bR.fft(out=psit_nG[n1:n2])
+                psit_cur.data[:] = 0.0
+                self.basis.lcao_to_grid(C_bM, psit_cur.data, self.q,
+                                        block_size=nb)
+                if apply_emikr:
+                    psit_cur.data *= emikr_R
+                if need_copy_buf:
+                    pbc_cur = pbc_bR[:nb] if nb < B else pbc_bR
+                    if has_zerobc:
+                        pbc_cur.data[..., -gi:, -gj:, -gk:] = psit_cur.data
+                    else:
+                        pbc_cur.data[:] = psit_cur.data
+                    pbc_cur.fft(plan=fft_plan, out=psit_nG[n1:n2])
                 else:
-                    psit_bR.to_pbc_grid().fft(out=psit_nG[n1:n2])
+                    psit_cur.fft(plan=fft_plan, out=psit_nG[n1:n2])
             return psit_nG.to_xp(self.xp)
 
         psit_nsG = pw.empty((nbands, 2), self.band_comm)
         psit_sR = grid.empty(2)
+        if has_zerobc or grid.dtype != pw.dtype:
+            pbc_sR = fft_grid.empty(2)
+            if has_zerobc:
+                pbc_sR.data[:] = 0.0
+            *_, gi, gj, gk = psit_sR.data.shape
+        else:
+            pbc_sR = None
         C_nsM = C_loc.reshape((mynbands, 2, M // 2))
         for psit_sG, C_sM in zip(psit_nsG[:mynbands], C_nsM, strict=False):
             psit_sR.data[:] = 0.0
             self.basis.lcao_to_grid(C_sM, psit_sR.data, self.q)
-            if np.issubdtype(self.dtype, np.complexfloating):
+            if apply_emikr:
                 psit_sR.data *= emikr_R
-            psit_sR.to_pbc_grid().fft(out=psit_sG)
+            if pbc_sR is not None:
+                if has_zerobc:
+                    pbc_sR.data[..., -gi:, -gj:, -gk:] = psit_sR.data
+                else:
+                    pbc_sR.data[:] = psit_sR.data
+                pbc_sR.fft(plan=fft_plan, out=psit_sG)
+            else:
+                psit_sR.fft(plan=fft_plan, out=psit_sG)
         return psit_nsG.to_xp(self.xp)
 
     def to_uniform_grid(self, n1, n2):

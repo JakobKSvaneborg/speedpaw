@@ -275,6 +275,10 @@ class LazyTCIStore:
         _, (_, old_bytes) = self._cache.popitem(last=False)
         self._cache_bytes = max(0, self._cache_bytes - old_bytes)
 
+    def _evict_L_one(self) -> None:
+        _, (_, old_bytes) = self._L_cache.popitem(last=False)
+        self._L_cache_bytes = max(0, self._L_cache_bytes - old_bytes)
+
     def get_matrix(self, kind: str, q: int) -> Matrix:
         key = (kind, q)
         entry = self._cache.get(key)
@@ -333,11 +337,22 @@ class LazyTCIStore:
         key = (q, is_noncollinear, db_size)
         entry = self._L_cache.get(key)
         if entry is not None:
+            self._L_cache.move_to_end(key)
             return entry[0]
 
         L_MM = compute_fn()
         M_L = L_MM.shape[0]
-        nbytes = (-(-M_L // db_size)) * M_L * L_MM.dtype.itemsize
+        N_L = L_MM.shape[1] if len(L_MM.shape) > 1 else M_L
+        dist = getattr(L_MM, 'dist', None)
+        if dist is not None and (dist.rows * dist.columns) > 1:
+            nbytes = (
+                -(-M_L // dist.rows) * -(-N_L // dist.columns) *
+                L_MM.dtype.itemsize)
+        elif (getattr(L_MM, 'data', None) is not None and
+              L_MM.data.shape[0] < M_L):
+            nbytes = (-(-M_L // db_size)) * N_L * L_MM.dtype.itemsize
+        else:
+            nbytes = M_L * N_L * L_MM.dtype.itemsize
         keep = (nbytes <= self.budget_bytes or
                 (self.nq == 1 and self.budget_bytes >= 1024))
         if keep:
@@ -346,6 +361,8 @@ class LazyTCIStore:
             while (self._cache and
                    self._L_cache_bytes + self._cache_bytes + nbytes > limit):
                 self._evict_st_one()
+            while self._L_cache and self._L_cache_bytes + nbytes > limit:
+                self._evict_L_one()
             if self._L_cache_bytes + nbytes <= limit:
                 self._L_cache[key] = (L_MM, nbytes)
                 self._L_cache_bytes += nbytes
@@ -374,6 +391,9 @@ class LazyTCIMatrix:
     @property
     def myshape(self) -> tuple[int, int]:
         return self.dist.shape
+
+    def is_distributed(self) -> bool:
+        return self.dist.shape != self.shape
 
     @property
     def data(self):
