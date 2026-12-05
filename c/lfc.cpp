@@ -3560,7 +3560,7 @@ PyObject* construct_density_x(LFCObject *lfc, PyObject *args)
     if (end_M > req_M)
       req_M = end_M;
   }
-  if (Mstart < 0 || PyArray_DIMS(rho_xMM_obj)[1] < (npy_intp)(Mstop - Mstart) ||
+  if (Mstart < 0 || PyArray_DIMS(rho_xMM_obj)[1] != (npy_intp)(Mstop - Mstart) ||
       nM < req_M || PyArray_SIZE(nt_G_obj) < req_G) {
     PyErr_SetString(PyExc_ValueError,
                     "Array bounds too small for LFC volumes in construct_density_x.");
@@ -6164,21 +6164,72 @@ PyObject* calculate_potential_matrix_force_contribution_cf(LFCObject *lfc, PyObj
       !PyArray_Check(f_occ_obj) || !PyArray_ISCARRAY_RO(f_occ_obj) ||
       !PyArray_Check(F_M_obj) || !PyArray_ISCARRAY(F_M_obj) ||
       !PyArray_Check(h_cv_obj) || !PyArray_ISCARRAY_RO(h_cv_obj) ||
-      !PyArray_Check(n_c_obj) || !PyArray_Check(beg_c_obj) ||
-      !PyArray_Check(spline_obj_M_obj) || !PyArray_Check(pos_Wc_obj)) {
+      !PyArray_Check(n_c_obj) || !PyArray_ISCARRAY_RO(n_c_obj) ||
+      !PyArray_Check(beg_c_obj) || !PyArray_ISCARRAY_RO(beg_c_obj) ||
+      !PyArray_Check(spline_obj_M_obj) || !PyArray_ISCARRAY_RO(spline_obj_M_obj) ||
+      !PyArray_Check(pos_Wc_obj) || !PyArray_ISCARRAY_RO(pos_Wc_obj)) {
     PyErr_SetString(PyExc_TypeError,
                     "calculate_potential_matrix_force_contribution_cf expects contiguous NumPy arrays.");
     return NULL;
   }
   const int expected_type =
       lfc->bloch_boundary_conditions ? NPY_CDOUBLE : NPY_DOUBLE;
-  if (PyArray_TYPE(C_occ_obj) != expected_type ||
+  if (PyArray_TYPE(vt_G_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(F_M_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(h_cv_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(n_c_obj) != NPY_LONG ||
+      PyArray_TYPE(beg_c_obj) != NPY_LONG ||
+      PyArray_TYPE(pos_Wc_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(spline_obj_M_obj) != NPY_OBJECT ||
+      PyArray_TYPE(C_occ_obj) != expected_type ||
       PyArray_TYPE(f_occ_obj) != NPY_DOUBLE ||
       PyArray_NDIM(C_occ_obj) != 2 || PyArray_NDIM(f_occ_obj) != 1 ||
       PyArray_DIMS(C_occ_obj)[0] != PyArray_DIMS(f_occ_obj)[0]) {
     PyErr_SetString(PyExc_TypeError,
-                    "Invalid C_occ or f_occ shape/dtype in calculate_potential_matrix_force_contribution_cf.");
+                    "Invalid array shape/dtype in calculate_potential_matrix_force_contribution_cf.");
     return NULL;
+  }
+  if (c < -1 || c > 2 || Mstart < 0 || Mstop < Mstart ||
+      (lfc->bloch_boundary_conditions && (k < 0 || k >= lfc->nk))) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Invalid index/bounds in calculate_potential_matrix_force_contribution_cf.");
+    return NULL;
+  }
+  npy_intp Mloc = (npy_intp)(Mstop - Mstart);
+  if ((c == -1 && (PyArray_NDIM(F_M_obj) != 2 ||
+                   PyArray_DIMS(F_M_obj)[0] < 3 ||
+                   PyArray_DIMS(F_M_obj)[1] < Mloc)) ||
+      (c != -1 && (PyArray_NDIM(F_M_obj) != 1 ||
+                   PyArray_DIMS(F_M_obj)[0] < Mloc))) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Invalid F_M shape in calculate_potential_matrix_force_contribution_cf.");
+    return NULL;
+  }
+  npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
+  npy_intp req_M = 0;
+  for (int W = 0; W < lfc->nW; W++) {
+    npy_intp end_M = (npy_intp)lfc->volume_W[W].M + lfc->volume_W[W].nm;
+    if (end_M > req_M)
+      req_M = end_M;
+  }
+  if (PyArray_SIZE(h_cv_obj) < 9 ||
+      PyArray_SIZE(n_c_obj) < 3 ||
+      PyArray_SIZE(beg_c_obj) < 3 ||
+      PyArray_SIZE(pos_Wc_obj) < (npy_intp)3 * lfc->nW ||
+      PyArray_SIZE(vt_G_obj) < req_G ||
+      PyArray_DIMS(C_occ_obj)[1] < req_M ||
+      PyArray_SIZE(spline_obj_M_obj) < req_M) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Array bounds too small in calculate_potential_matrix_force_contribution_cf.");
+    return NULL;
+  }
+  PyObject** sp_objs = (PyObject**)PyArray_DATA(spline_obj_M_obj);
+  for (npy_intp M = 0; M < req_M; M++) {
+    if (!sp_objs[M] || !PyObject_TypeCheck(sp_objs[M], &SplineType)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "spline_obj_M must contain Spline instances.");
+      return NULL;
+    }
   }
 
   npy_intp F_stride = (c == -1) ? PyArray_DIMS(F_M_obj)[1] : 0;

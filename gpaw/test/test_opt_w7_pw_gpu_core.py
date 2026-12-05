@@ -11,7 +11,7 @@ from gpaw.core.pwacf import PWAtomCenteredFunctions
 from gpaw.gpu import as_np, cupy as cp, cupy_is_fake
 from gpaw.gpu.diagonalization import suggest_diagonalizer
 from gpaw.gpu.mpi import CuPyMPI
-from gpaw.mpi import world
+from gpaw.mpi import serial_comm, world
 from gpaw.new.c import GPU_AWARE_MPI
 from gpaw.new.pw.hamiltonian import PWHamiltonian
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
@@ -495,3 +495,106 @@ def test_pw_hamiltonian_vt_gather_cache_invalidation(mpi):
     out3 = pw.empty(4)
     ham.apply_local_potential(vt_R, psit_nG, out3)
     assert np.max(np.abs(out3.data - out1.data)) > 0.1
+
+
+def test_w7_vt_gather_cache_regrouped_comms_and_mpi4py_min(mpi):
+    """Verify _gather_vt_cached distinguishes regrouped comms + mpi4py min."""
+    try:
+        from mpi4py import MPI
+        from gpaw.mpi4pywrapper import MPI4PYWrapper
+        mw = MPI4PYWrapper(MPI.COMM_WORLD)
+        buf = np.array([mw.rank + 3, -(mw.rank + 1)], dtype=int)
+        mw.min(buf)
+        assert buf[0] == 3
+        assert buf[1] == -mw.size
+    except ImportError:
+        pass
+
+    comm1 = world
+    comm2 = world.new_communicator(list(reversed(range(world.size))))
+    grid1 = UGDesc(cell=[8.0, 8.0, 8.0], size=(8, 8, 8), comm=comm1)
+    grid2 = UGDesc(cell=[8.0, 8.0, 8.0], size=(8, 8, 8), comm=comm2)
+    ham = PWHamiltonian(grid1, dtype=float, xp=np)
+
+    vt1 = grid1.zeros()
+    vt1.data[:] = float(comm1.rank + 1)
+    g1 = ham._gather_vt_cached(vt1)
+    exp1 = vt1.gather(broadcast=True)
+    np.testing.assert_allclose(g1.data, exp1.data)
+
+    vt2 = grid2.zeros()
+    vt2.data[:] = float(comm1.rank + 1)
+    g2 = ham._gather_vt_cached(vt2)
+    if world.size > 1:
+        assert g2 is not g1
+        exp2 = vt2.gather(broadcast=True)
+        np.testing.assert_allclose(g2.data, exp2.data)
+    else:
+        np.testing.assert_allclose(g2.data, 1.0)
+
+
+def test_w7_fullshape_iter_by_dims_32bit_uneven_myng():
+    """Ensure 32-bit alltoallv step uses maxmyng across ranks, not myng."""
+    from types import SimpleNamespace
+    from gpaw.core.arrays import XArray
+
+    class _Fake32BitComm:
+        backend = 'fake32'
+        size = 2
+        rank = 0
+
+        def alltoallv(self, *args, **kwargs):
+            pass
+
+    arr = object.__new__(XArray)
+    arr.xp = np
+    arr.data = np.zeros((4, 1), dtype=np.float64)
+    arr._data = arr.data
+    arr.desc = SimpleNamespace(
+        comm=_Fake32BitComm(),
+        xp=np,
+        shape=(100000,),
+        myshape=(1,),
+        maxmysize=200000000)
+    arr.dims = (4,)
+    arr.mydims = (4,)
+    arr._batch_a2a_info = lambda n_sub: (
+        2, np.zeros(2, dtype=int), np.zeros(2, dtype=int),
+        np.zeros(2, dtype=int), np.zeros(2, dtype=int))
+    # Single offset: max(2 * 200e6, 100000) * 8 = 3.2e9 > limit_32 -> raises
+    buf = SimpleNamespace(mydims=(4,), data=np.zeros((4, 100000)))
+    with pytest.raises(ValueError, match='32-bit MPI'):
+        list(arr.fullshape_iter_by_dims(buf))
+
+
+def test_w7_root_invcholesky_error_propagation(mpi):
+    """Verify root invcholesky failure raises cleanly on all domain ranks."""
+    from gpaw.core.matrix import root_invcholesky
+    bad = Matrix(3, 3, dtype=float, dist=(serial_comm, 1, 1))
+    bad.data[:] = 0.0
+    if world.size == 1:
+        with pytest.raises(Exception):
+            root_invcholesky(bad, world)
+    elif world.rank == 0:
+        with pytest.raises(Exception):
+            root_invcholesky(bad, world)
+    else:
+        with pytest.raises(RuntimeError, match='invcholesky failed'):
+            root_invcholesky(bad, world)
+
+
+def test_w7_pwlfc_sep_bounds_validation():
+    """Verify separable PW-LFC C++ helpers reject invalid indices cleanly."""
+    import gpaw.cgpaw as cgpaw
+    f_Gs = np.ones((2, 1), dtype=np.float64)
+    p = np.ones((3, 1), dtype=np.complex128)
+    bad_i = np.array([0, 99], dtype=np.int32)
+    ok_i = np.array([0, 1], dtype=np.int32)
+    Y_GL = np.ones((2, 1), dtype=np.float64)
+    l_s = np.array([0], dtype=np.int32)
+    a_J = np.array([0], dtype=np.int32)
+    s_J = np.array([0], dtype=np.int32)
+    out = np.empty((2, 1), dtype=np.complex128)
+    with pytest.raises(ValueError):
+        cgpaw.pwlfc_expand_sep(
+            f_Gs, p, p, p, bad_i, ok_i, ok_i, Y_GL, l_s, a_J, s_J, 0, out)

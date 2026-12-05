@@ -151,10 +151,13 @@ class FDHamiltonian(Hamiltonian):
             and out_data.flags.c_contiguous
             and vt_data.flags.c_contiguous)
         if can_gpu_op:
+            cuda = getattr(xp, 'cuda', None)
+            stream_ptr = (int(cuda.get_current_stream().ptr)
+                          if cuda is not None else 0)
             self.kin.operator.apply_gpu(
                 psit_data.data.ptr, out_data.data.ptr,
                 psit_data.shape, psit_data.dtype,
-                psit_nR.desc.phase_factor_cd, vt_data.data.ptr)
+                psit_nR.desc.phase_factor_cd, vt_data.data.ptr, stream_ptr)
             return
         if out_data.dtype != psit_data.dtype:
             if np.iscomplexobj(psit_data) != np.iscomplexobj(out_data):

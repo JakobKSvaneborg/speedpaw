@@ -10,7 +10,7 @@ import numpy as np
 
 from gpaw import debug
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import XP, cupy_is_fake, cupyx
+from gpaw.gpu import XP, cupy_is_fake
 from gpaw.gpu import cupy as cp
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import prod, zips
@@ -1468,10 +1468,9 @@ class SparseAtomProjectors:
                                     c_val = C_sub[k, :rr1 - r0, :cc1 - c0]
                                     if c_val.dtype != out_dtype:
                                         c_val = c_val.astype(out_dtype)
-                                    cupyx.scatter_add(
-                                        out_MM.data,
-                                        (r_idx[:, None], c_idx[None, :]),
-                                        c_val)
+                                    out_MM.data[
+                                        r_idx[:, None], c_idx[None, :]
+                                    ] += c_val
             return
 
         work_dtype = np.result_type(

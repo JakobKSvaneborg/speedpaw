@@ -378,6 +378,7 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
         use_shared_ifft = (
             isinstance(self.gs, ResponseGroundStateAdapter)
+            and self.gs.kd.comm.size == 1
             and hasattr(self.gs, 'kpt_ks')
             and hasattr(self.gs, 'ibz2bz')
             and hasattr(self.gs, 'pd'))

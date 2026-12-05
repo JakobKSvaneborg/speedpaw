@@ -110,10 +110,8 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
         for wfs in wfs_list:
             f_n = wfs.weight * wfs.spin_degeneracy * wfs.myocc_n
             wfs._add_to_atomic_density_matrices_occ(f_n, D_asii)
-            if Mloc <= 0 or Mmax <= 0:
-                continue
             rho_MM = as_np(wfs.calculate_density_matrix())
-            if rho_MM.size == 0:
+            if Mloc <= 0 or Mmax <= 0 or rho_MM.size == 0:
                 continue
             s = wfs.spin
             if use_sparse:

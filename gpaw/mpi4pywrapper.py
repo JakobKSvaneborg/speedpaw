@@ -77,13 +77,13 @@ class MPI4PYWrapper:
                 self.comm.Reduce(a, None, root=root, op=_op)
 
     def max(self, a, root=-1):
-        self.sum(a, root=-1, _op=self._MPI.MAX)
+        self.sum(a, root=root, _op=self._MPI.MAX)
 
     def min(self, a, root=-1):
-        self.min(a, root=-1, _op=self._MPI.MIN)
+        self.sum(a, root=root, _op=self._MPI.MIN)
 
     def product(self, a, root=-1):
-        self.sum(a, root=-1, _op=self._MPI.PROD)
+        self.sum(a, root=root, _op=self._MPI.PROD)
 
     def scatter(self, a, b, root):
         maybe_sync(a)

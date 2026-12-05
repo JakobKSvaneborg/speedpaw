@@ -148,17 +148,16 @@ class FDOperator:
             if vt_data is not None:
                 assert isinstance(vt_data, self.xp.ndarray)
             self._validate_arrays(in_xR.data, out_xR.data, vt_data)
-            if vt_data is None:
-                self.operator.apply_gpu(in_xR.data.data.ptr,
-                                        out_xR.data.data.ptr,
-                                        in_xR.data.shape, in_xR.data.dtype,
-                                        in_xR.desc.phase_factor_cd)
-            else:
-                self.operator.apply_gpu(in_xR.data.data.ptr,
-                                        out_xR.data.data.ptr,
-                                        in_xR.data.shape, in_xR.data.dtype,
-                                        in_xR.desc.phase_factor_cd,
-                                        vt_data.data.ptr)
+            cuda = getattr(self.xp, 'cuda', None)
+            stream_ptr = (int(cuda.get_current_stream().ptr)
+                          if cuda is not None else 0)
+            self.operator.apply_gpu(
+                in_xR.data.data.ptr,
+                out_xR.data.data.ptr,
+                in_xR.data.shape, in_xR.data.dtype,
+                in_xR.desc.phase_factor_cd,
+                None if vt_data is None else vt_data.data.ptr,
+                stream_ptr)
         return out_xR
 
     def apply(self, in_xg, out_xg, phase_cd=None, vt_xg=None):
@@ -176,15 +175,15 @@ class FDOperator:
                                     phase_cd, vt_xg._data)
         else:
             self._validate_arrays(in_xg, out_xg, vt_xg)
-            if vt_xg is None:
-                self.operator.apply_gpu(in_xg.data.ptr,
-                                        out_xg.data.ptr,
-                                        in_xg.shape, in_xg.dtype, phase_cd)
-            else:
-                self.operator.apply_gpu(in_xg.data.ptr,
-                                        out_xg.data.ptr,
-                                        in_xg.shape, in_xg.dtype, phase_cd,
-                                        vt_xg.data.ptr)
+            cuda = getattr(self.xp, 'cuda', None)
+            stream_ptr = (int(cuda.get_current_stream().ptr)
+                          if cuda is not None else 0)
+            self.operator.apply_gpu(
+                in_xg.data.ptr,
+                out_xg.data.ptr,
+                in_xg.shape, in_xg.dtype, phase_cd,
+                None if vt_xg is None else vt_xg.data.ptr,
+                stream_ptr)
 
     def relax(self, relax_method, f_g, s_g, n, w=None):
         if self.xp is np:

@@ -143,23 +143,30 @@ class PWHamiltonian(Hamiltonian):
         self._mgga_plan = None
         self._mgga_plan_key = None
         self._mgga_tmp_buf = None
-        self._vt_gather_cache: list[tuple[tuple, UGArray, object]] = []
+        self._vt_gather_cache: list[tuple[object, tuple, UGArray, object]] = []
 
     def _gather_vt_cached(self, vt_R: UGArray) -> UGArray:
         comm = vt_R.desc.comm
         if comm.size == 1:
             return vt_R
         xp = vt_R.xp
+        if xp is not np and not cupy_is_fake and hasattr(xp, 'cuda'):
+            device_id = int(xp.cuda.Device().id)
+        else:
+            device_id = 0
         vt_key = (
             id(xp),
+            device_id,
             tuple(int(s) for s in vt_R.desc.size_c),
             tuple(int(s) for s in vt_R.desc.parsize_c),
             tuple(tuple(int(x) for x in d) for d in vt_R.desc.decomp_cp),
             vt_R.data.dtype)
         matched_idx = -1
         vt_data = vt_R.data
-        for idx, (c_key, _c_vt, c_local) in enumerate(self._vt_gather_cache):
-            if c_key == vt_key and c_local.shape == vt_data.shape:
+        for idx, (c_comm, c_key, _c_vt, c_local) in enumerate(
+                self._vt_gather_cache):
+            if (c_comm is comm and c_key == vt_key and
+                    c_local.shape == vt_data.shape):
                 if xp is np:
                     same = np.array_equal(c_local, vt_data)
                 else:
@@ -173,7 +180,7 @@ class PWHamiltonian(Hamiltonian):
             hit_idx = int(state[0])
             entry = self._vt_gather_cache.pop(hit_idx)
             self._vt_gather_cache.insert(0, entry)
-            return entry[1]
+            return entry[2]
         vt_full = vt_R.gather(broadcast=True)
         local_view = None
         for r, block in enumerate(vt_R.desc.blocks(vt_full.data)):
@@ -182,7 +189,8 @@ class PWHamiltonian(Hamiltonian):
                 break
         assert local_view is not None
         if vt_full.data.nbytes <= 256 * 1024 * 1024:
-            self._vt_gather_cache.insert(0, (vt_key, vt_full, local_view))
+            self._vt_gather_cache.insert(
+                0, (comm, vt_key, vt_full, local_view))
             if len(self._vt_gather_cache) > 2:
                 self._vt_gather_cache.pop()
         return vt_full

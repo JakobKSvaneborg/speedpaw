@@ -336,34 +336,72 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
             add_pot_term(potential.vt_sR[s], wfs.basis, q, rhoT_s, F_av)
 
         if m2 > m1 and nI > 0:
-            P_aMi_conj = as_np(wfs.P_aMi.data).conj()
-            erhoP_mI = erhoT_ovl @ P_aMi_conj
-            rhoP_s_mI = [(s, rhoT_s @ P_aMi_conj)
-                         for s, rhoT_s in spin_rho_pairs]
-            dtype = P_aMi_conj.dtype
-            for b, I1, I2 in wfs.P_aMi.layout.myindices:
-                dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
-                net_mi = erhoP_mI[:, I1:I2] @ dO_ii.T
-                for s, rhoP_mI in rhoP_s_mI:
-                    dH_ii = as_np(potential.dH_asii[b][s]).astype(
-                        dtype, copy=False)
-                    net_mi -= rhoP_mI[:, I1:I2] @ dH_ii.T
-                for a in a1a2.get_neighbors(b):
-                    _, M1, M2 = indices[a]
-                    if M2 <= m1 or M1 >= m2:
+            if is_sparse_p:
+                for b, _, _ in wfs.P_aMi.layout.myindices:
+                    P_loc, cols = wfs.P_aMi.get_sparse(b)
+                    cols = as_np(cols)
+                    if len(cols) == 0:
                         continue
-                    dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
-                    if dPdR_vmi is None:
-                        continue
-                    am1 = max(M1, m1) - m1
-                    am2 = min(M2, m2) - m1
-                    sm1 = max(M1, m1) - M1
-                    sm2 = min(M2, m2) - M1
-                    dE_v = 2.0 * np.einsum(
-                        'vmi, mi -> vm',
-                        dPdR_vmi[:, sm1:sm2], net_mi[am1:am2]).real.sum(axis=1)
-                    F_av[a] -= dE_v
-                    F_av[b] += dE_v
+                    P_conj = as_np(P_loc).conj()
+                    dtype = P_conj.dtype
+                    erhoP_mi = (
+                        erhoT_ovl[:, cols].astype(dtype, copy=False) @ P_conj)
+                    rhoP_s_mi = [
+                        (s, rhoT_s[:, cols].astype(dtype, copy=False) @ P_conj)
+                        for s, rhoT_s in spin_rho_pairs]
+                    dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+                    net_mi = erhoP_mi @ dO_ii.T
+                    for s, rhoP_mi in rhoP_s_mi:
+                        dH_ii = as_np(potential.dH_asii[b][s]).astype(
+                            dtype, copy=False)
+                        net_mi -= rhoP_mi @ dH_ii.T
+                    for a in a1a2.get_neighbors(b):
+                        _, M1, M2 = indices[a]
+                        if M2 <= m1 or M1 >= m2:
+                            continue
+                        dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                        if dPdR_vmi is None:
+                            continue
+                        am1 = max(M1, m1) - m1
+                        am2 = min(M2, m2) - m1
+                        sm1 = max(M1, m1) - M1
+                        sm2 = min(M2, m2) - M1
+                        dE_v = 2.0 * np.einsum(
+                            'vmi, mi -> vm',
+                            dPdR_vmi[:, sm1:sm2],
+                            net_mi[am1:am2]).real.sum(axis=1)
+                        F_av[a] -= dE_v
+                        F_av[b] += dE_v
+            else:
+                P_aMi_conj = as_np(wfs.P_aMi.data).conj()
+                erhoP_mI = erhoT_ovl @ P_aMi_conj
+                rhoP_s_mI = [(s, rhoT_s @ P_aMi_conj)
+                             for s, rhoT_s in spin_rho_pairs]
+                dtype = P_aMi_conj.dtype
+                for b, I1, I2 in wfs.P_aMi.layout.myindices:
+                    dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+                    net_mi = erhoP_mI[:, I1:I2] @ dO_ii.T
+                    for s, rhoP_mI in rhoP_s_mI:
+                        dH_ii = as_np(potential.dH_asii[b][s]).astype(
+                            dtype, copy=False)
+                        net_mi -= rhoP_mI[:, I1:I2] @ dH_ii.T
+                    for a in a1a2.get_neighbors(b):
+                        _, M1, M2 = indices[a]
+                        if M2 <= m1 or M1 >= m2:
+                            continue
+                        dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                        if dPdR_vmi is None:
+                            continue
+                        am1 = max(M1, m1) - m1
+                        am2 = min(M2, m2) - m1
+                        sm1 = max(M1, m1) - M1
+                        sm2 = min(M2, m2) - M1
+                        dE_v = 2.0 * np.einsum(
+                            'vmi, mi -> vm',
+                            dPdR_vmi[:, sm1:sm2],
+                            net_mi[am1:am2]).real.sum(axis=1)
+                        F_av[a] -= dE_v
+                        F_av[b] += dE_v
         return
 
     # Collinear pairwise streaming without allocating full (nao, nao) rhoT_MM

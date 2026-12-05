@@ -236,6 +236,9 @@ def _array_sig(arr) -> tuple:
     return (id(arr), tuple(arr.shape), str(arr.dtype), ptr)
 
 
+_MAX_SPECIES_Q1_CACHE_BYTES = 64 * 1024 * 1024
+
+
 def _get_species_q1_fwd_4d(
         psit1: Psit,
         atoms_g: list[int],
@@ -248,7 +251,7 @@ def _get_species_q1_fwd_4d(
         eikR_conj,
         xp,
         q_dtype):
-    """Return cached phased species-packed Q1 tensor ``(S, ni, nc, nL)``."""
+    """Return phased species-packed Q1 tensor ``(S, ni, nc, nL)``."""
     Q1_aniL = psit1.Q_aniL
     nc = len(sub_n1)
     cache = getattr(psit1, '_species_q1_cache', None)
@@ -263,12 +266,6 @@ def _get_species_q1_fwd_4d(
         'raw', tuple(atoms_g), ni, nL, tuple(sub_n1),
         str(np.dtype(q_dtype)), xp is np, id(Q1_aniL),
         arr_sig, ut_sig, kpt_sig)
-    phase_sig = as_np(eikR_conj).tobytes()
-    fwd_key = ('fwd', raw_key, phase_sig)
-
-    cached = cache.get(fwd_key)
-    if cached is not None:
-        return cached
 
     Q1_raw_4d = cache.get(raw_key)
     if Q1_raw_4d is None:
@@ -289,15 +286,14 @@ def _get_species_q1_fwd_4d(
                     if q1_c.dtype != q_dtype:
                         q1_c = q1_c.astype(q_dtype)
                 Q1_raw_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
-        if len(cache) >= 64:
-            cache.clear()
-        cache[raw_key] = Q1_raw_4d
+        item_nbytes = int(Q1_raw_4d.nbytes)
+        if item_nbytes <= _MAX_SPECIES_Q1_CACHE_BYTES:
+            total_bytes = sum(int(v.nbytes) for v in cache.values())
+            if total_bytes + item_nbytes > _MAX_SPECIES_Q1_CACHE_BYTES:
+                cache.clear()
+            cache[raw_key] = Q1_raw_4d
 
-    Q1_fwd_4d = Q1_raw_4d * eikR_conj[:, None, None, None]
-    if len(cache) >= 64:
-        cache.clear()
-    cache[fwd_key] = Q1_fwd_4d
-    return Q1_fwd_4d
+    return Q1_raw_4d * eikR_conj[:, None, None, None]
 
 
 def truncated_coulomb(cell_cv,

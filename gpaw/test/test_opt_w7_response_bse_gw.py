@@ -318,9 +318,10 @@ def test_w7_shared_fixed_stride_ifft_cache(in_tmp_dir, gpw_files, mpi):
     assert small_cache.nbytes <= small_cache.max_bytes
 
     # G0W0 cutoff extrapolation reuse check
+    bn_gpw = gpw_files['bn_pw']
     if mpi.comm.rank == 0:
         gw = G0W0(
-            gpw_files['bn_pw'], filename='gw_w7_extrap',
+            bn_gpw, filename='gw_w7_extrap',
             bands=(3, 5), nblocks=1, ecut=50,
             ecut_extrapolation=[35, 50],
             world=serial_comm, integrate_gamma='sphere', ppa=True)
@@ -453,6 +454,10 @@ def test_w7_kspair_streaming_view_indexing_and_itemsize(
         bmask,
         empty_bmask,
         bmask.tolist(),
+        [],
+        ([], 0),
+        (True,),
+        (np.arange(nh * psit_ref.shape[1]).reshape(nh, -1) % 3 == 0,),
         np.array([2, 0, -1]),
         idx_2d,
         (),
@@ -477,8 +482,48 @@ def test_w7_kspair_streaming_view_indexing_and_itemsize(
         -nh - 1,
         np.array([0, nh]),
         np.array([1.5]),
-        [],
         (0, 0, 0),
     ):
         with pytest.raises(IndexError):
             _ = view[bad_sel]
+
+
+@pytest.mark.response
+def test_w7_haydock_bse_nc1_parity_and_q0corr(in_tmp_dir, mpi):
+    """Verify nc == 1 Haydock BSE does not alias rho4_c2 in rho_cache."""
+    a = 5.431
+    atoms = bulk('Si', 'diamond', a=a)
+    atoms.positions -= a / 8
+    calc = mpi.GPAW(
+        mode='pw',
+        kpts={'size': (2, 1, 1), 'gamma': True},
+        symmetry='off',
+        occupations=FermiDirac(0.001),
+        nbands=6,
+        convergence={'bands': -1})
+    atoms.calc = calc
+    atoms.get_potential_energy()
+    gpw = 'si_nc1_bse.gpw'
+    calc.write(gpw, mode='all')
+
+    # nc == 1 triggers C-contiguous rho4_nnG.transpose(1, 0, 2) aliasing check
+    common = dict(
+        valence_bands=range(2, 4),
+        conduction_bands=range(4, 5),
+        mode='BSE',
+        ecut=30,
+        nbands=6,
+        txt=None)
+    w_w = np.linspace(0.0, 10.0, 21)
+    if mpi.comm.rank == 0:
+        bse_exact = BSE(gpw, comm=serial_comm, **common)
+        _, df_exact = bse_exact.get_dielectric_function(
+            filename=None, w_w=w_w, eta=0.3, write_eig=None)
+    else:
+        df_exact = np.empty(len(w_w), dtype=complex)
+    mpi.comm.broadcast(df_exact, 0)
+    bse_hay = BSE(gpw, comm=mpi.comm, solver='haydock',
+                  haydock_max_iter=35, haydock_tol=1e-10, **common)
+    _, df_haydock = bse_hay.get_dielectric_function(
+        filename=None, w_w=w_w, eta=0.3, write_eig=None)
+    assert np.allclose(df_haydock.imag, df_exact.imag, rtol=1e-4, atol=1e-4)

@@ -35,6 +35,8 @@ def is_gpu_scan_supported(xc, nspins: int) -> bool:
         return False
     if not bool(getattr(kernel, 'disable_fhc', False)):
         return False
+    if not bool(getattr(kernel, '_fhc_disabled', False)):
+        return False
     if getattr(kernel, 'omega', None) is not None:
         return False
     return True
@@ -573,9 +575,12 @@ def evaluate_scan_nspins1_gpu(e_r,
            for arr in arrays):
         return False
     ng = int(e_r.size)
-    if (n_sr.shape != (1, ng) or dedn_sr.shape != (1, ng)
-            or sigma_xr.shape != (1, ng) or dedsigma_xr.shape != (1, ng)
-            or tau_sr.shape != (1, ng) or dedtau_sr.shape != (1, ng)):
+    expected_s_shape = (1, *e_r.shape)
+    if (n_sr.shape != expected_s_shape or dedn_sr.shape != expected_s_shape
+            or sigma_xr.shape != expected_s_shape
+            or dedsigma_xr.shape != expected_s_shape
+            or tau_sr.shape != expected_s_shape
+            or dedtau_sr.shape != expected_s_shape):
         return False
     if ng == 0:
         return True
@@ -584,6 +589,7 @@ def evaluate_scan_nspins1_gpu(e_r,
     blocks = (ng + threads - 1) // threads
     kernel(
         (blocks,), (threads,),
-        (n_sr, dedn_sr, e_r, sigma_xr, dedsigma_xr, tau_sr, dedtau_sr,
-         np.int64(ng)))
+        (n_sr.ravel(), dedn_sr.ravel(), e_r.ravel(),
+         sigma_xr.ravel(), dedsigma_xr.ravel(),
+         tau_sr.ravel(), dedtau_sr.ravel(), np.int64(ng)))
     return True

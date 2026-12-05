@@ -294,8 +294,10 @@ class WCalculator(WBaseCalculator):
         else:
             W_wGG = np.empty_like(einv_wGG)
 
+        use_q0_corr = (
+            self.q0_corrector is not None and chi0.optical_limit)
         gamma_corr = (
-            self.q0_corrector is None
+            not use_q0_corr
             and ((self.integrate_gamma.is_analytical and chi0.optical_limit)
                  or self.integrate_gamma.is_numerical))
         for iw, (einv_GG, W_GG) in enumerate(zip(einv_wGG, W_wGG)):

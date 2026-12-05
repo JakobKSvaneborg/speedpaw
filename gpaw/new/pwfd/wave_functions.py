@@ -12,6 +12,7 @@ from scipy.linalg.blas import dtrmm, ztrmm
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
 from gpaw.core.atom_centered_functions import AtomCenteredFunctions
+from gpaw.core.matrix import root_invcholesky
 from gpaw.core.plane_waves import PWArray
 from gpaw.core.uniform_grid import UGArray, UGDesc
 from gpaw.fftw import get_efficient_fft_size
@@ -331,8 +332,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
             if domain_comm.size > 1:
                 domain_comm.sum(S.data, 0)
 
-            if domain_comm.rank == 0:
-                S.invcholesky()
+            root_invcholesky(S, domain_comm)
             if domain_comm.size > 1:
                 domain_comm.broadcast(S.data, 0)
             # S now contains L^*

@@ -195,10 +195,17 @@ class XArray(Generic[DomainType], XP):
             n_tile = end - start
             max_offset = min(nm, (b - start + P - 1) // P)
 
-            if (not supports_64bit and
-                    max(n_tile * myng, max_offset * ng) * itemsize > limit_32):
-                step = max(1, limit_32 // max(
-                    1, max(P * myng, ng) * itemsize))
+            if not supports_64bit:
+                if max(P * maxmyng, ng) * itemsize > limit_32:
+                    raise ValueError(
+                        'Grid slice exceeds 32-bit MPI alltoallv buffer '
+                        'limit for non-cgpaw communicator.')
+                if (max(n_tile * maxmyng, max_offset * ng) * itemsize
+                        > limit_32):
+                    step = max(1, limit_32 // max(
+                        1, max(P * maxmyng, ng) * itemsize))
+                else:
+                    step = max_offset
             else:
                 step = max_offset
 

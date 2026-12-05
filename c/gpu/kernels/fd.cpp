@@ -892,8 +892,9 @@ static void Zgpu(bmgs_fd_gpu_impl)(
         hc_j.y = jb.y * (hc_j.z + hc_n.z);
         hc_j.x = jb.x * ((hc_j.z + hc_n.z) * hc_n.y + hc_j.y);
 
-        bdev += bjb1.z + bjb1.y * (hc_bj.z + hc_n.z)
-              + bjb1.x * ((hc_bj.z + hc_n.z) * hc_n.y + hc_bj.y);
+        bdev = (Tgpu*) ((double*) bdev + (ptrdiff_t)bjb1.z
+             + (ptrdiff_t)bjb1.y * (hc_bj.z + hc_n.z)
+             + (ptrdiff_t)bjb1.x * ((hc_bj.z + hc_n.z) * hc_n.y + hc_bj.y));
         if (vtdev != NULL) {
             vtdev += (long)(bjb1.z / NDOUBLE)
                    + (long)bjb1.y * vt_stride_y

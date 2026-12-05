@@ -4,7 +4,7 @@ import numpy as np
 
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution, SparseAtomProjectors)
-from gpaw.core.matrix import Matrix
+from gpaw.core.matrix import Matrix, root_invcholesky
 from gpaw.gpu import XP, as_np
 from gpaw.mpi import MPIComm, receive, send, serial_comm
 from gpaw.new import zips
@@ -125,8 +125,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                           compiled_with_sl())
             if not distribute:
                 if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
-                    if self.domain_comm.rank == 0:
-                        S_MM.invcholesky()
+                    root_invcholesky(S_MM, self.domain_comm)
                     self.domain_comm.broadcast(S_MM.data, 0)
                 else:
                     S_MM.invcholesky()
@@ -145,14 +144,12 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 S2_MM.redist(L_MM)
                 L_MM.invcholesky()
             else:
-                if self.domain_comm.rank == 0:
-                    S_MM.invcholesky()
+                root_invcholesky(S_MM, self.domain_comm)
                 S2_MM.redist(L_MM)
             return L_MM
 
         if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
-            if self.domain_comm.rank == 0:
-                S_MM.invcholesky()
+            root_invcholesky(S_MM, self.domain_comm)
             self.domain_comm.broadcast(S_MM.data, 0)
         else:
             S_MM.invcholesky()

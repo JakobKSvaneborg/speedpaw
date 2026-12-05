@@ -442,3 +442,73 @@ def test_lazy_tci_store_L_accounting_lru_and_metadata():
     assert (0, False, 4) in store._L_cache
     assert (2, False, 4) in store._L_cache
     assert (1, False, 4) not in store._L_cache
+
+
+def test_w7_nao_lt_band_comm_density_and_sparse_nc_forces(
+        mpi, monkeypatch):
+    """Verify nao < band_comm.size density and noncollinear sparse forces."""
+    from gpaw.new.lcao.builder import create_lcao_ibzwfs
+    # 1) H atom with minimal 'sz' basis -> nao == 1 < band_comm.size on MPI>1
+    atoms = Atoms('H', positions=[[2.0, 2.0, 2.0]], cell=[4.0, 4.0, 4.0],
+                  pbc=True)
+    par = {'band': mpi.comm.size} if mpi.comm.size > 1 else {}
+    calc = mpi.GPAW(
+        mode='lcao',
+        basis='sz(dzp)',
+        xc='LDA',
+        parallel=par,
+        maxiter=25,
+        txt=None)
+    atoms.calc = calc
+    e = atoms.get_potential_energy()
+    assert np.isfinite(e)
+    assert callable(create_lcao_ibzwfs)
+
+    # 2) Noncollinear add_force_contributions: SparseAtomProjectors vs dense
+    if mpi.comm.size == 1:
+        atoms2 = Atoms('H2', positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]],
+                       cell=[4.5, 4.5, 4.5], pbc=True)
+        atoms2.calc = mpi.GPAW(
+            mode='lcao',
+            xc='LDA',
+            symmetry='off',
+            magmoms=[[0.0, 0.0, 0.5], [0.0, 0.0, -0.5]],
+            convergence={'density': 1e-4},
+            txt=None)
+        atoms2.get_potential_energy()
+        dft = atoms2.calc.dft
+        wfs = dft.ibzwfs._wfs_u[0]
+        assert wfs.ncomponents == 4
+        orig_P = wfs.P_aMi
+        if isinstance(orig_P, SparseAtomProjectors):
+            sparse_P = orig_P
+            dense_P = orig_P.layout.empty(orig_P.dims, comm=orig_P.comm)
+            dense_P.data[:] = 0.0
+            for a, _, _ in orig_P.layout.myindices:
+                P_loc, cols = orig_P.get_sparse(a)
+                dense_P[a][:, cols] = P_loc
+        else:
+            dense_P = orig_P
+            nao_loc = dense_P.dims[0]
+            col_idx_a = {
+                a: np.arange(nao_loc, dtype=np.int32)
+                for a, _, _ in dense_P.layout.myindices}
+            blocks_a = {
+                a: dense_P[a].copy()
+                for a, _, _ in dense_P.layout.myindices}
+            sparse_P = SparseAtomProjectors(
+                dense_P.layout, nao_loc, col_idx_a, blocks_a)
+
+        try:
+            monkeypatch.setattr(lcao_forces, '_MAX_TCI_CACHE_BYTES', 0)
+            wfs.P_aMi = sparse_P
+            F_sparse = np.zeros((2, 3))
+            lcao_forces.add_force_contributions(wfs, dft.potential, F_sparse)
+            assert np.isfinite(F_sparse).all()
+
+            wfs.P_aMi = dense_P
+            F_dense = np.zeros((2, 3))
+            lcao_forces.add_force_contributions(wfs, dft.potential, F_dense)
+        finally:
+            wfs.P_aMi = orig_P
+        np.testing.assert_allclose(F_sparse, F_dense, atol=1e-12)

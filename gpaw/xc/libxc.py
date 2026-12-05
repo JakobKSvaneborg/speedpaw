@@ -98,6 +98,7 @@ class LibXC(XCKernel):
         """XC functional allocated in CPU memory"""
         # Invalidate GPU functional. It will be recreated on the next use
         self._device_xc = None
+        self._fhc_disabled = False
 
         self.set_omega()
 
@@ -108,6 +109,7 @@ class LibXC(XCKernel):
             self.type = 'MGGA'
             if self.disable_fhc:
                 ok = self.xc.disable_fhc()
+                self._fhc_disabled = bool(ok)
                 if not ok:
                     warnings.warn(
                         'libxc should be compiled with --disable-fhc' +

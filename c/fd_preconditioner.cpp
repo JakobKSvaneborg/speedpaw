@@ -751,15 +751,24 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         if (n0 > 0) {
             #pragma omp parallel num_threads(safe_threads)
             {
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+                const int nthreads = omp_get_num_threads();
+#else
+                const int tid = 0;
+                const int nthreads = 1;
+#endif
+                const size_t chunk = (n0 + (size_t)nthreads - 1) / (size_t)nthreads;
+                const size_t i0 = std::min(n0, (size_t)tid * chunk);
+                const size_t i1 = std::min(n0, i0 + chunk);
                 std::vector<double> local_max(nin, 0.0);
                 std::vector<double> local_nan(nin, 0.0);
                 for (int b = 0; b < nin; b++) {
                     const double* GPAW_RESTRICT sb = src_scan + (size_t)b * n0;
                     double bmax = 0.0;
                     double nsum = 0.0;
-                    #pragma omp for simd schedule(static) \
-                        reduction(max:bmax) reduction(+:nsum) nowait
-                    for (size_t i = 0; i < n0; i++) {
+                    #pragma omp simd reduction(max:bmax) reduction(+:nsum)
+                    for (size_t i = i0; i < i1; i++) {
                         double v = std::fabs(sb[i]);
                         if (v > bmax)
                             bmax = v;

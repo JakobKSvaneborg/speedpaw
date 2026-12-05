@@ -3,6 +3,7 @@
 #include "extensions.h"
 #include <cstdlib>
 #include <cmath>
+#include <climits>
 
 template <typename T>
 bool _pw_insert(npy_intp nG,
@@ -882,6 +883,127 @@ static void pwlfc_integrate_sep_1_impl(
     }
 }
 
+static bool validate_sep_common(
+    const char *fn_name,
+    PyArrayObject *f_Gs_obj,
+    PyArrayObject *p0_obj,
+    PyArrayObject *p1_obj,
+    PyArrayObject *p2_obj,
+    PyArrayObject *i0_obj,
+    PyArrayObject *i1_obj,
+    PyArrayObject *i2_obj,
+    PyArrayObject *Y_GL_obj,
+    PyArrayObject *l_s_obj,
+    PyArrayObject *a_J_obj,
+    PyArrayObject *s_J_obj,
+    int i0_type,
+    int &nG,
+    int &nJ,
+    int &nL,
+    int &nsplines,
+    int &natoms,
+    npy_intp &expected_nI)
+{
+    if (PyArray_NDIM(f_Gs_obj) != 2 || PyArray_NDIM(Y_GL_obj) != 2 ||
+        PyArray_NDIM(p0_obj) != 2 || PyArray_NDIM(p1_obj) != 2 ||
+        PyArray_NDIM(p2_obj) != 2 ||
+        PyArray_NDIM(i0_obj) != 1 || PyArray_NDIM(i1_obj) != 1 ||
+        PyArray_NDIM(i2_obj) != 1 || PyArray_NDIM(l_s_obj) != 1 ||
+        PyArray_NDIM(a_J_obj) != 1 || PyArray_NDIM(s_J_obj) != 1) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: unexpected array ndim.", fn_name);
+        return false;
+    }
+
+    const npy_intp nG_p = PyArray_DIM(f_Gs_obj, 0);
+    const npy_intp nspl_p = PyArray_DIM(f_Gs_obj, 1);
+    const npy_intp nJ_p = PyArray_DIM(a_J_obj, 0);
+    const npy_intp nL_p = PyArray_DIM(Y_GL_obj, 1);
+    const npy_intp nat_p = PyArray_DIM(p0_obj, 1);
+    const npy_intp n0 = PyArray_DIM(p0_obj, 0);
+    const npy_intp n1 = PyArray_DIM(p1_obj, 0);
+    const npy_intp n2 = PyArray_DIM(p2_obj, 0);
+
+    if (PyArray_DIM(Y_GL_obj, 0) != nG_p ||
+        PyArray_DIM(i0_obj, 0) != nG_p ||
+        PyArray_DIM(i1_obj, 0) != nG_p ||
+        PyArray_DIM(i2_obj, 0) != nG_p ||
+        PyArray_DIM(p1_obj, 1) != nat_p ||
+        PyArray_DIM(p2_obj, 1) != nat_p ||
+        PyArray_DIM(l_s_obj, 0) != nspl_p ||
+        PyArray_DIM(s_J_obj, 0) != nJ_p) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: mismatched array dimensions.", fn_name);
+        return false;
+    }
+    if (nG_p > INT_MAX || nspl_p > INT_MAX || nJ_p > INT_MAX ||
+        nL_p > INT_MAX || nat_p > INT_MAX) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: dimension exceeds int32 range.", fn_name);
+        return false;
+    }
+
+    const npy_int32 *l_s = (const npy_int32*)PyArray_DATA(l_s_obj);
+    for (npy_intp s = 0; s < nspl_p; s++) {
+        npy_int32 l = l_s[s];
+        if (l < 0 || ((npy_intp)l + 1) * ((npy_intp)l + 1) > nL_p) {
+            PyErr_Format(PyExc_ValueError,
+                         "%s: l_s value out of Y_GL range.", fn_name);
+            return false;
+        }
+    }
+
+    const npy_int32 *a_J = (const npy_int32*)PyArray_DATA(a_J_obj);
+    const npy_int32 *s_J = (const npy_int32*)PyArray_DATA(s_J_obj);
+    npy_intp exp_nI = 0;
+    for (npy_intp J = 0; J < nJ_p; J++) {
+        npy_int32 a = a_J[J];
+        npy_int32 s = s_J[J];
+        if (a < 0 || a >= nat_p || s < 0 || s >= nspl_p) {
+            PyErr_Format(PyExc_ValueError,
+                         "%s: a_J or s_J index out of bounds.", fn_name);
+            return false;
+        }
+        exp_nI += 2 * (npy_intp)l_s[s] + 1;
+    }
+
+    auto check_idx = [&](const void *i0p, const void *i1p, const void *i2p,
+                         auto tag) {
+        using T = decltype(tag);
+        const T *p_i0 = (const T*)i0p;
+        const T *p_i1 = (const T*)i1p;
+        const T *p_i2 = (const T*)i2p;
+        for (npy_intp G = 0; G < nG_p; G++) {
+            npy_intp v0 = (npy_intp)p_i0[G];
+            npy_intp v1 = (npy_intp)p_i1[G];
+            npy_intp v2 = (npy_intp)p_i2[G];
+            if (v0 < 0 || v0 >= n0 || v1 < 0 || v1 >= n1 ||
+                v2 < 0 || v2 >= n2) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool idx_ok = (i0_type == NPY_INT16)
+        ? check_idx(PyArray_DATA(i0_obj), PyArray_DATA(i1_obj),
+                    PyArray_DATA(i2_obj), npy_int16(0))
+        : check_idx(PyArray_DATA(i0_obj), PyArray_DATA(i1_obj),
+                    PyArray_DATA(i2_obj), npy_int32(0));
+    if (!idx_ok) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: i0/i1/i2 index out of phase table range.", fn_name);
+        return false;
+    }
+
+    nG = (int)nG_p;
+    nJ = (int)nJ_p;
+    nL = (int)nL_p;
+    nsplines = (int)nspl_p;
+    natoms = (int)nat_p;
+    expected_nI = exp_nI;
+    return true;
+}
+
 PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args)
 {
     PyArrayObject *f_Gs_obj, *p0_obj, *p1_obj, *p2_obj;
@@ -951,17 +1073,32 @@ PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    const int nG = (int)PyArray_DIM(f_Gs_obj, 0);
-    const int nsplines = (int)PyArray_DIM(f_Gs_obj, 1);
-    const int nJ = (int)PyArray_DIM(a_J_obj, 0);
-    const int nL = (int)PyArray_DIM(Y_GL_obj, 1);
-    const int natoms = (int)PyArray_DIM(p0_obj, 1);
+    int nG, nJ, nL, nsplines, natoms;
+    npy_intp expected_nI;
+    if (!validate_sep_common("pwlfc_expand_sep",
+                             f_Gs_obj, p0_obj, p1_obj, p2_obj,
+                             i0_obj, i1_obj, i2_obj, Y_GL_obj,
+                             l_s_obj, a_J_obj, s_J_obj, i0_type,
+                             nG, nJ, nL, nsplines, natoms, expected_nI))
+        return NULL;
+
+    const bool is_complex = (gi_type == c_expected);
+    const npy_intp expected_rows =
+        is_complex ? (npy_intp)nG : 2 * (npy_intp)nG;
+    if (PyArray_NDIM(f_GI_obj) != 2 ||
+        PyArray_DIM(f_GI_obj, 0) != expected_rows ||
+        PyArray_DIM(f_GI_obj, 1) < expected_nI ||
+        PyArray_DIM(f_GI_obj, 1) > INT_MAX) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "pwlfc_expand_sep: invalid f_GI shape.");
+        return NULL;
+    }
     const int nI = (int)PyArray_DIM(f_GI_obj, 1);
 
     if (nG == 0 || nJ == 0)
         Py_RETURN_NONE;
 
-    const bool is_complex = (gi_type == c_expected);
     const bool idx_i16 = (i0_type == NPY_INT16);
     const npy_int32 *l_s = (const npy_int32*)PyArray_DATA(l_s_obj);
     const npy_int32 *a_J = (const npy_int32*)PyArray_DATA(a_J_obj);
@@ -1119,11 +1256,22 @@ PyObject *pwlfc_add_sep_1(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    const int nG = (int)PyArray_DIM(f_Gs_obj, 0);
-    const int nsplines = (int)PyArray_DIM(f_Gs_obj, 1);
-    const int nJ = (int)PyArray_DIM(a_J_obj, 0);
-    const int nL = (int)PyArray_DIM(Y_GL_obj, 1);
-    const int natoms = (int)PyArray_DIM(p0_obj, 1);
+    int nG, nJ, nL, nsplines, natoms;
+    npy_intp expected_nI;
+    if (!validate_sep_common("pwlfc_add_sep_1",
+                             f_Gs_obj, p0_obj, p1_obj, p2_obj,
+                             i0_obj, i1_obj, i2_obj, Y_GL_obj,
+                             l_s_obj, a_J_obj, s_J_obj, i0_type,
+                             nG, nJ, nL, nsplines, natoms, expected_nI))
+        return NULL;
+
+    if (PyArray_SIZE(c_I_obj) < expected_nI ||
+        PyArray_SIZE(a_G_obj) < (npy_intp)nG) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "pwlfc_add_sep_1: c_I or a_G too small.");
+        return NULL;
+    }
     if (nG == 0 || nJ == 0)
         Py_RETURN_NONE;
 
@@ -1295,11 +1443,23 @@ PyObject *pwlfc_integrate_sep_1(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    const int nG = (int)PyArray_DIM(f_Gs_obj, 0);
-    const int nsplines = (int)PyArray_DIM(f_Gs_obj, 1);
-    const int nJ = (int)PyArray_DIM(a_J_obj, 0);
-    const int nL = (int)PyArray_DIM(Y_GL_obj, 1);
-    const int natoms = (int)PyArray_DIM(p0_obj, 1);
+    int nG, nJ, nL, nsplines, natoms;
+    npy_intp expected_nI;
+    if (!validate_sep_common("pwlfc_integrate_sep_1",
+                             f_Gs_obj, p0_obj, p1_obj, p2_obj,
+                             i0_obj, i1_obj, i2_obj, Y_GL_obj,
+                             l_s_obj, a_J_obj, s_J_obj, i0_type,
+                             nG, nJ, nL, nsplines, natoms, expected_nI))
+        return NULL;
+
+    if (PyArray_SIZE(a_G_obj) < (npy_intp)nG ||
+        PyArray_SIZE(b_I_obj) < expected_nI ||
+        PyArray_SIZE(b_I_obj) > INT_MAX) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "pwlfc_integrate_sep_1: a_G or b_I too small.");
+        return NULL;
+    }
     const int nI = (int)PyArray_SIZE(b_I_obj);
 
     const bool idx_i16 = (i0_type == NPY_INT16);

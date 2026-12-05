@@ -112,40 +112,51 @@ def test_w7_gpu_fd_vt_fusion_sources_and_dtype_guards(monkeypatch):
         spy_op.apply(arr_f64, out_f64, vt_xg=vt_f32)
     assert calls == []
 
-    # Backward-compatible 5-arg call when vt is omitted, 6-arg call when given
+    # 7-arg call with vt=None / vt_f64.data.ptr and caller CUDA stream ptr
     spy_op.apply(arr_f64, out_f64)
     spy_op.apply(arr_f64, out_f64, vt_xg=vt_f64)
     assert len(calls) == 2
-    assert len(calls[0]) == 5
-    assert len(calls[1]) == 6
-    assert calls[1][5] == vt_f64.data.ptr
+    assert len(calls[0]) == 7
+    assert calls[0][5] is None and calls[0][6] == 0
+    assert len(calls[1]) == 7
+    assert calls[1][5] == vt_f64.data.ptr and calls[1][6] == 0
 
-    # Verify FDHamiltonian.apply_local_potential uses fused apply_gpu on real
-    # GPU with vt pointer and enforces out.dtype == psit.dtype
-    grid = UGDesc(cell=[4.0, 4.0, 4.0], size=(8, 8, 8), comm=serial_comm)
-    ham = FDHamiltonian(grid, kin_stencil=3, xp=np)
-    ham_calls = []
+    # Verify non-zero caller CUDA stream pointer is forwarded across both paths
+    _SpyXP.cuda = SimpleNamespace(
+        get_current_stream=lambda: SimpleNamespace(ptr=0xBEEF))
+    try:
+        spy_op.apply(arr_f64, out_f64, vt_xg=vt_f64)
+        assert len(calls) == 3 and calls[2][6] == 0xBEEF
 
-    class _HamSpyOp:
-        def apply_gpu(self, *args):
-            ham_calls.append(args)
+        # Verify FDHamiltonian.apply_local_potential uses fused apply_gpu on
+        # real GPU with vt and stream pointers and enforces out.dtype
+        grid = UGDesc(cell=[4.0, 4.0, 4.0], size=(8, 8, 8), comm=serial_comm)
+        ham = FDHamiltonian(grid, kin_stencil=3, xp=np)
+        ham_calls = []
 
-    ham.kin = SimpleNamespace(
-        xp=_SpyXP,
-        dtype=float,
-        shape=(8, 8, 8),
-        operator=_HamSpyOp(),
-    )
-    monkeypatch.setattr(fd_ham_mod, 'cupy_is_fake', False)
-    psit_u = grid.empty(2, xp=np)
-    vt_u = grid.empty(xp=np)
-    out_u = grid.empty(2, xp=np)
-    psit_u.data = arr_f64
-    vt_u.data = vt_f64
-    out_u.data = out_f64
-    ham.apply_local_potential(vt_u, psit_u, out_u)
-    assert len(ham_calls) == 1 and len(ham_calls[0]) == 6
-    assert ham_calls[0][5] == vt_f64.data.ptr
+        class _HamSpyOp:
+            def apply_gpu(self, *args):
+                ham_calls.append(args)
+
+        ham.kin = SimpleNamespace(
+            xp=_SpyXP,
+            dtype=float,
+            shape=(8, 8, 8),
+            operator=_HamSpyOp(),
+        )
+        monkeypatch.setattr(fd_ham_mod, 'cupy_is_fake', False)
+        psit_u = grid.empty(2, xp=np)
+        vt_u = grid.empty(xp=np)
+        out_u = grid.empty(2, xp=np)
+        psit_u.data = arr_f64
+        vt_u.data = vt_f64
+        out_u.data = out_f64
+        ham.apply_local_potential(vt_u, psit_u, out_u)
+        assert len(ham_calls) == 1 and len(ham_calls[0]) == 7
+        assert ham_calls[0][5] == vt_f64.data.ptr
+        assert ham_calls[0][6] == 0xBEEF
+    finally:
+        del _SpyXP.cuda
 
     out_bad = UGDesc(cell=[4.0, 4.0, 4.0], size=(8, 8, 8),
                      dtype=complex, comm=serial_comm).empty(2, xp=np)
@@ -314,39 +325,45 @@ def test_w7_hybrid_q1_cache_matmul_and_nschse_vram_gate(mpi):
     q_cached_1 = _get_species_q1_fwd_4d(
         psit, [0, 1], 2, 3, 5, [0, 2], np.array([0, 2]), np.array([0, 2]),
         eikR1, np, np.complex128)
+    raw_1 = next(iter(psit._species_q1_cache.values()))
     q_cached_2 = _get_species_q1_fwd_4d(
         psit, [0, 1], 2, 3, 5, [0, 2], np.array([0, 2]), np.array([0, 2]),
         eikR1.copy(), np, np.complex128)
     assert np.allclose(q_cached_1, q_ref, atol=1e-14)
-    assert q_cached_2 is q_cached_1
+    assert np.allclose(q_cached_2, q_cached_1, atol=1e-14)
+    assert len(psit._species_q1_cache) == 1
+    assert next(iter(psit._species_q1_cache.values())) is raw_1
 
-    # Phase change invalidates phased entry cleanly
+    # Phase change reuses unphased raw cache without host sync
     eikR2 = np.exp(1j * rng.random(2)).conj()
     q_phase = _get_species_q1_fwd_4d(
         psit, [0, 1], 2, 3, 5, [0, 2], np.array([0, 2]), np.array([0, 2]),
         eikR2, np, np.complex128)
-    assert q_phase is not q_cached_1
+    assert next(iter(psit._species_q1_cache.values())) is raw_1
     q_ref2 = np.empty((2, 3, 2, 5), dtype=np.complex128)
     for s_i, a in enumerate([0, 1]):
         q_ref2[s_i] = np.moveaxis(Q1_aniL[a][[0, 2]], 0, 1) * eikR2[s_i]
     assert np.allclose(q_phase, q_ref2, atol=1e-14)
 
-    # Replacing orbital array invalidates cache cleanly
+    # Replacing orbital array invalidates raw cache cleanly
     Q1_aniL[0] = rng.normal(size=(4, 3, 5)) + 1j * rng.normal(size=(4, 3, 5))
     q_new_orb = _get_species_q1_fwd_4d(
         psit, [0, 1], 2, 3, 5, [0, 2], np.array([0, 2]), np.array([0, 2]),
         eikR1, np, np.complex128)
-    assert q_new_orb is not q_cached_1
+    raw_2 = list(psit._species_q1_cache.values())[-1]
+    assert raw_2 is not raw_1
     assert np.allclose(
         q_new_orb[0], np.moveaxis(Q1_aniL[0][[0, 2]], 0, 1) * eikR1[0],
         atol=1e-14)
 
-    # Replacing kpt_c invalidates cache cleanly
+    # Replacing kpt_c invalidates raw cache cleanly
     psit.kpt_c = np.array([0.2, 0.2, 0.3])
     q_new_kpt = _get_species_q1_fwd_4d(
         psit, [0, 1], 2, 3, 5, [0, 2], np.array([0, 2]), np.array([0, 2]),
         eikR1, np, np.complex128)
-    assert q_new_kpt is not q_new_orb
+    raw_3 = list(psit._species_q1_cache.values())[-1]
+    assert raw_3 is not raw_2
+    assert q_new_kpt.shape == q_new_orb.shape
 
     # Matmul algebraic parity checks matching ibz2bz, _apply3, and _exx_part
     Delta = rng.normal(size=(6, 6, 9))
@@ -486,6 +503,29 @@ def test_w7_xc_scan_exactness_and_fallbacks():
     assert not evaluate_scan_nspins1_gpu(
         e_a.astype(np.float32), n_a, vr_a, s_a, vs_a, t_a, vt_a, _FakeXP)
 
+    # 4D regular-grid shape (1, nx, ny, nz) must also match & dispatch
+    nx, ny, nz = 2, 3, 4
+    n4 = nx * ny * nz
+    e_4 = np.empty((nx, ny, nz))
+    n_4 = np.ones((1, nx, ny, nz))
+    vr_4 = np.zeros((1, nx, ny, nz))
+    s_4 = np.ones((1, nx, ny, nz))
+    vs_4 = np.zeros((1, nx, ny, nz))
+    t_4 = np.ones((1, nx, ny, nz))
+    vt_4 = np.zeros((1, nx, ny, nz))
+    launched.clear()
+    assert evaluate_scan_nspins1_gpu(
+        e_4, n_4, vr_4, s_4, vs_4, t_4, vt_4, _FakeXP)
+    assert len(launched) == 1
+    assert launched[0][2][-1] == np.int64(n4)
+
+    # Verify LibXC._fhc_disabled gates is_gpu_scan_supported
+    scan_xc = XC('SCAN')
+    if getattr(scan_xc.kernel, '_fhc_disabled', False):
+        assert is_gpu_scan_supported(scan_xc, 1)
+    scan_xc.kernel._fhc_disabled = False
+    assert not is_gpu_scan_supported(scan_xc, 1)
+
 
 def test_w7_pw_hybrid_scf_smoke_parity():
     """Verify PW HSE06 tiny SCF runs cleanly with matmul + Q1 cache."""
@@ -496,3 +536,58 @@ def test_w7_pw_hybrid_scf_smoke_parity():
     atoms.calc = calc
     e_h2 = atoms.get_potential_energy()
     assert np.isfinite(e_h2)
+
+
+def test_w7_gpu_fd_complex_asymmetric_skip_only_and_scan_4d(mpi):
+    """Real-CUDA check: asymmetric complex FD+vt (SKIP/ONLY) & 4D GPU SCAN."""
+    if cupy_is_fake or not _HAS_GPU_XP:
+        pytest.skip('Requires real CuPy CUDA runtime')
+    xp = _GPU_XP
+    # Asymmetric grid & domain decomposition triggers SKIP/ONLY halos when
+    # running on MPI>1, plus single-rank verification on asymmetric bounds
+    grid = UGDesc(
+        cell=[5.0, 5.5, 6.0], size=(9, 11, 13),
+        kpt=[0.1, -0.2, 0.3], dtype=complex, comm=mpi.comm)
+    rng = np.random.default_rng(770 + mpi.comm.rank)
+    psit_cpu = grid.empty(4, xp=np)
+    psit_cpu.data[:] = (rng.normal(size=psit_cpu.data.shape)
+                        + 1j * rng.normal(size=psit_cpu.data.shape))
+    vt_cpu = UGDesc(
+        cell=[5.0, 5.5, 6.0], size=(9, 11, 13),
+        dtype=float, comm=mpi.comm).empty(xp=np)
+    vt_cpu.data[:] = rng.normal(size=vt_cpu.data.shape)
+    out_cpu = grid.empty(4, xp=np)
+    ham_cpu = FDHamiltonian(grid, kin_stencil=3, xp=np)
+    ham_cpu.apply_local_potential(vt_cpu, psit_cpu, out_cpu)
+
+    psit_gpu = psit_cpu.to_xp(xp)
+    vt_gpu = vt_cpu.to_xp(xp)
+    out_gpu = grid.empty(4, xp=xp)
+    ham_gpu = FDHamiltonian(grid, kin_stencil=3, xp=xp)
+    ham_gpu.apply_local_potential(vt_gpu, psit_gpu, out_gpu)
+    np.testing.assert_allclose(as_np(out_gpu.data), out_cpu.data, atol=1e-11)
+
+    # Regular 4D grid SCAN kernel parity on real GPU
+    scan_xc = XC('SCAN')
+    if is_gpu_scan_supported(scan_xc, 1):
+        nx, ny, nz = 3, 4, 5
+        n_4 = xp.asarray(rng.uniform(0.05, 1.5, size=(1, nx, ny, nz)))
+        s_4 = xp.asarray(rng.uniform(0.01, 0.8, size=(1, nx, ny, nz)))
+        t_4 = xp.asarray(rng.uniform(0.1, 2.0, size=(1, nx, ny, nz)))
+        e_g = xp.zeros((nx, ny, nz), dtype=np.float64)
+        dn_g = xp.zeros_like(n_4)
+        ds_g = xp.zeros_like(s_4)
+        dt_g = xp.zeros_like(t_4)
+        ok = evaluate_scan_nspins1_gpu(
+            e_g, n_4, dn_g, s_4, ds_g, t_4, dt_g, xp)
+        assert ok
+        e_ref = np.zeros((nx, ny, nz), dtype=np.float64)
+        dn_ref = np.zeros((1, nx, ny, nz), dtype=np.float64)
+        ds_ref = np.zeros((1, nx, ny, nz), dtype=np.float64)
+        dt_ref = np.zeros((1, nx, ny, nz), dtype=np.float64)
+        scan_xc.kernel.calculate(
+            e_ref, as_np(n_4), dn_ref, as_np(s_4), ds_ref, as_np(t_4), dt_ref)
+        np.testing.assert_allclose(as_np(e_g), e_ref, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(as_np(dn_g), dn_ref, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(as_np(ds_g), ds_ref, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(as_np(dt_g), dt_ref, rtol=1e-11, atol=1e-12)

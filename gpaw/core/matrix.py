@@ -1612,6 +1612,26 @@ class CuPyDistribution(MatrixDistribution):
         return eig_M
 
 
+def root_invcholesky(matrix: Matrix, domain_comm) -> None:
+    """Run ``matrix.invcholesky()`` on root rank and propagate errors."""
+    if domain_comm.size <= 1:
+        matrix.invcholesky()
+        return
+    err: BaseException | None = None
+    ok = np.ones(1, dtype=int)
+    if domain_comm.rank == 0:
+        try:
+            matrix.invcholesky()
+        except BaseException as exc:
+            ok[0] = 0
+            err = exc
+    domain_comm.broadcast(ok, 0)
+    if ok[0] == 0:
+        if err is not None:
+            raise err
+        raise RuntimeError('Matrix invcholesky failed on root domain rank')
+
+
 def mmm_nn(m1, m2, m3, alpha, beta, mmm):
     """Parallel matrix-matrix multiplication.
 

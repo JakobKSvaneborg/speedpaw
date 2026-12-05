@@ -74,7 +74,10 @@ class _StreamingPsiTHG:
         """Parse an array/bool/list selector for a single axis."""
         if isinstance(idx, (bool, np.bool_)):
             return 'bool0d', bool(idx)
-        arr = np.asarray(idx)
+        if isinstance(idx, (list, tuple)) and len(idx) == 0:
+            arr = np.empty(0, dtype=int)
+        else:
+            arr = np.asarray(idx)
         if arr.dtype == bool:
             if arr.ndim == 0:
                 return 'bool0d', bool(arr)
@@ -103,6 +106,14 @@ class _StreamingPsiTHG:
         if isinstance(item, tuple):
             if len(item) == 0:
                 return np.asarray(self)
+            for x in item:
+                if x is None or x is Ellipsis or isinstance(x, slice):
+                    continue
+                if isinstance(x, (bool, np.bool_)):
+                    return np.asarray(self)[item]
+                arr = np.asarray(x)
+                if arr.dtype == bool and arr.ndim != 1:
+                    return np.asarray(self)[item]
             # Expand Ellipsis at most once
             n_ell = sum(1 for x in item if x is Ellipsis)
             if n_ell > 1:

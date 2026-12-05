@@ -1637,6 +1637,8 @@ class BSEBackend:
                     del W_GG, W_GG_c
 
                     qG_Gv = qpd_q.get_reciprocal_vectors(add_q=True)
+                    paw_cache_bytes += (
+                        int(qG_Gv.nbytes) + _pawcorr_nbytes(pawcorr_q))
                     N_c = qpd_q.gd.N_c
                     i_cG_q = np.unravel_index(qpd_q.Q_qG[0], N_c)
 
@@ -1686,6 +1688,7 @@ class BSEBackend:
                                     i_cG_rot + sv_c[:, np.newaxis],
                                     N_c, 'wrap')
                                 shift_cache[kv] = I_Gv
+                                paw_cache_bytes += int(I_Gv.nbytes)
 
                             shift_c = k1_c_c + q_rot_c - k2_c_c
                             assert np.allclose(shift_c.round(), shift_c)
@@ -1697,6 +1700,7 @@ class BSEBackend:
                                     i_cG_rot + sc_c[:, np.newaxis],
                                     N_c, 'wrap')
                                 shift_cache[kc] = I_Gc
+                                paw_cache_bytes += int(I_Gc.nbytes)
 
                             k_entries.append((ik1, iK1, iK2, I_Gv, I_Gc))
                         iq_bz_list.append(
@@ -1741,6 +1745,8 @@ class BSEBackend:
                             self.nv * self.nv * max_nG, dtype=complex)
                         rho4_out_flat = np.empty(
                             self.nc * self.nc * max_nG, dtype=complex)
+                        scratch_bytes += int(
+                            rho3_out_flat.nbytes + rho4_out_flat.nbytes)
 
             def matvec(x_loc: np.ndarray) -> np.ndarray:
                 nonlocal rho_cache_bytes
@@ -1769,10 +1775,10 @@ class BSEBackend:
                     nc_out = self.nc
                     nvc = nv_out * nc_out
 
+                    spill_err: Exception | None = None
                     if self.myKsize > 0 and iq_entries:
                         y_dir_loc = np.zeros(
                             (self.myKsize, nv_out, nc_out), dtype=complex)
-                        spill_err: Exception | None = None
 
                         for (iq_idx, qpd_q, pawcorr_q,
                              qG_Gv, iq_bz_list) in iq_entries:
@@ -1965,7 +1971,9 @@ class BSEBackend:
                                                 + scratch_bytes
                                                 + entry_bytes <= total_budget):
                                             rho_cache[cache_key] = (
-                                                rho3_conj, rho4_c2, eff_sign)
+                                                rho3_conj.copy(),
+                                                rho4_c2.copy(),
+                                                eff_sign)
                                             rho_cache_bytes += entry_bytes
 
                                     np.matmul(
@@ -1981,25 +1989,21 @@ class BSEBackend:
 
                             _flush_batch()
 
-                        if has_spill:
-                            if comm.size > 1:
-                                if comm.max_scalar(
-                                        1 if spill_err is not None else 0):
-                                    if spill_err is not None:
-                                        raise spill_err
-                                    raise RuntimeError(
-                                        'BSE Haydock W spill I/O failed on '
-                                        'a peer rank.')
-                            elif spill_err is not None:
-                                raise spill_err
+                        if spill_err is None:
+                            y_dir_loc *= (factor / vol)
+                            y_loc += df_sqrt_loc * y_dir_loc.reshape(mySsize)
 
-                        y_dir_loc *= (factor / vol)
-                        y_loc += df_sqrt_loc * y_dir_loc.reshape(mySsize)
-                    elif has_spill and comm.size > 1:
-                        if comm.max_scalar(0):
-                            raise RuntimeError(
-                                'BSE Haydock W spill I/O failed on '
-                                'a peer rank.')
+                    if has_spill:
+                        if comm.size > 1:
+                            if comm.max_scalar(
+                                    1 if spill_err is not None else 0):
+                                if spill_err is not None:
+                                    raise spill_err
+                                raise RuntimeError(
+                                    'BSE Haydock W spill I/O failed on '
+                                    'a peer rank.')
+                        elif spill_err is not None:
+                            raise spill_err
 
                 if comm.size == 1:
                     y_S = y_loc
