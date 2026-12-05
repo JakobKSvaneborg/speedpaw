@@ -5,13 +5,14 @@ from functools import partial
 import numpy as np
 
 from gpaw import debug
-from gpaw.core.matrix import Matrix
+import gpaw.cgpaw as cgpaw
+from gpaw.core.matrix import HAS_SCALAPACK, Matrix, create_distribution
 from gpaw.gpu import as_np
 from gpaw.new import prod, tracectx
-from gpaw.new.pwfd.eigensolver import PWFDEigensolver, calculate_residuals
+from gpaw.new.pwfd.eigensolver import (
+    PWFDEigensolver, calculate_residuals)
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
-from gpaw.typing import Array2D
 
 
 class Davidson(PWFDEigensolver):
@@ -45,7 +46,8 @@ class Davidson(PWFDEigensolver):
         wfs = ibzwfs._wfs_u[0]
         b = wfs.psit_nX.mydims[0]
         dtype_size = wfs.psit_nX.data.dtype.itemsize
-        band_bytes = float(b) * max(1, prod(ibzwfs.get_max_shape())) * dtype_size
+        band_bytes = (
+            float(b) * max(1, prod(ibzwfs.get_max_shape())) * dtype_size)
         band_bytes = int(ibzwfs.comm.max_scalar(float(band_bytes)))
         self.maintain_hp = (
             wfs.xp is not np and
@@ -62,18 +64,39 @@ class Davidson(PWFDEigensolver):
         xp = ibzwfs.xp
         dtype = ibzwfs.dtype
 
-        # H and S have everything on rank-0 of domain-band comm:
-        self.H_NN = Matrix(2 * B, 2 * B, dtype=dtype, xp=xp,
-                           dist=(self.domain_band_comm,
-                                 -1, 1,
-                                 2 * B, 2 * B))
-        self.S_NN = self.H_NN.new()
+        # H and S: BLACS-native 2D grid when distributed ScaLAPACK is active,
+        # otherwise gathered on rank-0 of domain-band comm:
+        _slcomm, sl_r, sl_c, sl_b = self.scalapack_parameters
+        self._blacs_native = (
+            xp is np and HAS_SCALAPACK and
+            sl_r * sl_c > 1 and
+            np.dtype(dtype) in (np.float64, np.complex128))
+        if self._blacs_native:
+            self.H_NN = Matrix(2 * B, 2 * B, dtype=dtype, xp=xp,
+                               dist=(self.domain_band_comm,
+                                     sl_r, sl_c, sl_b, sl_b))
+            self.S_NN = self.H_NN.new()
+            self.H_NN.data[:] = 0.0
+            self.S_NN.data[:] = 0.0
+            blocksize_r = (B + band_comm.size - 1) // band_comm.size
+            self._M_db_dist = create_distribution(
+                B, B, self.domain_band_comm,
+                band_comm.size, ibzwfs.domain_comm.size,
+                blocksize_r, B, xp=np)
+        else:
+            self.H_NN = Matrix(2 * B, 2 * B, dtype=dtype, xp=xp,
+                               dist=(self.domain_band_comm,
+                                     -1, 1,
+                                     2 * B, 2 * B))
+            self.S_NN = self.H_NN.new()
+            self._M_db_dist = None
 
         self.M_nn = Matrix(B, B, dtype=dtype,
                            dist=(band_comm, band_comm.size),
                            xp=xp)
         self.M2_nn = self.M_nn.new()
-        self.M0_nn = self.M_nn.new(dist=(band_comm, 1, 1))
+        self.M0_nn = (None if self._blacs_native
+                      else self.M_nn.new(dist=(band_comm, 1, 1)))
         self._cached_layout = None
         self._cached_P_dims = None
         self._P2_ani = None
@@ -148,12 +171,40 @@ class Davidson(PWFDEigensolver):
                             wfs.myeig_n,
                             dH, dS_aii, P2_ani, P3_ani)
 
-        def copy(C_nn: Array2D, M_nn: Matrix) -> None:
+        def _redist_to_nn(M_nn: Matrix, dst_NN: Matrix,
+                          row_off: int, col_off: int) -> None:
+            ctx = int(self._M_db_dist.desc[1])
+            M_db = Matrix(
+                B, B, dtype=M_nn.dtype, dist=self._M_db_dist,
+                data=M_nn.data if domain_comm.rank == 0 else None,
+                xp=np)
+            cgpaw.scalapack_redist(
+                self._M_db_dist.desc, dst_NN.dist.desc,
+                M_db.data, dst_NN.data,
+                B, B, 1, 1, col_off + 1, row_off + 1, ctx, 'G')
+
+        def _redist_from_nn(src_NN: Matrix, M_nn: Matrix,
+                            row_off: int, col_off: int) -> None:
+            ctx = int(self._M_db_dist.desc[1])
+            M_db = Matrix(
+                B, B, dtype=M_nn.dtype, dist=self._M_db_dist,
+                data=M_nn.data if domain_comm.rank == 0 else None,
+                xp=np)
+            cgpaw.scalapack_redist(
+                src_NN.dist.desc, self._M_db_dist.desc,
+                src_NN.data, M_db.data,
+                B, B, col_off + 1, row_off + 1, 1, 1, ctx, 'G')
+
+        def copy(dst_NN: Matrix, row_off: int, col_off: int,
+                 M_nn: Matrix) -> None:
             domain_comm.sum(M_nn.data, 0)
-            if domain_comm.rank == 0:
+            if self._blacs_native:
+                _redist_to_nn(M_nn, dst_NN, row_off, col_off)
+            elif domain_comm.rank == 0:
                 M_nn.redist(M0_nn)
                 if band_comm.rank == 0:
-                    C_nn[:] = M0_nn.data
+                    dst_NN.data[row_off:row_off + B,
+                                col_off:col_off + B] = M0_nn.data
 
         for i in range(self.niter):
             if i == self.niter - 1:  # last iteration
@@ -185,25 +236,34 @@ class Davidson(PWFDEigensolver):
             dH(P2_ani, out_ani=P3_ani)
             P2_ani.matrix.multiply(P3_ani, opb='C', symmetric=True, beta=1,
                                    out=M2_nn)
-            copy(H_NN.data[B:, B:], M2_nn)
+            copy(H_NN, B, B, M2_nn)
 
             # <psi2 | H | psi>
             P3_ani.matrix.multiply(P_ani, opb='C', beta=1.0, out=M_nn)
-            copy(H_NN.data[B:, :B], M_nn)
+            copy(H_NN, B, 0, M_nn)
 
             # <psi2 | S | psi2>
             me(psit2_nX, psit2_nX)
             P2_ani.block_diag_multiply(dS_aii, out_ani=P3_ani)
             P2_ani.matrix.multiply(P3_ani, opb='C', symmetric=True, beta=1,
                                    out=M_nn)
-            copy(S_NN.data[B:, B:], M_nn)
+            copy(S_NN, B, B, M_nn)
 
             # <psi2 | S | psi>
             me(psit2_nX, psit_nX)
             P3_ani.matrix.multiply(P_ani, opb='C', beta=1.0, out=M_nn)
-            copy(S_NN.data[B:, :B], M_nn)
+            copy(S_NN, B, 0, M_nn)
 
-            if is_domain_band_master:
+            if self._blacs_native:
+                if domain_comm.rank == 0:
+                    M_nn.data[:] = 0.0
+                    M_nn.add_to_diagonal(eig_n)
+                _redist_to_nn(M_nn, H_NN, 0, 0)
+                if domain_comm.rank == 0:
+                    M_nn.data[:] = 0.0
+                    M_nn.add_to_diagonal(1.0)
+                _redist_to_nn(M_nn, S_NN, 0, 0)
+            elif is_domain_band_master:
                 H_NN.data[:B, :B] = xp.diag(eig_n)
                 S_NN.data[:B, :B] = xp.eye(B)
             # This may convert eigenvalues from single to double:
@@ -211,11 +271,17 @@ class Davidson(PWFDEigensolver):
                                  limit=B,
                                  scalapack=self.scalapack_parameters)
             wfs.eig_n = as_np(eig_n)
-            if is_domain_band_master:
-                M0_nn.data[:] = H_NN.data[:B, :B]
-                M0_nn.complex_conjugate()
-            M0_nn.redist(M_nn)
-            domain_comm.broadcast(M_nn.data, 0)
+            if self._blacs_native:
+                _redist_from_nn(H_NN, M_nn, 0, 0)
+                if domain_comm.rank == 0:
+                    M_nn.complex_conjugate()
+                domain_comm.broadcast(M_nn.data, 0)
+            else:
+                if is_domain_band_master:
+                    M0_nn.data[:] = H_NN.data[:B, :B]
+                    M0_nn.complex_conjugate()
+                M0_nn.redist(M_nn)
+                domain_comm.broadcast(M_nn.data, 0)
 
             with tracectx('Rotate Psi'):
                 M_nn.multiply(psit_nX, out=psit_nX,
@@ -225,7 +291,11 @@ class Davidson(PWFDEigensolver):
                     M_nn.multiply(Hpsit_nX, out=Hpsit_nX,
                                   data_buffer=data_buffer)
 
-                if domain_comm.rank == 0:
+                if self._blacs_native:
+                    _redist_from_nn(H_NN, M_nn, 0, B)
+                    if domain_comm.rank == 0:
+                        M_nn.complex_conjugate()
+                elif domain_comm.rank == 0:
                     if band_comm.rank == 0:
                         M0_nn.data[:] = H_NN.data[:B, B:]
                         M0_nn.complex_conjugate()

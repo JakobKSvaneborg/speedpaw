@@ -10,7 +10,7 @@ from gpaw import debug
 # from gpaw.typing import Array2D
 from gpaw.core import PWDesc  # , PWArray
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import as_np, cupy_is_fake
+from gpaw.gpu import as_np, cupy_is_fake, gpu_gemm
 from gpaw.new import prod, tracectx  # , trace
 from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
@@ -49,18 +49,38 @@ def _gpu_free_vram_bytes(xp) -> int:
 
 def _align_pw_blocksize(target: int, S: int, max_allowed: int) -> int:
     """Align PW blocksize to a multiple or divisor of domain size S."""
-    if S <= 1 or S > 128:
+    if S <= 1:
         return min(target, max_allowed) if max_allowed > 0 else target
-    aligned = ((max(1, target) + S - 1) // S) * S
-    if aligned <= max_allowed:
-        return aligned
-    mult = (max_allowed // S) * S
-    if mult >= S:
-        return mult
-    for d in range(min(S, max_allowed), 0, -1):
-        if S % d == 0:
-            return d
-    return max(1, max_allowed)
+    if S <= 128:
+        aligned = ((max(1, target) + S - 1) // S) * S
+        if aligned <= max_allowed:
+            return aligned
+        mult = (max_allowed // S) * S
+        if mult >= S:
+            return mult
+        for d in range(min(S, max_allowed), 0, -1):
+            if S % d == 0:
+                return d
+        return max(1, max_allowed)
+    # For S > 128, find a clean divisor of S within cap to avoid O(S^3)
+    # block eigensolves while preserving load balance without a cliff at 129.
+    cap = min(max_allowed, 128) if max_allowed > 0 else 128
+    best_ge = None
+    best_le = 1
+    limit = min(cap, int(S**0.5))
+    for i in range(1, limit + 1):
+        if S % i == 0:
+            for d in (i, S // i):
+                if d <= cap:
+                    if d >= target and (best_ge is None or d < best_ge):
+                        best_ge = d
+                    if d > best_le:
+                        best_le = d
+    if best_ge is not None:
+        return best_ge
+    if best_le >= min(max(1, target), 16):
+        return best_le
+    return min(target, max_allowed) if max_allowed > 0 else target
 
 
 class PPCG(PWFDEigensolver):
@@ -201,6 +221,9 @@ class PPCG(PWFDEigensolver):
             if 1 < S <= 128:
                 self.max_blocksize = int(
                     np.ceil(self.max_blocksize / S)) * S
+            elif S > 128:
+                self.max_blocksize = _align_pw_blocksize(
+                    self.max_blocksize, S, max(self.max_blocksize, 128))
 
         super()._initialize(ibzwfs)
         band_bytes = float(b) * band_bytes_one
@@ -237,6 +260,8 @@ class PPCG(PWFDEigensolver):
         self._HPbuf_abi = None
         self._buff_bX_buf = None
         self._Hbuff_bX_buf = None
+        self._rot_X_buf = None
+        self._rot_P_buf = None
         self._hs_allreduce_buf = None
         self._eye_fallback_cache: dict[tuple, object] = {}
         self._block_matrices: dict[tuple[int, int], tuple] = {}
@@ -774,7 +799,80 @@ class PPCG(PWFDEigensolver):
                                              0.0, P_mat[block_slice])
                         else:
                             guard_gpu = (xp is not np and not cupy_is_fake)
-                            if update_cg:
+                            if guard_gpu and is_slice:
+                                x_cols = psit_mat.shape[1]
+                                p_cols = P_mat.shape[1]
+                                need_rx = 2 * block * x_cols
+                                if (self._rot_X_buf is None or
+                                        self._rot_X_buf.size < need_rx or
+                                        self._rot_X_buf.dtype !=
+                                        psit_mat.dtype):
+                                    self._rot_X_buf = xp.empty(
+                                        2 * self.blocksize * x_cols,
+                                        dtype=psit_mat.dtype)
+                                need_rp = 2 * block * p_cols
+                                if (self._rot_P_buf is None or
+                                        self._rot_P_buf.size < need_rp or
+                                        self._rot_P_buf.dtype !=
+                                        P_mat.dtype):
+                                    self._rot_P_buf = xp.empty(
+                                        2 * self.blocksize * p_cols,
+                                        dtype=P_mat.dtype)
+                                rx1 = self._rot_X_buf[
+                                    :block * x_cols].reshape((block, x_cols))
+                                rx2 = self._rot_X_buf[
+                                    block * x_cols:need_rx].reshape(
+                                        (block, x_cols))
+                                rp1 = self._rot_P_buf[
+                                    :block * p_cols].reshape((block, p_cols))
+                                rp2 = self._rot_P_buf[
+                                    block * p_cols:need_rp].reshape(
+                                        (block, p_cols))
+                                if update_cg:
+                                    if has_X:
+                                        gpu_gemm('N', 'N', cmin[:, :block],
+                                                 buff_mat[:block], rx1,
+                                                 1.0, 0.0)
+                                        gpu_gemm('N', 'N', cmin[:, block:],
+                                                 buff_mat[block:nblocks], rx2,
+                                                 1.0, 0.0)
+                                        Pn_mat[block_slice] = xp.where(
+                                            ok_dev, rx2, Pn_mat[block_slice])
+                                        rx1 += rx2
+                                        psit_mat[block_slice] = xp.where(
+                                            ok_dev, rx1, psit_mat[block_slice])
+                                    if has_P:
+                                        gpu_gemm('N', 'N', cmin[:, :block],
+                                                 Pbuf_mat[:block], rp1,
+                                                 1.0, 0.0)
+                                        gpu_gemm('N', 'N', cmin[:, block:],
+                                                 Pbuf_mat[block:nblocks], rp2,
+                                                 1.0, 0.0)
+                                        P3_mat[block_slice] = xp.where(
+                                            ok_dev, rp2, P3_mat[block_slice])
+                                        rp1 += rp2
+                                        P_mat[block_slice] = xp.where(
+                                            ok_dev, rp1, P_mat[block_slice])
+                                    if self.maintain_hp and has_X:
+                                        gpu_gemm('N', 'N', cmin[:, block:],
+                                                 Hbuff_mat[:nblocks - block],
+                                                 rx2, 1.0, 0.0)
+                                        HP_mat[block_slice] = xp.where(
+                                            ok_dev, rx2, HP_mat[block_slice])
+                                else:
+                                    if has_X:
+                                        gpu_gemm('N', 'N', cmin,
+                                                 buff_mat[:nblocks], rx1,
+                                                 1.0, 0.0)
+                                        psit_mat[block_slice] = xp.where(
+                                            ok_dev, rx1, psit_mat[block_slice])
+                                    if has_P:
+                                        gpu_gemm('N', 'N', cmin,
+                                                 Pbuf_mat[:nblocks], rp1,
+                                                 1.0, 0.0)
+                                        P_mat[block_slice] = xp.where(
+                                            ok_dev, rp1, P_mat[block_slice])
+                            elif update_cg:
                                 buff_mat[:block] = (
                                     cmin[:, :block] @ buff_mat[:block])
                                 Pbuf_mat[:block] = (

@@ -623,14 +623,71 @@ class PWFDWaveFunctions(WaveFunctions, XP):
 
         return dipole_nnv
 
-    def gather_wave_function_coefficients(self) -> np.ndarray | None:
-        psit_nX = self.psit_nX.gather()  # gather X
-        if psit_nX is not None:
-            data_nX = psit_nX.matrix.gather()  # gather n
-            if data_nX is not None:
-                # XXX PW-gamma-point mode: float or complex matrix.dtype?
-                return data_nX.data.view(
-                    psit_nX.data.dtype).reshape((-1,) + psit_nX.data.shape[1:])
+    def gather_wave_function_coefficients(
+            self,
+            n1: int = 0,
+            n2: int | None = None) -> np.ndarray | None:
+        if n2 is None:
+            n2 = self.nbands
+        band_comm = self.psit_nX.comm
+        domain_comm = self.psit_nX.desc.comm
+        if n1 == 0 and n2 == self.nbands:
+            if band_comm.size == 1 and domain_comm.size == 1:
+                return as_np(self.psit_nX.data)
+            psit_nX = self.psit_nX.gather()  # gather X
+            if psit_nX is not None:
+                data_nX = psit_nX.matrix.gather()  # gather n
+                if data_nX is not None:
+                    # XXX PW-gamma-point mode: float or complex matrix.dtype?
+                    return data_nX.data.view(
+                        psit_nX.data.dtype).reshape(
+                            (-1,) + psit_nX.data.shape[1:])
+            return None
+
+        mynbands = (self.nbands + band_comm.size - 1) // band_comm.size
+        b1 = min(band_comm.rank * mynbands, self.nbands)
+        b2 = min((band_comm.rank + 1) * mynbands, self.nbands)
+        loc_1 = max(0, min(b2 - b1, n1 - b1))
+        loc_2 = max(loc_1, min(b2 - b1, n2 - b1))
+        loc_cnt = loc_2 - loc_1
+
+        if domain_comm.size == 1:
+            local_nX = np.ascontiguousarray(
+                as_np(self.psit_nX.data[loc_1:loc_2]))
+        elif loc_cnt > 0:
+            gathered_sub = self.psit_nX[loc_1:loc_2].gather()
+            local_nX = (np.ascontiguousarray(as_np(gathered_sub.data))
+                        if gathered_sub is not None else None)
+        else:
+            gshape = self.array_shape(global_shape=True)
+            local_nX = (
+                np.empty((0,) + gshape, dtype=self.psit_nX.data.dtype)
+                if domain_comm.rank == 0 else None)
+
+        if domain_comm.rank != 0:
+            return None
+
+        if band_comm.size == 1:
+            return local_nX
+
+        assert local_nX is not None
+        if band_comm.rank == 0:
+            out_nX = np.empty((n2 - n1,) + local_nX.shape[1:],
+                              dtype=local_nX.dtype)
+            for r in range(band_comm.size):
+                rb1 = min(r * mynbands, self.nbands)
+                rb2 = min((r + 1) * mynbands, self.nbands)
+                ov1 = max(n1, rb1)
+                ov2 = min(n2, rb2)
+                if ov2 > ov1:
+                    if r == 0:
+                        out_nX[ov1 - n1:ov2 - n1] = local_nX
+                    else:
+                        band_comm.receive(out_nX[ov1 - n1:ov2 - n1], r)
+            return out_nX
+
+        if loc_cnt > 0:
+            band_comm.send(local_nX, 0)
         return None
 
     def to_uniform_grid_wave_functions(self,

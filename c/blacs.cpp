@@ -788,6 +788,8 @@ PyObject* mklscalapack_diagonalize_geev(PyObject *self, PyObject *args)
    double_complex* a = (double_complex*) PyArray_BYTES(a_obj);
    int* desca = (int*) PyArray_BYTES(desca_obj);
    int n = desca[2];
+   if (n <= 0 || desca[1] < 0)
+     return Py_BuildValue("i", 0);
 
    double_complex* w = (double_complex*) PyArray_BYTES(eps_obj);
    double_complex* vl = NULL;
@@ -800,7 +802,7 @@ PyObject* mklscalapack_diagonalize_geev(PyObject *self, PyObject *args)
    double abnrm = 0;
    double* rconde = (double*) malloc(sizeof(double) * n);
    double* rcondv = NULL;
-   double_complex qwork;
+   double_complex qwork = 0.0;
    int lwork = -1;
    int info = 0;
 
@@ -827,7 +829,30 @@ PyObject* mklscalapack_diagonalize_geev(PyObject *self, PyObject *args)
            &lwork,
            &info);
 
-   lwork = get_lwork(qwork);
+   if (info != 0)
+     {
+       free(scale);
+       free(rconde);
+       PyErr_SetString(PyExc_RuntimeError,
+                       "mklscalapack_diagonalize_geev error in query.");
+       return NULL;
+     }
+
+   int work_ok = safe_work_to_int(qwork.real(), &lwork) ? 1 : 0;
+   if (desca[1] >= 0)
+     {
+       int ra = 0, ca = 0;
+       Cigamn2d_(desca[1], "All", " ", 1, 1, &work_ok, 1,
+                 &ra, &ca, -1, -1, -1);
+     }
+   if (!work_ok)
+     {
+       free(scale);
+       free(rconde);
+       PyErr_SetString(PyExc_OverflowError,
+                       "mklscalapack_diagonalize_geev workspace exceeds int32.");
+       return NULL;
+     }
    double_complex* work = (double_complex*) malloc(sizeof(double_complex) * lwork);
 
    // Then we diagonalize
@@ -980,14 +1005,15 @@ PyObject* scalapack_diagonalize_dc(PyObject *self, PyObject *args)
   CHK_ARRAY(w);
 
   // adesc
-  // int a_ConTxt = INTP(desca)[1];
+  int a_ConTxt = INTP(desca)[1];
   int n = INTP(desca)[2];
   assert(n == INTP(desca)[3]); // Only square matrices
 
   // zdesc = adesc; this can be relaxed a bit according to pdsyevd.f
 
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
+  // If process not on BLACS grid or matrix is empty, return cleanly.
+  if (n <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   // Query part, need to find the optimal size of a number of work arrays
   int info;
@@ -1127,8 +1153,8 @@ PyObject* scalapack_diagonalize_ex(PyObject *self, PyObject *args)
 
   // zdesc = adesc = bdesc; required by pdsyevx.f
 
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
+  if (n <= 0 || iu <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   Cblacs_gridinfo_(a_ConTxt, &a_nprow, &a_npcol, &a_myrow, &a_mycol);
 
@@ -1151,12 +1177,12 @@ PyObject* scalapack_diagonalize_ex(PyObject *self, PyObject *args)
   gap = GPAW_MALLOC(double, a_nprow*a_npcol);
   int querywork = -1;
   int* iwork;
-  int liwork;
-  int lwork;  // workspace size must be at least 3
-  int lrwork; // workspace size must be at least 3
-  int i_work;
-  double d_work[3];
-  double_complex c_work;
+  int liwork = 1;
+  int lwork = 3;  // workspace size must be at least 3
+  int lrwork = 3; // workspace size must be at least 3
+  int i_work = 0;
+  double d_work[3] = {0.0, 0.0, 0.0};
+  double_complex c_work = 0.0;
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1167,7 +1193,6 @@ PyObject* scalapack_diagonalize_ex(PyObject *self, PyObject *args)
                DOUBLEP(z), &one, &one, INTP(desca),
                d_work, &querywork,  &i_work, &querywork,
                ifail, iclustr, gap, &info);
-      lwork = MAX(3, (int)(d_work[0]));
     }
   else
     {
@@ -1179,20 +1204,48 @@ PyObject* scalapack_diagonalize_ex(PyObject *self, PyObject *args)
                (void*)&c_work, &querywork, d_work, &querywork,
                &i_work, &querywork,
                ifail, iclustr, gap, &info);
-      lwork = MAX(3, get_lwork(c_work));
-      lrwork = MAX(3, (int)(d_work[0]));
     }
 
   if (info != 0) {
-    printf ("info = %d", info);
+    free(gap);
+    free(iclustr);
+    free(ifail);
     PyErr_SetString(PyExc_RuntimeError,
                     "scalapack_diagonalize_ex error in query.");
     return NULL;
   }
 
+  int work_ok = 1;
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work[0], &lwork, /*double_up=*/false, 3) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        work_ok = 0;
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork, /*double_up=*/false, 3) ||
+          !safe_work_to_int(d_work[0], &lrwork, /*double_up=*/false, 3) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        work_ok = 0;
+    }
+  if (a_ConTxt >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(a_ConTxt, "All", " ", 1, 1, &work_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!work_ok)
+    {
+      free(gap);
+      free(iclustr);
+      free(ifail);
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_diagonalize_ex workspace exceeds int32.");
+      return NULL;
+    }
+
   // Computation part
-  // lwork = lwork + (n-1)*n; // this is a ridiculous amount of workspace
-  liwork = i_work;
   iwork = GPAW_MALLOC(int, liwork);
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
@@ -1227,8 +1280,8 @@ PyObject* scalapack_diagonalize_ex(PyObject *self, PyObject *args)
   free(iclustr);
   free(ifail);
 
-  // If this fails, fewer eigenvalues than requested were computed.
-  assert (eigvalm == iu);
+  if (info == 0 && eigvalm != iu)
+    info = -100;
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
 }
@@ -1265,25 +1318,23 @@ PyObject* scalapack_diagonalize_mr3(PyObject *self, PyObject *args)
   CHK_ARRAY(w);
 
   // a desc
-  // int a_ConTxt = INTP(desca)[1];
+  int a_ConTxt = INTP(desca)[1];
   int n = INTP(desca)[2];
   assert(n == INTP(desca)[3]); // Only square matrices
 
-  // zdesc = adesc = bdesc; required by pdsyevx.f
-
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
+  if (n <= 0 || iu <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   // Query part, need to find the optimal size of a number of work arrays
   int info;
   int querywork = -1;
   int* iwork;
-  int liwork;
-  int lwork;
-  int lrwork;
-  int i_work;
-  double d_work[3];
-  double_complex c_work;
+  int liwork = 1;
+  int lwork = 1;
+  int lrwork = 1;
+  int i_work = 0;
+  double d_work[3] = {0.0, 0.0, 0.0};
+  double_complex c_work = 0.0;
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1294,7 +1345,6 @@ PyObject* scalapack_diagonalize_mr3(PyObject *self, PyObject *args)
                DOUBLEP(z), &one, &one, INTP(desca),
                d_work, &querywork,  &i_work, &querywork,
                &info);
-      lwork = (int)(d_work[0]);
     }
   else
     {
@@ -1306,19 +1356,42 @@ PyObject* scalapack_diagonalize_mr3(PyObject *self, PyObject *args)
                (void*)&c_work, &querywork, d_work, &querywork,
                &i_work, &querywork,
                &info);
-      lwork = (int)(c_work);
-      lrwork = (int)(d_work[0]);
     }
 
   if (info != 0) {
-    printf ("info = %d", info);
     PyErr_SetString(PyExc_RuntimeError,
                     "scalapack_diagonalize_evr error in query.");
     return NULL;
   }
 
+  int work_ok = 1;
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work[0], &lwork) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        work_ok = 0;
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork) ||
+          !safe_work_to_int(d_work[0], &lrwork) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        work_ok = 0;
+    }
+  if (a_ConTxt >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(a_ConTxt, "All", " ", 1, 1, &work_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!work_ok)
+    {
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_diagonalize_mr3 workspace exceeds int32.");
+      return NULL;
+    }
+
   // Computation part
-  liwork = i_work;
   iwork = GPAW_MALLOC(int, liwork);
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
@@ -1350,8 +1423,8 @@ PyObject* scalapack_diagonalize_mr3(PyObject *self, PyObject *args)
     }
   free(iwork);
 
-  // If this fails, fewer eigenvalues than requested were computed.
-  assert (eigvalm == iu);
+  if (info == 0 && eigvalm != iu)
+    info = -100;
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
 }
@@ -1386,14 +1459,12 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
   CHK_ARRAY(w);
 
   // a desc
-  // int a_ConTxt = INTP(desca)[1];
+  int a_ConTxt = INTP(desca)[1];
   int n = INTP(desca)[2];
   assert(n == INTP(desca)[3]); // Only square matrices
 
-  // zdesc = adesc = bdesc can be relaxed a bit according to pdsyevd.f
-
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
+  if (n <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   // Cholesky Decomposition
   int info;
@@ -1585,14 +1656,17 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
   else
     trans = 'T';
 
-  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
-    pdtrsm_("L", uplo, &trans, "N", &n, &n, &d_one,
-            DOUBLEP(b), &one, &one, INTP(desca),
-            DOUBLEP(z), &one, &one, INTP(desca));
-  else
-    pztrsm_("L", uplo, &trans, "N", &n, &n, (void*)&c_one,
-            (void*)COMPLEXP(b), &one, &one, INTP(desca),
-            (void*)COMPLEXP(z), &one, &one, INTP(desca));
+  if (info == 0)
+    {
+      if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+        pdtrsm_("L", uplo, &trans, "N", &n, &n, &d_one,
+                DOUBLEP(b), &one, &one, INTP(desca),
+                DOUBLEP(z), &one, &one, INTP(desca));
+      else
+        pztrsm_("L", uplo, &trans, "N", &n, &n, (void*)&c_one,
+                (void*)COMPLEXP(b), &one, &one, INTP(desca),
+                (void*)COMPLEXP(z), &one, &one, INTP(desca));
+    }
 
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
@@ -1638,10 +1712,8 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
   int n = INTP(desca)[2];
   assert(n == INTP(desca)[3]); // Only square matrices
 
-  // zdesc = adesc = bdesc; required by pdsygvx.f
-
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
+  if (n <= 0 || iu <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   Cblacs_gridinfo_(a_ConTxt, &a_nprow, &a_npcol, &a_myrow, &a_mycol);
 
@@ -1664,12 +1736,12 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
   gap = GPAW_MALLOC(double, a_nprow*a_npcol);
   int querywork = -1;
   int* iwork;
-  int liwork;
-  int lwork;  // workspace size must be at least 3
-  int lrwork; // workspace size must be at least 3
-  int i_work;
-  double d_work[3];
-  double_complex c_work;
+  int liwork = 1;
+  int lwork = 3;  // workspace size must be at least 3
+  int lrwork = 3; // workspace size must be at least 3
+  int i_work = 0;
+  double d_work[3] = {0.0, 0.0, 0.0};
+  double_complex c_work = 0.0;
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1681,7 +1753,6 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
                DOUBLEP(z),  &one, &one, INTP(desca),
                d_work, &querywork, &i_work, &querywork,
                ifail, iclustr, gap, &info);
-      lwork = MAX(3, (int)(d_work[0]));
     }
   else
     {
@@ -1694,18 +1765,47 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
                (void*)&c_work, &querywork, d_work, &querywork,
                &i_work, &querywork,
                ifail, iclustr, gap, &info);
-      lwork = MAX(3, get_lwork(c_work));
-      lrwork = MAX(3, (int)(d_work[0]));
     }
   if (info != 0) {
+    free(gap);
+    free(iclustr);
+    free(ifail);
     PyErr_SetString(PyExc_RuntimeError,
                     "scalapack_general_diagonalize_ex error in query.");
     return NULL;
   }
 
+  int work_ok = 1;
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work[0], &lwork, /*double_up=*/false, 3) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        work_ok = 0;
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork, /*double_up=*/false, 3) ||
+          !safe_work_to_int(d_work[0], &lrwork, /*double_up=*/false, 3) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        work_ok = 0;
+    }
+  if (a_ConTxt >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(a_ConTxt, "All", " ", 1, 1, &work_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!work_ok)
+    {
+      free(gap);
+      free(iclustr);
+      free(ifail);
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_general_diagonalize_ex workspace exceeds int32.");
+      return NULL;
+    }
+
   // Computation part
-  // lwork = lwork + (n-1)*n; // this is a ridiculous amount of workspace
-  liwork = i_work;
   iwork = GPAW_MALLOC(int, liwork);
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1718,7 +1818,7 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
                DOUBLEP(z), &one, &one,  INTP(desca),
                work, &lwork,  iwork, &liwork,
                ifail, iclustr, gap, &info);
-    free(work);
+      free(work);
     }
   else
     {
@@ -1741,8 +1841,8 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
   free(iclustr);
   free(ifail);
 
-  // If this fails, fewer eigenvalues than requested were computed.
-  assert (eigvalm == iu);
+  if (info == 0 && eigvalm != iu)
+    info = -100;
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
 }
@@ -1784,14 +1884,12 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
   CHK_ARRAY(w);
 
   // a desc
-  // int a_ConTxt = INTP(desca)[1];
+  int a_ConTxt = INTP(desca)[1];
   int n = INTP(desca)[2];
   assert(n == INTP(desca)[3]); // Only square matrices
 
-  // zdesc = adesc = bdesc can be relaxed a bit according to pdsyevd.f
-
-  // If process not on BLACS grid, then return.
-  // if (a_ConTxt == -1) Py_RETURN_NONE;
+  if (n <= 0 || iu <= 0 || a_ConTxt < 0)
+    return Py_BuildValue("i", 0);
 
   // Cholesky Decomposition
   int info;
@@ -1810,12 +1908,12 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
   // Query variables
   int querywork = -1;
   int* iwork;
-  int liwork;
-  int lwork;
-  int lrwork;
-  int i_work;
-  double d_work[3];
-  double_complex c_work;
+  int liwork = 1;
+  int lwork = 1;
+  int lrwork = 1;
+  int i_work = 0;
+  double d_work[3] = {0.0, 0.0, 0.0};
+  double_complex c_work = 0.0;
   // NGST Query
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1823,7 +1921,6 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
                 DOUBLEP(a), &one, &one, INTP(desca),
                 DOUBLEP(b), &one, &one, INTP(desca),
                 &scale, d_work, &querywork, &info);
-      lwork = (int)(d_work[0]);
     }
   else
     {
@@ -1831,7 +1928,6 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
                 (void*)COMPLEXP(a), &one, &one, INTP(desca),
                 (void*)COMPLEXP(b), &one, &one, INTP(desca),
                 &scale, (void*)&c_work, &querywork, &info);
-      lwork = (int)(c_work);
     }
 
   if (info != 0) {
@@ -1839,6 +1935,30 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
                     "scalapack_general_diagonalize_mr3 error in NGST query.");
     return NULL;
   }
+
+  int ngst_ok = 1;
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work[0], &lwork))
+        ngst_ok = 0;
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork))
+        ngst_ok = 0;
+    }
+  if (a_ConTxt >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(a_ConTxt, "All", " ", 1, 1, &ngst_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!ngst_ok)
+    {
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_general_diagonalize_mr3 NGST lwork exceeds int32.");
+      return NULL;
+    }
 
   // NGST Compute
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
@@ -1880,7 +2000,6 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
                DOUBLEP(z), &one, &one, INTP(desca),
                d_work, &querywork,  &i_work, &querywork,
                &info);
-      lwork = (int)(d_work[0]);
     }
   else
     {
@@ -1892,19 +2011,42 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
                (void*)&c_work, &querywork, d_work, &querywork,
                &i_work, &querywork,
                &info);
-      lwork = (int)(c_work);
-      lrwork = (int)(d_work[0]);
     }
 
   if (info != 0) {
-    printf ("info = %d", info);
     PyErr_SetString(PyExc_RuntimeError,
                     "scalapack_general_diagonalize_evr error in query.");
     return NULL;
   }
 
+  int evr_ok = 1;
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work[0], &lwork) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        evr_ok = 0;
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork) ||
+          !safe_work_to_int(d_work[0], &lrwork) ||
+          !safe_work_to_int(static_cast<double>(i_work), &liwork))
+        evr_ok = 0;
+    }
+  if (a_ConTxt >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(a_ConTxt, "All", " ", 1, 1, &evr_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!evr_ok)
+    {
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_general_diagonalize_mr3 EVR workspace exceeds int32.");
+      return NULL;
+    }
+
   // EVR Computation
-  liwork = i_work;
   iwork = GPAW_MALLOC(int, liwork);
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1945,17 +2087,20 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
   else
     trans = 'T';
 
-  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
-    pdtrsm_("L", uplo, &trans, "N", &n, &n, &d_one,
-            DOUBLEP(b), &one, &one, INTP(desca),
-            DOUBLEP(z), &one, &one, INTP(desca));
-  else
-    pztrsm_("L", uplo, &trans, "N", &n, &n, (void*)&c_one,
-            (void*)COMPLEXP(b), &one, &one, INTP(desca),
-            (void*)COMPLEXP(z), &one, &one, INTP(desca));
+  if (info == 0)
+    {
+      if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+        pdtrsm_("L", uplo, &trans, "N", &n, &n, &d_one,
+                DOUBLEP(b), &one, &one, INTP(desca),
+                DOUBLEP(z), &one, &one, INTP(desca));
+      else
+        pztrsm_("L", uplo, &trans, "N", &n, &n, (void*)&c_one,
+                (void*)COMPLEXP(b), &one, &one, INTP(desca),
+                (void*)COMPLEXP(z), &one, &one, INTP(desca));
+      if (eigvalm != iu)
+        info = -100;
+    }
 
-  // If this fails, fewer eigenvalues than requested were computed.
-  assert (eigvalm == iu);
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
 }

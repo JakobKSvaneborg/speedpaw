@@ -10,10 +10,11 @@ from ase.io.ulm import Writer
 from ase.units import Bohr, Ha
 
 from gpaw.core import UGArray
+from gpaw.core.atom_arrays import AtomArrays
 from gpaw.gpu import as_np
 # from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import MPIComm, serial_comm
-from gpaw.new import zips
+from gpaw.new import prod, zips
 from gpaw.new.brillouin import IBZ
 from gpaw.new.potential import Potential
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from gpaw.new.density import Density
 
 WFT = TypeVar('WFT', bound=WaveFunctions)
+
+_GPW_IO_BAND_CHUNK = 32
 
 
 class IBZWaveFunctions(Generic[WFT]):
@@ -448,34 +451,92 @@ class IBZWaveFunctions(Generic[WFT]):
             proj_shape = (self.nbands, 2, nproj)
 
         if flags.include_projections:
-            proj_dtype = flags.storage_dtype(self.dtype)
-            writer.add_array('projections', spin_k_shape + proj_shape,
-                             proj_dtype)
-            for spin in range(self.nspins):
-                for k, rank in enumerate(self.rank_ks[:, spin]):
-                    if rank == self.kpt_comm.rank:
-                        wfs = self._get_wfs(k, spin)
-                        P_ani = wfs.P_ani.to_cpu().gather()  # gather atoms
-                        if P_ani is not None:
-                            P_nI = P_ani.matrix.gather()  # gather bands
-                            if P_nI is not None:
-                                if rank == 0:
-                                    writer.fill(P_nI.data.reshape(
-                                        proj_shape).astype(proj_dtype))
-                                else:
-                                    self.kpt_comm.send(P_nI.data, 0)
-                    elif self.comm.rank == 0:
-                        data = np.empty(proj_shape, self.dtype)
-                        self.kpt_comm.receive(data, rank)
-                        writer.fill(data.astype(proj_dtype))
+            self._write_projections(writer, spin_k_shape, proj_shape, flags)
 
         if flags.include_wfs and self.has_wave_functions():
             self._write_wave_functions(writer, spin_k_shape, flags)
 
+    def _write_projections(self, writer, spin_k_shape, proj_shape, flags):
+        proj_dtype = flags.storage_dtype(self.dtype)
+        writer.add_array('projections', spin_k_shape + proj_shape, proj_dtype)
+        if self.nbands == 0:
+            return
+
+        proj_tail = proj_shape[1:]
+        bytes_per_band = max(
+            1, prod(proj_tail) * np.dtype(self.dtype).itemsize)
+        B_io = min(
+            self.nbands,
+            max(1, min(_GPW_IO_BAND_CHUNK,
+                       (32 * 1024**2) // bytes_per_band)))
+        recv_buf = (np.empty((B_io,) + proj_tail, dtype=self.dtype)
+                    if self.comm.rank == 0 and self.kpt_comm.size > 1
+                    else None)
+
+        for spin in range(self.nspins):
+            for k, rank in enumerate(self.rank_ks[:, spin]):
+                for n1 in range(0, self.nbands, B_io):
+                    n2 = min(n1 + B_io, self.nbands)
+                    n_chunk = n2 - n1
+                    if rank == self.kpt_comm.rank:
+                        wfs = self._get_wfs(k, spin)
+                        P_ani = wfs.P_ani
+                        band_comm = P_ani.comm
+                        b1, b2 = P_ani.my_slice()
+                        loc_1 = max(0, min(b2 - b1, n1 - b1))
+                        loc_2 = max(loc_1, min(b2 - b1, n2 - b1))
+                        loc_cnt = loc_2 - loc_1
+
+                        sub_cpu = np.ascontiguousarray(
+                            as_np(P_ani.data[loc_1:loc_2]))
+                        sub_aa = AtomArrays(
+                            P_ani.layout.new(xp=np),
+                            dims=(loc_cnt,) + P_ani.dims[1:],
+                            data=sub_cpu)
+                        gathered_aa = sub_aa.gather()
+                        if gathered_aa is not None:
+                            local_P = gathered_aa.data.reshape(
+                                (loc_cnt,) + proj_tail)
+                            if band_comm.size == 1:
+                                chunk_P = local_P
+                            elif band_comm.rank == 0:
+                                mynbands = (
+                                    (self.nbands + band_comm.size - 1) //
+                                    band_comm.size)
+                                chunk_P = np.empty(
+                                    (n_chunk,) + proj_tail, dtype=self.dtype)
+                                for r in range(band_comm.size):
+                                    rb1 = min(r * mynbands, self.nbands)
+                                    rb2 = min((r + 1) * mynbands, self.nbands)
+                                    ov1 = max(n1, rb1)
+                                    ov2 = min(n2, rb2)
+                                    if ov2 > ov1:
+                                        if r == 0:
+                                            chunk_P[ov1 - n1:ov2 - n1] = (
+                                                local_P)
+                                        else:
+                                            band_comm.receive(
+                                                chunk_P[ov1 - n1:ov2 - n1], r)
+                            else:
+                                if loc_cnt > 0:
+                                    band_comm.send(
+                                        np.ascontiguousarray(local_P), 0)
+                                chunk_P = None
+
+                            if chunk_P is not None:
+                                if rank == 0:
+                                    writer.fill(chunk_P.astype(proj_dtype))
+                                else:
+                                    self.kpt_comm.send(
+                                        np.ascontiguousarray(chunk_P), 0)
+                    elif self.comm.rank == 0:
+                        assert recv_buf is not None
+                        buf = recv_buf[:n_chunk]
+                        self.kpt_comm.receive(buf, rank)
+                        writer.fill(buf.astype(proj_dtype))
+
     def _write_wave_functions(self, writer, spin_k_shape, flags):
         self.make_sure_wfs_are_read_from_gpw_file()
-        # We collect all bands to master.  This may have to be changed
-        # to only one band at a time XXX
         xshape = self.get_max_shape(global_shape=True)
         shape = spin_k_shape + (self.nbands,) + xshape
         dtype = (as_complex_dtype(self.dtype) if self.mode == 'pw'
@@ -484,31 +545,62 @@ class IBZWaveFunctions(Generic[WFT]):
         c = 1.0 if self.mode == 'lcao' else Bohr**-1.5
 
         writer.add_array('coefficients', shape, dtype=dtype_write)
-        buf_nX = np.empty((self.nbands,) + xshape, dtype=dtype)
+        if self.nbands == 0:
+            return
+
+        bytes_per_band = max(1, prod(xshape) * np.dtype(dtype).itemsize)
+        B_io = min(
+            self.nbands,
+            max(1, min(_GPW_IO_BAND_CHUNK,
+                       (64 * 1024**2) // bytes_per_band)))
+        buf_nX: np.ndarray | None = None
 
         for spin in range(self.nspins):
             for k, rank in enumerate(self.rank_ks[:, spin]):
-                if rank == self.kpt_comm.rank:
+                coef_lcao_full = None
+                if rank == self.kpt_comm.rank and self.mode == 'lcao':
                     wfs = self._get_wfs(k, spin)
-                    coef_nX = wfs.gather_wave_function_coefficients()
-                    if wfs.domain_band_comm.rank == 0:
-                        coef_nX = as_np(coef_nX)
-                        if self.mode == 'pw':
-                            x = coef_nX.shape[-1]
-                            if x < xshape[-1]:
-                                # For PW-mode, we may need to zero-pad the
-                                # plane-wave coefficient up to the maximum
-                                # for all k-points:
-                                buf_nX[..., :x] = coef_nX
-                                buf_nX[..., x:] = 0.0
-                                coef_nX = buf_nX
-                        if rank == 0:
-                            writer.fill(flags.to_storage_dtype(coef_nX * c))
+                    coef_lcao_full = wfs.gather_wave_function_coefficients()
+                    if coef_lcao_full is not None:
+                        coef_lcao_full = as_np(coef_lcao_full)
+
+                for n1 in range(0, self.nbands, B_io):
+                    n2 = min(n1 + B_io, self.nbands)
+                    n_chunk = n2 - n1
+                    if rank == self.kpt_comm.rank:
+                        if self.mode == 'lcao':
+                            coef_nX = (coef_lcao_full[n1:n2]
+                                       if coef_lcao_full is not None
+                                       else None)
                         else:
-                            self.kpt_comm.send(coef_nX, 0)
-                elif self.comm.rank == 0:
-                    self.kpt_comm.receive(buf_nX, rank)
-                    writer.fill(flags.to_storage_dtype(buf_nX * c))
+                            wfs = self._get_wfs(k, spin)
+                            coef_nX = wfs.gather_wave_function_coefficients(
+                                n1, n2)
+                        if wfs.domain_band_comm.rank == 0:
+                            coef_nX = as_np(coef_nX)
+                            if self.mode == 'pw':
+                                x = coef_nX.shape[-1]
+                                if x < xshape[-1]:
+                                    if buf_nX is None:
+                                        buf_nX = np.empty(
+                                            (B_io,) + xshape, dtype=dtype)
+                                    # Zero-pad PW coefficients to max k-pt size
+                                    pad_buf = buf_nX[:n_chunk]
+                                    pad_buf[..., :x] = coef_nX
+                                    pad_buf[..., x:] = 0.0
+                                    coef_nX = pad_buf
+                            if rank == 0:
+                                writer.fill(
+                                    flags.to_storage_dtype(coef_nX * c))
+                            else:
+                                self.kpt_comm.send(
+                                    np.ascontiguousarray(coef_nX), 0)
+                    elif self.comm.rank == 0:
+                        if buf_nX is None:
+                            buf_nX = np.empty((B_io,) + xshape, dtype=dtype)
+                        recv_chunk = buf_nX[:n_chunk]
+                        self.kpt_comm.receive(recv_chunk, rank)
+                        writer.fill(flags.to_storage_dtype(recv_chunk * c))
 
     def write_summary(self, log):
         fl = self.fermi_levels * Ha
