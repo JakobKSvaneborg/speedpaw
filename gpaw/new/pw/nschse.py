@@ -16,10 +16,11 @@ from gpaw.core import PWArray, PWDesc, UGArray
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution)
 from gpaw.gpu import as_np
+from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm
 from gpaw.new import zips as zip
 from gpaw.new.brillouin import MonkhorstPackKPoints
-from gpaw.new.c import add_to_density
+from gpaw.new.c import GPU_AWARE_MPI
 from gpaw.new.density import Density
 from gpaw.new.logger import Logger
 from gpaw.new.pw.hybrids import (Psit, _apply_pw_sym_array,
@@ -107,32 +108,35 @@ class NonSelfConsistentHybridXCCalculator:
         self.grid = density.nt_sR.desc.new(dtype=ibzwfs.dtype, comm=None)
         self.delta_aiiL = [setup.Delta_iiL for setup in setups]
         self.nbzk = len(ibzwfs.ibz.bz)
-        xp = np
+        xp = getattr(ibzwfs, 'xp', np)
+        self.xp = xp
+        if xp is not np and not GPU_AWARE_MPI and not isinstance(
+                self.comm, CuPyMPI):
+            self.comm = CuPyMPI(self.comm)
         bytes_per_grid = max(
             1,
             int(np.prod(self.grid.size_c)) * np.dtype(ibzwfs.dtype).itemsize)
         batch_b = max(1, min(16, (32 * 1024**2) // bytes_per_grid))
         self.plan = self.grid.fft_plans(xp=xp, blocksize=batch_b)
+        self._tau_plan = None
         self._ghat_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._ghat_tiled_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._ghat_cache_bytes = 0
         self._ghat_cache_maxbytes = 128 * 1024 * 1024
+        self._coulomb_xp_cache: dict[tuple, object] = {}
+        self._species_paw_cache: dict[tuple, list] = {}
         self._serial_atom_layout = AtomArraysLayout(
             [setup.ni for setup in setups],
             AtomDistribution.from_number_of_atoms(len(setups), serial_comm),
-            dtype=ibzwfs.dtype)
+            dtype=ibzwfs.dtype, xp=xp)
 
         self.mypsits, self.nocc = ibz2bz(
             ibzwfs, setups, relpos_ac, self.grid, self.plan, self.log, xp=xp)
-        for psit in self.mypsits:
-            if psit.ut_nR.xp is not np:
-                psit.ut_nR = psit.ut_nR.to_xp(np)
-                psit.P_ani = psit.P_ani.to_xp(np)
-                psit.Q_aniL = {a: as_np(q) for a, q in psit.Q_aniL.items()}
         self._lg_data = build_little_group_data(ibzwfs.ibz)
         self._pw_sym_cache: dict[tuple, tuple] = {}
 
         self.ghat_aLR = setups.create_compensation_charges(
-            self.grid, relpos_ac)
+            self.grid, relpos_ac, xp=xp)
         self.relpos_ac = relpos_ac
         self.setups = setups
 
@@ -142,19 +146,26 @@ class NonSelfConsistentHybridXCCalculator:
         # of the hybrid functional (for EXX, this will be all zeros).
         # self.dxc_asii and self.dhyb_asii are the corresponding PAW
         # corrections.
-        (self.dxc_sR, self.dhyb_sR, self.dxc_asii, self.dhyb_asii,
+        (self.dxc_sR, self.dhyb_sR, dxc_asii, dhyb_asii,
          self.dedtaut_xc_sR, self.dedtaut_hyb_sR) = \
-            nsc_corrections(density, pot_calc, semilocal_xc_name)
+            nsc_corrections(density, pot_calc, semilocal_xc_name, xp=xp)
 
         for a, D_sii in density.D_asii.items():
             setup = setups[a]
             # Valence-core EXX PAW-corrections:
             VC_ii = unpack_hermitian(setup.X_p * self.exx_fraction)
-            for D_ii, dhyb_ii in zip(as_np(D_sii), self.dhyb_asii[a]):
+            for D_ii, dhyb_ii in zip(as_np(D_sii), dhyb_asii[a]):
                 # Valence-valence EXX PAW-corrections:
                 VV_ii = self.exx_fraction * (
                     pawexxvv(2 * setup.M_pp, D_ii / ibzwfs.spin_degeneracy))
                 dhyb_ii -= VC_ii + VV_ii
+
+        if xp is not np:
+            self.dxc_asii = dxc_asii.to_xp(xp)
+            self.dhyb_asii = dhyb_asii.to_xp(xp)
+        else:
+            self.dxc_asii = dxc_asii
+            self.dhyb_asii = dhyb_asii
 
         mp = ibzwfs.ibz.bz
         assert isinstance(mp, MonkhorstPackKPoints)
@@ -222,12 +233,16 @@ class NonSelfConsistentHybridXCCalculator:
                     full_eig = as_np(wfs_full.eig_n) * Ha
                     wfs = wfs_full.collect_bands_and_domain(na, nb)
                     assert wfs is not None
-                    psit_nG = wfs.psit_nX.to_xp(np)
-                    P_ani = wfs.P_ani.to_xp(np)
+                    xp = getattr(self, 'xp', np)
+                    psit_nG = (wfs.psit_nX if wfs.psit_nX.xp is xp
+                               else wfs.psit_nX.to_xp(xp))
+                    P_ani = (wfs.P_ani if wfs.P_ani.layout.xp is xp
+                             else wfs.P_ani.to_xp(xp))
                     eig_n = as_np(wfs.eig_n) * Ha
                     clusters_complete = _slice_preserves_degeneracy(
                         full_eig, na, nb)
                 else:
+                    xp = getattr(self, 'xp', np)
                     meta = np.empty(7, dtype=np.float64)
                     psit_nG = None
                     P_ani = None
@@ -236,13 +251,15 @@ class NonSelfConsistentHybridXCCalculator:
                         wfs_full = ibzwfs._get_wfs(k, spin)
                         wfs = wfs_full.collect_bands_and_domain(na, nb)
                         if wfs is not None:
-                            psit_src = wfs.psit_nX.to_xp(np)
-                            P_src = wfs.P_ani.to_xp(np)
+                            psit_src = (wfs.psit_nX if wfs.psit_nX.xp is xp
+                                        else wfs.psit_nX.to_xp(xp))
+                            P_src = (wfs.P_ani if wfs.P_ani.layout.xp is xp
+                                     else wfs.P_ani.to_xp(xp))
                             psit_nG = psit_src[:]
                             P_ani = AtomArrays(
                                 P_src.layout,
                                 dims=(len(P_src.data),),
-                                data=np.ascontiguousarray(P_src.data))
+                                data=xp.ascontiguousarray(P_src.data))
                             eig_n = np.ascontiguousarray(
                                 as_np(wfs.eig_n) * Ha, dtype=np.float64)
                             full_eig = as_np(wfs_full.eig_n) * Ha
@@ -262,7 +279,7 @@ class NonSelfConsistentHybridXCCalculator:
                     if comm.rank != root_rank:
                         pw_k = pw_base.new(
                             ecut=ecut, kpt=kpt_c, comm=serial_comm)
-                        psit_nG = pw_k.empty(n_loc)
+                        psit_nG = pw_k.empty(n_loc, xp=xp)
                         P_ani = self._serial_atom_layout.empty(n_loc)
                         eig_n = np.empty(n_loc, dtype=np.float64)
                     assert (psit_nG is not None and P_ani is not None and
@@ -309,19 +326,24 @@ class NonSelfConsistentHybridXCCalculator:
 
         Returned eigenvalue-contributions are in eV.
         """
-        ut2_nR = self.grid.empty(len(psit2_nG))
+        xp = psit2_nG.xp
+        ut2_nR = self.grid.empty(len(psit2_nG), xp=xp)
         psit2_nG.ifft(out=ut2_nR, plan=self.plan, periodic=False)
 
         dxc_n, dhyb_n = self._semi_local_xc_parts(ut2_nR, spin, psit2_nG)
 
         # PAW corrections:
+        dxc_paw = xp.zeros(len(psit2_nG), dtype=float)
+        dhyb_paw = xp.zeros(len(psit2_nG), dtype=float)
         for a, dxc_sii in self.dxc_asii.items():
             P2_ni = P2_ani[a]
-            dxc_n += np.einsum('ni, ij, nj -> n',
-                               P2_ni.conj(), dxc_sii[spin], P2_ni).real
+            dxc_paw += xp.einsum('ni, ij, nj -> n',
+                                 P2_ni.conj(), dxc_sii[spin], P2_ni).real
             dhyb_sii = self.dhyb_asii[a]
-            dhyb_n += np.einsum('ni, ij, nj -> n',
-                                P2_ni.conj(), dhyb_sii[spin], P2_ni).real
+            dhyb_paw += xp.einsum('ni, ij, nj -> n',
+                                  P2_ni.conj(), dhyb_sii[spin], P2_ni).real
+        dxc_n += as_np(dxc_paw)
+        dhyb_n += as_np(dhyb_paw)
 
         domain_comm = self.dxc_asii.layout.atomdist.comm
         domain_comm.sum(dxc_n)
@@ -342,11 +364,11 @@ class NonSelfConsistentHybridXCCalculator:
             orbit_weights = None
             stab_ops = []
             deg_groups = []
-        M_grps = ([np.zeros((len(g), len(g)), dtype=complex)
+        M_grps = ([xp.zeros((len(g), len(g)), dtype=complex)
                    for g in deg_groups]
                   if deg_groups else None)
 
-        exx_n = np.zeros(len(psit2_nG))
+        exx_n_xp = xp.zeros(len(psit2_nG), dtype=float)
         for psit1 in self.mypsits:
             if psit1.spin != spin:
                 continue
@@ -357,39 +379,60 @@ class NonSelfConsistentHybridXCCalculator:
             else:
                 w_k1 = 1
             pw = pw2.new(kpt=pw2.kpt_c - psit1.kpt_c)
-            v_G = self.coulomb(pw)
-            exx_n += self._exx_part(
+            v_G = self._get_coulomb_xp(pw)
+            exx_n_xp += self._exx_part(
                 pw, v_G, psit1, ut2_nR, P2_ani,
                 weight_k1=float(w_k1),
                 deg_groups=deg_groups,
                 M_grps=M_grps)
-        exx_n *= -self.exx_fraction / self.nbzk
+        exx_n = as_np(exx_n_xp).copy() * (-self.exx_fraction / self.nbzk)
         self.comm.sum(exx_n)
         if M_grps is not None:
             for grp, M_grp in zip(deg_groups, M_grps):
-                self.comm.sum(M_grp)
+                M_grp_np = as_np(M_grp).copy()
+                self.comm.sum(M_grp_np)
                 M_sym = self._symmetrize_deg_block(
-                    pw2, psit2_nG.data[grp], M_grp, stab_ops)
+                    pw2, psit2_nG.data[grp],
+                    xp.asarray(M_grp_np), stab_ops)
                 exx_n[grp] = (
-                    -self.exx_fraction / self.nbzk * np.diag(M_sym).real)
+                    -self.exx_fraction / self.nbzk *
+                    np.diag(as_np(M_sym)).real)
         dhyb_n += exx_n
 
         return dxc_n * Ha, dhyb_n * Ha
 
+    def _get_coulomb_xp(self, pw: PWDesc):
+        xp = getattr(self, 'xp', np)
+        if xp is np:
+            return self.coulomb(pw)
+        cache = getattr(self, '_coulomb_xp_cache', None)
+        if cache is None:
+            cache = {}
+            self._coulomb_xp_cache = cache
+        key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype)
+        v_xp = cache.get(key)
+        if v_xp is None:
+            v_xp = xp.asarray(self.coulomb(pw))
+            if len(cache) > 256:
+                cache.clear()
+            cache[key] = v_xp
+        return v_xp
+
     def _symmetrize_deg_block(self,
                               pw: PWDesc,
-                              psi_dG: np.ndarray,
-                              M_dd: np.ndarray,
-                              stab_ops: list) -> np.ndarray:
+                              psi_dG,
+                              M_dd,
+                              stab_ops: list):
+        xp = np if isinstance(psi_dG, np.ndarray) else getattr(self, 'xp', np)
         is_real = np.issubdtype(pw.dtype, np.floating)
         if is_real:
             p_f = psi_dG.view(float)
             M_pw = 2.0 * (p_f @ p_f.T) - p_f[:, :1] @ p_f[:, :1].T
         else:
             M_pw = psi_dG.conj() @ psi_dG.T
-        M_pw_inv = np.linalg.inv(M_pw)
+        M_pw_inv = xp.asarray(np.linalg.inv(as_np(M_pw)))
         M_pw_inv_conj = M_pw_inv if is_real else M_pw_inv.conj()
-        M_acc = np.zeros_like(M_dd)
+        M_acc = xp.zeros_like(M_dd)
         eye3 = np.eye(3, dtype=int)
         kkey = tuple(np.round(pw.kpt_c, 12))
         for s_idx, U_cc, t_c, complex_conjugate in stab_ops:
@@ -402,7 +445,7 @@ class NonSelfConsistentHybridXCCalculator:
             sym_map = self._pw_sym_cache.get(sym_key)
             if sym_map is None:
                 sym_map = _compute_pw_sym_map(
-                    pw, U_cc, t_c, complex_conjugate, np)
+                    pw, U_cc, t_c, complex_conjugate, xp)
                 self._pw_sym_cache[sym_key] = sym_map
             G1_G2, outside, phase_G = sym_map
             psi_rot = _apply_pw_sym_array(
@@ -424,7 +467,7 @@ class NonSelfConsistentHybridXCCalculator:
 
     def _verify_subspace_invariant(self,
                                    pw: PWDesc,
-                                   psi_nG: np.ndarray,
+                                   psi_nG,
                                    deg_groups: list[list[int]],
                                    stab_ops: list,
                                    tol: float = 1e-3) -> bool:
@@ -432,6 +475,7 @@ class NonSelfConsistentHybridXCCalculator:
         n = psi_nG.shape[0]
         if n == 0 or len(stab_ops) <= 1:
             return True
+        xp = np if isinstance(psi_nG, np.ndarray) else getattr(self, 'xp', np)
         is_real = np.issubdtype(pw.dtype, np.floating)
         eye3 = np.eye(3, dtype=int)
         kkey = tuple(np.round(pw.kpt_c, 12))
@@ -448,13 +492,15 @@ class NonSelfConsistentHybridXCCalculator:
         gram_blocks = []
         gram_inv_blocks = []
         for blk in blocks:
-            M_bb = _pw_gram(psi_nG[blk], psi_nG[blk])
+            blk_idx = blk if xp is np else xp.asarray(blk)
+            psi_b = psi_nG[blk_idx]
+            M_bb_np = as_np(_pw_gram(psi_b, psi_b))
             try:
-                M_inv = np.linalg.inv(M_bb)
+                M_inv_np = np.linalg.inv(M_bb_np)
             except np.linalg.LinAlgError:
                 return False
-            gram_blocks.append(M_bb)
-            gram_inv_blocks.append(M_inv)
+            gram_blocks.append(M_bb_np)
+            gram_inv_blocks.append(xp.asarray(M_inv_np))
 
         for s_idx, U_cc, t_c, complex_conjugate in stab_ops:
             if ((U_cc == eye3).all() and not complex_conjugate and
@@ -465,29 +511,40 @@ class NonSelfConsistentHybridXCCalculator:
             sym_map = self._pw_sym_cache.get(sym_key)
             if sym_map is None:
                 sym_map = _compute_pw_sym_map(
-                    pw, U_cc, t_c, complex_conjugate, np)
+                    pw, U_cc, t_c, complex_conjugate, xp)
                 self._pw_sym_cache[sym_key] = sym_map
             G1_G2, outside, phase_G = sym_map
-            for blk, M_bb, M_inv in zip(blocks, gram_blocks, gram_inv_blocks):
-                psi_b = psi_nG[blk]
+            for blk, M_bb_np, M_inv in zip(
+                    blocks, gram_blocks, gram_inv_blocks):
+                blk_idx = blk if xp is np else xp.asarray(blk)
+                psi_b = psi_nG[blk_idx]
                 psi_rot = _apply_pw_sym_array(
                     psi_b, G1_G2, outside, phase_G, is_real,
                     complex_conjugate)
                 A_bb = _pw_gram(psi_rot, psi_b)
-                proj_norm2 = np.diag((A_bb @ M_inv @ A_bb.T.conj()).real)
-                ref_norm2 = np.maximum(np.diag(M_bb).real, 1e-12)
+                proj_norm2 = np.diag(
+                    as_np((A_bb @ M_inv @ A_bb.T.conj()).real))
+                ref_norm2 = np.maximum(np.diag(M_bb_np).real, 1e-12)
                 if np.any(ref_norm2 - proj_norm2 > tol * ref_norm2):
                     return False
         return True
 
     def _get_ghat(self, pw: PWDesc):
+        xp = getattr(self, 'xp', np)
         is_real = np.issubdtype(pw.dtype, np.floating)
         key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype)
         cached = self._ghat_cache.get(key)
         if cached is not None:
             self._ghat_cache.move_to_end(key)
             return cached
-        ghat_aLG = self.setups.create_compensation_charges(pw, self.relpos_ac)
+        tiled_cache = getattr(self, '_ghat_tiled_cache', None)
+        if tiled_cache is not None:
+            cached = tiled_cache.get(key)
+            if cached is not None:
+                tiled_cache.move_to_end(key)
+                return cached
+        ghat_aLG = self.setups.create_compensation_charges(
+            pw, self.relpos_ac, xp=xp)
         ghat_aLG._lazy_init()
         nG = pw.myshape[0]
         nI = ghat_aLG._lfc.nI
@@ -505,34 +562,97 @@ class NonSelfConsistentHybridXCCalculator:
                     _, (_, old_GA) = self._ghat_cache.popitem(last=False)
                     self._ghat_cache_bytes = max(
                         0, self._ghat_cache_bytes - int(old_GA.nbytes))
-        else:
-            tile_bytes = 32 * 1024 * 1024
-            row_bytes = max(1, int(nI) * itemsize * (2 if is_real else 1))
-            ghat_aLG._lfc.blocksize = max(1, tile_bytes // row_bytes)
-            cached = (ghat_aLG, None)
+                return cached
+        tile_bytes = 32 * 1024 * 1024
+        row_bytes = max(1, int(nI) * itemsize * (2 if is_real else 1))
+        ghat_aLG._lfc.blocksize = max(1, tile_bytes // row_bytes)
+        cached = (ghat_aLG, None)
+        if tiled_cache is not None:
+            tiled_cache[key] = cached
+            while len(tiled_cache) > 16:
+                tiled_cache.popitem(last=False)
         return cached
+
+    def _get_species_paw_groups(self, P2_ani, Q_anL, Q1_aniL, xp):
+        atoms = tuple(Q1_aniL.keys())
+        if not atoms:
+            return []
+        cache = getattr(self, '_species_paw_cache', None)
+        if cache is None:
+            cache = {}
+            self._species_paw_cache = cache
+        key = (
+            tuple(P2_ani.layout.myindices),
+            tuple(Q_anL.layout.myindices),
+            atoms,
+            xp is np,
+        )
+        groups = cache.get(key)
+        if groups is not None:
+            return groups
+
+        p_slices = {a: (i1, i2) for a, i1, i2 in P2_ani.layout.myindices}
+        q_slices = {a: (i1, i2) for a, i1, i2 in Q_anL.layout.myindices}
+        by_shape: dict[tuple[int, int], list[int]] = {}
+        for a in atoms:
+            shape_iL = (int(Q1_aniL[a].shape[1]), int(Q1_aniL[a].shape[2]))
+            by_shape.setdefault(shape_iL, []).append(a)
+
+        groups = []
+        for (ni, nL), atoms_g in by_shape.items():
+            S = len(atoms_g)
+            p_ranges = [p_slices[a] for a in atoms_g]
+            q_ranges = [q_slices[a] for a in atoms_g]
+            p_contig = all(
+                p_ranges[k][1] == p_ranges[k + 1][0] for k in range(S - 1))
+            q_contig = all(
+                q_ranges[k][1] == q_ranges[k + 1][0] for k in range(S - 1))
+            p_slice = (slice(p_ranges[0][0], p_ranges[-1][1])
+                       if p_contig else None)
+            q_slice = (slice(q_ranges[0][0], q_ranges[-1][1])
+                       if q_contig else None)
+            p_cols = (None if p_contig else xp.asarray(
+                [c for i1, i2 in p_ranges for c in range(i1, i2)], dtype=int))
+            q_cols = (None if q_contig else xp.asarray(
+                [c for i1, i2 in q_ranges for c in range(i1, i2)], dtype=int))
+            groups.append((
+                atoms_g, np.asarray(atoms_g, dtype=int),
+                S, ni, nL,
+                p_contig, p_slice, p_cols,
+                q_contig, q_slice, q_cols))
+        if len(cache) > 16:
+            cache.clear()
+        cache[key] = groups
+        return groups
 
     def _exx_part(self,
                   pw: PWDesc,
-                  v_G: np.ndarray,
+                  v_G,
                   psit1: Psit,
                   ut2_nR: UGArray,
                   P2_ani: AtomArrays,
                   weight_k1: float = 1.0,
                   deg_groups: list | None = None,
-                  M_grps: list | None = None) -> np.ndarray:
+                  M_grps: list | None = None):
         """EXX contribution from one k-point in the BZ."""
+        xp = ut2_nR.xp
+        v_G_xp = (xp.asarray(v_G) if (xp is not np and isinstance(
+            v_G, np.ndarray)) else v_G)
         ut1_nR = psit1.ut_nR
         Q1_aniL = psit1.Q_aniL
         f1_n = psit1.f_n
         is_real = np.issubdtype(pw.dtype, np.floating)
-        ghat_aLG, ghat_GA = self._get_ghat(pw)
         N2 = len(ut2_nR)
-        e_n = np.zeros(N2)
+        e_n = xp.zeros(N2, dtype=float)
         if N2 == 0:
             return e_n
+        active_n1 = [n1 for n1, f1 in enumerate(f1_n) if float(f1) != 0.0]
+        if not active_n1:
+            return e_n
+
+        ghat_aLG, ghat_GA = self._get_ghat(pw)
         Q_anL = ghat_aLG.layout.empty(N2)
-        rhot_nG = pw.empty(N2)
+        rhot_nG = pw.empty(N2, xp=xp)
         eikR_a = ghat_aLG._lfc.eikR_a
         B = self.plan.blocksize or 1
         tmp_Q = self.plan.tmp_Q
@@ -540,44 +660,121 @@ class NonSelfConsistentHybridXCCalculator:
         grid_shape = tmp_Q.shape[-3:]
         NR = int(np.prod(grid_shape))
         NG = pw.myshape[0]
-        Q_G = pw.indices(grid_shape)
-        for n1, ut1_R in enumerate(ut1_nR.data):
-            f1 = f1_n[n1]
-            if f1 == 0.0:
-                continue
-            for a, Q1_niL in Q1_aniL.items():
-                Q_anL[a] = P2_ani[a] @ Q1_niL[n1] * eikR_a[a].conj()
-            ut1_conj = ut1_R if is_real else ut1_R.conj()
-            for b1 in range(0, N2, B):
-                b2 = min(b1 + B, N2)
-                ny = b2 - b1
-                tmp_yR = (tmp_R[:ny] if self.plan.blocksize is not None
-                          else tmp_R[np.newaxis])
-                tmp_yQ = (tmp_Q[:ny] if self.plan.blocksize is not None
-                          else tmp_Q[np.newaxis])
-                tmp_yR[:] = ut2_nR.data[b1:b2]
-                tmp_yR *= ut1_conj
-                self.plan.fft(ny if self.plan.blocksize is not None else None)
-                rhot_nG.data[b1:b2] = (
-                    tmp_yQ.reshape((ny, -1))[:, Q_G] * (1.0 / NR))
-            _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot_nG.data,
-                          pw.dv, is_real, np, beta=1.0)
-            rhot_xGz = rhot_nG.data.view(float).reshape((N2, NG, 2))
-            e_cur = np.einsum('xGz, xGz, G -> x', rhot_xGz, rhot_xGz, v_G)
-            if is_real and NG > 0:
-                e_cur = 2.0 * e_cur - rhot_nG.data[:, 0].real**2 * v_G[0]
-            w1 = weight_k1 * pw.dv * f1
-            e_n += e_cur * w1
-            if deg_groups and M_grps is not None:
-                for grp, M_grp in zip(deg_groups, M_grps):
-                    r_dG = rhot_nG.data[grp]
-                    M_cur = (r_dG.conj() * v_G) @ r_dG.T
-                    if is_real and NG > 0:
-                        M_cur = (
-                            2.0 * M_cur -
-                            np.outer(r_dG[:, 0].real, r_dG[:, 0].real)
-                            * v_G[0])
-                    M_grp += M_cur * w1
+        Q_G = pw.indices(grid_shape, gpu=(xp is not np))
+
+        # Species-batched PAW contraction P2_ani @ Q1_aniL[n1]
+        N1_act = len(active_n1)
+        is_contig_n1 = (active_n1[-1] - active_n1[0] + 1 == N1_act)
+        act_sel = (slice(active_n1[0], active_n1[-1] + 1)
+                   if is_contig_n1 else np.asarray(active_n1, dtype=int))
+        q_dtype = Q_anL.data.dtype
+        q_is_real = bool(np.issubdtype(q_dtype, np.floating))
+        eikR_np_all = as_np(eikR_a)
+        species_groups = self._get_species_paw_groups(
+            P2_ani, Q_anL, Q1_aniL, xp)
+        prepared_species = []
+        total_q_cols = 0
+        for (atoms_g, atoms_np, S, ni, nL,
+             p_contig, p_slice, p_cols,
+             q_contig, q_slice, q_cols) in species_groups:
+            total_q_cols += S * nL
+            p_mat = (P2_ani.data[:, p_slice]
+                     if p_contig else P2_ani.data[:, p_cols])
+            P2_g = xp.ascontiguousarray(
+                xp.moveaxis(p_mat.reshape((N2, S, ni)), 0, 1))
+            if xp is not np and P2_g.dtype != q_dtype:
+                P2_g = P2_g.astype(q_dtype)
+            eikR_g_np = eikR_np_all[atoms_np]
+            eikR_conj = xp.asarray(
+                eikR_g_np.real if q_is_real else eikR_g_np.conj(),
+                dtype=q_dtype)
+            if S == 1:
+                q1_arr = Q1_aniL[atoms_g[0]]
+                if xp is not np and isinstance(q1_arr, np.ndarray):
+                    q1_arr = xp.asarray(q1_arr)
+                q1_sel = (q1_arr[act_sel] if is_contig_n1
+                          else q1_arr[xp.asarray(act_sel)
+                                      if xp is not np else act_sel])
+                Q1_g = xp.asarray(q1_sel, dtype=q_dtype)[None, ...]
+            else:
+                Q1_g = xp.empty((S, N1_act, ni, nL), dtype=q_dtype)
+                act_xp = (act_sel if is_contig_n1
+                          else (xp.asarray(act_sel)
+                                if xp is not np else act_sel))
+                for s_i, a in enumerate(atoms_g):
+                    q1_arr = Q1_aniL[a]
+                    if xp is not np and isinstance(q1_arr, np.ndarray):
+                        q1_arr = xp.asarray(q1_arr)
+                    Q1_g[s_i] = q1_arr[act_xp]
+            Q1_eff_g = Q1_g * eikR_conj[:, None, None, None]
+            prepared_species.append((
+                S, ni, nL, q_contig, q_slice, q_cols, P2_g, Q1_eff_g))
+
+        itemsize = np.dtype(q_dtype).itemsize
+        bytes_per_n1 = max(1, N2 * max(1, total_q_cols) * itemsize)
+        B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
+        grp_idx_list = (
+            [grp if xp is np else xp.asarray(grp) for grp in deg_groups]
+            if deg_groups else None)
+
+        for c0 in range(0, N1_act, B1):
+            c1 = min(c0 + B1, N1_act)
+            nc = c1 - c0
+            fwd_chunks = []
+            for (S, ni, nL, q_contig, q_slice, q_cols,
+                 P2_g, Q1_eff_g) in prepared_species:
+                Q1_fwd = xp.ascontiguousarray(
+                    xp.moveaxis(Q1_eff_g[:, c0:c1, :, :], 1, 2)
+                ).reshape((S, ni, nc * nL))
+                Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
+                Q_fwd_flat = xp.ascontiguousarray(
+                    xp.moveaxis(Q_fwd, (0, 2), (2, 0))
+                ).reshape((nc, N2, S * nL))
+                fwd_chunks.append((q_contig, q_slice, q_cols, Q_fwd_flat))
+
+            for slot, act_pos in enumerate(range(c0, c1)):
+                n1 = active_n1[act_pos]
+                ut1_R = ut1_nR.data[n1]
+                f1 = f1_n[n1]
+                for q_contig, q_slice, q_cols, Q_fwd_flat in fwd_chunks:
+                    if q_contig:
+                        Q_anL.data[:, q_slice] = Q_fwd_flat[slot]
+                    else:
+                        Q_anL.data[:, q_cols] = Q_fwd_flat[slot]
+                ut1_conj = ut1_R if is_real else ut1_R.conj()
+                for b1 in range(0, N2, B):
+                    b2 = min(b1 + B, N2)
+                    ny = b2 - b1
+                    tmp_yR = (tmp_R[:ny] if self.plan.blocksize is not None
+                              else tmp_R[np.newaxis])
+                    tmp_yQ = (tmp_Q[:ny] if self.plan.blocksize is not None
+                              else tmp_Q[np.newaxis])
+                    tmp_yR[:] = ut2_nR.data[b1:b2]
+                    tmp_yR *= ut1_conj
+                    self.plan.fft(
+                        ny if self.plan.blocksize is not None else None)
+                    rhot_nG.data[b1:b2] = (
+                        tmp_yQ.reshape((ny, -1))[:, Q_G] * (1.0 / NR))
+                _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot_nG.data,
+                              pw.dv, is_real, xp, beta=1.0)
+                rhot_xGz = rhot_nG.data.view(float).reshape((N2, NG, 2))
+                e_cur = xp.einsum('xGz, xGz, G -> x',
+                                  rhot_xGz, rhot_xGz, v_G_xp)
+                if is_real and NG > 0:
+                    e_cur = (2.0 * e_cur -
+                             rhot_nG.data[:, 0].real**2 * v_G_xp[0])
+                w1 = float(weight_k1 * pw.dv * f1)
+                e_n += e_cur * w1
+                if grp_idx_list and M_grps is not None:
+                    for grp_idx, M_grp in zip(grp_idx_list, M_grps):
+                        r_dG = rhot_nG.data[grp_idx]
+                        M_cur = (r_dG.conj() * v_G_xp) @ r_dG.T
+                        if is_real and NG > 0:
+                            M_cur = (
+                                2.0 * M_cur -
+                                xp.outer(r_dG[:, 0].real, r_dG[:, 0].real)
+                                * v_G_xp[0])
+                        M_grp += M_cur * w1
         return e_n
 
     def _semi_local_xc_parts(
@@ -586,47 +783,107 @@ class NonSelfConsistentHybridXCCalculator:
             spin: int,
             psit2_nG: PWArray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        dxc_n = np.zeros(len(ut2_nR))
-        dhyb_n = np.zeros(len(ut2_nR))
-        if self.dxc_sR is not None:
-            dxc_R = self.dxc_sR[spin]
-            dhyb_R = self.dhyb_sR[spin]
-            dedtaut_xc_R = (None if self.dedtaut_xc_sR is None
-                            else self.dedtaut_xc_sR[spin])
-            dedtaut_hyb_R = (None if self.dedtaut_hyb_sR is None
-                             else self.dedtaut_hyb_sR[spin])
-            need_tau = (psit2_nG is not None and
-                        (dedtaut_xc_R is not None or
-                         dedtaut_hyb_R is not None))
-            if need_tau:
-                pw2 = psit2_nG.desc
-                iG_vG = 1j * pw2.reciprocal_vectors().T
-                dpsit_G = pw2.empty()
-                dpsit_R = ut2_nR.desc.empty()
-                grad2_R = ut2_nR.desc.new(dtype=float).empty()
-            nt_R = ut2_nR.desc.new(dtype=float).empty()
-            for n, ut_R in enumerate(ut2_nR.data):
-                nt_R.data[:] = 0.0
-                add_to_density(1.0, ut_R, nt_R.data)
-                dxc_n[n] = dxc_R.integrate(nt_R)
-                dhyb_n[n] = dhyb_R.integrate(nt_R)
-                if need_tau:
-                    grad2_R.data[:] = 0.0
-                    coef_G = psit2_nG.data[n]
-                    for v in range(3):
-                        np.multiply(iG_vG[v], coef_G, out=dpsit_G.data)
-                        dpsit_G.ifft(out=dpsit_R, plan=self.plan)
-                        add_to_density(0.5, dpsit_R.data, grad2_R.data)
-                    if dedtaut_xc_R is not None:
-                        dxc_n[n] += dedtaut_xc_R.integrate(grad2_R)
-                    if dedtaut_hyb_R is not None:
-                        dhyb_n[n] += dedtaut_hyb_R.integrate(grad2_R)
+        nb = len(ut2_nR)
+        dxc_n = np.zeros(nb, dtype=float)
+        dhyb_n = np.zeros(nb, dtype=float)
+        if self.dxc_sR is None or nb == 0:
+            return dxc_n, dhyb_n
+
+        xp = ut2_nR.xp
+        dv = float(ut2_nR.desc.dv)
+        dxc_R = self.dxc_sR[spin]
+        dhyb_R = self.dhyb_sR[spin]
+        if dxc_R.xp is not xp:
+            dxc_R = dxc_R.to_xp(xp)
+            dhyb_R = dhyb_R.to_xp(xp)
+
+        dedtaut_xc_R = (None if self.dedtaut_xc_sR is None
+                        else self.dedtaut_xc_sR[spin])
+        dedtaut_hyb_R = (None if self.dedtaut_hyb_sR is None
+                         else self.dedtaut_hyb_sR[spin])
+        if dedtaut_xc_R is not None and dedtaut_xc_R.xp is not xp:
+            dedtaut_xc_R = dedtaut_xc_R.to_xp(xp)
+        if dedtaut_hyb_R is not None and dedtaut_hyb_R.xp is not xp:
+            dedtaut_hyb_R = dedtaut_hyb_R.to_xp(xp)
+
+        pot_mat = xp.stack(
+            [dxc_R.data.ravel(), dhyb_R.data.ravel()], axis=1)
+        ut2_2d = ut2_nR.data.reshape((nb, -1))
+        is_cplx = bool(np.issubdtype(ut2_2d.dtype, np.complexfloating))
+        B = min(nb, 16)
+        out_xc_hyb = xp.empty((nb, 2), dtype=float)
+        for b0 in range(0, nb, B):
+            b1 = min(b0 + B, nb)
+            u_b = ut2_2d[b0:b1]
+            if is_cplx:
+                rho_b = u_b.real * u_b.real + u_b.imag * u_b.imag
+            else:
+                rho_b = u_b * u_b
+            out_xc_hyb[b0:b1] = (rho_b @ pot_mat) * dv
+        out_np = as_np(out_xc_hyb)
+        dxc_n += out_np[:, 0]
+        dhyb_n += out_np[:, 1]
+
+        need_tau = (psit2_nG is not None and
+                    (dedtaut_xc_R is not None or
+                     dedtaut_hyb_R is not None))
+        if need_tau:
+            assert psit2_nG is not None
+            pw2 = psit2_nG.desc
+            iG_vG = xp.asarray(
+                1j * pw2.reciprocal_vectors().T, dtype=psit2_nG.data.dtype)
+            nG = pw2.myshape[0]
+            plan_b = self.plan.blocksize or 1
+            if plan_b >= 3:
+                tau_b = min(nb, plan_b // 3)
+                tau_plan = self.plan
+            else:
+                tau_b = min(nb, 4)
+                if (self._tau_plan is None or
+                        (self._tau_plan.blocksize or 1) < 3 * tau_b):
+                    self._tau_plan = ut2_nR.desc.new(
+                        comm=None).fft_plans(xp=xp, blocksize=3 * tau_b)
+                tau_plan = self._tau_plan
+            nR = int(ut2_2d.shape[1])
+            tau_cols = []
+            if dedtaut_xc_R is not None:
+                tau_cols.append(dedtaut_xc_R.data.ravel())
+            if dedtaut_hyb_R is not None:
+                tau_cols.append(dedtaut_hyb_R.data.ravel())
+            tau_mat = xp.stack(tau_cols, axis=1)
+            iG_buf = xp.empty((3, tau_b, nG), dtype=psit2_nG.data.dtype)
+            out_tau = xp.empty((nb, len(tau_cols)), dtype=float)
+            tau_is_cplx = bool(
+                np.issubdtype(tau_plan.tmp_R.dtype, np.complexfloating))
+            for b0 in range(0, nb, tau_b):
+                b1 = min(b0 + tau_b, nb)
+                ny = b1 - b0
+                coef_yG = psit2_nG.data[b0:b1]
+                tmp_3yG = iG_buf[:, :ny, :]
+                xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
+                tau_plan.ifft_sphere(tmp_3yG.reshape((3 * ny, nG)), pw2)
+                g_3yR = tau_plan.tmp_R[:3 * ny].reshape((3, ny, nR))
+                if tau_is_cplx:
+                    grad2_yR = 0.5 * (
+                        xp.einsum('vyr, vyr -> yr', g_3yR.real, g_3yR.real) +
+                        xp.einsum('vyr, vyr -> yr', g_3yR.imag, g_3yR.imag))
+                else:
+                    grad2_yR = 0.5 * xp.einsum('vyr, vyr -> yr', g_3yR, g_3yR)
+                out_tau[b0:b1] = (grad2_yR @ tau_mat) * dv
+            tau_np = as_np(out_tau)
+            col_idx = 0
+            if dedtaut_xc_R is not None:
+                dxc_n += tau_np[:, col_idx]
+                col_idx += 1
+            if dedtaut_hyb_R is not None:
+                dhyb_n += tau_np[:, col_idx]
         return dxc_n, dhyb_n
 
 
 def nsc_corrections(density: Density,
                     pot_calc: PlaneWavePotentialCalculator,
-                    semilocal_xc_name: str
+                    semilocal_xc_name: str,
+                    xp=np
                     ) -> tuple[UGArray | None, UGArray | None,
                                AtomArrays, AtomArrays,
                                UGArray | None, UGArray | None]:
@@ -667,15 +924,21 @@ def nsc_corrections(density: Density,
     if dedtaut_hyb_sr is not None:
         dedtaut_hyb_sr = dedtaut_hyb_sr.gather()
     grid = density.nt_sR.desc.new(comm=None)
+
+    def _to_xp(arr):
+        if arr is None:
+            return None
+        return arr if arr.xp is xp else arr.to_xp(xp)
+
     if dxc_sr is not None:
-        dxc_sR = dxc_sr.fft_restrict(grid=grid).to_xp(np)
-        dhyb_sR = dhyb_sr.fft_restrict(grid=grid).to_xp(np)
+        dxc_sR = _to_xp(dxc_sr.fft_restrict(grid=grid))
+        dhyb_sR = _to_xp(dhyb_sr.fft_restrict(grid=grid))
         dedtaut_xc_sR = (
             None if dedtaut_xc_sr is None
-            else dedtaut_xc_sr.fft_restrict(grid=grid).to_xp(np))
+            else _to_xp(dedtaut_xc_sr.fft_restrict(grid=grid)))
         dedtaut_hyb_sR = (
             None if dedtaut_hyb_sr is None
-            else dedtaut_hyb_sr.fft_restrict(grid=grid).to_xp(np))
+            else _to_xp(dedtaut_hyb_sr.fft_restrict(grid=grid)))
     else:
         dxc_sR = None
         dhyb_sR = None

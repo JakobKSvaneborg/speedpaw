@@ -12,6 +12,7 @@ from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 
 _GPU_FD_VT_KERNELS: dict[tuple, object] = {}
+_GPU_FD_MGGA_SUB_KERNELS: dict[tuple, object] = {}
 
 
 def _get_gpu_fd_vt_kernel(xp, p_dtype, vt_dtype):
@@ -19,20 +20,75 @@ def _get_gpu_fd_vt_kernel(xp, p_dtype, vt_dtype):
     kernel = _GPU_FD_VT_KERNELS.get(key)
     if kernel is None:
         if p_dtype == np.complex128:
-            ctype = 'complex128'
+            ptype = 'double2'
+            is_cplx = True
         elif p_dtype == np.complex64:
-            ctype = 'complex64'
+            ptype = 'float2'
+            is_cplx = True
         elif p_dtype == np.float32:
+            ptype = 'float'
+            is_cplx = False
+        else:
+            ptype = 'double'
+            is_cplx = False
+        vtype = 'float' if vt_dtype == np.float32 else 'double'
+        if is_cplx:
+            body = """
+                for (int b = 0; b < nb; ++b) {
+                    long long idx = (long long)b * nxyz + r;
+                    p_t pv = p[idx];
+                    p_t ov = out[idx];
+                    ov.x += pv.x * v;
+                    ov.y += pv.y * v;
+                    out[idx] = ov;
+                }
+            """.replace('p_t', ptype)
+        else:
+            body = """
+                for (int b = 0; b < nb; ++b) {
+                    long long idx = (long long)b * nxyz + r;
+                    out[idx] += p[idx] * v;
+                }
+            """
+        kernel = xp.RawKernel(
+            f"""
+            extern "C" __global__
+            void gpaw_fd_add_vt(
+                    const {ptype}* __restrict__ p,
+                    const {vtype}* __restrict__ vt,
+                    {ptype}* __restrict__ out,
+                    int nb, long long nxyz) {{
+                long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+                if (r >= nxyz) return;
+                double v = (double)vt[r];
+                {body}
+            }}
+            """,
+            'gpaw_fd_add_vt',
+        )
+        _GPU_FD_VT_KERNELS[key] = kernel
+    return kernel
+
+
+def _get_gpu_fd_mgga_sub_kernel(xp, dtype):
+    key = (xp, dtype)
+    kernel = _GPU_FD_MGGA_SUB_KERNELS.get(key)
+    if kernel is None:
+        if dtype == np.complex128:
+            ctype = 'complex128'
+        elif dtype == np.complex64:
+            ctype = 'complex64'
+        elif dtype == np.float32:
             ctype = 'float32'
         else:
             ctype = 'float64'
-        vtype = 'float32' if vt_dtype == np.float32 else 'float64'
         kernel = xp.ElementwiseKernel(
-            f'{ctype} p, raw {vtype} vt, int64 nxyz',
+            f'{ctype} t',
             f'{ctype} out',
-            'out += p * vt[i % nxyz];',
-            f'gpaw_fd_add_vt_{ctype}_{vtype}')
-        _GPU_FD_VT_KERNELS[key] = kernel
+            'out -= 0.5 * t;',
+            f'gpaw_fd_mgga_sub_{ctype}',
+        )
+        _GPU_FD_MGGA_SUB_KERNELS[key] = kernel
     return kernel
 
 
@@ -54,24 +110,30 @@ class FDHamiltonian(Hamiltonian):
         vt_data = vt_R.data
         psit_data = psit_nR.data
         out_data = out.data
-        if (hasattr(self.kin, 'operator') and self.kin.xp is np
-                and psit_data.ndim in (3, 4)
-                and psit_data.dtype == self.kin.dtype
-                and psit_data.dtype in (np.float64, np.complex128)
-                and out_data.dtype == psit_data.dtype
-                and psit_data.shape == out_data.shape
-                and vt_data.shape == tuple(self._gd.n_c)
-                and psit_data.shape[-3:] == vt_data.shape
-                and vt_data.dtype == np.float64 and vt_data.flags.c_contiguous
-                and psit_data.flags.c_contiguous
-                and out_data.flags.c_contiguous):
-            self.kin.operator.apply(psit_data, out_data,
-                                    psit_nR.desc.phase_factor_cd, vt_data)
-            return
-        self.kin(psit_nR, out)
         xp = self.kin.xp
+        can_c_op = (
+            hasattr(self.kin, 'operator')
+            and (xp is np or cupy_is_fake)
+            and psit_data.ndim in (3, 4)
+            and psit_data.dtype == self.kin.dtype
+            and psit_data.dtype in (np.float64, np.complex128)
+            and out_data.dtype == psit_data.dtype
+            and psit_data.shape == out_data.shape
+            and vt_data.shape == tuple(self._gd.n_c)
+            and psit_data.shape[-3:] == vt_data.shape
+            and vt_data.dtype == np.float64)
+        if can_c_op:
+            p_np = psit_data if xp is np else psit_data._data
+            o_np = out_data if xp is np else out_data._data
+            v_np = vt_data if xp is np else vt_data._data
+            if (p_np.flags.c_contiguous and o_np.flags.c_contiguous
+                    and v_np.flags.c_contiguous):
+                self.kin.operator.apply(
+                    p_np, o_np, psit_nR.desc.phase_factor_cd, v_np)
+                return
+        self.kin(psit_nR, out)
         if (xp is not np and not cupy_is_fake
-                and hasattr(xp, 'ElementwiseKernel')
+                and hasattr(xp, 'RawKernel')
                 and psit_data.flags.c_contiguous
                 and out_data.flags.c_contiguous
                 and vt_data.flags.c_contiguous
@@ -83,8 +145,12 @@ class FDHamiltonian(Hamiltonian):
                 and vt_data.dtype in (np.float32, np.float64)):
             kernel = _get_gpu_fd_vt_kernel(
                 xp, psit_data.dtype, vt_data.dtype)
-            kernel(psit_data.ravel(), vt_data.ravel(), vt_data.size,
-                   out_data.ravel())
+            nxyz = int(vt_data.size)
+            nb = int(psit_data.size // nxyz)
+            threads = 256
+            blocks = (nxyz + threads - 1) // threads
+            kernel((blocks,), (threads,),
+                   (psit_data, vt_data, out_data, nb, nxyz))
             return
         if psit_data.shape[-3:] == vt_data.shape:
             out_data += psit_data * vt_data
@@ -110,6 +176,13 @@ class FDHamiltonian(Hamiltonian):
         tmp1_buf = psit_nR.desc.empty(batch, xp=xp)
         tmp2_buf = psit_nR.desc.empty(batch, xp=xp)
         dedtaut_data = dedtaut_R.data
+        sub_kernel = (
+            _get_gpu_fd_mgga_sub_kernel(xp, vt_nR.data.dtype)
+            if (xp is not np and not cupy_is_fake
+                and hasattr(xp, 'ElementwiseKernel')
+                and vt_nR.data.flags.c_contiguous
+                and tmp2_buf.data.flags.c_contiguous)
+            else None)
         for b0 in range(0, nbands, batch):
             b1 = min(b0 + batch, nbands)
             nb = b1 - b0
@@ -121,8 +194,11 @@ class FDHamiltonian(Hamiltonian):
                 grad(psit_bR, tmp1_bR)
                 tmp1_bR.data *= dedtaut_data
                 grad(tmp1_bR, tmp2_bR)
-                tmp2_bR.data *= 0.5
-                out_bR.data -= tmp2_bR.data
+                if sub_kernel is not None:
+                    sub_kernel(tmp2_bR.data, out_bR.data)
+                else:
+                    tmp2_bR.data *= 0.5
+                    out_bR.data -= tmp2_bR.data
 
     def create_preconditioner(self, blocksize, xp=np, fp32: bool = True):
         from gpaw.preconditioner import Preconditioner as PC
@@ -161,11 +237,19 @@ class FDHamiltonian(Hamiltonian):
                 self.kin(psit_b, kin_b)
                 p2d = psit_b.data.reshape((nb, -1))
                 k2d = kin_b.data.reshape((nb, -1))
-                if hasattr(xp, 'sum') and hasattr(xp, 'einsum'):
-                    if np.issubdtype(p2d.dtype, np.complexfloating):
-                        e_b = xp.sum(p2d.conj() * k2d, axis=1).real
+                if hasattr(xp, 'einsum'):
+                    if p2d.flags.c_contiguous and k2d.flags.c_contiguous:
+                        if np.issubdtype(p2d.dtype, np.complexfloating):
+                            fdt = (np.float32 if p2d.dtype == np.complex64
+                                   else np.float64)
+                            e_b = xp.einsum('nr, nr -> n',
+                                            p2d.view(fdt), k2d.view(fdt))
+                        else:
+                            e_b = xp.einsum('nr, nr -> n', p2d, k2d)
+                    elif np.issubdtype(p2d.dtype, np.complexfloating):
+                        e_b = (p2d.conj() * k2d).sum(axis=1).real
                     else:
-                        e_b = xp.sum(p2d * k2d, axis=1)
+                        e_b = (p2d * k2d).sum(axis=1)
                     e_kin += float(
                         xp.asarray(f_occ[b0:b1], dtype=e_b.dtype) @ e_b)
                 else:

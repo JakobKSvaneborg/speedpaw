@@ -479,15 +479,14 @@ class MGGAFunctional(GGAFunctional):
             self, e_r, nt_sr, vt_sr, sigma_xr, dedsigma_xr,
             gradn_svr=gradn_svr)
         for taut_wR, dedtaut_r in zips(taut_swR, dedtaut_sr):
-            w = 0
-            for v1 in range(3):
-                for v2 in range(v1, 3):
-                    taut_r = interpolate(taut_wR[w])
-                    s = taut_r.integrate(dedtaut_r, skip_sum=True)
-                    stress_vv[v1, v2] -= s
-                    if v2 != v1:
-                        stress_vv[v2, v1] -= s
-                    w += 1
+            taut_wr = interpolate(taut_wR)
+            s_w = as_np(taut_wr.integrate(dedtaut_r, skip_sum=True))
+            s_vv = np.array([
+                [s_w[0], s_w[1], s_w[2]],
+                [s_w[1], s_w[3], s_w[4]],
+                [s_w[2], s_w[4], s_w[5]],
+            ], dtype=float)
+            stress_vv -= self.xp.asarray(s_vv)
 
         P = 0.0
         for taut_r, dedtaut_r in zip(taut_sr, dedtaut_sr):
@@ -495,6 +494,93 @@ class MGGAFunctional(GGAFunctional):
         stress_vv += float(P) * self.xp.eye(3)
 
         return stress_vv
+
+
+_GPU_TAUT_ACCUM_KERNELS: dict[tuple[int, bool], object] = {}
+
+
+def _get_gpu_taut_accum_kernel(xp, is_real: bool):
+    key = (id(xp), is_real)
+    kern = _GPU_TAUT_ACCUM_KERNELS.get(key)
+    if kern is None:
+        if is_real:
+            kern = xp.RawKernel(
+                """
+                extern "C" __global__
+                void gpaw_taut_accum_r(
+                        const double* __restrict__ g,
+                        const double* __restrict__ f_y,
+                        double* __restrict__ taut6,
+                        int ny, long long nR) {
+                    long long r = (long long)blockIdx.x * blockDim.x +
+                                  threadIdx.x;
+                    if (r >= nR) return;
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+                    double s3 = 0.0, s4 = 0.0, s5 = 0.0;
+                    long long plane = (long long)ny * nR;
+                    for (int y = 0; y < ny; ++y) {
+                        double f = f_y[y];
+                        long long off = (long long)y * nR + r;
+                        double g0 = g[off];
+                        double g1 = g[plane + off];
+                        double g2 = g[2 * plane + off];
+                        s0 += f * g0 * g0;
+                        s1 += f * g0 * g1;
+                        s2 += f * g0 * g2;
+                        s3 += f * g1 * g1;
+                        s4 += f * g1 * g2;
+                        s5 += f * g2 * g2;
+                    }
+                    taut6[0 * nR + r] += s0;
+                    taut6[1 * nR + r] += s1;
+                    taut6[2 * nR + r] += s2;
+                    taut6[3 * nR + r] += s3;
+                    taut6[4 * nR + r] += s4;
+                    taut6[5 * nR + r] += s5;
+                }
+                """,
+                'gpaw_taut_accum_r',
+            )
+        else:
+            kern = xp.RawKernel(
+                """
+                extern "C" __global__
+                void gpaw_taut_accum_c(
+                        const double2* __restrict__ g,
+                        const double* __restrict__ f_y,
+                        double* __restrict__ taut6,
+                        int ny, long long nR) {
+                    long long r = (long long)blockIdx.x * blockDim.x +
+                                  threadIdx.x;
+                    if (r >= nR) return;
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+                    double s3 = 0.0, s4 = 0.0, s5 = 0.0;
+                    long long plane = (long long)ny * nR;
+                    for (int y = 0; y < ny; ++y) {
+                        double f = f_y[y];
+                        long long off = (long long)y * nR + r;
+                        double2 g0 = g[off];
+                        double2 g1 = g[plane + off];
+                        double2 g2 = g[2 * plane + off];
+                        s0 += f * (g0.x * g0.x + g0.y * g0.y);
+                        s1 += f * (g0.x * g1.x + g0.y * g1.y);
+                        s2 += f * (g0.x * g2.x + g0.y * g2.y);
+                        s3 += f * (g1.x * g1.x + g1.y * g1.y);
+                        s4 += f * (g1.x * g2.x + g1.y * g2.y);
+                        s5 += f * (g2.x * g2.x + g2.y * g2.y);
+                    }
+                    taut6[0 * nR + r] += s0;
+                    taut6[1 * nR + r] += s1;
+                    taut6[2 * nR + r] += s2;
+                    taut6[3 * nR + r] += s3;
+                    taut6[4 * nR + r] += s4;
+                    taut6[5 * nR + r] += s5;
+                }
+                """,
+                'gpaw_taut_accum_c',
+            )
+        _GPU_TAUT_ACCUM_KERNELS[key] = kern
+    return kern
 
 
 def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
@@ -510,44 +596,97 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
     return the uniform grids - other cores return None.
     """
     # "1" refers to undistributed arrays
-    dpsit1_vR = grid.new(comm=None, dtype=ibzwfs.dtype).empty(3, xp=xp)
+    desc0 = grid.new(comm=None, dtype=ibzwfs.dtype)
     taut1_swR = grid.new(comm=None).zeros((ibzwfs.nspins, 6), xp=xp)
     assert isinstance(taut1_swR, UGArray)  # Argggghhh!
 
+    batch_max = 16 if xp is not np else 4
+    plan = None
+    plan_B = 0
+    is_real = bool(np.issubdtype(ibzwfs.dtype, np.floating))
+    real_gpu = (xp is not np and not cupy_is_fake and hasattr(xp, 'RawKernel'))
+
     for wfs in ibzwfs:
         assert isinstance(wfs, PWFDWaveFunctions)
+        occ_n = np.asarray(wfs.weight * wfs.spin_degeneracy * wfs.myocc_n,
+                           dtype=float)
+        mask = occ_n != 0.0
+        if not mask.any():
+            continue
+
         psit_nG = wfs.psit_nX
         pw = psit_nG.desc
+        domain_comm = pw.comm
+        idx = np.flatnonzero(mask)
+        f_active = occ_n[idx]
+        n_active = len(f_active)
+        if idx[-1] - idx[0] + 1 == n_active:
+            psit_active = psit_nG[int(idx[0]):int(idx[-1]) + 1]
+        else:
+            psit_active = pw.from_data(psit_nG.data[xp.asarray(idx)])
+
+        B = min(n_active, batch_max)
+        if plan is None or B > plan_B:
+            plan_B = max(B, plan_B)
+            plan = desc0.fft_plans(blocksize=3 * plan_B, xp=xp)
 
         pw1 = pw.new(comm=None)
-        psit_yG = pw1.empty(1, xp=xp)
-        iGpsit1_G = pw1.empty(xp=xp)
         Gplusk1_Gv = pw1.reciprocal_vectors(xp)
+        iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
+        nG = pw1.myshape[0]
+        iG_buf = xp.empty((3, B, nG), dtype=psit_nG.data.dtype)
+        taut_6R = taut1_swR[wfs.spin].data.reshape((6, -1))
+        nR = int(taut_6R.shape[1])
 
-        occ_n = wfs.weight * wfs.spin_degeneracy * wfs.myocc_n
-
-        (N,) = psit_nG.mydims
-        for n_x, psit_xG in psit_nG.fullshape_iter_by_dims(psit_yG):
-            # TODO: Vectorize me
-            if len(n_x) == 0:
-                # No data
-                continue
-            n = n_x[0]
-            psit1_G = psit_xG[0]
-            f = occ_n[n]
-            if f == 0.0:
-                continue
-            for Gplusk1_G, dpsit1_R in zips(Gplusk1_Gv.T, dpsit1_vR):
-                iGpsit1_G.data[:] = psit1_G.data
-                iGpsit1_G.data *= 1j * Gplusk1_G
-                iGpsit1_G.ifft(out=dpsit1_R)
+        def _accum_batch(coef_yG, f_y):
+            ny = len(f_y)
+            ny3 = 3 * ny
+            tmp_3yG = iG_buf[:, :ny, :]
+            xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
+            plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw1)
+            g_3yR = plan.tmp_R[:ny3].reshape((3, ny, nR))
+            if real_gpu:
+                g_3yR = xp.ascontiguousarray(g_3yR)
+                f_xp = xp.asarray(f_y, dtype=float)
+                kern = _get_gpu_taut_accum_kernel(xp, is_real)
+                threads = 256
+                blocks = (nR + threads - 1) // threads
+                if blocks > 0:
+                    kern((blocks,), (threads,),
+                         (g_3yR, f_xp, taut_6R, ny, nR))
+                return
+            f_xp = xp.asarray(f_y, dtype=float)[:, None]
             w = 0
-            for v1 in range(3):
-                for v2 in range(v1, 3):
-                    taut1_swR[wfs.spin, w].data += (
-                        f * (dpsit1_vR[v1].data.conj() *
-                             dpsit1_vR[v2].data).real)
-                    w += 1
+            if is_real:
+                for v1 in range(3):
+                    wg = g_3yR[v1] * f_xp
+                    for v2 in range(v1, 3):
+                        taut_6R[w] += xp.einsum(
+                            'yr, yr -> r', wg, g_3yR[v2])
+                        w += 1
+            else:
+                for v1 in range(3):
+                    g1 = g_3yR[v1]
+                    wg_re = g1.real * f_xp
+                    wg_im = g1.imag * f_xp
+                    for v2 in range(v1, 3):
+                        g2 = g_3yR[v2]
+                        taut_6R[w] += xp.einsum(
+                            'yr, yr -> r', wg_re, g2.real)
+                        taut_6R[w] += xp.einsum(
+                            'yr, yr -> r', wg_im, g2.imag)
+                        w += 1
+
+        if domain_comm.size == 1:
+            for b0 in range(0, n_active, B):
+                b1 = min(b0 + B, n_active)
+                _accum_batch(psit_active.data[b0:b1], f_active[b0:b1])
+        else:
+            psit_yG = pw1.empty(B, xp=xp)
+            for n_x, psit_xG in psit_active.fullshape_iter_by_dims(psit_yG):
+                if len(n_x) == 0:
+                    continue
+                _accum_batch(psit_xG.data, f_active[n_x])
 
     ibzwfs.comm.sum(taut1_swR.data, 0)
     if ibzwfs.comm.rank == 0:
