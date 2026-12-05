@@ -93,7 +93,6 @@ static PyObject * Operator_relax(OperatorObject *self,
 
   const int* size2 = bc->size2;
   size_t ng2 = (size_t)size2[0] * size2[1] * size2[2] * bc->ndouble;
-  bc_ensure_threads(bc, 1);
   double* buf = NULL;
   double* sendbuf = NULL;
   double* recvbuf = NULL;
@@ -394,14 +393,10 @@ static PyObject * Operator_apply(OperatorObject *self,
   if (chunkinc < 1)
     chunkinc = 1;
 
-  int max_threads = 1;
 #ifdef _OPENMP
-  max_threads = omp_get_max_threads();
-#endif
-  bc_ensure_threads(bc, max_threads);
-
-#ifdef _OPENMP
-  #pragma omp parallel
+  int max_threads = omp_get_max_threads();
+  int safe_threads = bc_safe_threads(bc, max_threads);
+  #pragma omp parallel num_threads(safe_threads)
 #endif
 {
   int thread_id = 0;

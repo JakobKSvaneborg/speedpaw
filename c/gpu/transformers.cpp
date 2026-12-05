@@ -10,7 +10,7 @@
 
 static double *transformer_buf_gpu = NULL;
 static double *transformer_buf16_gpu = NULL;
-static int transformer_buf_size = 0;
+static size_t transformer_buf_size = 0;
 static int transformer_init_count = 0;
 
 /*
@@ -29,7 +29,8 @@ void transformer_init_buffers(TransformerObject *self, int blocks)
 {
     const boundary_conditions* bc = self->bc;
     const int* size2 = bc->size2;
-    int ng2 = (bc->ndouble * size2[0] * size2[1] * size2[2]) * blocks;
+    size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2]
+               * (size_t)blocks;
 
     if (ng2 > transformer_buf_size) {
         gpuFree(transformer_buf_gpu);
@@ -86,9 +87,9 @@ static void _transformer_apply_gpu(TransformerObject* self,
 {
     boundary_conditions* bc = self->bc;
     const int* size1 = bc->size1;
-    int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-    int out_ng = bc->ndouble * self->size_out[0] * self->size_out[1]
-               * self->size_out[2];
+    ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+    ptrdiff_t out_ng = (ptrdiff_t)bc->ndouble * self->size_out[0]
+                     * self->size_out[1] * self->size_out[2];
 
     int mpi_size = 1;
     if ((bc->maxsend || bc->maxrecv) && bc->comm != MPI_COMM_NULL)
@@ -108,8 +109,8 @@ static void _transformer_apply_gpu(TransformerObject* self,
     }
 
     for (int n = 0; n < nin; n += blocks) {
-        const double* in2 = in + n * ng;
-        double* out2 = out + n * out_ng;
+        const double* in2 = in + (ptrdiff_t)n * ng;
+        double* out2 = out + (ptrdiff_t)n * out_ng;
         int myblocks = MIN(blocks, nin - n);
 
         bc_unpack_paste_gpu(bc, in2, buf, recvreq, 0, myblocks);
@@ -202,14 +203,32 @@ PyObject* Transformer_apply_gpu(TransformerObject *self, PyObject *args)
                           &type, &phases, &stencil))
         return NULL;
 
+    if (!PyTuple_Check(shape)) {
+        PyErr_SetString(PyExc_TypeError, "shape must be a tuple");
+        return NULL;
+    }
+
     int nin = 1;
-    if (PyTuple_Size(shape) == 4)
+    if (PyTuple_Size(shape) == 4) {
         nin = (int) PyLong_AsLong(PyTuple_GetItem(shape, 0));
+        if (PyErr_Occurred())
+            return NULL;
+    }
 
     const double* in = (double*) input_gpu;
     double* out = (double*) output_gpu;
 
     bool real = (type->type_num == NPY_DOUBLE);
+    if (!real) {
+        if (!phases || (PyObject*)phases == Py_None ||
+            !PyArray_Check(phases) || PyArray_TYPE(phases) != NPY_CDOUBLE ||
+            !PyArray_ISCARRAY_RO(phases) || PyArray_SIZE(phases) < 6) {
+            PyErr_SetString(
+                PyExc_ValueError,
+                "complex Transformer_apply_gpu requires contiguous complex128 phases array of length >= 6");
+            return NULL;
+        }
+    }
     const double_complex* ph = (real ? 0 : COMPLEXP(phases));
 
     boundary_conditions* bc = self->bc;

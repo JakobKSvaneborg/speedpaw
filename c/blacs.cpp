@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cassert>
 #include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstddef>
 
 // BLACS
@@ -28,6 +30,7 @@
 #define Cblacs_gridinit_   Cblacs_gridinit
 #define Cblacs_pinfo_      Cblacs_pinfo
 #define Csys2blacs_handle_ Csys2blacs_handle
+#define Cigamn2d_          Cigamn2d
 #endif
 
 /* Python wrappers for SCALAPACK and BLACS stuff. The following wants to declare
@@ -50,6 +53,10 @@ CLINKAGE void Cblacs_gridinit_(int* ConTxt, char* order, int nprow, int npcol);
 CLINKAGE void Cblacs_pinfo_(int* mypnum, int* nprocs);
 
 CLINKAGE int Csys2blacs_handle_(MPI_Comm SysCtxt);
+
+CLINKAGE void Cigamn2d_(int ConTxt, const char* scope, const char* top,
+                        int m, int n, int* A, int lda,
+                        int* rA, int* cA, int ldest, int rdest, int cdest);
 // End of BLACS
 
 // ScaLAPACK
@@ -389,18 +396,18 @@ static inline bool safe_work_to_int(double val, int* out,
 {
   if (!(val >= 0.0) || val > static_cast<double>(INT_MAX))
     return false;
-  ptrdiff_t w = static_cast<ptrdiff_t>(val);
+  int64_t w = static_cast<int64_t>(std::ceil(val));
   if (double_up)
     {
       w = 2 * w + 1;
       if (w < 131072)
         w = 131072;
-      if (w > static_cast<ptrdiff_t>(INT_MAX))
-        w = static_cast<ptrdiff_t>(INT_MAX);
+      if (w > static_cast<int64_t>(INT_MAX))
+        w = static_cast<int64_t>(INT_MAX);
     }
   if (w < min_val)
     w = min_val;
-  if (w > static_cast<ptrdiff_t>(INT_MAX))
+  if (w > static_cast<int64_t>(INT_MAX))
     return false;
   *out = static_cast<int>(w);
   return true;
@@ -910,6 +917,16 @@ PyObject* scalapack_redist(PyObject *self, PyObject *args)
   CHK_ARRAY(a);
   CHK_ARRAY(b);
 
+  int type_a = PyArray_DESCR(a)->type_num;
+  int type_b = PyArray_DESCR(b)->type_num;
+  if ((type_a != NPY_DOUBLE && type_a != NPY_CDOUBLE) || type_a != type_b)
+    {
+      PyErr_SetString(
+          PyExc_TypeError,
+          "scalapack_redist expects matching float64 or complex128 arrays.");
+      return NULL;
+    }
+
   if (*uplo == 'G') // General matrix
     {
       if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
@@ -1008,26 +1025,31 @@ PyObject* scalapack_diagonalize_dc(PyObject *self, PyObject *args)
       return NULL;
     }
 
+  int work_ok = 1;
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
       // Sometimes lwork is not large enough; use 64-bit intermediate to
       // avoid signed int32 overflow on large matrices.
       if (!safe_work_to_int(d_work, &lwork, /*double_up=*/true))
-        {
-          PyErr_SetString(PyExc_OverflowError,
-                          "scalapack_diagonalize_dc lwork exceeds int32.");
-          return NULL;
-        }
+        work_ok = 0;
     }
   else
     {
       if (!safe_work_to_int(c_work.real(), &lwork) ||
-          !safe_work_to_int(d_work, &lrwork))
-        {
-          PyErr_SetString(PyExc_OverflowError,
-                          "scalapack_diagonalize_dc workspace exceeds int32.");
-          return NULL;
-        }
+          !safe_work_to_int(d_work, &lrwork, /*double_up=*/true))
+        work_ok = 0;
+    }
+  if (INTP(desca)[1] >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(INTP(desca)[1], "All", " ", 1, 1, &work_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!work_ok)
+    {
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_diagonalize_dc workspace exceeds int32.");
+      return NULL;
     }
 
   // Computation part
@@ -1393,9 +1415,9 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
   int liwork;
   int lwork;
   int lrwork;
-  int i_work;
-  double d_work;
-  double_complex c_work;
+  int i_work = 0;
+  double d_work = 0.0;
+  double_complex c_work = 0.0;
   // NGST Query
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1403,7 +1425,6 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
                 DOUBLEP(a), &one, &one, INTP(desca),
                 DOUBLEP(b), &one, &one, INTP(desca),
                 &scale, &d_work, &querywork, &info);
-      lwork = (int)(d_work);
     }
   else
     {
@@ -1411,7 +1432,6 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
                 (void*)COMPLEXP(a), &one, &one, INTP(desca),
                 (void*)COMPLEXP(b), &one, &one, INTP(desca),
                 &scale, (void*)&c_work, &querywork, &info);
-      lwork = get_lwork(c_work);
     }
 
   if (info != 0) {
@@ -1419,6 +1439,29 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
                     "scalapack_general_diagonalize_dc error in NGST query.");
     return NULL;
   }
+  int ngst_ok = 1;
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work, &lwork))
+        ngst_ok = 0;
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork))
+        ngst_ok = 0;
+    }
+  if (INTP(desca)[1] >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(INTP(desca)[1], "All", " ", 1, 1, &ngst_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!ngst_ok)
+    {
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_general_diagonalize_dc NGST lwork exceeds int32.");
+      return NULL;
+    }
   // NGST Compute
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1475,28 +1518,37 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
       return NULL;
     }
 
+  int evd_ok = 1;
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
-      if (!safe_work_to_int(d_work, &lwork))
-        {
-          PyErr_SetString(PyExc_OverflowError,
-                          "scalapack_general_diagonalize_dc lwork exceeds int32.");
-          return NULL;
-        }
+      if (!safe_work_to_int(d_work, &lwork, /*double_up=*/true))
+        evd_ok = 0;
     }
   else
     {
       if (!safe_work_to_int(c_work.real(), &lwork) ||
-          !safe_work_to_int(d_work, &lrwork))
-        {
-          PyErr_SetString(PyExc_OverflowError,
-                          "scalapack_general_diagonalize_dc workspace exceeds int32.");
-          return NULL;
-        }
+          !safe_work_to_int(d_work, &lrwork, /*double_up=*/true))
+        evd_ok = 0;
+    }
+  if (INTP(desca)[1] >= 0)
+    {
+      int ra = 0, ca = 0;
+      Cigamn2d_(INTP(desca)[1], "All", " ", 1, 1, &evd_ok, 1,
+                &ra, &ca, -1, -1, -1);
+    }
+  if (!evd_ok)
+    {
+      PyErr_SetString(PyExc_OverflowError,
+                      "scalapack_general_diagonalize_dc workspace exceeds int32.");
+      return NULL;
     }
 
   // EVD Computation
-  liwork = i_work;
+  ptrdiff_t liw_64 = MAX(static_cast<ptrdiff_t>(8) * static_cast<ptrdiff_t>(n),
+                         static_cast<ptrdiff_t>(i_work) + 1);
+  if (liw_64 > static_cast<ptrdiff_t>(INT_MAX))
+    liw_64 = static_cast<ptrdiff_t>(INT_MAX);
+  liwork = static_cast<int>(liw_64);
   iwork = GPAW_MALLOC(int, liwork);
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {

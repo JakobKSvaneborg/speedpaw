@@ -321,13 +321,19 @@ def get_max_nblocks(world, calc, ecut, max_nblocks, gs=None):
                             'the moment, load from file!')
         gs = ResponseGroundStateAdapter.from_gpw_file(calc, lazy=True)
 
+    from gpaw.response.screened_interaction import QPointDescriptor
+
     gd = gs.gd
     kd = gs.kd
+    if -1 not in kd.bz2bz_ks:
+        qpts_qc = QPointDescriptor.from_gs(gs).ibzk_kc
+    else:
+        qpts_qc = kd.ibzk_kc
     ecut_min = np.min(ecut) / Ha if not isinstance(ecut, dict) else ecut
     if isinstance(ecut_min, dict):
         nG = min(
             SingleQPWDescriptor.from_q(q_c, ecut_min, gd).ngmax
-            for q_c in kd.ibzk_kc)
+            for q_c in qpts_qc)
     else:
         N_c = gd.N_c
         i_Qc = np.indices(N_c).transpose((1, 2, 3, 0))
@@ -340,7 +346,7 @@ def get_max_nblocks(world, calc, ecut, max_nblocks, gs=None):
         nG = min(
             int((((G_Qv + np.dot(q_c, B_cv))**2).sum(axis=1)
                  <= cutoff2).sum())
-            for q_c in kd.ibzk_kc)
+            for q_c in qpts_qc)
 
     while nblocks > nG**0.5 + 1 or world.size % nblocks != 0:
         nblocks -= 1

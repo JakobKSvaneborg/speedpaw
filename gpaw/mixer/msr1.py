@@ -414,7 +414,7 @@ class MSR1Mixer(BaseMixer):
                 good_broydenness -= 2**(-iter) * max_gb
         good_broydenness -= 2**(-iter) * max_gb
         good_broydenness *= self.gb_scale
-        gb = self.xp.asarray([good_broydenness])
+        gb = self.xp.array([float(good_broydenness)], dtype=float)
         self.world.broadcast(gb, 0)
         return gb[0]
 

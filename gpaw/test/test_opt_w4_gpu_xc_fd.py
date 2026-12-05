@@ -519,3 +519,104 @@ def test_gpu_pw_hamiltonian_apply_local_potential_cpupy(dtype):
         sham_cpu.apply(vt4_cpu, None, None, None, spin_cpu, sout_cpu, 0)
         sham_gpu.apply(vt4_gpu, None, None, None, spin_gpu, sout_gpu, 0)
         assert np.allclose(sout_gpu.data._data, sout_cpu.data, atol=1e-11)
+
+
+def test_fd_precond_subnormal_and_nan_propagation(mpi):
+    gd = GridDescriptor((12, 12, 12), (6.0, 6.0, 6.0),
+                        pbc_c=(True, True, True), comm=mpi.comm)
+    kin = Laplace(gd, -0.5, 3, float)
+    pc_fp32 = Preconditioner(gd, kin, dtype=float, block=4, fp32=True)
+    pc_fp64 = Preconditioner(gd, kin, dtype=float, block=4, fp32=False)
+
+    rng = np.random.default_rng(808)
+    # Band 0: subnormal (~1e-310); Band 1: NaN;
+    # Band 2: exact zero; Band 3: normal
+    res = np.zeros((4,) + tuple(gd.n_c), dtype=float)
+    base = rng.normal(size=tuple(gd.n_c))
+    mpi.comm.broadcast(base, 0)
+    res[0] = base * 1e-310
+    res[1] = base
+    if res[1].size > 0:
+        res[1].ravel()[0] = np.nan
+    res[2] = 0.0
+    res[3] = base
+
+    phases = np.ones((3, 2), dtype=complex)
+    kpt = SimpleNamespace(phase_cd=phases)
+    out32 = np.empty_like(res)
+    out64 = np.empty_like(res)
+    pc_fp32(res, kpt, out=out32)
+    pc_fp64(res, kpt, out=out64)
+
+    # Subnormal band must not be dropped as zero; NaN band preserves NaN;
+    # zero band is exact zero; normal band matches fp64 within 1e-5
+    assert np.all(np.isfinite(out32[0]))
+    if res[0].size > 0:
+        assert np.max(np.abs(out32[0])) > 0.0
+        assert np.all(np.isnan(out32[1]))
+    assert np.all(out32[2] == 0.0)
+    assert (np.linalg.norm(out32[3] - out64[3]) /
+            max(np.linalg.norm(out64[3]), 1e-60)) < 1e-5
+
+
+def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
+    from ase import Atoms
+    from gpaw.dft import DFT
+    import gpaw.new.pw.hamiltonian as pw_ham_mod
+
+    # 1. fftw.irfftn_patch on size_c[2]==1 and even size_c[2]==6
+    rng = np.random.default_rng(91)
+    b1 = rng.normal(size=(1, 4, 4, 1)) + 0j
+    rec1 = fftw.irfftn_patch(cpupy.asarray(b1), (1, 4, 4, 1))
+    assert np.allclose(rec1._data, np.fft.irfftn(
+        b1, s=(4, 4, 1), axes=(-3, -2, -1)), atol=1e-12)
+
+    x6 = rng.normal(size=(2, 4, 4, 6))
+    spec6 = np.fft.rfftn(x6, axes=(-3, -2, -1))
+    rec6 = fftw.irfftn_patch(cpupy.asarray(spec6), (2, 4, 4, 6))
+    assert np.allclose(rec6._data, x6, atol=1e-12)
+
+    # 2. SpinorPWHamiltonian with nb >= 2 and use_gpu_spinor=True path
+    pw = PWDesc(ecut=12.0, cell=[4.5, 4.5, 4.5], kpt=[0.1, 0.2, 0.3],
+                dtype=complex, comm=serial_comm)
+    grid = pw.minimal_uniform_grid().new(kpt=(0, 0, 0))
+    vt_grid = grid.new(dtype=float)
+    vt4 = vt_grid.empty(4, xp=cpupy)
+    vt4.data[:] = cpupy.asarray(rng.normal(size=(4,) + tuple(grid.size_c)))
+    spin_gpu = pw.empty((2, 2), xp=cpupy)
+    spin_gpu.data[:] = cpupy.asarray(
+        rng.normal(size=spin_gpu.data.shape) +
+        1j * rng.normal(size=spin_gpu.data.shape))
+    sout_gpu = pw.zeros((2, 2), xp=cpupy)
+
+    called = []
+
+    def _fake_spinor_kernel():
+        def _k(a, b, v, x, y, z, out0, out1):
+            called.append(a.flags.c_contiguous)
+            iy = y * 1j
+            out0[:] = a * (v + z) + b * (x - iy)
+            out1[:] = a * (x + iy) + b * (v - z)
+        return _k
+
+    sham = SpinorPWHamiltonian(None)
+    monkeypatch.setattr(pw_ham_mod, 'cupy_is_fake', False)
+    monkeypatch.setattr(pw_ham_mod, '_get_gpu_spinor_pot_kernel',
+                        _fake_spinor_kernel)
+    sham.apply(vt4, None, None, None, spin_gpu, sout_gpu, 0)
+    assert called == [False]
+    assert np.all(np.isfinite(sout_gpu.data._data))
+
+    # 3. PPCG handles converged zero-residual (diag_s == 0.0) without Inf/NaN
+    atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.8]],
+                  cell=[4.0, 4.0, 4.0], pbc=True)
+    atoms.center()
+    dft = DFT(atoms, mode={'name': 'pw', 'ecut': 180}, xc='LDA', nbands=2,
+              eigensolver={'name': 'ppcg', 'niter': 3},
+              convergence={'eigenstates': 1e-12},
+              communicator=serial_comm, txt=None)
+    dft.converge()
+    dft.converge()
+    for wfs in dft.ibzwfs:
+        assert np.all(np.isfinite(wfs.myeig_n))
+        assert np.all(np.isfinite(wfs.psit_nX.data))

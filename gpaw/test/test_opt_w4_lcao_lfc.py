@@ -395,3 +395,114 @@ def test_inverted_lfc_derivative(dtype):
         for a_idx in c_batched:
             assert np.allclose(c_batched[a_idx][b], c_ref[a_idx][0],
                                rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize('dtype', [np.float64, np.complex128])
+def test_matrix_eighl_noncontiguous_and_blacs_partial(dtype):
+    M = 10
+    nv = 3
+    rng = np.random.default_rng(314 if dtype == np.float64 else 271)
+    A = rng.normal(size=(M, M))
+    H_raw = rng.normal(size=(M, M))
+    if dtype == np.complex128:
+        A = A + 1j * rng.normal(size=(M, M))
+        H_raw = H_raw + 1j * rng.normal(size=(M, M))
+    S_ref = A @ A.T.conj() + 2.0 * np.eye(M)
+    H_ref = 0.5 * (H_raw + H_raw.T.conj())
+    eigs_ref, _ = sla.eigh(H_ref, S_ref)
+    L_ref = sla.inv(sla.cholesky(S_ref, lower=True))
+
+    # Non-C-contiguous rank-0 H and L must still hit rank-0 transform
+    comm0 = serial_comm
+    H_nc = Matrix(M, M, dtype=dtype, dist=(comm0, 1, 1),
+                  data=np.asfortranarray(H_ref.copy()))
+    L_nc = Matrix(M, M, dtype=dtype, dist=(comm0, 1, 1),
+                  data=np.asfortranarray(L_ref.copy()))
+    assert not H_nc.data.flags.c_contiguous
+    eigs_nc = H_nc.eighl(L_nc, n_vecs=nv)
+    assert np.allclose(eigs_nc, eigs_ref[:nv], rtol=1e-12, atol=1e-12)
+    C_nc = H_nc.data[:, :nv]
+    assert np.max(
+        np.abs(H_ref @ C_nc - S_ref @ C_nc @ np.diag(eigs_nc))) < 1e-11
+
+    # Distributed BLACSDistribution (r, c, br=4, bc=4) with nv=3 < br
+    if world.size >= 2:
+        r = 2
+        c = world.size // 2 if world.size % 2 == 0 else 1
+        if r * c == world.size:
+            H0 = Matrix(M, M, dtype=dtype, dist=(world, 1, 1))
+            L0 = Matrix(M, M, dtype=dtype, dist=(world, 1, 1))
+            if world.rank == 0:
+                H0.data[:] = H_ref
+                L0.data[:] = L_ref
+            H_b = Matrix(M, M, dtype=dtype, dist=(world, r, c, 4, 4))
+            L_b = Matrix(M, M, dtype=dtype, dist=(world, r, c, 4, 4))
+            H0.redist(H_b)
+            L0.redist(L_b)
+            eigs_b = H_b.eighl(L_b, n_vecs=nv)
+            assert np.allclose(eigs_b, eigs_ref[:nv], rtol=1e-12, atol=1e-12)
+            H_b.redist(H0)
+            if world.rank == 0:
+                C_b = H0.data[:, :nv]
+                res_b = H_ref @ C_b - S_ref @ C_b @ np.diag(eigs_b)
+                assert np.max(np.abs(res_b)) < 1e-11
+
+
+def test_lfc_adversarial_validation():
+    gd = GridDescriptor((16, 16, 16), [8.0, 8.0, 8.0], pbc_c=True,
+                        comm=serial_comm)
+    sp = Spline.from_data(0, 2.0, np.linspace(1.0, 0.0, 30)**2)
+    basis = BasisFunctions(gd, [[sp]], kd=None, dtype=np.float64)
+    basis.set_positions([[0.5, 0.5, 0.5]])
+    lfc = basis.lfc
+
+    with pytest.raises((TypeError, ValueError)):
+        lfc.active_x_displacements(np.zeros(0, dtype=np.intc), 1)
+    with pytest.raises((TypeError, ValueError)):
+        lfc.calculate_potential_matrices(
+            np.zeros(16 * 16 * 16, dtype=np.complex128),
+            np.zeros((1, basis.Mmax, basis.Mmax)),
+            np.zeros(lfc.nW if hasattr(lfc, 'nW') else 1, dtype=np.intc),
+            0, basis.Mmax)
+    with pytest.raises((TypeError, ValueError)):
+        lfc.lcao_to_grid(np.zeros((2, basis.Mmax)),
+                         np.zeros((1,) + tuple(gd.n_c)), -1)
+    with pytest.raises((TypeError, ValueError)):
+        lfc.lcao_to_grid(np.zeros((1, basis.Mmax)),
+                         np.zeros((1, 2, 2, 2)), -1)
+    with pytest.raises((TypeError, ValueError)):
+        lfc.derivative(np.zeros((1,) + tuple(gd.n_c)),
+                       np.zeros((1, basis.Mmax, 3)),
+                       np.eye(3), np.array(gd.n_c, dtype=int),
+                       ['bad_spline'] * basis.Mmax,
+                       np.zeros(3, dtype=int), np.zeros((10, 3)), -1)
+
+
+def test_lcao_forces_global_ni_parity(monkeypatch):
+    from gpaw.core.matrix import HAS_SCALAPACK
+    import gpaw.cgpaw as cgpaw
+    from gpaw.dft import DFT
+
+    # 1. Verify scalapack_redist rejects non-float64/complex128 dtypes
+    if HAS_SCALAPACK:
+        desc = np.array([1, -1, 2, 2, 2, 2, 0, 0, 2], dtype=np.intc)
+        f32 = np.zeros((2, 2), dtype=np.float32)
+        with pytest.raises(TypeError):
+            cgpaw.scalapack_redist(
+                desc, desc, f32, f32, 2, 2, 1, 1, 1, 1, -1, 'G')
+
+    # 2. Asymmetric atom near corner ensures some MPI ranks have nI == 0
+    # Must not deadlock regardless of _MAX_TCI_CACHE_BYTES
+    atoms = Atoms('H2', positions=[[0.5, 0.5, 0.5], [0.5, 0.5, 1.3]],
+                  cell=[8.0, 8.0, 8.0], pbc=True)
+    dft_ref = DFT(atoms, mode={'name': 'lcao', 'basis': 'sz(dzp)'},
+                  xc='LDA', communicator=world, txt=None)
+    dft_ref.converge()
+    f_ref = dft_ref.forces()
+
+    monkeypatch.setattr(lcao_forces, '_MAX_TCI_CACHE_BYTES', 1)
+    dft_stream = DFT(atoms, mode={'name': 'lcao', 'basis': 'sz(dzp)'},
+                     xc='LDA', communicator=world, txt=None)
+    dft_stream.converge()
+    f_stream = dft_stream.forces()
+    assert np.allclose(f_stream, f_ref, atol=1e-11)

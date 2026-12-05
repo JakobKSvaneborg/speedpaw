@@ -629,7 +629,9 @@ class PPCG(PWFDEigensolver):
                     # stability. Here, we use the exponent -0.25, which
                     # makes the diagonal elements closer to 1, by a
                     # factor of sqrt(X), with X being the previous diagonal.
-                    diag_scale_b = xp.diag(S_bb)[block:]**(-0.25)
+                    diag_s = xp.diag(S_bb)[block:]
+                    diag_scale_b = xp.where(
+                        diag_s > 1e-30, diag_s, 1.0)**(-0.25)
                     S_bb[block:, :] *= diag_scale_b[:, None]
                     S_bb[block:, block:] *= diag_scale_b[None, :]
                     H_bb[block:, :] *= diag_scale_b[:, None]
@@ -722,17 +724,21 @@ class PPCG(PWFDEigensolver):
                             block, nblocks, cmin.dtype, xp)
                         if cupy_is_fake:
                             ok = (bool(xp.isfinite(cmin).all()) and
-                                  float(xp.max(xp.abs(cmin))) < 1e8)
+                                  float(xp.max(xp.abs(cmin))) < 1e8 and
+                                  bool(xp.isfinite(eig_b[:block]).all()) and
+                                  bool(xp.isfinite(buff_mat[:nblocks]).all()))
                             if not ok:
                                 all_ok_dev = False
-                                cmin = eye_fb
                                 new_eigs_xp[block_slice] = (
                                     myeig_xp[block_slice])
+                                continue
                             else:
                                 new_eigs_xp[block_slice] = eig_b[:block]
                         else:
                             ok_dev = (xp.isfinite(cmin).all() &
-                                      (xp.max(xp.abs(cmin)) < 1e8))
+                                      (xp.max(xp.abs(cmin)) < 1e8) &
+                                      xp.isfinite(eig_b[:block]).all() &
+                                      xp.isfinite(buff_mat[:nblocks]).all())
                             all_ok_dev &= ok_dev
                             cmin = xp.where(ok_dev, cmin, eye_fb)
                             new_eigs_xp[block_slice] = xp.where(
@@ -780,6 +786,7 @@ class PPCG(PWFDEigensolver):
                                              Pbuf_mat[:nblocks], 'N',
                                              0.0, P_mat[block_slice])
                         else:
+                            guard_gpu = (xp is not np and not cupy_is_fake)
                             if update_cg:
                                 buff_mat[:block] = (
                                     cmin[:, :block] @ buff_mat[:block])
@@ -790,15 +797,43 @@ class PPCG(PWFDEigensolver):
                                 Pbuf_mat[block:2 * block] = \
                                     cmin[:, block:] @ Pbuf_mat[block:nblocks]
 
-                                Pn_mat[block_slice] = buff_mat[block:2 * block]
-                                P3_mat[block_slice] = Pbuf_mat[block:2 * block]
+                                if guard_gpu:
+                                    Pn_mat[block_slice] = xp.where(
+                                        ok_dev, buff_mat[block:2 * block],
+                                        Pn_mat[block_slice])
+                                    P3_mat[block_slice] = xp.where(
+                                        ok_dev, Pbuf_mat[block:2 * block],
+                                        P3_mat[block_slice])
+                                else:
+                                    Pn_mat[block_slice] = (
+                                        buff_mat[block:2 * block])
+                                    P3_mat[block_slice] = (
+                                        Pbuf_mat[block:2 * block])
                                 if self.maintain_hp:
                                     Hbuff_mat[:block] = \
                                         cmin[:, block:] @ Hbuff_mat[
                                             :nblocks - block]
-                                    HP_mat[block_slice] = Hbuff_mat[:block]
+                                    if guard_gpu:
+                                        HP_mat[block_slice] = xp.where(
+                                            ok_dev, Hbuff_mat[:block],
+                                            HP_mat[block_slice])
+                                    else:
+                                        HP_mat[block_slice] = (
+                                            Hbuff_mat[:block])
 
-                                if is_slice:
+                                new_psit = (
+                                    buff_mat[:block] +
+                                    buff_mat[block:2 * block])
+                                new_P = (
+                                    Pbuf_mat[:block] +
+                                    Pbuf_mat[block:2 * block])
+                                if guard_gpu:
+                                    psit_mat[block_slice] = xp.where(
+                                        ok_dev, new_psit,
+                                        psit_mat[block_slice])
+                                    P_mat[block_slice] = xp.where(
+                                        ok_dev, new_P, P_mat[block_slice])
+                                elif is_slice:
                                     psit_mat[block_slice] = buff_mat[:block]
                                     psit_mat[block_slice] += \
                                         buff_mat[block:2 * block]
@@ -806,17 +841,20 @@ class PPCG(PWFDEigensolver):
                                     P_mat[block_slice] += \
                                         Pbuf_mat[block:2 * block]
                                 else:
-                                    psit_mat[block_slice] = (
-                                        buff_mat[:block] +
-                                        buff_mat[block:2 * block])
-                                    P_mat[block_slice] = (
-                                        Pbuf_mat[:block] +
-                                        Pbuf_mat[block:2 * block])
+                                    psit_mat[block_slice] = new_psit
+                                    P_mat[block_slice] = new_P
                             else:
-                                psit_mat[block_slice] = (
-                                    cmin @ buff_mat[:nblocks])
-                                P_mat[block_slice] = (
-                                    cmin @ Pbuf_mat[:nblocks])
+                                new_psit = cmin @ buff_mat[:nblocks]
+                                new_P = cmin @ Pbuf_mat[:nblocks]
+                                if guard_gpu:
+                                    psit_mat[block_slice] = xp.where(
+                                        ok_dev, new_psit,
+                                        psit_mat[block_slice])
+                                    P_mat[block_slice] = xp.where(
+                                        ok_dev, new_P, P_mat[block_slice])
+                                else:
+                                    psit_mat[block_slice] = new_psit
+                                    P_mat[block_slice] = new_P
 
             if xp is not np:
                 new_eigs_n = as_np(new_eigs_xp)

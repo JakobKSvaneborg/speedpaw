@@ -145,14 +145,10 @@ static PyObject* Transformer_apply(TransformerObject *self, PyObject *args)
   constexpr size_t MAX_BYTES_PER_THREAD = 64ULL * 1024ULL * 1024ULL;
   int chunksize = bc_compute_chunksize(bc, nin, real, 1, MAX_BYTES_PER_THREAD);
 
-  int max_threads = 1;
 #ifdef _OPENMP
-  max_threads = omp_get_max_threads();
-#endif
-  bc_ensure_threads(bc, max_threads);
-
-#ifdef _OPENMP
-#pragma omp parallel
+  int max_threads = omp_get_max_threads();
+  int safe_threads = bc_safe_threads(bc, max_threads);
+#pragma omp parallel num_threads(safe_threads)
 #endif
   {
   int thread_id = 0;

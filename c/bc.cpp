@@ -244,16 +244,22 @@ void bc_free(boundary_conditions* bc)
 }
 
 
-void bc_ensure_threads(boundary_conditions* bc, int nthreads)
+int bc_safe_threads(const boundary_conditions* bc, int nthreads)
 {
 #ifdef _OPENMP
-  if (bc && bc->global_maxsend > 0 && bc->nthread_bufs > 0 &&
-      nthreads > bc->nthread_bufs) {
-    omp_set_num_threads(bc->nthread_bufs);
+  if (nthreads < 1)
+    nthreads = 1;
+  if (bc && bc->global_maxsend > 0) {
+    if (omp_get_dynamic() || bc->nthread_bufs <= 0)
+      return 1;
+    // All ranks must enter halo exchange with the exact globally-agreed thread count.
+    return bc->nthread_bufs;
   }
+  return nthreads;
 #else
   (void)bc;
   (void)nthreads;
+  return 1;
 #endif
 }
 
@@ -291,10 +297,11 @@ void bc_get_buffers(boundary_conditions* bc, int thread_id,
         double* p = zero_init
             ? (double*)calloc(1, sizeof(double))
             : (double*)malloc(sizeof(double));
-        assert(p != NULL);
-        free(*ptr);
-        *ptr = p;
-        *cap = 1;
+        if (p != NULL) {
+          free(*ptr);
+          *ptr = p;
+          *cap = 1;
+        }
       }
     };
     if (!sendbuf)

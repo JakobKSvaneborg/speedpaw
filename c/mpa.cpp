@@ -10,7 +10,9 @@
 
 
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, optimize("no-fast-math")))
+__attribute__((optimize("no-fast-math")))
+#elif defined(__clang__)
+#pragma float_control(precise, on, push)
 #endif
 static inline bool mpa_cdiv(double ar, double ai, double br, double bi,
                             double& qr, double& qi)
@@ -203,9 +205,9 @@ static PyObject* aberth_roots_impl(PyObject* args)
             npy_intp h1 = hull[e];
             npy_intp h2 = hull[e + 1];
             npy_intp mult = h2 - h1;
-            double rad = std::exp((u[h1] - u[h2]) / double(mult));
-            if (!std::isfinite(rad) || rad < 1e-150)
-                rad = 1e-150;
+            double log_rad = std::clamp((u[h1] - u[h2]) / double(mult),
+                                        -345.0, 345.0);
+            double rad = std::exp(log_rad);
             double phase0 = 0.37 * double(e) + 0.123456789;
             for (npy_intp s = 0; s < mult; s++)
             {
@@ -224,9 +226,9 @@ static PyObject* aberth_roots_impl(PyObject* args)
             for (npy_intp j = 0; j < deg; j++)
             {
                 double xr = zr[j], xi = zi[j];
-                double az2 = xr * xr + xi * xi;
+                double az = std::hypot(xr, xi);
                 double wr, wi;
-                if (az2 <= 1.0)
+                if (az <= 1.0)
                 {
                     double pr = 1.0, pi = 0.0;
                     double dpr = 0.0, dpi = 0.0;
@@ -249,8 +251,12 @@ static PyObject* aberth_roots_impl(PyObject* args)
                 }
                 else
                 {
-                    double inv_z = 1.0 / az2;
-                    double ur = xr * inv_z, ui = -xi * inv_z;
+                    double ur = 0.0, ui = 0.0;
+                    if (!mpa_cdiv(1.0, 0.0, xr, xi, ur, ui))
+                    {
+                        step_ok = false;
+                        break;
+                    }
                     double qr = ar[0], qi = ai[0];
                     double dqr = 0.0, dqi = 0.0;
                     for (npy_intp k = 1; k < deg; k++)
@@ -317,8 +323,8 @@ static PyObject* aberth_roots_impl(PyObject* args)
                     step_ok = false;
                     break;
                 }
-                double az = std::hypot(zr[j], zi[j]);
-                double step = std::hypot(dzr, dzi) / std::max(1e-15, az);
+                double az_new = std::hypot(zr[j], zi[j]);
+                double step = std::hypot(dzr, dzi) / std::max(1e-15, az_new);
                 if (step > max_step)
                     max_step = step;
             }
@@ -359,8 +365,12 @@ static PyObject* aberth_roots_impl(PyObject* args)
             }
             else
             {
-                double inv_z = 1.0 / (az * az);
-                double ur = xr * inv_z, ui = -xi * inv_z;
+                double ur = 0.0, ui = 0.0;
+                if (!mpa_cdiv(1.0, 0.0, xr, xi, ur, ui))
+                {
+                    res_ok = false;
+                    break;
+                }
                 double au = 1.0 / az;
                 double qr = ar[0], qi = ai[0];
                 double norm = mag[k0];
@@ -390,6 +400,9 @@ static PyObject* aberth_roots_impl(PyObject* args)
 
     Py_RETURN_NONE;
 }
+#if defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 
 static PyObject* contract_mpa_hw_impl(PyObject* args)
@@ -427,7 +440,7 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
         PyErr_SetString(PyExc_ValueError, "sigma_m and dsigma_m must be writeable.");
         return NULL;
     }
-    if (sigma_m_obj == dsigma_m_obj)
+    if (PyArray_DATA(sigma_m_obj) == PyArray_DATA(dsigma_m_obj))
     {
         PyErr_SetString(PyExc_ValueError, "sigma_m and dsigma_m must not alias.");
         return NULL;
@@ -799,6 +812,9 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
 
     Py_RETURN_NONE;
 }
+#if defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 
 // Evaluate the multipole expansion
@@ -837,6 +853,11 @@ static PyObject* evaluate_mpa_poly_8_9(PyObject* args)
     if (!PyArray_ISWRITEABLE(x_GG_obj) || !PyArray_ISWRITEABLE(dx_GG_obj))
     {
          PyErr_SetString(PyExc_ValueError, "x_GG and dx_GG must be writeable.");
+         return NULL;
+    }
+    if (PyArray_DATA(x_GG_obj) == PyArray_DATA(dx_GG_obj))
+    {
+         PyErr_SetString(PyExc_ValueError, "x_GG and dx_GG must not alias.");
          return NULL;
     }
 
@@ -1008,6 +1029,9 @@ static PyObject* evaluate_mpa_poly_8_9(PyObject* args)
     }
     Py_RETURN_NONE;
 }
+#if defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
 {

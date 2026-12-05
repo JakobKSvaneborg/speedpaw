@@ -15,6 +15,7 @@ from gpaw.core.atom_centered_functions import UGAtomCenteredFunctions
 from gpaw.core.domain import Domain
 from gpaw.fd_operators import Gradient
 from gpaw.gpu import as_np, as_xp, cupy_is_fake, is_hip
+from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import zips
 from gpaw.new.c import add_to_density, add_to_density_gpu, symmetrize_ft
@@ -39,7 +40,7 @@ def _slab_bounds(N: int, P: int, decomp0=None) -> list[tuple[int, int]]:
 
 
 def _ug_alltoallv(comm, xp, sbuf, scnt, sdispl, rbuf, rcnt, rdispl):
-    if xp is not np and cupy_is_fake and not hasattr(comm, 'comm'):
+    if xp is not np and cupy_is_fake and not isinstance(comm, CuPyMPI):
         comm.alltoallv(sbuf._data, scnt, sdispl, rbuf._data, rcnt, rdispl)
         return
     comm.alltoallv(sbuf, scnt, sdispl, rbuf, rcnt, rdispl)
@@ -80,13 +81,12 @@ def _local_irfft2(arr, shape2: tuple[int, int], xp, is_real: bool):
             full = xp.empty(arr.shape[:-1] + (N2,), dtype=arr.dtype)
             full[..., :arr.shape[-1]] = arr
             if N2 > 2:
-                inv1 = -xp.arange(N1)[:, None]
-                inv2 = -xp.arange(1, arr.shape[-1])
-                if N2 % 2 == 0:
-                    inv2 = inv2[:-1]
-                if inv2.size > 0:
-                    full[..., -(inv2.size):] = (
-                        arr[..., inv1, inv2[None, :]].conj())
+                n_neg = N2 - arr.shape[-1]
+                if n_neg > 0:
+                    inv1 = (-xp.arange(N1)) % N1
+                    inv2 = xp.arange(n_neg, 0, -1)
+                    full[..., arr.shape[-1]:] = (
+                        arr[..., inv1[:, None], inv2[None, :]].conj())
             return fmod.ifftn(full, axes=(-2, -1)).real * (N1 * N2)
         return fmod.irfftn(arr, shape2, norm='forward', axes=(-2, -1))
     return fmod.ifftn(arr, shape2, norm='forward', axes=(-2, -1))
@@ -301,8 +301,9 @@ def _get_ug_fft_route(size_c: tuple[int, int, int],
     is_real = np.issubdtype(pw.dtype, np.floating)
     Q2 = N2 // 2 + 1 if is_real else N2
     P = pw.comm.size
-    key = (size_c, tuple(ybounds), pw.shape[0], pw.maxmysize, P,
-           float(pw.ecut), tuple(float(k) for k in pw.kpt_c), pw.dtype)
+    key = (size_c, tuple(ybounds), pw.shape[0], pw.maxmysize, pw.comm.rank,
+           P, float(pw.ecut), tuple(float(k) for k in pw.kpt_c),
+           tuple(np.asarray(pw.cell_cv, dtype=float).ravel()), pw.dtype)
     cached = _ug_fft_route_cache.get(key)
     if cached is not None:
         _ug_fft_route_cache.move_to_end(key)

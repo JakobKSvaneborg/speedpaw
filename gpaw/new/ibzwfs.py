@@ -656,7 +656,7 @@ class IBZWaveFunctions(Generic[WFT]):
         # return the highest occupied band
         nocc_s = [0 for _ in range(self.nspins)]
         for wfs in self:
-            mask = wfs.occ_n > tolerance
+            mask = np.abs(wfs.occ_n) > tolerance
             highest_occupied = np.flatnonzero(mask)[-1] if np.any(mask) else -1
             nocc_s[wfs.spin] = int(max(nocc_s[wfs.spin], highest_occupied + 1))
 

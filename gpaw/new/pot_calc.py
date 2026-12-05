@@ -123,7 +123,7 @@ class PotentialCalculator:
         xc = self.xc
         if xc.exx_fraction != 0.0:
             from gpaw.new.xc import create_functional
-            self.xc = create_functional('PBE', xc.grid)
+            self.xc = create_functional('PBE', xc.grid, xp=xc.xp)
         potential, energies, V_al = self.calculate(
             density, ibzwfs, vHt_x)
         if xc.exx_fraction != 0.0:

@@ -470,8 +470,7 @@ class SpinorPWHamiltonian(Hamiltonian):
                 b_yR = ab_yR[1::2]
 
                 tmp_yR = tmp_R[:nb2]
-                if (use_gpu_spinor and a_yR.flags.c_contiguous
-                        and tmp_yR.flags.c_contiguous):
+                if use_gpu_spinor:
                     _get_gpu_spinor_pot_kernel()(
                         a_yR, b_yR, v, x, y, z,
                         tmp_yR[0::2], tmp_yR[1::2])

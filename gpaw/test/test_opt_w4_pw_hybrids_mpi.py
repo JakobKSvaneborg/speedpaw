@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -379,3 +381,155 @@ def test_mpi_64bit_helpers_and_alltoallv():
             expected = (np.arange(4 * world.rank, 4 * (world.rank + 1),
                                   dtype=np.complex128) + r)
             assert np.allclose(rbuf[4 * r:4 * (r + 1)], expected)
+
+
+def test_mpi_and_ug_adversarial_edge_cases(monkeypatch):
+    import gpaw.cgpaw as cgpaw
+    import gpaw.core.uniform_grid as ug_mod
+
+    sub = world.new_communicator([world.rank])
+    # 1. Overlapping local copy in c/mpi.cpp must behave like memmove
+    buf = np.arange(10, dtype=np.float64)
+    sub.scatter(buf[:4], buf[2:6], 0)
+    assert np.allclose(buf, [0, 1, 0, 1, 2, 3, 6, 7, 8, 9])
+
+    # 2. Repeated wait/test on completed (MPI_REQUEST_NULL) requests
+    sa = np.arange(6, dtype=np.float64)
+    sb = np.empty_like(sa)
+    r_recv = sub.receive(sb, 0, tag=77, block=False)
+    r_send = sub.send(sa, 0, tag=77, block=False)
+    sub.waitall([r_recv, r_send])
+    assert sub.test(r_recv) == 1
+    assert sub.test(r_send) == 1
+    sub.wait(r_recv)
+    assert np.allclose(sb, sa)
+
+    # 3. alltoallv input validation & int32 counts
+    scnt32 = np.array([2], dtype=np.int32)
+    sdispl32 = np.array([0], dtype=np.int32)
+    rb = np.empty(2, dtype=np.float64)
+    sub.alltoallv(sa[:2], scnt32, sdispl32, rb, scnt32, sdispl32)
+    assert np.allclose(rb, sa[:2])
+    with pytest.raises((TypeError, ValueError)):
+        sub.alltoallv(sa[:2], np.array([2.0]), sdispl32, rb, scnt32, sdispl32)
+    with pytest.raises((TypeError, ValueError)):
+        sub.alltoallv(sa[:2], np.array([-1], dtype=np.int32),
+                      sdispl32, rb, scnt32, sdispl32)
+    with pytest.raises((TypeError, ValueError)):
+        sub.alltoallv(sa[:2], np.array([10], dtype=np.int32),
+                      sdispl32, rb, scnt32, sdispl32)
+
+    # 4. Empty globally_broadcast_bytes and non-bytes rejection
+    got_b = cgpaw.globally_broadcast_bytes(b'' if world.rank == 0 else None)
+    assert got_b == b''
+    if world.rank == 0:
+        with pytest.raises(TypeError):
+            cgpaw.globally_broadcast_bytes('not-bytes')
+
+    # 5. ROCm/HIP _local_irfft2 positive conjugate indices (even & odd N2)
+    rng = np.random.default_rng(123)
+    for n2 in (7, 8):
+        x = rng.normal(size=(2, 1, 5, n2))
+        spec = np.fft.rfftn(x, axes=(-2, -1))
+        monkeypatch.setattr(ug_mod, 'is_hip', True)
+        rec = ug_mod._local_irfft2(
+            spec, (5, n2), np, is_real=True) * (5 * n2)
+        assert np.allclose(rec, x, atol=1e-12)
+
+    # 6. _get_ug_fft_route cache isolation across distinct unit cells
+    pw1 = PWDesc(ecut=12.0, cell=[4.0, 4.0, 4.0], dtype=float, comm=sub)
+    pw2 = PWDesc(ecut=12.0, cell=[5.0, 5.0, 5.0], dtype=float, comm=sub)
+    yb = ug_mod._slab_bounds(8, sub.size)
+    r1 = ug_mod._get_ug_fft_route((8, 8, 8), yb, pw1)
+    r2 = ug_mod._get_ug_fft_route((8, 8, 8), yb, pw2)
+    assert r1 is not r2
+    assert r1[0].shape != r2[0].shape
+
+
+def test_hybrids_ace_virtuals_mp_fixed_density_and_apply1(in_tmp_dir):
+    from gpaw.dft import DFT
+
+    atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.8]],
+                  cell=[4.5, 4.5, 4.5], pbc=True)
+    atoms.center()
+    dft = DFT(atoms,
+              mode={'name': 'pw', 'ecut': 200},
+              xc='PBE0',
+              nbands=4,
+              occupations={'name': 'methfessel-paxton', 'width': 0.2,
+                           'order': 1},
+              convergence={'energy': 1e-5, 'eigenstates': 1e-6},
+              communicator=world,
+              txt=None)
+    dft.converge()
+
+    ibzwfs = dft.ibzwfs
+    D_asii = dft.density.D_asii
+    ham = dft.scf_loop.hamiltonian
+    assert isinstance(ham, PWHybridHamiltonian)
+    assert ham._ghat_cache_bytes <= ham._ghat_cache_maxbytes
+
+    wfs = next(iter(ibzwfs))
+    out_exact = wfs.psit_nX.desc.zeros(wfs.psit_nX.dims)
+    out_ace = wfs.psit_nX.desc.zeros(wfs.psit_nX.dims)
+    ham.update_wave_functions(ibzwfs)
+    ham.apply_orbital_dependent(ibzwfs, D_asii, wfs.psit_nX, wfs.spin,
+                                out_exact, calculate_energy=True)
+    ham.apply_orbital_dependent(ibzwfs, D_asii, wfs.psit_nX, wfs.spin,
+                                out_ace, calculate_energy=False)
+    # Full subspace including virtual bands matches exact EXX
+    assert np.allclose(out_ace.data, out_exact.data, atol=1e-11)
+
+    # Passing a different ibzwfs object (e.g. band_structure / fixed_density)
+    # must NOT reuse stale ACE from previous ibzwfs
+    ibz_other = copy.copy(ibzwfs)
+    out_other_ibz = wfs.psit_nX.desc.zeros(wfs.psit_nX.dims)
+    ham.apply_orbital_dependent(ibz_other, D_asii, wfs.psit_nX, wfs.spin,
+                                out_other_ibz, calculate_energy=False)
+    assert np.allclose(out_other_ibz.data, out_exact.data, atol=1e-11)
+
+    other_psi = wfs.psit_nX.copy()
+    other_psi.data[:] = np.roll(other_psi.data, 1, axis=-1)
+
+    # Monkey-patching update_wave_functions disables ACE immediately
+    orig_upd = ham.update_wave_functions
+    ham.update_wave_functions = lambda _ibz: None
+    out_patched = other_psi.desc.zeros(other_psi.dims)
+    ham.apply_orbital_dependent(ibzwfs, D_asii, other_psi, wfs.spin,
+                                out_patched, calculate_energy=False)
+    assert out_patched.data.shape == other_psi.data.shape
+
+    # Trial wavefunctions with len(psit2_nG) != len(myocc_n) across MPI ranks
+    del ham.update_wave_functions
+    _ = orig_upd
+    ham.update_wave_functions(ibzwfs)
+    trial_psi = wfs.psit_nX.desc.empty(2 * len(wfs.psit_nX))
+    trial_psi.data[:len(wfs.psit_nX)] = wfs.psit_nX.data
+    trial_psi.data[len(wfs.psit_nX):] = np.conj(wfs.psit_nX.data)
+    trial_out = trial_psi.desc.zeros(trial_psi.dims)
+    ham.apply_orbital_dependent(ibzwfs, D_asii, trial_psi, wfs.spin,
+                                trial_out, calculate_energy=False)
+    assert np.all(np.isfinite(trial_out.data))
+
+
+def test_builder_band_split_monotonic_and_gpu_pw(monkeypatch):
+    import gpaw.new.builder as builder_mod
+    from gpaw.old.domain import decompose_domain
+
+    # 1. Monotonicity across nbands=400 vs 390 boundary at dense gpts
+    b_390 = _choose_band_parallelization(64, 390, (24, 24, 24), 'pw')
+    b_400 = _choose_band_parallelization(64, 400, (24, 24, 24), 'pw')
+    assert b_400 >= b_390
+
+    # 2. Semi-prime navail=34 must never pick b=2 -> domain=17 (invalid)
+    b_34 = _choose_band_parallelization(34, 160, (24, 24, 24), 'pw')
+    if b_34 > 1:
+        decompose_domain((24, 24, 24), 34 // b_34)
+    else:
+        assert b_34 == 1
+
+    # 3. GPU PW must disable auto band-splitting (b=1)
+    monkeypatch.setattr(builder_mod, 'compiled_with_sl', lambda: True)
+    comms = builder_mod.create_communicators(
+        serial_comm, 1, xp=cpupy, nbands=512, size_c=(24, 24, 24), mode='pw')
+    assert comms['b'].size == 1

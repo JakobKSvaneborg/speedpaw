@@ -121,7 +121,9 @@ def create_plans(size_c: IntVector,
         effective_flags = flags
 
     tid = threading.get_ident()
-    key = (norm_size, norm_dtype, effective_flags, xp, tid, blocksize)
+    dev = (int(xp.cuda.runtime.getDevice())
+           if (xp is not np and not cupy_is_fake) else 0)
+    key = (norm_size, norm_dtype, effective_flags, xp, dev, tid, blocksize)
 
     with _plan_cache_lock:
         plan = _plan_cache.get(key)
@@ -412,10 +414,14 @@ def irfftn_patch(B, shape):
     from gpaw.gpu import cupyx
     A = xp.empty(shape, dtype=as_complex_dtype(B.dtype))
     A[..., :B.shape[-1]] = B
-    inv_ind1 = -xp.arange(B.shape[-3])[:, None, None]
-    inv_ind2 = -xp.arange(B.shape[-2])[None, :, None]
-    inv_ind3 = -xp.arange(1, B.shape[-1])[None, None, :]
-    A[..., -(B.shape[-1] - 1):] = B[..., inv_ind1, inv_ind2, inv_ind3].conj()
+    n_neg = shape[-1] - B.shape[-1]
+    if n_neg > 0:
+        inv_ind1 = (-xp.arange(B.shape[-3])) % B.shape[-3]
+        inv_ind2 = (-xp.arange(B.shape[-2])) % B.shape[-2]
+        inv_ind3 = xp.arange(n_neg, 0, -1)
+        A[..., B.shape[-1]:] = B[
+            ..., inv_ind1[:, None, None], inv_ind2[None, :, None],
+            inv_ind3[None, None, :]].conj()
     return cupyx.scipy.fft.ifftn(A, axes=(-3, -2, -1)).real
 
 

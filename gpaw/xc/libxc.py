@@ -152,7 +152,7 @@ class LibXC(XCKernel):
 
         device_xc = self.get_device_functional()
 
-        n_gs = _to_libxc_layout(n_sg)
+        n_gs = cp.maximum(_to_libxc_layout(n_sg), 1e-10)
         sigma_gx = None if sigma_xg is None else _to_libxc_layout(sigma_xg)
         tau_gs = None if tau_sg is None else _to_libxc_layout(tau_sg)
 
@@ -167,7 +167,7 @@ class LibXC(XCKernel):
         dedtau_gs_scratch = (
             None if tau_gs is None else cp.empty_like(tau_gs))
 
-        density_g_total = n_sg.sum(axis=0)
+        density_g_total = n_gs.sum(axis=-1)
 
         for index in range(device_xc.number_of_functionals()):
             cgpaw.evaluate_lxcfunctional_device(

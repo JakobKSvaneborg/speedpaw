@@ -13,6 +13,7 @@
 
 #include "extensions.h"
 #include "gpaw_utils.h"
+#include "_gpaw.h"
 #include "operators.h"
 #include "transformers.h"
 #include "threading.h"
@@ -299,6 +300,18 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 &use_fp32) == 0)
         return NULL;
 
+    if (!PyObject_TypeCheck((PyObject*)rest0, &TransformerType) ||
+        !PyObject_TypeCheck((PyObject*)rest1, &TransformerType) ||
+        !PyObject_TypeCheck((PyObject*)intp1, &TransformerType) ||
+        !PyObject_TypeCheck((PyObject*)intp2, &TransformerType) ||
+        !PyObject_TypeCheck((PyObject*)kin0, &OperatorType) ||
+        !PyObject_TypeCheck((PyObject*)kin1, &OperatorType) ||
+        !PyObject_TypeCheck((PyObject*)kin2, &OperatorType)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "fd_precond expects Transformer and Operator objects.");
+        return NULL;
+    }
+
     const bool allow_none_coarse = (use_fp32 != 0);
     if (!PyArray_Check((PyObject*)residuals) ||
         !PyArray_Check(d0_obj) || !PyArray_Check(q0_obj) ||
@@ -388,6 +401,13 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     }
 
     /* Calculate the size of a single grid on every level of coarseness. */
+    if (PyArray_DIMS(d0)[1] != kin0->bc->size1[0] ||
+        PyArray_DIMS(d0)[2] != kin0->bc->size1[1] ||
+        PyArray_DIMS(d0)[3] != kin0->bc->size1[2]) {
+        PyErr_SetString(PyExc_ValueError,
+                        "d0 spatial dimensions do not match kin0 grid.");
+        return NULL;
+    }
     size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
     if (d1)
         size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
@@ -499,9 +519,9 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     };
     int safe_threads = max_threads;
     for (int i = 0; i < 7; i++) {
-        bc_ensure_threads(all_bcs[i], max_threads);
-        if (all_bcs[i]->global_maxsend > 0 && all_bcs[i]->nthread_bufs > 0)
-            safe_threads = std::min(safe_threads, all_bcs[i]->nthread_bufs);
+        int st = bc_safe_threads(all_bcs[i], max_threads);
+        if (all_bcs[i]->global_maxsend > 0)
+            safe_threads = std::min(safe_threads, st);
     }
     if (safe_threads < 1)
         safe_threads = 1;
@@ -535,43 +555,81 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     std::vector<double> band_scale;
     std::vector<double> band_inv_scale;
     std::vector<char> band_zero;
-    if (use_fp32 && nin > 0 && n0 > 0) {
+    if (use_fp32 && nin > 0) {
         band_scale.assign(nin, 1.0);
         band_inv_scale.assign(nin, 1.0);
         band_zero.assign(nin, 0);
         const double* src_scan = nres_base ? nres_base : res_base;
         std::vector<double> band_max(nin, 0.0);
-        for (int b = 0; b < nin; b++) {
-            const double* sb = src_scan + (size_t)b * n0;
-            double bmax = 0.0;
-            #pragma omp parallel for reduction(max:bmax) schedule(static) if(n0 > 4096)
-            for (size_t i = 0; i < n0; i++) {
-                double v = std::fabs(sb[i]);
-                if (v > bmax)
-                    bmax = v;
+        if (n0 > 0) {
+            #pragma omp parallel num_threads(safe_threads)
+            {
+                std::vector<double> local_max(nin, 0.0);
+                for (int b = 0; b < nin; b++) {
+                    const double* sb = src_scan + (size_t)b * n0;
+                    double bmax = 0.0;
+                    #pragma omp for schedule(static) nowait
+                    for (size_t i = 0; i < n0; i++) {
+                        double v = std::fabs(sb[i]);
+                        if (std::isnan(v))
+                            bmax = v;
+                        else if (!std::isnan(bmax) && v > bmax)
+                            bmax = v;
+                    }
+                    local_max[b] = bmax;
+                }
+                #pragma omp critical
+                {
+                    for (int b = 0; b < nin; b++) {
+                        if (std::isnan(local_max[b]))
+                            band_max[b] = local_max[b];
+                        else if (!std::isnan(band_max[b]) && local_max[b] > band_max[b])
+                            band_max[b] = local_max[b];
+                    }
+                }
             }
-            band_max[b] = bmax;
         }
 #ifdef PARALLEL
         if (kin0->bc->comm != MPI_COMM_NULL) {
+            int has_nan = 0;
+            for (int b = 0; b < nin; b++) {
+                if (std::isnan(band_max[b])) {
+                    has_nan = 1;
+                    band_max[b] = 0.0;
+                }
+            }
+            int any_nan = 0;
+            MPI_Allreduce(&has_nan, &any_nan, 1, MPI_INT, MPI_MAX, kin0->bc->comm);
             MPI_Allreduce(MPI_IN_PLACE, band_max.data(), nin, MPI_DOUBLE,
                           MPI_MAX, kin0->bc->comm);
+            if (any_nan) {
+                for (int b = 0; b < nin; b++)
+                    if (band_max[b] == 0.0)
+                        band_max[b] = NAN;
+            }
         }
 #endif
-        bool all_zero = true;
+        bool all_exact_zero = true;
         for (int b = 0; b < nin; b++) {
             double bmax = band_max[b];
-            if (bmax == 0.0) {
+            if (std::isnan(bmax)) {
+                all_exact_zero = false;
+                band_scale[b] = 1.0;
+                band_inv_scale[b] = 1.0;
+            } else if (bmax == 0.0) {
+                band_zero[b] = 1;
+            } else if (bmax < 1e-300) {
+                all_exact_zero = false;
                 band_zero[b] = 1;
             } else {
-                all_zero = false;
+                all_exact_zero = false;
                 if (std::isfinite(bmax)) {
                     band_scale[b] = bmax;
                     band_inv_scale[b] = 1.0 / bmax;
                 }
             }
         }
-        if (all_zero) {
+        if (all_exact_zero) {
             std::memset(d0_base, 0, (size_t)nin * n0 * sizeof(double));
             Py_RETURN_NONE;
         }

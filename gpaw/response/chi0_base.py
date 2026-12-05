@@ -360,23 +360,27 @@ class TiledTetrahedronIntegrator(TetrahedronIntegrator):
             else:
                 eig_comm = self.kncomm
 
+            spins = sorted({point.spin for point in alldomains})
+            spin_to_idx = {spin: idx for idx, spin in enumerate(spins)}
             eps1_snk = np.zeros(
-                (alldomains.nspins, n_occ, tesselation.nkpts), float)
+                (len(spins), n_occ, tesselation.nkpts), float)
             eps2_smk = np.zeros(
-                (alldomains.nspins, n_unocc, tesselation.nkpts), float)
+                (len(spins), n_unocc, tesselation.nkpts), float)
             if npts > 0:
                 if eig_comm.size == 1:
                     for point in alldomains:
                         e1, e2 = integrand.band_eigenvalues(point)
-                        eps1_snk[point.spin, :, point.K] = e1
-                        eps2_smk[point.spin, :, point.K] = e2
+                        sidx = spin_to_idx[point.spin]
+                        eps1_snk[sidx, :, point.K] = e1
+                        eps2_smk[sidx, :, point.K] = e2
                 else:
                     blocks = Blocks1D(eig_comm, npts)
                     for idx in range(blocks.a, blocks.b):
                         point = alldomains[idx]
                         e1, e2 = integrand.band_eigenvalues(point)
-                        eps1_snk[point.spin, :, point.K] = e1
-                        eps2_smk[point.spin, :, point.K] = e2
+                        sidx = spin_to_idx[point.spin]
+                        eps1_snk[sidx, :, point.K] = e1
+                        eps2_smk[sidx, :, point.K] = e2
                     eig_comm.sum(eps1_snk)
                     eig_comm.sum(eps2_smk)
 
@@ -389,8 +393,9 @@ class TiledTetrahedronIntegrator(TetrahedronIntegrator):
             vol_s = tesselation.simplex_volumes[simplices_s]
             cached = (simplices_s, vol_s)
             neigh = tesselation.neighbours_k[point.K]
-            e1_nk = eps1_snk[point.spin]
-            e2_mk = eps2_smk[point.spin]
+            sidx = spin_to_idx[point.spin]
+            e1_nk = eps1_snk[sidx]
+            e2_mk = eps2_smk[sidx]
 
             for n0, n1, m0, m1, n_MG, _ in integrand.iter_tiles(
                     point, pair_calc=pair_calc):

@@ -75,7 +75,8 @@ boundary_conditions* bc_init(const long size1[3],
            const long neighbors[3][2],
            MPI_Comm comm, bool real, bool cfd);
 void bc_free(boundary_conditions* bc);
-void bc_ensure_threads(boundary_conditions* bc, int nthreads);
+int bc_safe_threads(const boundary_conditions* bc, int nthreads);
+/* Note: bc_get_buffers returns thread-local scratch buffers and is non-reentrant. */
 void bc_get_buffers(boundary_conditions* bc, int thread_id,
                     size_t nsend, size_t nrecv, size_t nbuf, size_t nbuf2,
                     double** sendbuf, double** recvbuf,

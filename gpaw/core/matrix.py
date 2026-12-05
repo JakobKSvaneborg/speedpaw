@@ -577,20 +577,23 @@ class Matrix(XP):
             use_trmm = (
                 self.xp is np and
                 self.dist.all_data_on_rank_zero and
+                L.dist.all_data_on_rank_zero and
                 self.dtype in (np.float64, np.complex128))
             if use_trmm:
-                if comm.rank == 0 and (
-                        H.data.flags.c_contiguous and
-                        L.data.flags.c_contiguous):
-                    trmm = (sblas.dtrmm if self.dtype == np.float64
-                            else sblas.ztrmm)
-                    ta = 1 if self.dtype == np.float64 else 2
-                    # Row-major H <- L @ H via column-major H.T <- H.T @ L.T
-                    trmm(1.0, L.data.T, H.data.T,
-                         side=1, lower=0, trans_a=0, overwrite_b=1)
-                    # Row-major H <- H @ L^H via column-major H.T <- L^* @ H.T
-                    trmm(1.0, L.data.T, H.data.T,
-                         side=0, lower=0, trans_a=ta, overwrite_b=1)
+                if comm.rank == 0:
+                    if (H.data.flags.c_contiguous and
+                            L.data.flags.c_contiguous):
+                        trmm = (sblas.dtrmm if self.dtype == np.float64
+                                else sblas.ztrmm)
+                        ta = 1 if self.dtype == np.float64 else 2
+                        # Row-major H <- L @ H via col-major H.T <- H.T @ L.T
+                        trmm(1.0, L.data.T, H.data.T,
+                             side=1, lower=0, trans_a=0, overwrite_b=1)
+                        # Row-major H <- H @ L^H via col-major H.T <- L* @ H.T
+                        trmm(1.0, L.data.T, H.data.T,
+                             side=0, lower=0, trans_a=ta, overwrite_b=1)
+                    else:
+                        H.data[:] = L.data @ H.data @ L.data.T.conj()
                 if M > parallel_size_limit and comm.size > 1:
                     r, c, b = suggest_blocking(M, comm.size)
                     eig_n = H.eigh(scalapack=(comm, r, c, b),
@@ -612,7 +615,8 @@ class Matrix(XP):
                     else:
                         H.data[:, :nv] = L.data.T.conj() @ H.data[:nv, :].T
             else:
-                LH = L.multiply(H)
+                LH = H.new()
+                L.multiply(H, out=LH)
                 LH.multiply(L, opb='C', out=H)
                 if M > parallel_size_limit:
                     r, c, b = suggest_blocking(M, comm.size)
@@ -623,18 +627,30 @@ class Matrix(XP):
                     if n_vecs is not None:
                         eig_n = eig_n[:nv]
                 if (nv < M and nv > 0 and self.xp is np and HAS_SCALAPACK and
-                        isinstance(H.dist, BLACSDistribution)):
-                    H_sub = Matrix(nv, M, dtype=H.dtype,
-                                   dist=(comm, H.dist.rows, H.dist.columns))
+                        self.dtype in (np.float64, np.complex128) and
+                        isinstance(H.dist, BLACSDistribution) and
+                        isinstance(L.dist, BLACSDistribution) and
+                        int(H.dist.desc[1]) >= 0 and
+                        (L.dist.rows, L.dist.columns) ==
+                        (H.dist.rows, H.dist.columns) and
+                        int(L.dist.desc[1]) == int(H.dist.desc[1])):
+                    b_nv = min(nv, L.dist.br)
+                    H_sub = Matrix(
+                        nv, M, dtype=H.dtype,
+                        dist=(comm, L.dist.rows, L.dist.columns,
+                              b_nv, L.dist.br))
                     ctx = int(H.dist.desc[1])
                     cgpaw.scalapack_redist(H.dist.desc, H_sub.dist.desc,
                                            H.data, H_sub.data,
                                            M, nv, 1, 1, 1, 1, ctx, 'G')
-                    C_out = Matrix(M, nv, dtype=H.dtype,
-                                   dist=(comm, H.dist.rows, H.dist.columns,
-                                         H.dist.br, nv))
+                    C_out = Matrix(
+                        M, nv, dtype=H.dtype,
+                        dist=(comm, L.dist.rows, L.dist.columns,
+                              L.dist.bc, b_nv))
                     L.multiply(H_sub, opa='C', opb='T', out=C_out)
-                    if H.dist.columns == 1:
+                    if (H.dist.columns == 1 and
+                            C_out.dist.br == H.dist.br and
+                            C_out.dist.bc == nv):
                         H.data[:, :nv] = C_out.data
                     else:
                         cgpaw.scalapack_redist(C_out.dist.desc, H.dist.desc,

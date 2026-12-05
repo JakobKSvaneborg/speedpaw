@@ -557,16 +557,18 @@ def _choose_band_parallelization(navail: int,
         max_band = min(max(8, navail // 4), max(1, nbands // 4))
     elif mode == 'pw':
         gpts_per_rank = (n_gpts / navail) if n_gpts > 0 else np.inf
+        max_band = 1
         if nbands >= 400 and navail >= 32:
-            max_band = min(nbands // 16,
-                           max(8, nbands // 64),
-                           max(8, navail // 4))
-        elif (n_gpts > 0 and gpts_per_rank < 2500 and
+            max_band = max(max_band, min(nbands // 16,
+                                         max(8, nbands // 64),
+                                         max(8, navail // 4)))
+        if (n_gpts > 0 and gpts_per_rank < 2500 and
                 nbands >= 64 and navail >= 32):
             needed_domain = max(1, n_gpts // 2500)
             target_b = max(2, (navail + needed_domain - 1) // needed_domain)
-            max_band = min(nbands // 16, max(2, target_b), max(2, navail // 4))
-        else:
+            max_band = max(max_band, min(nbands // 16, max(2, target_b),
+                                         max(2, navail // 4)))
+        if max_band <= 1:
             return 1
     elif mode != 'lcao' and navail > 16 and nbands >= 64:
         max_band = min(8, nbands // 16)
@@ -575,6 +577,12 @@ def _choose_band_parallelization(navail: int,
 
     for b in range(max_band, 1, -1):
         if navail % b == 0:
+            if mode in ('fd', 'lcao', 'pw') and size_c is not None:
+                from gpaw.old.domain import decompose_domain
+                try:
+                    decompose_domain(size_c, navail // b)
+                except RuntimeError:
+                    continue
             return b
     return 1
 
@@ -604,7 +612,7 @@ def create_communicators(comm: MPIComm,
             parallelization.navail > 1 and
             allow_band_parallelization and
             compiled_with_sl() and
-            not (xp is not np and mode == 'fd')):
+            xp is np):
         b = _choose_band_parallelization(
             parallelization.navail, nbands, size_c, mode)
         if b > 1:

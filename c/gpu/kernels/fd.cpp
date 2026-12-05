@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <cassert>
+#include <vector>
 
 #undef MYJ_X
 #undef NDOUBLE
@@ -38,7 +39,7 @@ __global__ void FD_kernel(
         const double *c_coefs0, const double *c_coefs1,
         const double *c_coefs2,
         const double *a, double *b,
-        const int3 c_n, const int3 a_size, const int3 b_size,
+        const int3 c_n, const long3 a_size, const long3 b_size,
         const int xdiv, const int blocks)
 {
     int i2tid = threadIdx.x;
@@ -70,8 +71,10 @@ __global__ void FD_kernel(
         if (xlen <= 0)
             return;
 
-        a += a_size.x * blocksi + xstart * a_size.y + i1 * a_size.z + i2;
-        b += b_size.x * blocksi + xstart * b_size.y + i1 * b_size.z + i2;
+        a += a_size.x * (long)blocksi + (long)xstart * a_size.y
+           + (long)i1 * a_size.z + i2;
+        b += b_size.x * (long)blocksi + (long)xstart * b_size.y
+           + (long)i1 * b_size.z + i2;
     }
 
     acache12p = acache12 + ACACHE_X * (i1tid + MYJ) + i2tid + MYJ_X;
@@ -86,7 +89,7 @@ __global__ void FD_kernel(
 
     for (int c=0; c < MYJ; c++) {
         if ((i1 < c_n.y) && (i2 < c_n.z))
-            acache0[c] = a[(c - MYJ) * (a_size.y)];
+            acache0[c] = a[(long)(c - MYJ) * (a_size.y)];
     }
 
     for (int i0=0; i0 < xlen; i0++) {
@@ -109,21 +112,21 @@ __global__ void FD_kernel(
 
         acache0t[0] = 0.0;
 
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[ACACHE_X * (c - MYJ)] * s_coefs1[c];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[NDOUBLE * c - MYJ_X] * s_coefs2[c];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[NDOUBLE * (c+1)] * s_coefs2[c + MYJ];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[ACACHE_X * (c+1)] * s_coefs1[c + MYJ];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache0[c] * s_coefs0[c];
-
-        acache0t[0] += acache12p[0] * s_coefs0[MYJ];
-        for (int c=0; c < MYJ; c++)
-            acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
         if ((i1 < c_n.y) && (i2 < c_n.z)) {
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[ACACHE_X * (c - MYJ)] * s_coefs1[c];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[NDOUBLE * c - MYJ_X] * s_coefs2[c];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[NDOUBLE * (c+1)] * s_coefs2[c + MYJ];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[ACACHE_X * (c+1)] * s_coefs1[c + MYJ];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache0[c] * s_coefs0[c];
+
+            acache0t[0] += acache12p[0] * s_coefs0[MYJ];
+            for (int c=0; c < MYJ; c++)
+                acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
             for (int c=0; c < ncoefs; c++)
                 acache0t[0] += a[NDOUBLE * c_offsets[c]] * c_coefs[c];
         }
@@ -312,16 +315,16 @@ __global__ void FD_kernel_onlyb(
     double acache0[MYJ] = {0.0};
     double acache0t[MYJ + 1] = {0.0};
     double *acache12p;
-    int sizez = c_jb.z + c_n.z;
-    int sizeyz = (c_jb.y + c_n.y) * sizez;
+    long sizez = (long)c_jb.z + c_n.z;
+    long sizeyz = (long)(c_jb.y + c_n.y) * sizez;
 
     if ((xmax - xstart) < xlen)
         xlen = xmax - xstart;
     if (xlen <= 0)
         return;
 
-    a += ((c_jb.x + c_n.x) * sizeyz) * blocksi;
-    b += (c_n.x * c_n.y * c_n.z) * blocksi;
+    a += ((long)(c_jb.x + c_n.x) * sizeyz) * blocksi;
+    b += ((long)c_n.x * c_n.y * c_n.z) * blocksi;
 
     acache12p = acache12 + ACACHE_X * (i1tid + MYJ * 2 / 2)
               + i2tid + MYJ_X * 2 / 2;
@@ -334,11 +337,11 @@ __global__ void FD_kernel_onlyb(
     }
     __syncthreads();
 
-    a += xstart * sizeyz + i1 * sizez + i2;
-    b += xstart * c_n.y * c_n.z + i1 * c_n.z + i2;
+    a += (long)xstart * sizeyz + (long)i1 * sizez + i2;
+    b += (long)xstart * c_n.y * c_n.z + (long)i1 * c_n.z + i2;
     for (int c=0; c < MYJ; c++) {
         if ((i1 < ymax) && (i2 < zmax))
-            acache0[c] = a[(c - MYJ) * sizeyz];
+            acache0[c] = a[(long)(c - MYJ) * sizeyz];
     }
 
     for (int i0=0; i0 < xlen; i0++) {
@@ -358,21 +361,21 @@ __global__ void FD_kernel_onlyb(
 
         acache0t[0] = 0.0;
 
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[ACACHE_X * (c - MYJ)] * s_coefs1[c];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[NDOUBLE * c - MYJ_X] * s_coefs2[c];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[NDOUBLE * (c+1)] * s_coefs2[c+MYJ];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache12p[ACACHE_X * (c+1)] * s_coefs1[c+MYJ];
-        for (int c=0; c < MYJ; c++)
-            acache0t[0] += acache0[c] * s_coefs0[c];
-
-        acache0t[0] += acache12p[0] * s_coefs0[MYJ];
-        for (int c=0; c < MYJ; c++)
-            acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
         if ((i1 < ymax) && (i2 < zmax)) {
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[ACACHE_X * (c - MYJ)] * s_coefs1[c];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[NDOUBLE * c - MYJ_X] * s_coefs2[c];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[NDOUBLE * (c+1)] * s_coefs2[c+MYJ];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache12p[ACACHE_X * (c+1)] * s_coefs1[c+MYJ];
+            for (int c=0; c < MYJ; c++)
+                acache0t[0] += acache0[c] * s_coefs0[c];
+
+            acache0t[0] += acache12p[0] * s_coefs0[MYJ];
+            for (int c=0; c < MYJ; c++)
+                acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
             for (int c=0; c < ncoefs; c++)
                 acache0t[0] += a[NDOUBLE * c_offsets[c]] * c_coefs[c];
         }
@@ -381,7 +384,7 @@ __global__ void FD_kernel_onlyb(
             if ((i1 < ymax) && (i2 < zmax)) {
                 b[0] = acache0t[MYJ];
             }
-            b += c_n.y * c_n.z;
+            b += (long)c_n.y * c_n.z;
         }
 
         for (int c=0; c < MYJ - 1; c++) {
@@ -422,7 +425,7 @@ __global__ void FD_kernel_onlyb(
             if ((i1 < ymax) && (i2 < zmax)) {
                 b[0] = acache0t[MYJ - i0];
             }
-            b += c_n.y * c_n.z;
+            b += (long)c_n.y * c_n.z;
         }
         a += sizeyz;
     }
@@ -475,7 +478,7 @@ __global__ void Zgpu(fd_kernel_general)(
         const int ncoefs1, const double *c_coefs1,
         const int ncoefs2, const double *c_coefs2,
         const double *a, double *b,
-        const int3 c_n, const int3 a_size, const int3 b_size,
+        const int3 c_n, const long3 a_size, const long3 b_size,
         const int xdiv, const int blocks)
 {
     int i2tid = threadIdx.x;
@@ -725,13 +728,13 @@ void Zgpu(bmgs_fd_gpu)(
         dimGrid.y = blocks;
     }
 
-    int3 sizea;
-    sizea.z = hc_j.z + hc_n.z;
+    long3 sizea;
+    sizea.z = (long)hc_j.z + hc_n.z;
     sizea.y = sizea.z * hc_n.y + hc_j.y;
     sizea.x = sizea.y * hc_n.x + hc_j.x;
 
-    int3 sizeb;
-    sizeb.z = hc_bj.z + hc_n.z;
+    long3 sizeb;
+    sizeb.z = (long)hc_bj.z + hc_n.z;
     sizeb.y = sizeb.z * hc_n.y + hc_bj.y;
     sizeb.x = sizeb.y * hc_n.x + hc_bj.x;
 
@@ -748,7 +751,7 @@ void Zgpu(bmgs_fd_gpu)(
                               const long *c_offsets, const double *c_coefs0,
                               const double *c_coefs1, const double *c_coefs2,
                               const double* a, double* b, const int3 c_n,
-                              const int3 a_size, const int3 b_size,
+                              const long3 a_size, const long3 b_size,
                               const int xdiv, const int blocks);
             switch (s_gpu->ncoefs0) {
                 case 3:
@@ -846,14 +849,16 @@ int bmgs_fd_boundary_test(const bmgsstencil_gpu* s, int boundary,
 
     hc_n.x = s->n[0];
     hc_n.y = s->n[1];
-    hc_n.z = s->n[2];
-    hc_j.x = s->j[0];
-    hc_j.y = s->j[1];
-    hc_j.z = s->j[2];
+    hc_n.z = s->n[2] * ndouble;
+    hc_j.x = s->j[0] * ndouble;
+    hc_j.y = s->j[1] * ndouble;
+    hc_j.z = s->j[2] * ndouble;
 
     jb.z = hc_j.z;
     jb.y = hc_j.y / (hc_j.z + hc_n.z);
     jb.x = hc_j.x / ((hc_j.z + hc_n.z) * hc_n.y + hc_j.y);
+    if (jb.y / 2 > (int)dimBlock.y || jb.z / 2 > (int)dimBlock.x)
+        return 0;
 
     int3 bjb1, bjb2;
     bjb1.x=0;
@@ -901,8 +906,8 @@ int bmgs_fd_boundary_test(const bmgsstencil_gpu* s, int boundary,
 bmgsstencil_gpu bmgs_stencil_to_gpu(const bmgsstencil* s)
 {
     bmgsstencil_gpu s_gpu = {};
-    long offsets[s->ncoefs];
-    double coefs[s->ncoefs];
+    std::vector<long> offsets(s->ncoefs);
+    std::vector<double> coefs(s->ncoefs);
     int ncoefs=0, ncoefs0=0, ncoefs1=0, ncoefs2=0;
 
     int n2 = (s->n[2] + s->j[2]);
@@ -924,10 +929,9 @@ bmgsstencil_gpu bmgs_stencil_to_gpu(const bmgsstencil* s)
     ncoefs1 = jb[1];
     ncoefs2 = jb[2];
 
-    double coefs0[ncoefs0], coefs1[ncoefs1], coefs2[ncoefs2];
-    memset(coefs0, 0, sizeof(double) * ncoefs0);
-    memset(coefs1, 0, sizeof(double) * ncoefs1);
-    memset(coefs2, 0, sizeof(double) * ncoefs2);
+    std::vector<double> coefs0(ncoefs0, 0.0);
+    std::vector<double> coefs1(ncoefs1, 0.0);
+    std::vector<double> coefs2(ncoefs2, 0.0);
 
     for (int i=0; i < s->ncoefs; i++) {
         int offpoint = s->offsets[i] + (s->j[0] + s->j[1] + s->j[2]) / 2;
@@ -961,26 +965,26 @@ bmgsstencil_gpu bmgs_stencil_to_gpu(const bmgsstencil* s)
 
     if (ncoefs > 0) {
         gpuMalloc(&(s_gpu.coefs_gpu), sizeof(double) * ncoefs);
-        gpuMemcpy(s_gpu.coefs_gpu, coefs, sizeof(double) * ncoefs,
+        gpuMemcpy(s_gpu.coefs_gpu, coefs.data(), sizeof(double) * ncoefs,
                   gpuMemcpyHostToDevice);
 
         gpuMalloc(&(s_gpu.offsets_gpu), sizeof(long) * ncoefs);
-        gpuMemcpy(s_gpu.offsets_gpu, offsets, sizeof(long) * ncoefs,
+        gpuMemcpy(s_gpu.offsets_gpu, offsets.data(), sizeof(long) * ncoefs,
                   gpuMemcpyHostToDevice);
     }
     gpuMalloc(&(s_gpu.coefs0_gpu), sizeof(double) * ncoefs0);
-    gpuMemcpy(s_gpu.coefs0_gpu, coefs0, sizeof(double) * ncoefs0,
+    gpuMemcpy(s_gpu.coefs0_gpu, coefs0.data(), sizeof(double) * ncoefs0,
               gpuMemcpyHostToDevice);
 
     if (ncoefs1 > 0) {
         gpuMalloc(&(s_gpu.coefs1_gpu), sizeof(double) * ncoefs1);
-        gpuMemcpy(s_gpu.coefs1_gpu, coefs1, sizeof(double) * ncoefs1,
+        gpuMemcpy(s_gpu.coefs1_gpu, coefs1.data(), sizeof(double) * ncoefs1,
                   gpuMemcpyHostToDevice);
     }
 
     if (ncoefs2 > 0) {
         gpuMalloc(&(s_gpu.coefs2_gpu), sizeof(double) * ncoefs2);
-        gpuMemcpy(s_gpu.coefs2_gpu, coefs2, sizeof(double) * ncoefs2,
+        gpuMemcpy(s_gpu.coefs2_gpu, coefs2.data(), sizeof(double) * ncoefs2,
                   gpuMemcpyHostToDevice);
     }
     return s_gpu;

@@ -76,6 +76,8 @@ class NonSelfConsistentHybridXCCalculator:
         self.plan = self.grid.fft_plans(xp=xp, blocksize=batch_b)
         self._ghat_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._ghat_cache_maxsize = 512
+        self._ghat_cache_bytes = 0
+        self._ghat_cache_maxbytes = 256 * 1024 * 1024
         self._serial_atom_layout = AtomArraysLayout(
             [setup.ni for setup in setups],
             AtomDistribution.from_number_of_atoms(len(setups), serial_comm),
@@ -287,9 +289,16 @@ class NonSelfConsistentHybridXCCalculator:
         ghat_aLG._lazy_init()
         ghat_GA = ghat_aLG._lfc.expand(cc=not is_real)
         cached = (ghat_aLG, ghat_GA)
-        self._ghat_cache[key] = cached
-        if len(self._ghat_cache) > self._ghat_cache_maxsize:
-            self._ghat_cache.popitem(last=False)
+        entry_bytes = int(ghat_GA.nbytes)
+        if entry_bytes <= self._ghat_cache_maxbytes:
+            self._ghat_cache[key] = cached
+            self._ghat_cache_bytes += entry_bytes
+            while self._ghat_cache and (
+                    len(self._ghat_cache) > self._ghat_cache_maxsize or
+                    self._ghat_cache_bytes > self._ghat_cache_maxbytes):
+                _, (_, old_GA) = self._ghat_cache.popitem(last=False)
+                self._ghat_cache_bytes = max(
+                    0, self._ghat_cache_bytes - int(old_GA.nbytes))
         return cached
 
     def _exx_part(self,

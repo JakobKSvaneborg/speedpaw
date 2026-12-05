@@ -6,7 +6,7 @@ import pytest
 
 import gpaw.response.pw_parallelization as pwp
 from gpaw.cgpaw import evaluate_mpa_poly
-from gpaw.mpi import SerialCommunicator, world
+from gpaw.mpi import SerialCommunicator, serial_comm, world
 from gpaw.response.bse import _get_local_ranks
 from gpaw.response.chi0_base import (Chi0Integrand, TiledPointIntegrator,
                                      TiledTetrahedronIntegrator)
@@ -400,3 +400,121 @@ def test_bse_hamiltonian_and_distributed_rho_parity(in_tmp_dir, gpw_files):
         if world.rank == 0:
             assert H_ref.shape == (bse.nS, bse.nS)
             np.testing.assert_allclose(H_dist_ind, H_gath_ind, atol=1e-12)
+
+
+def test_mpa_adversarial_zero_and_aliasing():
+    from gpaw.cgpaw import contract_mpa_hw
+
+    # Identically zero & constant X_wGG must not trigger LinAlgError / NaN
+    omega_w = np.array([0.05, 0.25, 0.75, 1.8], dtype=float)
+    z_w = omega_w**2
+    for val in (0.0 + 0.0j, 1.25 + 0.0j):
+        X_wGG = np.full((len(omega_w), 2, 2), val, dtype=np.complex128)
+        E_GGp, npr_GG = pade_solve(X_wGG, z_w)
+        assert np.all(npr_GG == 0)
+        assert np.all(np.isfinite(E_GGp))
+        R_pGG = fit_residue(npr_GG, omega_w, X_wGG, E_GGp.transpose((2, 0, 1)))
+        assert np.all(np.isfinite(R_pGG))
+        assert np.allclose(R_pGG, 0.0)
+
+    # Extreme polynomial root radii in c/mpa.cpp
+    b_extreme = np.array([
+        [1e-220, 0.0, 1.0],
+        [1e220, 1e110, 1.0],
+    ], dtype=np.complex128)
+    roots = np.empty((2, 2), dtype=np.complex128)
+    fb = np.empty(2, dtype=np.uint8)
+    evaluate_mpa_poly(b_extreme, roots, fb)
+    assert np.all((fb != 0) | np.all(np.isfinite(roots), axis=1))
+
+    # Aliased output arrays must be rejected
+    w_arr = np.ones((2, 2, 1), dtype=np.complex128)
+    same = np.zeros((2, 2), dtype=np.complex128)
+    with pytest.raises(ValueError):
+        evaluate_mpa_poly(same, same, 1.0, 0.5, w_arr, w_arr, 0.1, 1.0)
+    v_same = np.zeros(2, dtype=np.complex128)
+    with pytest.raises(ValueError):
+        contract_mpa_hw(v_same, v_same, np.ones(2), np.ones(2),
+                        np.ones((2, 2, 2), dtype=np.complex128),
+                        np.ones((2, 2, 2), dtype=np.complex128),
+                        np.ones((2, 2, 1), dtype=np.complex128),
+                        np.ones((2, 2, 1), dtype=np.complex128), 0.1, 1.0)
+
+
+def test_tiled_tetrahedron_spins_subset_and_g0w0_shifted_kpts(in_tmp_dir):
+    from types import SimpleNamespace as _NS
+    from ase.build import bulk
+    from ase.units import Ha
+    from gpaw import GPAW, PW
+    from gpaw.response import ResponseContext, ResponseGroundStateAdapter
+    from gpaw.response.g0w0 import get_max_nblocks
+    from gpaw.response.qpd import SingleQPWDescriptor
+    from gpaw.response.screened_interaction import QPointDescriptor
+
+    # 1. TiledTetrahedronIntegrator with spins=[1] only must not IndexError
+    integrator = TiledTetrahedronIntegrator(
+        cell_cv=np.eye(3), context=ResponseContext(comm=serial_comm),
+        blockcomm=serial_comm, kncomm=serial_comm)
+    pt = _NS(spin=1, K=0)
+    alldomains = [pt]
+
+    class _Tess:
+        nkpts = 1
+        pts_k = [np.array([0])]
+        simplex_volumes = np.array([1.0])
+        neighbours_k = [np.array([0])]
+
+        def tetrahedron_weight(self, K, deps_k, omegas, _cached=None):
+            return np.ones_like(omegas)
+
+    domain = _NS(tesselation=lambda: (_Tess(), alldomains))
+    integrand = Chi0Integrand.__new__(Chi0Integrand)
+    integrand.n1, integrand.n2 = 0, 1
+    integrand.m1, integrand.m2 = 1, 2
+    integrand._chi0calc = _NS(pair_calc=None)
+    integrand.band_eigenvalues = lambda p: (np.array([0.0]), np.array([1.0]))
+    integrand.ensure_pawcorr = lambda: None
+    integrand.iter_tiles = lambda p, pair_calc=None: [
+        (0, 1, 1, 2, np.ones((1, 2), dtype=complex), 1)]
+
+    wd = _NS(
+        get_index_range=lambda a, b: (np.array([0]), np.array([1])),
+        omega_w=np.array([1.0]),
+    )
+    called = []
+    task = _NS(
+        symmetrizable_unless_blocked=False,
+        run=lambda *a: called.append(True),
+    )
+    out_wxx = np.zeros((1, 2, 2), dtype=complex)
+    integrator.integrate(
+        domain=domain, integrand=integrand, wd=wd, out_wxx=out_wxx, task=task)
+    assert called == [True]
+
+    # 2. Shifted MP k-grid get_max_nblocks must use QPointDescriptor q-vectors
+    if world.size == 1:
+        si = bulk('Si', 'diamond', a=5.43)
+        si.calc = GPAW(
+            mode=PW(150),
+            xc='LDA',
+            kpts={'size': (2, 2, 2), 'gamma': False},
+            nbands=6,
+            convergence={'density': 1e-4},
+            communicator=serial_comm,
+            txt=None,
+        )
+        si.get_potential_energy()
+        si.calc.write('si_shifted.gpw')
+        gs = ResponseGroundStateAdapter.from_gpw_file(
+            'si_shifted.gpw', lazy=True)
+        qd = QPointDescriptor.from_gs(gs)
+        ecut_ev = 50.0
+        nG_expected = min(
+            SingleQPWDescriptor.from_q(q_c, ecut_ev / Ha, gs.gd).ngmax
+            for q_c in qd.ibzk_kc)
+        comm_mock = _NS(size=4)
+        expected = min(4, None or 4)
+        while expected > nG_expected**0.5 + 1 or 4 % expected != 0:
+            expected -= 1
+        assert get_max_nblocks(
+            comm_mock, 'si_shifted.gpw', ecut_ev, None, gs=gs) == expected

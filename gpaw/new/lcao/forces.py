@@ -239,7 +239,7 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
         spin_rho_pairs = [(wfs.spin, rhoT_MM)]
 
     nq = tci_deriv.manytci.nq
-    nI = wfs.P_aMi.data.shape[1]
+    nI = sum(setup.ni for setup in setups)
     itemsize = 16 if np.issubdtype(wfs.dtype, np.complexfloating) else 8
     est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
 

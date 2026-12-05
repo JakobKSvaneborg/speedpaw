@@ -783,37 +783,38 @@ void pw_insert_gpu_launch_kernel(
     {
         int n = rx / 2 - 1;
         int m = ry / 2 - 1;
+        if (nb > 0 && max(n, m) > 0)
+        {
+            const dim3 blocks((nb + 15) / 16, (max(n, m) + 15) / 16);
+            const dim3 threads(16, 16);
+            const int shmem = 0;
 
-		// FIXME which max() ?
-		const dim3 blocks((nb+15)/16, (max(n,m)+15)/16);
-		const dim3 threads(16, 16);
-		const int shmem = 0;
-
-        // The rx, ry, rz are the sizes of the 3D version of Q array. Since
-        // we are dealing with real wave functions, the convention is that
-        // the last axis is actually z_R // 2 + 1.
-		if (dtypenum == NP_DOUBLE_COMPLEX)
-		{
-			gpaw::launch_kernel(
-				pw_amend_insert_realwf<gpuDoubleComplex, gpaw_index_t>,
-				blocks,
-				threads,
-				shmem,
-				stream,
-				nb, rx, ry, rz/2 + 1, n, m, static_cast<gpuDoubleComplex*>(tmp_nQ)
-			);
-		}
-		else if (dtypenum == NP_FLOAT_COMPLEX)
-		{
-			gpaw::launch_kernel(
-				pw_amend_insert_realwf<gpuFloatComplex, gpaw_index_t>,
-				blocks,
-				threads,
-				shmem,
-				stream,
-				nb, rx, ry, rz/2 + 1, n, m, static_cast<gpuFloatComplex*>(tmp_nQ)
-			);
-		}
+            // The rx, ry, rz are the sizes of the 3D version of Q array. Since
+            // we are dealing with real wave functions, the convention is that
+            // the last axis is actually z_R // 2 + 1.
+            if (dtypenum == NP_DOUBLE_COMPLEX)
+            {
+                gpaw::launch_kernel(
+                    pw_amend_insert_realwf<gpuDoubleComplex, gpaw_index_t>,
+                    blocks,
+                    threads,
+                    shmem,
+                    stream,
+                    nb, rx, ry, rz/2 + 1, n, m, static_cast<gpuDoubleComplex*>(tmp_nQ)
+                );
+            }
+            else if (dtypenum == NP_FLOAT_COMPLEX)
+            {
+                gpaw::launch_kernel(
+                    pw_amend_insert_realwf<gpuFloatComplex, gpaw_index_t>,
+                    blocks,
+                    threads,
+                    shmem,
+                    stream,
+                    nb, rx, ry, rz/2 + 1, n, m, static_cast<gpuFloatComplex*>(tmp_nQ)
+                );
+            }
+        }
     }
 }
 

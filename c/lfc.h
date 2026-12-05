@@ -42,6 +42,7 @@ typedef struct
   double dv;                 // volume per grid point
   int nW;                    // number of volumes
   int nB;                    // number of boundary points
+  int nk;                    // number of k-points in phase_kW
   int nimax;                 // maximum number of current volumes
   double* work_gm;           // work space
   LFVolume* volume_W;        // pointers to volumes

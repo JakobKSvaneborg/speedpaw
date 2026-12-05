@@ -7,6 +7,7 @@ from math import pi
 from pathlib import Path
 from time import time
 from typing import IO, TYPE_CHECKING
+import weakref
 
 import numpy as np
 from ase.units import Ha
@@ -251,12 +252,15 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._batch_plan = None
         self._ghat_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._ghat_cache_maxsize = 512
+        self._ghat_cache_bytes = 0
+        self._ghat_cache_maxbytes = 256 * 1024 * 1024
         self._serial_atom_layout = AtomArraysLayout(
             [setup.ni for setup in setups],
             AtomDistribution.from_number_of_atoms(len(setups), serial_comm),
             dtype=pw.dtype)
         self._ace_ops: dict[tuple[tuple[float, ...], int], tuple] = {}
-        self._ace_nocc_ks: dict[tuple[tuple[float, ...], int], int] = {}
+        self._ace_keys: set[tuple[tuple[float, ...], int]] = set()
+        self._ace_ibzwfs_ref: weakref.ref | None = None
         self._ace_has_occs = False
         self._ace_enabled = True
 
@@ -284,9 +288,16 @@ class PWHybridHamiltonian(PWHamiltonian):
         ghat_aLG._lazy_init()
         ghat_GA = ghat_aLG._lfc.expand(cc=not self.real)
         cached = (ghat_aLG, ghat_GA)
-        self._ghat_cache[key] = cached
-        if len(self._ghat_cache) > self._ghat_cache_maxsize:
-            self._ghat_cache.popitem(last=False)
+        entry_bytes = int(ghat_GA.nbytes)
+        if entry_bytes <= self._ghat_cache_maxbytes:
+            self._ghat_cache[key] = cached
+            self._ghat_cache_bytes += entry_bytes
+            while self._ghat_cache and (
+                    len(self._ghat_cache) > self._ghat_cache_maxsize or
+                    self._ghat_cache_bytes > self._ghat_cache_maxbytes):
+                _, (_, old_GA) = self._ghat_cache.popitem(last=False)
+                self._ghat_cache_bytes = max(
+                    0, self._ghat_cache_bytes - int(old_GA.nbytes))
         return cached
 
     def update_wave_functions(self,
@@ -298,17 +309,15 @@ class PWHybridHamiltonian(PWHamiltonian):
             self._get_batch_plan(),
             self.log if self.nupdates == 0 else None, forces)
         self._ace_ops.clear()
-        self._ace_nocc_ks.clear()
+        self._ace_keys.clear()
+        self._ace_ibzwfs_ref = None
         self._ace_enabled = not forces
         self._ace_has_occs = bool(ibzwfs.has_occs)
         if self._ace_has_occs and not forces:
+            self._ace_ibzwfs_ref = weakref.ref(ibzwfs)
             for wfs in ibzwfs:
-                occ_n = wfs.occ_n
-                mask = occ_n > 1e-8
-                nocc_k = (int(np.flatnonzero(mask)[-1]) + 1
-                          if np.any(mask) else 0)
                 kkey = tuple(np.round(wfs.psit_nX.desc.kpt_c, 12))
-                self._ace_nocc_ks[(kkey, wfs.spin)] = nocc_k
+                self._ace_keys.add((kkey, wfs.spin))
         self.devc = 0.0
         self.devv = 0.0
         self.evv = 0.0
@@ -332,7 +341,10 @@ class PWHybridHamiltonian(PWHamiltonian):
     def move(self, relpos_av: np.ndarray) -> None:
         self.relpos_ac = relpos_av
         self._ghat_cache.clear()
+        self._ghat_cache_bytes = 0
         self._ace_ops.clear()
+        self._ace_keys.clear()
+        self._ace_ibzwfs_ref = None
 
     def _build_ace_op(self,
                       psit_nG: PWArray,
@@ -378,10 +390,11 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         M_mm = psit_ace.matrix_elements(W_ace, cc=False, domain_sum=True)
         M = 0.5 * (M_mm.data + M_mm.data.T.conj())
+        real_dtype = np.empty(0, dtype=M.dtype).real.dtype
         if domain_comm.rank == 0:
             evals, Q = np.linalg.eigh(M)
         else:
-            evals = np.empty(n_ace, dtype=np.float64)
+            evals = np.empty(n_ace, dtype=real_dtype)
             Q = np.empty((n_ace, n_ace), dtype=M.dtype)
         if domain_comm.size > 1:
             domain_comm.broadcast(evals, 0)
@@ -497,13 +510,18 @@ class PWHybridHamiltonian(PWHamiltonian):
         kkey = tuple(np.round(psit2_nG.desc.kpt_c, 12))
         ace_key = (kkey, spin)
         ace_op = self._ace_ops.get(ace_key)
+        ace_active = (
+            self._ace_enabled and
+            self._ace_has_occs and
+            'update_wave_functions' not in self.__dict__ and
+            self._ace_ibzwfs_ref is not None and
+            self._ace_ibzwfs_ref() is ibzwfs)
 
         can_use_ace = (
             not calculate_energy and
             F1_av is None and
             Htpsit2_nG is not None and
-            self._ace_enabled and
-            self._ace_has_occs and
+            ace_active and
             ace_op is not None and
             psit2_nG.desc.ecut == ace_op[2][0] and
             psit2_nG.desc.dtype == ace_op[2][1] and
@@ -522,9 +540,8 @@ class PWHybridHamiltonian(PWHamiltonian):
         should_build_ace = (
             F1_av is None and
             Htpsit2_nG is not None and
-            self._ace_enabled and
-            self._ace_has_occs and
-            ace_key in self._ace_nocc_ks and
+            ace_active and
+            ace_key in self._ace_keys and
             psit2_nG.dims == wfs.psit_nX.dims and
             psit2_nG.desc.comm.size == wfs.psit_nX.desc.comm.size)
 
@@ -536,11 +553,8 @@ class PWHybridHamiltonian(PWHamiltonian):
             return_exx=should_build_ace)
 
         if should_build_ace and W_nG is not None:
-            nocc_k = self._ace_nocc_ks[ace_key]
-            n_ace = nocc_k if nocc_k > 0 else psit2_nG.dims[0]
-            n_ace = min(n_ace, psit2_nG.dims[0])
             self._ace_ops[ace_key] = self._build_ace_op(
-                psit2_nG, W_nG, n_ace, D_aii)
+                psit2_nG, W_nG, psit2_nG.dims[0], D_aii)
 
         evv *= 0.5 * ibzwfs.spin_degeneracy
         if calculate_energy:
@@ -615,6 +629,7 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         W_out_nG = None
         e = 0.0
+        need_f2 = calculate_energy or F1_av is not None
         for krank in range(self.kpt_comm.size):
             for brank in range(band_comm.size):
                 rank = (brank + krank * band_comm.size) * domain_comm.size
@@ -623,7 +638,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                     P2_ani = AtomArrays(P_ani.layout,
                                         dims=(len(P_ani.data),),
                                         data=P_ani.data)
-                    f2_n = f_n
+                    f2_n = f_n if need_f2 else np.empty(0, dtype=np.float64)
                     s = spin
                     w = kweight
                 else:
@@ -656,14 +671,17 @@ class PWHybridHamiltonian(PWHamiltonian):
                             ecut=ecut, kpt=kpt_c, comm=serial_comm)
                         psit2_nG = pw_b.empty(n_loc)
                         P2_ani = self._serial_atom_layout.empty(n_loc)
-                        f2_n = np.empty(n_loc, dtype=np.float64)
+                        f2_n = (np.empty(n_loc, dtype=np.float64)
+                                if need_f2 else np.empty(0, dtype=np.float64))
                     else:
-                        f2_n = np.ascontiguousarray(f_n, dtype=np.float64)
+                        f2_n = (np.ascontiguousarray(f_n, dtype=np.float64)
+                                if need_f2 else np.empty(0, dtype=np.float64))
                     assert psit2_nG is not None and P2_ani is not None
                     if n_loc > 0:
                         comm.broadcast(psit2_nG.data, rank)
                         comm.broadcast(P2_ani.data, rank)
-                        comm.broadcast(f2_n, rank)
+                        if need_f2:
+                            comm.broadcast(f2_n, rank)
 
                 need_potential = Htpsit_nG is not None or F1_av is not None
                 V_nG = psit2_nG.new()

@@ -71,7 +71,6 @@ static PyObject * WOperator_relax(WOperatorObject *self,
 
   const int* size2 = bc->size2;
   size_t ng2 = (size_t)size2[0] * size2[1] * size2[2] * bc->ndouble;
-  bc_ensure_threads(bc, 1);
   double* buf = NULL;
   double* sendbuf = NULL;
   double* recvbuf = NULL;

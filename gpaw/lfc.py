@@ -1206,19 +1206,26 @@ class BasisFunctions(LocalizedFunctionsCollection):
         C_xM = C_xM.reshape((-1,) + C_xM.shape[-1:])
         psit_xG = psit_xG.reshape((-1,) + psit_xG.shape[-3:])
 
+        k_arg = 0 if (self.gamma and self.kd is not None) else q
         if len(C_xM) == 1:
-            self.lfc.lcao_to_grid(C_xM[0], psit_xG[0], q)
+            C_0 = np.ascontiguousarray(C_xM[0])
+            if psit_xG[0].flags.contiguous:
+                self.lfc.lcao_to_grid(C_0, psit_xG[0], k_arg)
+            else:
+                tmp = np.array(psit_xG[0], copy=True, order='C')
+                self.lfc.lcao_to_grid(C_0, tmp, k_arg)
+                psit_xG[0] = tmp
         elif self.dtype == complex and self.kd is not None:
             # Do sum over unit cells first followed by sum over bands
             # in blocks of block_size orbitals at the time:
             assert C_xM.flags.contiguous
             assert psit_xG.flags.contiguous
             self.lfc.lcao_to_grid_k(
-                C_xM, psit_xG, 0 if self.gamma else q, block_size)
+                C_xM, psit_xG, k_arg, block_size)
         else:
             assert C_xM.flags.contiguous
             assert psit_xG.flags.contiguous
-            self.lfc.lcao_to_grid(C_xM, psit_xG, q)
+            self.lfc.lcao_to_grid(C_xM, psit_xG, k_arg)
 
     def calculate_potential_matrix_derivative(self, vt_G, DVt_vMM, q):
         """Calculate derivatives of potential matrix elements.

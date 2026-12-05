@@ -50,7 +50,7 @@ def fit_residue(
                  / (w2_w[np.newaxis, :, np.newaxis]
                     - E2_sub[:, np.newaxis, :]))
         inactive_sub = p_idx[np.newaxis, :] >= npr_flat[i0:i1, np.newaxis]
-        A_sub *= ~inactive_sub[:, np.newaxis, :]
+        A_sub.swapaxes(1, 2)[inactive_sub] = 0.0
 
         A_H = A_sub.conj().swapaxes(-1, -2)
         temp_sub = np.matmul(A_H, b_flat[i0:i1, :, np.newaxis])[..., 0]
@@ -180,7 +180,8 @@ def mpa_cond_vectorized(
     E_GGp.sort(axis=2)  # Sort according to real part
 
     for i in range(npols):
-        out_poles_GG = E_GGp[:, :, i].real > wmax
+        out_poles_GG = ((E_GGp[:, :, i].real > wmax) |
+                        ~np.isfinite(E_GGp[:, :, i]))
         E_GGp[out_poles_GG, i] = 2 * wmax - 0.01j
         for j in range(i + 1, npols):
             diff = E_GGp[:, :, j].real - E_GGp[:, :, i].real
@@ -234,21 +235,28 @@ def pade_solve(X_wGG: Array3D, z_w: Array1D) -> tuple[Array3D, Array2D]:
         n_sub = len(b_sub)
         if n_sub == 0:
             return np.empty((0, npols), dtype=np.complex128)
+        out = np.full((n_sub, npols), np.nan + 0j, dtype=np.complex128)
+        finite = np.all(np.isfinite(b_sub), axis=1)
+        idx = np.flatnonzero(finite)
+        if len(idx) == 0:
+            return out
+        b_fin = b_sub[idx]
+        n_fin = len(b_fin)
         bytes_per = max(1, npols * npols * 16)
         chunk = max(1, (64 * 1024 * 1024) // bytes_per)
-        if n_sub <= chunk:
-            companion = np.zeros((n_sub, npols, npols), dtype=np.complex128)
-            companion.reshape((n_sub, -1))[:, npols::npols + 1] = 1.0
-            companion[:, :, -1] = -b_sub[:, :npols]
-            return eigvals(companion)
-        out = np.empty((n_sub, npols), dtype=np.complex128)
-        for i0 in range(0, n_sub, chunk):
-            i1 = min(n_sub, i0 + chunk)
+        if n_fin <= chunk:
+            companion = np.zeros((n_fin, npols, npols), dtype=np.complex128)
+            companion.reshape((n_fin, -1))[:, npols::npols + 1] = 1.0
+            companion[:, :, -1] = -b_fin[:, :npols]
+            out[idx] = eigvals(companion)
+            return out
+        for i0 in range(0, n_fin, chunk):
+            i1 = min(n_fin, i0 + chunk)
             m = i1 - i0
             companion = np.zeros((m, npols, npols), dtype=np.complex128)
             companion.reshape((m, -1))[:, npols::npols + 1] = 1.0
-            companion[:, :, -1] = -b_sub[i0:i1, :npols]
-            out[i0:i1] = eigvals(companion)
+            companion[:, :, -1] = -b_fin[i0:i1, :npols]
+            out[idx[i0:i1]] = eigvals(companion)
         return out
 
     if 1 <= npols <= 16 and nG1 > 0 and nG2 > 0:

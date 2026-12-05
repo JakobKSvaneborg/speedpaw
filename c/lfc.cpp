@@ -187,10 +187,13 @@ PyObject * NewLFCObject(PyObject *obj, PyObject *args)
 
   if (PyArray_DIMS(phase_kW_obj)[0] > 0) {
     self->bloch_boundary_conditions = true;
+    self->nk = (int)PyArray_DIMS(phase_kW_obj)[0];
     self->phase_kW = (double_complex*)PyArray_DATA(phase_kW_obj);
   }
   else {
     self->bloch_boundary_conditions = false;
+    self->nk = 0;
+    self->phase_kW = NULL;
   }
 
   int nB = PyArray_DIMS(G_B_obj)[0];
@@ -1118,6 +1121,11 @@ PyObject* active_x_displacements(LFCObject *lfc, PyObject *args)
                         "active_x_displacements expects contiguous intc x_W.");
         return NULL;
     }
+    if (PyArray_NDIM(x_W_obj) != 1 || PyArray_SIZE(x_W_obj) < lfc->nW) {
+        PyErr_SetString(PyExc_ValueError,
+                        "active_x_displacements expects 1D x_W with length >= nW.");
+        return NULL;
+    }
 
     npy_intp dims[1] = {MAX(0, n_x)};
     PyArrayObject* mask_obj =
@@ -1135,7 +1143,7 @@ PyObject* active_x_displacements(LFCObject *lfc, PyObject *args)
         for (int i1 = 0; i1 < ni; i1++) {
             int x1 = x_W[volume_i[i1]->W];
             for (int i2 = 0; i2 < ni; i2++) {
-                int dx = x_W[volume_i[i2]->W] - x1;
+                ptrdiff_t dx = (ptrdiff_t)x_W[volume_i[i2]->W] - (ptrdiff_t)x1;
                 if (dx >= 0 && dx < n_x)
                     mask[dx] = 1;
             }
@@ -1159,6 +1167,26 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
                           &Mstart, &Mstop, &x_map_obj))
         return NULL;
 
+    if (!PyArray_Check(vt_G_obj) || !PyArray_Check(Vt_xMM_obj) ||
+        !PyArray_Check(x_W_obj)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "calculate_potential_matrices expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISCARRAY_RO(vt_G_obj) || PyArray_TYPE(vt_G_obj) != NPY_DOUBLE ||
+        !PyArray_ISCARRAY(Vt_xMM_obj) || PyArray_TYPE(Vt_xMM_obj) != NPY_DOUBLE ||
+        !PyArray_ISCARRAY_RO(x_W_obj) || PyArray_TYPE(x_W_obj) != NPY_INT) {
+        PyErr_SetString(PyExc_TypeError,
+                        "calculate_potential_matrices expects contiguous float64/intc arrays.");
+        return NULL;
+    }
+    if (PyArray_NDIM(Vt_xMM_obj) != 3 || PyArray_NDIM(x_W_obj) != 1 ||
+        PyArray_SIZE(x_W_obj) < lfc->nW) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Unexpected array shape in calculate_potential_matrices.");
+        return NULL;
+    }
+
     const int* x_map = nullptr;
     int n_x_map = 0;
     if (x_map_obj != Py_None) {
@@ -1177,8 +1205,22 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
     const double* vt_G = (const double*)PyArray_DATA(vt_G_obj);
 
     int nM = PyArray_DIMS(Vt_xMM_obj)[2];
-    if (Mstop <= Mstart || nM <= 0)
+    if (Mstop <= Mstart || nM <= 0 || n_x_out <= 0)
         Py_RETURN_NONE;
+
+    npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
+    npy_intp req_M = 0;
+    for (int W = 0; W < lfc->nW; W++) {
+        npy_intp end_M = (npy_intp)lfc->volume_W[W].M + lfc->volume_W[W].nm;
+        if (end_M > req_M)
+            req_M = end_M;
+    }
+    if (Mstart < 0 || PyArray_DIMS(Vt_xMM_obj)[1] < (npy_intp)(Mstop - Mstart) ||
+        PyArray_DIMS(Vt_xMM_obj)[2] < req_M || PyArray_SIZE(vt_G_obj) < req_G) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Array bounds too small for LFC volumes in calculate_potential_matrices.");
+        return NULL;
+    }
     double dv = lfc->dv;
     double* work_gm = lfc->work_gm;
     double* Vt_xMM = (double*)PyArray_DATA(Vt_xMM_obj);
@@ -1344,15 +1386,16 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
                         int gx2_start = (sl1 == sl2) ? gx1 : gb2;
                         for (int gx2 = gx2_start; gx2 < ge2; gx2++) {
                             const XGroup& g2 = ws.x_groups[gx2];
-                            int x_raw = g2.x_val - g1.x_val;
-                            int x = x_raw;
+                            ptrdiff_t x_raw = (ptrdiff_t)g2.x_val - (ptrdiff_t)g1.x_val;
+                            ptrdiff_t x_pt = x_raw;
                             if (x_map != nullptr) {
                                 if (x_raw < 0 || x_raw >= n_x_map)
                                     continue;
-                                x = x_map[x_raw];
-                                if (x < 0 || x >= n_x_out)
-                                    continue;
+                                x_pt = x_map[x_raw];
                             }
+                            if (x_pt < 0 || x_pt >= n_x_out)
+                                continue;
+                            int x = (int)x_pt;
                             if (locks)
                                 lfc_lock_set(&locks[(unsigned)x % (unsigned)nlocks]);
                             double* Vt_x = Vt_xMM + (size_t)x * xstride;
@@ -1448,22 +1491,23 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
             }
             for (int i2 = 0; i2 < ni; i2++) {
                 LFVolume* v2 = volume_i[i2];
-                int x_raw = x_W[v2->W] - x1;
+                ptrdiff_t x_raw = (ptrdiff_t)x_W[v2->W] - (ptrdiff_t)x1;
                 if (x_raw >= 0) {
-                    int x = x_raw;
+                    ptrdiff_t x_pt = x_raw;
                     if (x_map != nullptr) {
                         if (x_raw >= n_x_map)
                             continue;
-                        x = x_map[x_raw];
-                        if (x < 0 || x >= n_x_out)
-                            continue;
+                        x_pt = x_map[x_raw];
                     }
+                    if (x_pt < 0 || x_pt >= n_x_out)
+                        continue;
+                    int x = (int)x_pt;
                     int M2 = v2->M;
                     int nm2 = v2->nm;
                     const double* A2_gm = v2->A_gm;
                     double* Vt_mm = (Vt_xMM +
-                                     (M1p - Mstart) * nM + M2 +
-                                     x * (Mstop - Mstart) * nM);
+                                     (ptrdiff_t)(M1p - Mstart) * nM + M2 +
+                                     (ptrdiff_t)x * (Mstop - Mstart) * nM);
                     for (int g = 0; g < nG; g++) {
                         int gnm1 = g * nm1p;
                         int gnm2 = g * nm2;
@@ -1514,11 +1558,35 @@ PyObject* lfcintegrate(LFCObject *lfc, PyObject *args)
   }
   npy_intp* dims = PyArray_DIMS(a_xG_obj);
   npy_intp nx = PyArray_MultiplyList(dims, nd - 3);
+  npy_intp nx_c = PyArray_MultiplyList(PyArray_DIMS(c_xM_obj),
+                                       PyArray_NDIM(c_xM_obj) - 1);
   npy_intp grid_nG = PyArray_MultiplyList(dims + nd - 3, 3);
   npy_intp nM = PyArray_DIMS(c_xM_obj)[PyArray_NDIM(c_xM_obj) - 1];
   double dv = lfc->dv;
+  if (nx != nx_c) {
+    PyErr_SetString(PyExc_ValueError, "Batch size mismatch in lfcintegrate.");
+    return NULL;
+  }
+  if (lfc->bloch_boundary_conditions && (q < 0 || q >= lfc->nk)) {
+    PyErr_SetString(PyExc_IndexError, "k-point index q out of range in lfcintegrate.");
+    return NULL;
+  }
   if (nx == 0 || grid_nG == 0)
     Py_RETURN_NONE;
+  {
+    npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
+    npy_intp req_M = 0;
+    for (int W = 0; W < lfc->nW; W++) {
+      npy_intp end_M = (npy_intp)lfc->volume_W[W].M + lfc->volume_W[W].nm;
+      if (end_M > req_M)
+        req_M = end_M;
+    }
+    if (grid_nG < req_G || nM < req_M) {
+      PyErr_SetString(PyExc_ValueError,
+                      "Array bounds too small for LFC volumes in lfcintegrate.");
+      return NULL;
+    }
+  }
 
   const npy_intp B = 16;
 
@@ -2248,6 +2316,25 @@ PyObject* lcao_to_grid(LFCObject *lfc, PyObject *args)
   if (!PyArg_ParseTuple(args, "OOi", &c_M_obj, &psit_G_obj, &k))
     return NULL;
 
+  if (!PyArray_Check(c_M_obj) || !PyArray_Check(psit_G_obj)) {
+    PyErr_SetString(PyExc_TypeError, "lcao_to_grid expects NumPy arrays.");
+    return NULL;
+  }
+  int dt_c = PyArray_TYPE(c_M_obj);
+  int dt_g = PyArray_TYPE(psit_G_obj);
+  if ((dt_c != NPY_DOUBLE && dt_c != NPY_CDOUBLE) || dt_c != dt_g ||
+      (lfc->bloch_boundary_conditions && dt_c != NPY_CDOUBLE)) {
+    PyErr_SetString(
+        PyExc_TypeError,
+        "lcao_to_grid expects matching float64/complex128 (or complex128 for k-points) arrays.");
+    return NULL;
+  }
+  if (!PyArray_ISCARRAY_RO(c_M_obj) || !PyArray_ISCARRAY(psit_G_obj)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "lcao_to_grid expects C-contiguous arrays.");
+    return NULL;
+  }
+
   int nd_c = PyArray_NDIM(c_M_obj);
   int nd_g = PyArray_NDIM(psit_G_obj);
   if (nd_c < 1 || nd_g < 3) {
@@ -2268,10 +2355,33 @@ PyObject* lcao_to_grid(LFCObject *lfc, PyObject *args)
     return NULL;
   }
   npy_intp nx = PyArray_MultiplyList(PyArray_DIMS(c_M_obj), nd_c - 1);
+  npy_intp nx_g = PyArray_MultiplyList(PyArray_DIMS(psit_G_obj), nd_g - 3);
   npy_intp Mmax = PyArray_DIMS(c_M_obj)[nd_c - 1];
   npy_intp Gmax = PyArray_MultiplyList(PyArray_DIMS(psit_G_obj) + nd_g - 3, 3);
+  if (nx != nx_g) {
+    PyErr_SetString(PyExc_ValueError, "Batch size mismatch in lcao_to_grid.");
+    return NULL;
+  }
+  if (lfc->bloch_boundary_conditions && (k < 0 || k >= lfc->nk)) {
+    PyErr_SetString(PyExc_IndexError, "k-point index k out of range in lcao_to_grid.");
+    return NULL;
+  }
   if (nx == 0 || Gmax == 0 || Mmax == 0)
     Py_RETURN_NONE;
+  {
+    npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
+    npy_intp req_M = 0;
+    for (int W = 0; W < lfc->nW; W++) {
+      npy_intp end_M = (npy_intp)lfc->volume_W[W].M + lfc->volume_W[W].nm;
+      if (end_M > req_M)
+        req_M = end_M;
+    }
+    if (Gmax < req_G || Mmax < req_M) {
+      PyErr_SetString(PyExc_ValueError,
+                      "Array bounds too small for LFC volumes in lcao_to_grid.");
+      return NULL;
+    }
+  }
 
 #ifndef GPAW_WITHOUT_BLAS
   if (!lfc->bloch_boundary_conditions && nx >= 2 &&
@@ -4388,18 +4498,37 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
                         &pos_Wc_obj, &q))
     return NULL;
 
+  if (!PyArray_Check(a_xG_obj) || !PyArray_Check(c_xMv_obj) ||
+      !PyArray_Check(h_cv_obj) || !PyArray_Check(n_c_obj) ||
+      !PyArray_Check(beg_c_obj) || !PyArray_Check(pos_Wc_obj)) {
+    PyErr_SetString(PyExc_TypeError, "derivative expects NumPy arrays.");
+    return NULL;
+  }
+  if (!PyArray_ISCARRAY_RO(a_xG_obj) || !PyArray_ISCARRAY(c_xMv_obj) ||
+      !PyArray_ISCARRAY_RO(h_cv_obj) || PyArray_TYPE(h_cv_obj) != NPY_DOUBLE ||
+      !PyArray_ISCARRAY_RO(n_c_obj) || PyArray_TYPE(n_c_obj) != NPY_LONG ||
+      !PyArray_ISCARRAY_RO(beg_c_obj) || PyArray_TYPE(beg_c_obj) != NPY_LONG ||
+      !PyArray_ISCARRAY_RO(pos_Wc_obj) || PyArray_TYPE(pos_Wc_obj) != NPY_DOUBLE) {
+    PyErr_SetString(PyExc_TypeError,
+                    "derivative expects contiguous arrays with matching dtypes.");
+    return NULL;
+  }
+
   int nd = PyArray_NDIM(a_xG_obj);
+  int nd_c = PyArray_NDIM(c_xMv_obj);
+  if (nd < 3 || nd_c < 2 || PyArray_DIMS(c_xMv_obj)[nd_c - 1] != 3 ||
+      PyArray_SIZE(h_cv_obj) != 9 || PyArray_SIZE(n_c_obj) != 3 ||
+      PyArray_SIZE(beg_c_obj) != 3 ||
+      PyArray_NDIM(pos_Wc_obj) != 2 || PyArray_DIMS(pos_Wc_obj)[1] != 3 ||
+      PyArray_DIMS(pos_Wc_obj)[0] < lfc->nW) {
+    PyErr_SetString(PyExc_ValueError, "Unexpected array shape in derivative.");
+    return NULL;
+  }
   npy_intp* dims = PyArray_DIMS(a_xG_obj);
   npy_intp nx = PyArray_MultiplyList(dims, nd - 3);
+  npy_intp nx_c = PyArray_MultiplyList(PyArray_DIMS(c_xMv_obj), nd_c - 2);
   npy_intp nG = PyArray_MultiplyList(dims + nd - 3, 3);
-  npy_intp nM = PyArray_DIMS(c_xMv_obj)[PyArray_NDIM(c_xMv_obj) - 2];
-  if (nx == 0 || nG == 0 || nM == 0)
-    Py_RETURN_NONE;
-
-  const double* h_cv = (const double*)PyArray_DATA(h_cv_obj);
-  const long* n_c = (const long*)PyArray_DATA(n_c_obj);
-  const double (*pos_Wc)[3] = (const double (*)[3])PyArray_DATA(pos_Wc_obj);
-  long* beg_c = LONGP(beg_c_obj);
+  npy_intp nM = PyArray_DIMS(c_xMv_obj)[nd_c - 2];
   const bool bloch = lfc->bloch_boundary_conditions;
   const int expected_type = bloch ? NPY_CDOUBLE : NPY_DOUBLE;
   if (PyArray_TYPE(a_xG_obj) != expected_type ||
@@ -4409,13 +4538,52 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
         "derivative requires float64 (Gamma) or complex128 (k) arrays.");
     return NULL;
   }
+  if (nx != nx_c) {
+    PyErr_SetString(PyExc_ValueError, "Batch size mismatch in derivative.");
+    return NULL;
+  }
+  if (bloch && (q < 0 || q >= lfc->nk)) {
+    PyErr_SetString(PyExc_IndexError, "k-point index q out of range in derivative.");
+    return NULL;
+  }
+  if (nx == 0 || nG == 0 || nM == 0)
+    Py_RETURN_NONE;
+  {
+    npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
+    npy_intp req_M = 0;
+    for (int W = 0; W < lfc->nW; W++) {
+      npy_intp end_M = (npy_intp)lfc->volume_W[W].M + lfc->volume_W[W].nm;
+      if (end_M > req_M)
+        req_M = end_M;
+    }
+    if (nG < req_G || nM < req_M) {
+      PyErr_SetString(PyExc_ValueError,
+                      "Array bounds too small for LFC volumes in derivative.");
+      return NULL;
+    }
+  }
+  if (!PyList_Check(spline_M_obj) || PyList_GET_SIZE(spline_M_obj) < nM) {
+    PyErr_SetString(PyExc_TypeError,
+                    "derivative expects spline_M to be a list of length >= nM.");
+    return NULL;
+  }
+
+  const double* h_cv = (const double*)PyArray_DATA(h_cv_obj);
+  const long* n_c = (const long*)PyArray_DATA(n_c_obj);
+  const double (*pos_Wc)[3] = (const double (*)[3])PyArray_DATA(pos_Wc_obj);
+  long* beg_c = LONGP(beg_c_obj);
 
   // Pre-extract spline pointers on the main thread (CPython calls not OMP-safe)
   std::vector<const bmgsspline*> splines_M((size_t)nM);
   for (npy_intp M = 0; M < nM; M++) {
+    PyObject* item = PyList_GET_ITEM(spline_M_obj, (Py_ssize_t)M);
+    if (!PyObject_TypeCheck(item, &SplineType)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "derivative expects Spline instances in spline_M.");
+      return NULL;
+    }
     splines_M[(size_t)M] =
-        (const bmgsspline*)&((const SplineObject*)PyList_GetItem(
-            spline_M_obj, (Py_ssize_t)M))->spline;
+        (const bmgsspline*)&((const SplineObject*)item)->spline;
   }
 
 #ifndef GPAW_WITHOUT_BLAS

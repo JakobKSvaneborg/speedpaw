@@ -22,7 +22,8 @@ class PAWXCBatch:
         nspins = D_asii.mydims[0]
         self.spinpol = nspins == 2
         self.atom_indices = c_a
-        self.V_aL = xp.asarray([V_aL[c] for c in c_a])
+        self.V_aL = (xp.stack([V_aL[c] for c in c_a]) if c_a
+                     else xp.empty((0, 0), dtype=float))
         D_asii_range = {a[0]: (a[1], a[2]) for a in D_asii.layout.myindices}
 
         # Construct indices
@@ -82,7 +83,10 @@ class PAWXCBatch:
         self.density_sap = D_saii[:, self.D_indices_ap]
         self.density_sap[..., self.nondiag_p] *= 2
         self.gradient_sap[:] = 0
-        self.V_aL = self.xp.asarray([V_aL[c] for c in self.atom_indices])
+        self.V_aL = (
+            self.xp.stack([V_aL[c] for c in self.atom_indices])
+            if self.atom_indices
+            else self.xp.empty((0, 0), dtype=float))
 
     def evaluate(self):
         if self.setup.xc_correction is None:
