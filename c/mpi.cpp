@@ -73,10 +73,8 @@ static void gpaw_local_copy(PyObject* dst_obj, char* dst,
         return;
 #if defined(GPAW_GPU) && defined(GPAW_GPU_AWARE_MPI)
     if (!PyArray_Check(dst_obj) || !PyArray_Check(src_obj)) {
-        gpuMemcpyKind kind = (!PyArray_Check(dst_obj) && !PyArray_Check(src_obj))
-            ? gpuMemcpyDeviceToDevice
-            : (!PyArray_Check(dst_obj) ? gpuMemcpyHostToDevice : gpuMemcpyDeviceToHost);
-        gpuMemcpy(dst, src, nbytes, kind);
+        gpaw_gpu_memcpy(dst, src, nbytes,
+                        !PyArray_Check(dst_obj), !PyArray_Check(src_obj));
         return;
     }
 #else

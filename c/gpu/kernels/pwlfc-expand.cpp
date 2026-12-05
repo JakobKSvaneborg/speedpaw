@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <type_traits>
 
 #define BETA   0.066725
@@ -30,6 +31,30 @@ typedef int64_t gpaw_index_t;
 void gpaw_device_synchronize()
 {
     gpuDeviceSynchronize();
+}
+
+void gpaw_gpu_memcpy(void* dst, const void* src, size_t nbytes,
+                     bool dst_is_device, bool src_is_device)
+{
+    if (nbytes == 0 || dst == src)
+        return;
+    if (dst_is_device && src_is_device) {
+        uintptr_t d = reinterpret_cast<uintptr_t>(dst);
+        uintptr_t s = reinterpret_cast<uintptr_t>(src);
+        if (d < s + nbytes && s < d + nbytes) {
+            void* tmp = nullptr;
+            gpuMalloc(&tmp, nbytes);
+            gpuMemcpy(tmp, src, nbytes, gpuMemcpyDeviceToDevice);
+            gpuMemcpy(dst, tmp, nbytes, gpuMemcpyDeviceToDevice);
+            gpuFree(tmp);
+            return;
+        }
+        gpuMemcpy(dst, src, nbytes, gpuMemcpyDeviceToDevice);
+        return;
+    }
+    gpuMemcpyKind kind = dst_is_device
+        ? gpuMemcpyHostToDevice : gpuMemcpyDeviceToHost;
+    gpuMemcpy(dst, src, nbytes, kind);
 }
 
 template <typename Tcomplex, typename Treal, typename Tindex>
