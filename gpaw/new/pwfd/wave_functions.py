@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections import OrderedDict
 from collections.abc import Callable
 from functools import partial
@@ -14,7 +15,7 @@ from gpaw.core.atom_centered_functions import AtomCenteredFunctions
 from gpaw.core.plane_waves import PWArray
 from gpaw.core.uniform_grid import UGArray, UGDesc
 from gpaw.fftw import get_efficient_fft_size
-from gpaw.gpu import XP, as_np
+from gpaw.gpu import XP, as_np, cupy_is_fake
 from gpaw.mpi import MPIComm, receive, send, serial_comm
 from gpaw.new import prod, trace, zips
 from gpaw.new.potential import Potential
@@ -25,7 +26,41 @@ from gpaw.utilities import as_complex_dtype, as_real_dtype
 
 _P_WORK_MAX_ENTRIES = 2
 _P_WORK_MAX_BYTES = 256 * 1024 * 1024
-_P_work_cache: OrderedDict[tuple, AtomArrays] = OrderedDict()
+_P_work_cache: OrderedDict[tuple, list[AtomArrays]] = OrderedDict()
+
+
+def _p_work_device_and_stream(xp, data) -> tuple[int, int]:
+    if xp is np or cupy_is_fake:
+        return -1, 0
+    try:
+        dev = int(getattr(getattr(data, 'device', None), 'id',
+                          xp.cuda.runtime.getDevice()))
+    except Exception:
+        dev = 0
+    try:
+        stream = int(xp.cuda.get_current_stream().ptr)
+    except Exception:
+        stream = 0
+    return dev, stream
+
+
+def _checkin_p_work(key: tuple, work: AtomArrays) -> None:
+    if (work.data.nbytes > _P_WORK_MAX_BYTES or
+            not work.data.flags.c_contiguous):
+        return
+    bucket = _P_work_cache.get(key)
+    if bucket is None:
+        bucket = []
+        _P_work_cache[key] = bucket
+    if len(bucket) >= 2:
+        return
+    bucket.append(work)
+    _P_work_cache.move_to_end(key)
+    while sum(len(b) for b in _P_work_cache.values()) > _P_WORK_MAX_ENTRIES:
+        oldest_key, oldest_bucket = next(iter(_P_work_cache.items()))
+        oldest_bucket.pop(0)
+        if not oldest_bucket:
+            _P_work_cache.pop(oldest_key, None)
 
 
 class PWFDWaveFunctions(WaveFunctions, XP):
@@ -145,28 +180,60 @@ class PWFDWaveFunctions(WaveFunctions, XP):
             self.pt_aiX.integrate(self.psit_nX, self._P_ani)
         return self._P_ani
 
+    def _p_work_key(self, P_ani: AtomArrays) -> tuple:
+        xp = P_ani.layout.xp
+        dev, stream = _p_work_device_and_stream(xp, P_ani.data)
+        return (id(xp),
+                dev,
+                stream,
+                P_ani.data.dtype,
+                P_ani.data.shape,
+                P_ani.dims,
+                id(P_ani.comm),
+                id(P_ani.domain_comm))
+
+    def _checkout_P_work_ani(
+            self, P_ani: AtomArrays) -> tuple[tuple, AtomArrays]:
+        key = self._p_work_key(P_ani)
+        bucket = _P_work_cache.get(key)
+        if bucket:
+            for idx in range(len(bucket) - 1, -1, -1):
+                work = bucket[idx]
+                if (work is not P_ani and
+                        work.data is not P_ani.data and
+                        work.data.flags.c_contiguous and
+                        len(work.layout) == len(P_ani.layout) and
+                        work.layout == P_ani.layout):
+                    bucket.pop(idx)
+                    if not bucket:
+                        _P_work_cache.pop(key, None)
+                    else:
+                        _P_work_cache.move_to_end(key)
+                    return key, work
+        return key, P_ani.new()
+
+    @contextlib.contextmanager
+    def _acquire_P_work_ani(self, P_ani: AtomArrays):
+        key, work = self._checkout_P_work_ani(P_ani)
+        try:
+            yield work
+        finally:
+            _checkin_p_work(key, work)
+
     def _get_P_work_ani(self, P_ani: AtomArrays) -> AtomArrays:
-        key = (id(P_ani.layout.xp),
-               P_ani.data.dtype,
-               P_ani.data.shape,
-               P_ani.dims,
-               id(P_ani.comm),
-               id(P_ani.domain_comm))
-        work = _P_work_cache.get(key)
-        if (work is not None and
-                work is not P_ani and
-                work.data is not P_ani.data and
-                work.data.flags.c_contiguous and
-                len(work.layout) == len(P_ani.layout) and
-                work.layout == P_ani.layout):
-            _P_work_cache.move_to_end(key)
-            return work
+        key = self._p_work_key(P_ani)
+        bucket = _P_work_cache.get(key)
+        if bucket:
+            for work in reversed(bucket):
+                if (work is not P_ani and
+                        work.data is not P_ani.data and
+                        work.data.flags.c_contiguous and
+                        len(work.layout) == len(P_ani.layout) and
+                        work.layout == P_ani.layout):
+                    _P_work_cache.move_to_end(key)
+                    return work
         work = P_ani.new()
-        if work.data.nbytes <= _P_WORK_MAX_BYTES:
-            _P_work_cache[key] = work
-            _P_work_cache.move_to_end(key)
-            while len(_P_work_cache) > _P_WORK_MAX_ENTRIES:
-                _P_work_cache.popitem(last=False)
+        _checkin_p_work(key, work)
         return work
 
     def move(self,
@@ -250,55 +317,57 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         domain_comm = psit_nX.desc.comm
         P_ani = self.P_ani
 
-        P2_ani = self._get_P_work_ani(P_ani)
-        dS_aii = self.setups.get_overlap_corrections(
-            P_ani.layout.atomdist,
-            self.xp,
-            dtype=as_real_dtype(P_ani.data.dtype))
+        with self._acquire_P_work_ani(P_ani) as P2_ani:
+            dS_aii = self.setups.get_overlap_corrections(
+                P_ani.layout.atomdist,
+                self.xp,
+                dtype=as_real_dtype(P_ani.data.dtype))
 
-        # We are actually calculating S^*:
-        S = psit_nX.matrix_elements(psit_nX, domain_sum=False, cc=True)
-        P_ani.block_diag_multiply(dS_aii, out_ani=P2_ani)
-        P_ani.matrix.multiply(P2_ani, opb='C', symmetric=True, out=S, beta=1.0)
-        if domain_comm.size > 1:
-            domain_comm.sum(S.data, 0)
+            # We are actually calculating S^*:
+            S = psit_nX.matrix_elements(psit_nX, domain_sum=False, cc=True)
+            P_ani.block_diag_multiply(dS_aii, out_ani=P2_ani)
+            P_ani.matrix.multiply(
+                P2_ani, opb='C', symmetric=True, out=S, beta=1.0)
+            if domain_comm.size > 1:
+                domain_comm.sum(S.data, 0)
 
-        if domain_comm.rank == 0:
-            S.invcholesky()
-        if domain_comm.size > 1:
-            domain_comm.broadcast(S.data, 0)
-        # S now contains L^*
+            if domain_comm.rank == 0:
+                S.invcholesky()
+            if domain_comm.size > 1:
+                domain_comm.broadcast(S.data, 0)
+            # S now contains L^*
 
-        trmm = (dtrmm if S.data.dtype == np.float64
-                else (ztrmm if S.data.dtype == np.complex128 else None))
-        if (psit_nX.comm.size == 1 and self.xp is np and
-                trmm is not None and S.data.flags.c_contiguous):
-            psit_mat = psit_nX.matrix.data
-            if psit_mat.dtype == S.data.dtype and psit_mat.flags.c_contiguous:
-                if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
-                    trmm(1.0, S.data.T, psit_mat.T, side=1, lower=0,
-                         trans_a=0, diag=0, overwrite_b=1)
+            trmm = (dtrmm if S.data.dtype == np.float64
+                    else (ztrmm if S.data.dtype == np.complex128 else None))
+            if (psit_nX.comm.size == 1 and self.xp is np and
+                    trmm is not None and S.data.flags.c_contiguous):
+                psit_mat = psit_nX.matrix.data
+                if (psit_mat.dtype == S.data.dtype and
+                        psit_mat.flags.c_contiguous):
+                    if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
+                        trmm(1.0, S.data.T, psit_mat.T, side=1, lower=0,
+                             trans_a=0, diag=0, overwrite_b=1)
+                else:
+                    if psit2_nX is None:
+                        psit2_nX = psit_nX.new()
+                    S.multiply(psit_nX, out=psit2_nX)
+                    psit_nX.data[:] = psit2_nX.data
+
+                P_mat = P_ani.matrix.data
+                if P_mat.dtype == S.data.dtype and P_mat.flags.c_contiguous:
+                    if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
+                        trmm(1.0, S.data.T, P_mat.T, side=1, lower=0,
+                             trans_a=0, diag=0, overwrite_b=1)
+                elif P_ani.data.size > 0:
+                    S.multiply(P_ani, out=P2_ani)
+                    P_ani.data[:] = P2_ani.data
             else:
                 if psit2_nX is None:
                     psit2_nX = psit_nX.new()
                 S.multiply(psit_nX, out=psit2_nX)
-                psit_nX.data[:] = psit2_nX.data
-
-            P_mat = P_ani.matrix.data
-            if P_mat.dtype == S.data.dtype and P_mat.flags.c_contiguous:
-                if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
-                    trmm(1.0, S.data.T, P_mat.T, side=1, lower=0,
-                         trans_a=0, diag=0, overwrite_b=1)
-            elif P_ani.data.size > 0:
                 S.multiply(P_ani, out=P2_ani)
+                psit_nX.data[:] = psit2_nX.data
                 P_ani.data[:] = P2_ani.data
-        else:
-            if psit2_nX is None:
-                psit2_nX = psit_nX.new()
-            S.multiply(psit_nX, out=psit2_nX)
-            S.multiply(P_ani, out=P2_ani)
-            psit_nX.data[:] = psit2_nX.data
-            P_ani.data[:] = P2_ani.data
         self.orthonormalized = True
 
     @trace
@@ -325,7 +394,6 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         self.orthonormalize(psit2_nX)
         psit_nX = self.psit_nX
         P_ani = self.P_ani
-        P2_ani = self._get_P_work_ani(P_ani)
         domain_comm = psit_nX.desc.comm
 
         Ht = partial(Ht, out=psit2_nX, spin=self.spin,
@@ -334,9 +402,10 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                                        function=Ht,
                                        domain_sum=False,
                                        cc=True)
-        dH(P_ani, out_ani=P2_ani, spin=self.spin)
-        P_ani.matrix.multiply(P2_ani, opb='C', symmetric=True,
-                              out=H_nn, beta=1.0)
+        with self._acquire_P_work_ani(P_ani) as P2_ani:
+            dH(P_ani, out_ani=P2_ani, spin=self.spin)
+            P_ani.matrix.multiply(P2_ani, opb='C', symmetric=True,
+                                  out=H_nn, beta=1.0)
         domain_comm.sum(H_nn.data, 0)
 
         # XXX correct return?
@@ -373,17 +442,17 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         # needed for force calculations
         psit_nX = self.psit_nX
         P_ani = self.P_ani
-        P2_ani = self._get_P_work_ani(P_ani)
-        if data_buffer is None:
-            H_nm.multiply(psit_nX, out=psit2_nX)
-            self.psit_nX.data[:] = psit2_nX.data
-            H_nm.multiply(P_ani, out=P2_ani)
-            self.P_ani.data[:] = P2_ani.data
-        else:
-            H_nm.multiply(psit_nX, out=psit_nX, data_buffer=data_buffer)
-            H_nm.multiply(psit2_nX, out=psit2_nX, data_buffer=data_buffer)
-            H_nm.multiply(P_ani, out=P2_ani)
-            P_ani.data[:] = P2_ani.data
+        with self._acquire_P_work_ani(P_ani) as P2_ani:
+            if data_buffer is None:
+                H_nm.multiply(psit_nX, out=psit2_nX)
+                self.psit_nX.data[:] = psit2_nX.data
+                H_nm.multiply(P_ani, out=P2_ani)
+                self.P_ani.data[:] = P2_ani.data
+            else:
+                H_nm.multiply(psit_nX, out=psit_nX, data_buffer=data_buffer)
+                H_nm.multiply(psit2_nX, out=psit2_nX, data_buffer=data_buffer)
+                H_nm.multiply(P_ani, out=P2_ani)
+                P_ani.data[:] = P2_ani.data
 
     @trace
     def subspace_diagonalize(self,

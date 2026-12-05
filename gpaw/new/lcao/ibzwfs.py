@@ -3,6 +3,8 @@ from math import pi
 import numpy as np
 
 from gpaw.core.matrix import MatrixWithNoData
+from gpaw.gpu import as_np
+from gpaw.mpi import serial_comm
 from gpaw.new.density import Density
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
@@ -41,6 +43,156 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
             wfs.S_MM = S_qMM[wfs.q]
             wfs.T_MM = T_qMM[wfs.q]
             wfs.P_aMi = P_qaMi[wfs.q]
+
+    def calculate_density(self, nt_sR, D_asii) -> None:
+        """Compute density, batching Bloch k-points via construct_density_x."""
+        if nt_sR.desc.comm.size != self.domain_comm.size:
+            my_nt_sR = nt_sR.desc.new(
+                comm=self.domain_comm).empty(self.ncomponents, xp=self.xp)
+            atomdist = self.atomdist
+            my_D_asii = D_asii.layout.new(
+                atomdist=atomdist, xp=self.xp).zeros(self.ncomponents)
+            self.calculate_density(my_nt_sR, my_D_asii)
+            my_nt_sR.redist_to(
+                nt_sR, self.kpt_band_comm, serial_comm)
+            D_asii.data[:] = my_D_asii.redist(
+                D_asii.layout.atomdist, self.kpt_band_comm, serial_comm).data
+            return
+
+        if self.ncomponents >= 4:
+            super().calculate_density(nt_sR, D_asii)
+            return
+
+        wfs_list = list(self)
+        if not wfs_list:
+            nt_sR.data[:] = 0.0
+            D_asii.data[:] = 0.0
+            self.kpt_comm.sum(nt_sR.data)
+            self.kpt_comm.sum(D_asii.data)
+            self.band_comm.sum(nt_sR.data)
+            self.band_comm.sum(D_asii.data)
+            return
+
+        basis = wfs_list[0].basis
+        if (getattr(basis, 'gamma', True) and
+                getattr(basis, 'dtype', float) == float):
+            super().calculate_density(nt_sR, D_asii)
+            return
+        if not (hasattr(basis, 'sdisp_xc') and
+                hasattr(basis, 'construct_density_x')):
+            super().calculate_density(nt_sR, D_asii)
+            return
+
+        import gpaw.lfc as lfc_mod
+
+        nt_sR.data[:] = 0.0
+        D_asii.data[:] = 0.0
+
+        Mstart = basis.Mstart
+        Mstop = basis.Mstop
+        Mloc = Mstop - Mstart
+        Mmax = basis.Mmax
+        sdisp_xc = basis.sdisp_xc
+        n_x = len(sdisp_xc)
+        rest_bytes = max(0, n_x - 1) * Mloc * Mmax * 8
+        use_sparse = (
+            n_x > 1 and
+            rest_bytes > lfc_mod._MAX_DENSE_VXMM_BYTES and
+            hasattr(basis, 'construct_density_x_sparse') and
+            hasattr(basis.lfc, 'construct_density_x_sparse') and
+            hasattr(basis.lfc, 'active_x_masks'))
+
+        if use_sparse:
+            row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
+                basis._get_x_sparse_layout(reverse_x=True))
+
+        rho_by_spin: dict[int, object] = {}
+        for wfs in wfs_list:
+            f_n = wfs.weight * wfs.spin_degeneracy * wfs.myocc_n
+            wfs._add_to_atomic_density_matrices_occ(f_n, D_asii)
+            if Mloc <= 0 or Mmax <= 0:
+                continue
+            rho_MM = as_np(wfs.calculate_density_matrix())
+            if rho_MM.size == 0:
+                continue
+            s = wfs.spin
+            if use_sparse:
+                if s not in rho_by_spin:
+                    rho_0 = np.zeros((Mloc, Mmax), dtype=float)
+                    rho_sub_list = [None] + [
+                        np.zeros(sh, dtype=float)
+                        if (sh[0] > 0 and sh[1] > 0) else None
+                        for sh in sub_shapes[1:]]
+                    rho_by_spin[s] = (rho_0, rho_sub_list)
+                rho_0, rho_sub_list = rho_by_spin[s]
+                rho_0 += rho_MM.real
+                phases_x = np.exp(2j * np.pi * (sdisp_xc[1:] @ wfs.kpt_c))
+                is_cplx = np.iscomplexobj(rho_MM)
+                for x in range(1, n_x):
+                    rho_sub = rho_sub_list[x]
+                    if rho_sub is None:
+                        continue
+                    ph = phases_x[x - 1]
+                    pr = float(ph.real)
+                    pi_val = float(ph.imag)
+                    r_sl = row_slices_x[x]
+                    c_sl = col_slices_x[x]
+                    if len(r_sl) == 1 and len(c_sl) == 1:
+                        r0, r1, _, _ = r_sl[0]
+                        c0, c1, _, _ = c_sl[0]
+                        blk = rho_MM[r0:r1, c0:c1]
+                        if is_cplx:
+                            rho_sub += pr * blk.real - pi_val * blk.imag
+                        else:
+                            rho_sub += pr * blk
+                    else:
+                        for r0, r1, ri0, ri1 in r_sl:
+                            for c0, c1, ci0, ci1 in c_sl:
+                                blk = rho_MM[r0:r1, c0:c1]
+                                if is_cplx:
+                                    rho_sub[ri0:ri1, ci0:ci1] += (
+                                        pr * blk.real - pi_val * blk.imag)
+                                else:
+                                    rho_sub[ri0:ri1, ci0:ci1] += pr * blk
+            else:
+                if s not in rho_by_spin:
+                    rho_by_spin[s] = np.zeros((n_x, Mloc, Mmax), dtype=float)
+                rho_xMM = rho_by_spin[s]
+                rho_xMM[0] += rho_MM.real
+                if n_x > 1:
+                    phases_x = np.exp(
+                        2j * np.pi * (sdisp_xc[1:] @ wfs.kpt_c))
+                    P_2x = np.empty((n_x - 1, 2), dtype=float)
+                    P_2x[:, 0] = phases_x.real
+                    P_2x[:, 1] = -phases_x.imag
+                    row_bytes = max(1, Mloc * Mmax * 8)
+                    chunk_x = max(1, (16 * 1024 * 1024) // row_bytes)
+                    if np.iscomplexobj(rho_MM):
+                        rho_2N = np.empty((2, Mloc * Mmax), dtype=float)
+                        rho_2N[0] = rho_MM.real.ravel()
+                        rho_2N[1] = rho_MM.imag.ravel()
+                        for x0 in range(0, n_x - 1, chunk_x):
+                            x1 = min(x0 + chunk_x, n_x - 1)
+                            rho_xMM[1 + x0:1 + x1].reshape(x1 - x0, -1)[:] += (
+                                P_2x[x0:x1] @ rho_2N)
+                    else:
+                        rho_1N = rho_MM.reshape(1, -1)
+                        for x0 in range(0, n_x - 1, chunk_x):
+                            x1 = min(x0 + chunk_x, n_x - 1)
+                            rho_xMM[1 + x0:1 + x1].reshape(x1 - x0, -1)[:] += (
+                                P_2x[x0:x1, :1] @ rho_1N)
+
+        for s, rho_s in rho_by_spin.items():
+            if use_sparse:
+                basis.construct_density_x_sparse(
+                    rho_s[0], rho_s[1], row_map, col_map, nt_sR.data[s])
+            else:
+                basis.construct_density_x(rho_s, nt_sR.data[s])
+
+        self.kpt_comm.sum(nt_sR.data)
+        self.kpt_comm.sum(D_asii.data)
+        self.band_comm.sum(nt_sR.data)
+        self.band_comm.sum(D_asii.data)
 
     def normalize_density(self, density: Density) -> None:
         """Normalize density.

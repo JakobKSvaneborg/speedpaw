@@ -1063,36 +1063,80 @@ class FastPoissonSolver(BasePoissonSolver):
         self.stencil_description = laplace.description
 
         def _build_inv_lambdas(gd2d_target):
-            r_cx = np.indices(gd2d_target.n_c)
-            r_cx += gd2d_target.beg_c[:, np.newaxis, np.newaxis, np.newaxis]
-            r_cx = r_cx.astype(complex)
-            for axis in fftfst_axes:
-                r_cx[axis] *= 2j * np.pi / gd.N_c[axis]
-                if axis in fst_axes:
-                    r_cx[axis] /= 2
-            for axis in cholesky_axes:
-                r_cx[axis] = 0.0
-            np.exp(r_cx, out=r_cx)
-            fft_lambdas = np.zeros_like(r_cx[0], dtype=complex)
+            n_c = tuple(int(x) for x in gd2d_target.n_c)
+            if n_c[0] == 0 or n_c[1] == 0 or n_c[2] == 0:
+                return xp.empty(n_c, dtype=float)
+
+            fftfst_set = set(fftfst_axes)
+            fst_set = set(fst_axes)
+            r_c = []
+            for axis in range(3):
+                if axis in fftfst_set:
+                    idx = np.arange(
+                        gd2d_target.beg_c[axis],
+                        gd2d_target.beg_c[axis] + n_c[axis],
+                        dtype=float)
+                    scale = 2j * np.pi / gd.N_c[axis]
+                    if axis in fst_set:
+                        scale *= 0.5
+                    r_c.append(np.exp(scale * idx))
+                else:
+                    r_c.append(np.ones(n_c[axis], dtype=complex))
+
+            axis_1d = [np.zeros(n_c[axis], dtype=complex)
+                       for axis in range(3)]
+            pair_2d: dict[tuple[int, int], np.ndarray] = {}
+            fft_lambdas = None
 
             for coeff, offset_c in zip(laplace.coef_p, laplace.offset_pc):
-                offset_c = np.array(offset_c)
-                if not any(offset_c):
-                    # The centerpoint is handled with (temp-1.0)
+                nz = [ax for ax in range(3) if offset_c[ax] != 0]
+                if not nz or not set(nz).issubset(fftfst_set):
                     continue
-                non_zero_axes, = np.where(offset_c)
-                if set(non_zero_axes).issubset(fftfst_axes):
-                    temp = np.ones_like(fft_lambdas)
-                    for axis in fftfst_axes:
-                        temp *= r_cx[axis] ** offset_c[axis]
-                    fft_lambdas += coeff * (temp - 1.0)
+                if len(nz) == 1:
+                    ax = nz[0]
+                    axis_1d[ax] += coeff * (r_c[ax] ** offset_c[ax] - 1.0)
+                elif len(nz) == 2:
+                    ax0, ax1 = nz
+                    key = (ax0, ax1)
+                    acc = pair_2d.get(key)
+                    if acc is None:
+                        acc = np.zeros((n_c[ax0], n_c[ax1]), dtype=complex)
+                        pair_2d[key] = acc
+                    p0 = r_c[ax0] ** offset_c[ax0]
+                    p1 = r_c[ax1] ** offset_c[ax1]
+                    acc += coeff * (p0[:, None] * p1[None, :] - 1.0)
+                else:
+                    if fft_lambdas is None:
+                        fft_lambdas = np.zeros(n_c, dtype=complex)
+                    p0 = r_c[0] ** offset_c[0]
+                    p1 = r_c[1] ** offset_c[1]
+                    p2 = r_c[2] ** offset_c[2]
+                    fft_lambdas += coeff * (
+                        p0[:, None, None] * p1[None, :, None] *
+                        p2[None, None, :] - 1.0)
+
+            base_3d = (axis_1d[0][:, None, None] +
+                       axis_1d[1][None, :, None] +
+                       axis_1d[2][None, None, :])
+            if fft_lambdas is None:
+                fft_lambdas = base_3d
+            else:
+                fft_lambdas += base_3d
+            for (ax0, ax1), acc in pair_2d.items():
+                if (ax0, ax1) == (0, 1):
+                    fft_lambdas += acc[:, :, None]
+                elif (ax0, ax1) == (0, 2):
+                    fft_lambdas += acc[:, None, :]
+                else:
+                    fft_lambdas += acc[None, :, :]
 
             if fft_lambdas.size > 0:
                 assert np.linalg.norm(fft_lambdas.imag) < 1e-10
-            fft_lambdas = fft_lambdas.real.copy()
+            fft_lambdas_real = fft_lambdas.real
             with np.errstate(divide='ignore'):
                 inv = np.where(
-                    np.abs(fft_lambdas) > 1e-10, 1.0 / fft_lambdas, 0)
+                    np.abs(fft_lambdas_real) > 1e-10,
+                    1.0 / fft_lambdas_real, 0)
             return xp.asarray(inv)
 
         assert len(cholesky_axes) == 0

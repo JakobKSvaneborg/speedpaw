@@ -33,13 +33,15 @@
 #define ACACHE_X  (BLOCK_X + 2 * MYJ_X)
 #define ACACHE_Y  (BLOCK_Y + 2 * MYJ)
 
-__global__ void FD_kernel(
+template <bool HAS_VT>
+__device__ static inline void FD_kernel_body(
         const int ncoefs,
         const double *c_coefs, const long *c_offsets,
         const double *c_coefs0, const double *c_coefs1,
         const double *c_coefs2,
-        const double *a, double *b,
+        const double *a, const double *vt, double *b,
         const int3 c_n, const long3 a_size, const long3 b_size,
+        const long vt_stride_x, const long vt_stride_y,
         const int xdiv, const int blocks)
 {
     int i2tid = threadIdx.x;
@@ -75,6 +77,10 @@ __global__ void FD_kernel(
            + (long)i1 * a_size.z + i2;
         b += b_size.x * (long)blocksi + (long)xstart * b_size.y
            + (long)i1 * b_size.z + i2;
+        if (HAS_VT) {
+            vt += (long)xstart * vt_stride_x + (long)i1 * vt_stride_y
+                + (i2 / NDOUBLE);
+        }
     }
 
     acache12p = acache12 + ACACHE_X * (i1tid + MYJ) + i2tid + MYJ_X;
@@ -125,6 +131,8 @@ __global__ void FD_kernel(
                 acache0t[0] += acache0[c] * s_coefs0[c];
 
             acache0t[0] += acache12p[0] * s_coefs0[MYJ];
+            if (HAS_VT)
+                acache0t[0] += acache12p[0] * vt[0];
             for (int c=0; c < MYJ; c++)
                 acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
             for (int c=0; c < ncoefs; c++)
@@ -147,6 +155,8 @@ __global__ void FD_kernel(
             acache0t[c] = acache0t[c-1];
         }
         a += a_size.y;
+        if (HAS_VT)
+            vt += vt_stride_x;
         __syncthreads();
     }
 
@@ -181,6 +191,36 @@ __global__ void FD_kernel(
         }
         a += a_size.y;
     }
+}
+
+__global__ void FD_kernel(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const double *c_coefs0, const double *c_coefs1,
+        const double *c_coefs2,
+        const double *a, double *b,
+        const int3 c_n, const long3 a_size, const long3 b_size,
+        const int xdiv, const int blocks)
+{
+    FD_kernel_body<false>(
+            ncoefs, c_coefs, c_offsets, c_coefs0, c_coefs1, c_coefs2,
+            a, NULL, b, c_n, a_size, b_size, 0, 0, xdiv, blocks);
+}
+
+__global__ void FD_kernel_vt(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const double *c_coefs0, const double *c_coefs1,
+        const double *c_coefs2,
+        const double *a, const double *vt, double *b,
+        const int3 c_n, const long3 a_size, const long3 b_size,
+        const long vt_stride_x, const long vt_stride_y,
+        const int xdiv, const int blocks)
+{
+    FD_kernel_body<true>(
+            ncoefs, c_coefs, c_offsets, c_coefs0, c_coefs1, c_coefs2,
+            a, vt, b, c_n, a_size, b_size, vt_stride_x, vt_stride_y,
+            xdiv, blocks);
 }
 
 
@@ -294,13 +334,15 @@ __device__ static inline void fd_onlyb_coords(
 }
 #endif
 
-__global__ void FD_kernel_onlyb(
+template <bool HAS_VT>
+__device__ static inline void FD_kernel_onlyb_body(
         const int ncoefs,
         const double *c_coefs, const long *c_offsets,
         const double *c_coefs0, const double *c_coefs1,
         const double *c_coefs2,
-        const double *a, double *b,
+        const double *a, const double *vt, double *b,
         const int3 c_n, const int3 c_jb,
+        const long vt_stride_x, const long vt_stride_y,
         const int boundary, const int xdiv, const int blocks)
 {
     int xstart, xlen, xmax, ymax, zmax, i1, i2, i1tid, i2tid, blocksi;
@@ -339,6 +381,10 @@ __global__ void FD_kernel_onlyb(
 
     a += (long)xstart * sizeyz + (long)i1 * sizez + i2;
     b += (long)xstart * c_n.y * c_n.z + (long)i1 * c_n.z + i2;
+    if (HAS_VT) {
+        vt += (long)xstart * vt_stride_x + (long)i1 * vt_stride_y
+            + (i2 / NDOUBLE);
+    }
     for (int c=0; c < MYJ; c++) {
         if ((i1 < ymax) && (i2 < zmax))
             acache0[c] = a[(long)(c - MYJ) * sizeyz];
@@ -374,6 +420,8 @@ __global__ void FD_kernel_onlyb(
                 acache0t[0] += acache0[c] * s_coefs0[c];
 
             acache0t[0] += acache12p[0] * s_coefs0[MYJ];
+            if (HAS_VT)
+                acache0t[0] += acache12p[0] * vt[0];
             for (int c=0; c < MYJ; c++)
                 acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
             for (int c=0; c < ncoefs; c++)
@@ -396,6 +444,8 @@ __global__ void FD_kernel_onlyb(
             acache0t[c] = acache0t[c-1];
         }
         a += sizeyz;
+        if (HAS_VT)
+            vt += vt_stride_x;
         __syncthreads();
     }
 #pragma unroll
@@ -431,54 +481,126 @@ __global__ void FD_kernel_onlyb(
     }
 }
 
+__global__ void FD_kernel_onlyb(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const double *c_coefs0, const double *c_coefs1,
+        const double *c_coefs2,
+        const double *a, double *b,
+        const int3 c_n, const int3 c_jb,
+        const int boundary, const int xdiv, const int blocks)
+{
+    FD_kernel_onlyb_body<false>(
+            ncoefs, c_coefs, c_offsets, c_coefs0, c_coefs1, c_coefs2,
+            a, NULL, b, c_n, c_jb, 0, 0, boundary, xdiv, blocks);
+}
+
+__global__ void FD_kernel_onlyb_vt(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const double *c_coefs0, const double *c_coefs1,
+        const double *c_coefs2,
+        const double *a, const double *vt, double *b,
+        const int3 c_n, const int3 c_jb,
+        const long vt_stride_x, const long vt_stride_y,
+        const int boundary, const int xdiv, const int blocks)
+{
+    FD_kernel_onlyb_body<true>(
+            ncoefs, c_coefs, c_offsets, c_coefs0, c_coefs1, c_coefs2,
+            a, vt, b, c_n, c_jb, vt_stride_x, vt_stride_y,
+            boundary, xdiv, blocks);
+}
+
 
 #else
 
 #define MYJ  (2/2)
 #  define FD_kernel Zgpu(fd_kernel2)
+#  define FD_kernel_vt Zgpu(fd_kernel2_vt)
+#  define FD_kernel_body Zgpu(fd_kernel2_body)
 #  define FD_kernel_onlyb Zgpu(fd_kernel2_onlyb)
+#  define FD_kernel_onlyb_vt Zgpu(fd_kernel2_onlyb_vt)
+#  define FD_kernel_onlyb_body Zgpu(fd_kernel2_onlyb_body)
 #  include "fd.cpp"
 #  undef FD_kernel
+#  undef FD_kernel_vt
+#  undef FD_kernel_body
 #  undef FD_kernel_onlyb
+#  undef FD_kernel_onlyb_vt
+#  undef FD_kernel_onlyb_body
 #  undef MYJ
 #define MYJ  (4/2)
 #  define FD_kernel Zgpu(fd_kernel4)
+#  define FD_kernel_vt Zgpu(fd_kernel4_vt)
+#  define FD_kernel_body Zgpu(fd_kernel4_body)
 #  define FD_kernel_onlyb Zgpu(fd_kernel4_onlyb)
+#  define FD_kernel_onlyb_vt Zgpu(fd_kernel4_onlyb_vt)
+#  define FD_kernel_onlyb_body Zgpu(fd_kernel4_onlyb_body)
 #  include "fd.cpp"
 #  undef FD_kernel
+#  undef FD_kernel_vt
+#  undef FD_kernel_body
 #  undef FD_kernel_onlyb
+#  undef FD_kernel_onlyb_vt
+#  undef FD_kernel_onlyb_body
 #  undef MYJ
 #define MYJ  (6/2)
 #  define FD_kernel Zgpu(fd_kernel6)
+#  define FD_kernel_vt Zgpu(fd_kernel6_vt)
+#  define FD_kernel_body Zgpu(fd_kernel6_body)
 #  define FD_kernel_onlyb Zgpu(fd_kernel6_onlyb)
+#  define FD_kernel_onlyb_vt Zgpu(fd_kernel6_onlyb_vt)
+#  define FD_kernel_onlyb_body Zgpu(fd_kernel6_onlyb_body)
 #  include "fd.cpp"
 #  undef FD_kernel
+#  undef FD_kernel_vt
+#  undef FD_kernel_body
 #  undef FD_kernel_onlyb
+#  undef FD_kernel_onlyb_vt
+#  undef FD_kernel_onlyb_body
 #  undef MYJ
 #define MYJ  (8/2)
 #  define FD_kernel Zgpu(fd_kernel8)
+#  define FD_kernel_vt Zgpu(fd_kernel8_vt)
+#  define FD_kernel_body Zgpu(fd_kernel8_body)
 #  define FD_kernel_onlyb Zgpu(fd_kernel8_onlyb)
+#  define FD_kernel_onlyb_vt Zgpu(fd_kernel8_onlyb_vt)
+#  define FD_kernel_onlyb_body Zgpu(fd_kernel8_onlyb_body)
 #  include "fd.cpp"
 #  undef FD_kernel
+#  undef FD_kernel_vt
+#  undef FD_kernel_body
 #  undef FD_kernel_onlyb
+#  undef FD_kernel_onlyb_vt
+#  undef FD_kernel_onlyb_body
 #  undef MYJ
 #define MYJ  (10/2)
 #  define FD_kernel Zgpu(fd_kernel10)
+#  define FD_kernel_vt Zgpu(fd_kernel10_vt)
+#  define FD_kernel_body Zgpu(fd_kernel10_body)
 #  define FD_kernel_onlyb Zgpu(fd_kernel10_onlyb)
+#  define FD_kernel_onlyb_vt Zgpu(fd_kernel10_onlyb_vt)
+#  define FD_kernel_onlyb_body Zgpu(fd_kernel10_onlyb_body)
 #  include "fd.cpp"
 #  undef FD_kernel
+#  undef FD_kernel_vt
+#  undef FD_kernel_body
 #  undef FD_kernel_onlyb
+#  undef FD_kernel_onlyb_vt
+#  undef FD_kernel_onlyb_body
 #  undef MYJ
 
 
-__global__ void Zgpu(fd_kernel_general)(
+template <bool HAS_VT>
+__device__ static inline void Zgpu(fd_kernel_general_body)(
         const int ncoefs,
         const double *c_coefs, const long *c_offsets,
         const int ncoefs0, const double *c_coefs0,
         const int ncoefs1, const double *c_coefs1,
         const int ncoefs2, const double *c_coefs2,
-        const double *a, double *b,
+        const double *a, const double *vt, double *b,
         const int3 c_n, const long3 a_size, const long3 b_size,
+        const long vt_stride_x, const long vt_stride_y,
         const int xdiv, const int blocks)
 {
     int i2tid = threadIdx.x;
@@ -501,6 +623,10 @@ __global__ void Zgpu(fd_kernel_general)(
        + (long)i1 * a_size.z + i2;
     b += (long)b_size.x * blocksi + (long)xstart * b_size.y
        + (long)i1 * b_size.z + i2;
+    if (HAS_VT) {
+        vt += (long)xstart * vt_stride_x + (long)i1 * vt_stride_y
+            + (i2 / NDOUBLE);
+    }
 
     const int half0 = ncoefs0 / 2;
     const int half1 = ncoefs1 / 2;
@@ -520,21 +646,61 @@ __global__ void Zgpu(fd_kernel_general)(
         }
         for (int c = 0; c < ncoefs; c++)
             sum += a[(long)NDOUBLE * c_offsets[c]] * c_coefs[c];
+        if (HAS_VT)
+            sum += a[0] * vt[0];
         b[0] = sum;
         a += a_size.y;
         b += b_size.y;
+        if (HAS_VT)
+            vt += vt_stride_x;
     }
 }
 
-
-__global__ void Zgpu(fd_kernel_general_onlyb)(
+__global__ void Zgpu(fd_kernel_general)(
         const int ncoefs,
         const double *c_coefs, const long *c_offsets,
         const int ncoefs0, const double *c_coefs0,
         const int ncoefs1, const double *c_coefs1,
         const int ncoefs2, const double *c_coefs2,
         const double *a, double *b,
+        const int3 c_n, const long3 a_size, const long3 b_size,
+        const int xdiv, const int blocks)
+{
+    Zgpu(fd_kernel_general_body)<false>(
+            ncoefs, c_coefs, c_offsets,
+            ncoefs0, c_coefs0, ncoefs1, c_coefs1, ncoefs2, c_coefs2,
+            a, NULL, b, c_n, a_size, b_size, 0, 0, xdiv, blocks);
+}
+
+__global__ void Zgpu(fd_kernel_general_vt)(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const int ncoefs0, const double *c_coefs0,
+        const int ncoefs1, const double *c_coefs1,
+        const int ncoefs2, const double *c_coefs2,
+        const double *a, const double *vt, double *b,
+        const int3 c_n, const long3 a_size, const long3 b_size,
+        const long vt_stride_x, const long vt_stride_y,
+        const int xdiv, const int blocks)
+{
+    Zgpu(fd_kernel_general_body)<true>(
+            ncoefs, c_coefs, c_offsets,
+            ncoefs0, c_coefs0, ncoefs1, c_coefs1, ncoefs2, c_coefs2,
+            a, vt, b, c_n, a_size, b_size, vt_stride_x, vt_stride_y,
+            xdiv, blocks);
+}
+
+
+template <bool HAS_VT>
+__device__ static inline void Zgpu(fd_kernel_general_onlyb_body)(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const int ncoefs0, const double *c_coefs0,
+        const int ncoefs1, const double *c_coefs1,
+        const int ncoefs2, const double *c_coefs2,
+        const double *a, const double *vt, double *b,
         const int3 c_n, const int3 c_jb,
+        const long vt_stride_x, const long vt_stride_y,
         const int boundary, const int xdiv, const int blocks)
 {
     int xstart, xlen, xmax, ymax, zmax, i1, i2, i1tid, i2tid, blocksi;
@@ -557,6 +723,10 @@ __global__ void Zgpu(fd_kernel_general_onlyb)(
        + (long)xstart * sizeyz + (long)i1 * sizez + i2;
     b += (long)c_n.x * out_yz * blocksi
        + (long)xstart * out_yz + (long)i1 * c_n.z + i2;
+    if (HAS_VT) {
+        vt += (long)xstart * vt_stride_x + (long)i1 * vt_stride_y
+            + (i2 / NDOUBLE);
+    }
 
     const int half0 = ncoefs0 / 2;
     const int half1 = ncoefs1 / 2;
@@ -576,16 +746,54 @@ __global__ void Zgpu(fd_kernel_general_onlyb)(
         }
         for (int c = 0; c < ncoefs; c++)
             sum += a[(long)NDOUBLE * c_offsets[c]] * c_coefs[c];
+        if (HAS_VT)
+            sum += a[0] * vt[0];
         b[0] = sum;
         a += sizeyz;
         b += out_yz;
+        if (HAS_VT)
+            vt += vt_stride_x;
     }
 }
 
+__global__ void Zgpu(fd_kernel_general_onlyb)(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const int ncoefs0, const double *c_coefs0,
+        const int ncoefs1, const double *c_coefs1,
+        const int ncoefs2, const double *c_coefs2,
+        const double *a, double *b,
+        const int3 c_n, const int3 c_jb,
+        const int boundary, const int xdiv, const int blocks)
+{
+    Zgpu(fd_kernel_general_onlyb_body)<false>(
+            ncoefs, c_coefs, c_offsets,
+            ncoefs0, c_coefs0, ncoefs1, c_coefs1, ncoefs2, c_coefs2,
+            a, NULL, b, c_n, c_jb, 0, 0, boundary, xdiv, blocks);
+}
 
-void Zgpu(bmgs_fd_gpu)(
-        const bmgsstencil_gpu* s_gpu, const Tgpu* adev, Tgpu* bdev,
-        int boundary, int blocks, gpuStream_t stream)
+__global__ void Zgpu(fd_kernel_general_onlyb_vt)(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const int ncoefs0, const double *c_coefs0,
+        const int ncoefs1, const double *c_coefs1,
+        const int ncoefs2, const double *c_coefs2,
+        const double *a, const double *vt, double *b,
+        const int3 c_n, const int3 c_jb,
+        const long vt_stride_x, const long vt_stride_y,
+        const int boundary, const int xdiv, const int blocks)
+{
+    Zgpu(fd_kernel_general_onlyb_body)<true>(
+            ncoefs, c_coefs, c_offsets,
+            ncoefs0, c_coefs0, ncoefs1, c_coefs1, ncoefs2, c_coefs2,
+            a, vt, b, c_n, c_jb, vt_stride_x, vt_stride_y,
+            boundary, xdiv, blocks);
+}
+
+
+static void Zgpu(bmgs_fd_gpu_impl)(
+        const bmgsstencil_gpu* s_gpu, const Tgpu* adev, const double* vtdev,
+        Tgpu* bdev, int boundary, int blocks, gpuStream_t stream)
 {
     int3 bjb;
     int3 jb;
@@ -608,6 +816,8 @@ void Zgpu(bmgs_fd_gpu)(
     hc_n.x=s_gpu->n[0];
     hc_n.y=s_gpu->n[1];
     hc_n.z=s_gpu->n[2];
+    const long vt_stride_y = (long)s_gpu->n[2];
+    const long vt_stride_x = (long)s_gpu->n[1] * vt_stride_y;
     hc_j.x=s_gpu->j[0];
     hc_j.y=s_gpu->j[1];
     hc_j.z=s_gpu->j[2];
@@ -684,6 +894,11 @@ void Zgpu(bmgs_fd_gpu)(
 
         bdev += bjb1.z + bjb1.y * (hc_bj.z + hc_n.z)
               + bjb1.x * ((hc_bj.z + hc_n.z) * hc_n.y + hc_bj.y);
+        if (vtdev != NULL) {
+            vtdev += (long)(bjb1.z / NDOUBLE)
+                   + (long)bjb1.y * vt_stride_y
+                   + (long)bjb1.x * vt_stride_x;
+        }
         adev = (Tgpu*) ((double*) adev + jb1.z
              + jb1.y * (hc_j.z + hc_n.z)
              + jb1.x * ((hc_j.z + hc_n.z) * hc_n.y + hc_j.y));
@@ -747,90 +962,196 @@ void Zgpu(bmgs_fd_gpu)(
     if (((boundary & GPAW_BOUNDARY_NORMAL) != 0) ||
             ((boundary & GPAW_BOUNDARY_SKIP) != 0)) {
         if (use_fast) {
-            void (*fd_kernel)(const int ncoefs, const double *c_coefs,
-                              const long *c_offsets, const double *c_coefs0,
-                              const double *c_coefs1, const double *c_coefs2,
-                              const double* a, double* b, const int3 c_n,
-                              const long3 a_size, const long3 b_size,
-                              const int xdiv, const int blocks);
-            switch (s_gpu->ncoefs0) {
-                case 3:
-                    fd_kernel = Zgpu(fd_kernel2);
-                    break;
-                case 5:
-                    fd_kernel = Zgpu(fd_kernel4);
-                    break;
-                case 7:
-                    fd_kernel = Zgpu(fd_kernel6);
-                    break;
-                case 9:
-                    fd_kernel = Zgpu(fd_kernel8);
-                    break;
-                case 11:
-                default:
-                    fd_kernel = Zgpu(fd_kernel10);
-                    break;
+            if (vtdev != NULL) {
+                void (*fd_kernel)(const int ncoefs, const double *c_coefs,
+                                  const long *c_offsets, const double *c_coefs0,
+                                  const double *c_coefs1, const double *c_coefs2,
+                                  const double* a, const double* vt, double* b,
+                                  const int3 c_n, const long3 a_size,
+                                  const long3 b_size, const long vt_stride_x,
+                                  const long vt_stride_y, const int xdiv,
+                                  const int blocks);
+                switch (s_gpu->ncoefs0) {
+                    case 3:
+                        fd_kernel = Zgpu(fd_kernel2_vt);
+                        break;
+                    case 5:
+                        fd_kernel = Zgpu(fd_kernel4_vt);
+                        break;
+                    case 7:
+                        fd_kernel = Zgpu(fd_kernel6_vt);
+                        break;
+                    case 9:
+                        fd_kernel = Zgpu(fd_kernel8_vt);
+                        break;
+                    case 11:
+                    default:
+                        fd_kernel = Zgpu(fd_kernel10_vt);
+                        break;
+                }
+                gpuLaunchKernel(
+                        (*fd_kernel), dimGrid, dimBlock, 0, stream,
+                        s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
+                        (double*) adev, vtdev, (double*) bdev, hc_n, sizea,
+                        sizeb, vt_stride_x, vt_stride_y, xdiv, blocks);
+            } else {
+                void (*fd_kernel)(const int ncoefs, const double *c_coefs,
+                                  const long *c_offsets, const double *c_coefs0,
+                                  const double *c_coefs1, const double *c_coefs2,
+                                  const double* a, double* b, const int3 c_n,
+                                  const long3 a_size, const long3 b_size,
+                                  const int xdiv, const int blocks);
+                switch (s_gpu->ncoefs0) {
+                    case 3:
+                        fd_kernel = Zgpu(fd_kernel2);
+                        break;
+                    case 5:
+                        fd_kernel = Zgpu(fd_kernel4);
+                        break;
+                    case 7:
+                        fd_kernel = Zgpu(fd_kernel6);
+                        break;
+                    case 9:
+                        fd_kernel = Zgpu(fd_kernel8);
+                        break;
+                    case 11:
+                    default:
+                        fd_kernel = Zgpu(fd_kernel10);
+                        break;
+                }
+                gpuLaunchKernel(
+                        (*fd_kernel), dimGrid, dimBlock, 0, stream,
+                        s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
+                        (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
+                        blocks);
             }
-            gpuLaunchKernel(
-                    (*fd_kernel), dimGrid, dimBlock, 0, stream,
-                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
-                    s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
-                    (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
-                    blocks);
         } else {
-            gpuLaunchKernel(
-                    Zgpu(fd_kernel_general), dimGrid, dimBlock, 0, stream,
-                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
-                    s_gpu->ncoefs0, s_gpu->coefs0_gpu,
-                    s_gpu->ncoefs1, s_gpu->coefs1_gpu,
-                    s_gpu->ncoefs2, s_gpu->coefs2_gpu,
-                    (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
-                    blocks);
+            if (vtdev != NULL) {
+                gpuLaunchKernel(
+                        Zgpu(fd_kernel_general_vt), dimGrid, dimBlock, 0, stream,
+                        s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->ncoefs0, s_gpu->coefs0_gpu,
+                        s_gpu->ncoefs1, s_gpu->coefs1_gpu,
+                        s_gpu->ncoefs2, s_gpu->coefs2_gpu,
+                        (double*) adev, vtdev, (double*) bdev, hc_n, sizea,
+                        sizeb, vt_stride_x, vt_stride_y, xdiv, blocks);
+            } else {
+                gpuLaunchKernel(
+                        Zgpu(fd_kernel_general), dimGrid, dimBlock, 0, stream,
+                        s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->ncoefs0, s_gpu->coefs0_gpu,
+                        s_gpu->ncoefs1, s_gpu->coefs1_gpu,
+                        s_gpu->ncoefs2, s_gpu->coefs2_gpu,
+                        (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
+                        blocks);
+            }
         }
     } else if ((boundary & GPAW_BOUNDARY_ONLY) != 0) {
         if (use_fast) {
-            void (*fd_kernel)(const int ncoefs, const double *c_coefs,
-                              const long *c_offsets, const double *c_coefs0,
-                              const double *c_coefs1, const double *c_coefs2,
-                              const double *a, double *b, const int3 c_n,
-                              const int3 c_jb, const int boundary,
-                              const int xdiv, const int blocks);
-            switch (s_gpu->ncoefs0) {
-                case 3:
-                    fd_kernel = Zgpu(fd_kernel2_onlyb);
-                    break;
-                case 5:
-                    fd_kernel = Zgpu(fd_kernel4_onlyb);
-                    break;
-                case 7:
-                    fd_kernel = Zgpu(fd_kernel6_onlyb);
-                    break;
-                case 9:
-                    fd_kernel = Zgpu(fd_kernel8_onlyb);
-                    break;
-                case 11:
-                default:
-                    fd_kernel = Zgpu(fd_kernel10_onlyb);
-                    break;
+            if (vtdev != NULL) {
+                void (*fd_kernel)(const int ncoefs, const double *c_coefs,
+                                  const long *c_offsets, const double *c_coefs0,
+                                  const double *c_coefs1, const double *c_coefs2,
+                                  const double *a, const double *vt, double *b,
+                                  const int3 c_n, const int3 c_jb,
+                                  const long vt_stride_x,
+                                  const long vt_stride_y, const int boundary,
+                                  const int xdiv, const int blocks);
+                switch (s_gpu->ncoefs0) {
+                    case 3:
+                        fd_kernel = Zgpu(fd_kernel2_onlyb_vt);
+                        break;
+                    case 5:
+                        fd_kernel = Zgpu(fd_kernel4_onlyb_vt);
+                        break;
+                    case 7:
+                        fd_kernel = Zgpu(fd_kernel6_onlyb_vt);
+                        break;
+                    case 9:
+                        fd_kernel = Zgpu(fd_kernel8_onlyb_vt);
+                        break;
+                    case 11:
+                    default:
+                        fd_kernel = Zgpu(fd_kernel10_onlyb_vt);
+                        break;
+                }
+                gpuLaunchKernel(
+                        (*fd_kernel), dimGrid, dimBlock, 0, stream,
+                        s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
+                        (double*) adev, vtdev, (double*) bdev, hc_n, jb,
+                        vt_stride_x, vt_stride_y, boundary, xdiv, blocks);
+            } else {
+                void (*fd_kernel)(const int ncoefs, const double *c_coefs,
+                                  const long *c_offsets, const double *c_coefs0,
+                                  const double *c_coefs1, const double *c_coefs2,
+                                  const double *a, double *b, const int3 c_n,
+                                  const int3 c_jb, const int boundary,
+                                  const int xdiv, const int blocks);
+                switch (s_gpu->ncoefs0) {
+                    case 3:
+                        fd_kernel = Zgpu(fd_kernel2_onlyb);
+                        break;
+                    case 5:
+                        fd_kernel = Zgpu(fd_kernel4_onlyb);
+                        break;
+                    case 7:
+                        fd_kernel = Zgpu(fd_kernel6_onlyb);
+                        break;
+                    case 9:
+                        fd_kernel = Zgpu(fd_kernel8_onlyb);
+                        break;
+                    case 11:
+                    default:
+                        fd_kernel = Zgpu(fd_kernel10_onlyb);
+                        break;
+                }
+                gpuLaunchKernel(
+                        (*fd_kernel), dimGrid, dimBlock, 0, stream,
+                        s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
+                        (double*) adev, (double*) bdev, hc_n, jb, boundary,
+                        xdiv, blocks);
             }
-            gpuLaunchKernel(
-                    (*fd_kernel), dimGrid, dimBlock, 0, stream,
-                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
-                    s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
-                    (double*) adev, (double*) bdev, hc_n, jb, boundary, xdiv,
-                    blocks);
         } else {
-            gpuLaunchKernel(
-                    Zgpu(fd_kernel_general_onlyb), dimGrid, dimBlock, 0, stream,
-                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
-                    s_gpu->ncoefs0, s_gpu->coefs0_gpu,
-                    s_gpu->ncoefs1, s_gpu->coefs1_gpu,
-                    s_gpu->ncoefs2, s_gpu->coefs2_gpu,
-                    (double*) adev, (double*) bdev, hc_n, jb, boundary, xdiv,
-                    blocks);
+            if (vtdev != NULL) {
+                gpuLaunchKernel(
+                        Zgpu(fd_kernel_general_onlyb_vt), dimGrid, dimBlock, 0,
+                        stream, s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->ncoefs0, s_gpu->coefs0_gpu,
+                        s_gpu->ncoefs1, s_gpu->coefs1_gpu,
+                        s_gpu->ncoefs2, s_gpu->coefs2_gpu,
+                        (double*) adev, vtdev, (double*) bdev, hc_n, jb,
+                        vt_stride_x, vt_stride_y, boundary, xdiv, blocks);
+            } else {
+                gpuLaunchKernel(
+                        Zgpu(fd_kernel_general_onlyb), dimGrid, dimBlock, 0,
+                        stream, s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                        s_gpu->ncoefs0, s_gpu->coefs0_gpu,
+                        s_gpu->ncoefs1, s_gpu->coefs1_gpu,
+                        s_gpu->ncoefs2, s_gpu->coefs2_gpu,
+                        (double*) adev, (double*) bdev, hc_n, jb, boundary,
+                        xdiv, blocks);
+            }
         }
     }
     gpuCheckLastError();
+}
+
+void Zgpu(bmgs_fd_gpu)(
+        const bmgsstencil_gpu* s_gpu, const Tgpu* adev, Tgpu* bdev,
+        int boundary, int blocks, gpuStream_t stream)
+{
+    Zgpu(bmgs_fd_gpu_impl)(s_gpu, adev, NULL, bdev, boundary, blocks, stream);
+}
+
+void Zgpu(bmgs_fd_vt_gpu)(
+        const bmgsstencil_gpu* s_gpu, const Tgpu* adev, const double* vtdev,
+        Tgpu* bdev, int boundary, int blocks, gpuStream_t stream)
+{
+    Zgpu(bmgs_fd_gpu_impl)(s_gpu, adev, vtdev, bdev, boundary, blocks, stream);
 }
 
 #ifndef GPU_USE_COMPLEX

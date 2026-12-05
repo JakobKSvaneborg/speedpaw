@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import warnings
 from abc import abstractmethod
-from collections import OrderedDict
 from time import ctime
 
 import numpy as np
@@ -10,6 +9,7 @@ from ase.units import Hartree
 
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.frequencies import ComplexFrequencyDescriptor
+from gpaw.response.ifft_cache import get_ifft_cache
 from gpaw.response.matrix_elements import (NewPairDensityCalculator,
                                            PlaneWaveMatrixElementCalculator,
                                            TransversePairPotentialCalculator)
@@ -25,7 +25,6 @@ from gpaw.response.symmetry import QSymmetryAnalyzer, QSymmetryInput
 from gpaw.utilities.blas import mmm
 
 _MAX_CHIKS_TILE_BYTES = 64 * 1024 * 1024
-_MAX_UT2_CACHE_BYTES = 128 * 1024 * 1024
 
 
 class RealAxisWarning(UserWarning):
@@ -377,11 +376,17 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                             dtype=complex)
                    if chiks.distribution == 'ZgG' and ng > 0 else None)
 
-        max_ut1_bytes = 32 * 1024 * 1024
-        ut1_cache: OrderedDict[tuple[int, ...], np.ndarray] = OrderedDict()
-        ut1_cache_bytes = 0
-        ut2_cache: OrderedDict[tuple[int, ...], np.ndarray] = OrderedDict()
-        ut2_cache_bytes = 0
+        use_shared_ifft = (
+            isinstance(self.gs, ResponseGroundStateAdapter)
+            and hasattr(self.gs, 'kpt_ks')
+            and hasattr(self.gs, 'ibz2bz')
+            and hasattr(self.gs, 'pd'))
+        if use_shared_ifft:
+            ifft_cache = get_ifft_cache(self.gs)
+            n1_myt, n2_myt = kptpair.get_local_band_indices()
+            s1_myt, s2_myt = kptpair.get_local_spin_indices()
+        else:
+            ifft_cache = None
 
         for t0 in range(0, max_active, T_loc):
             t1 = min(t0 + T_loc, max_active)
@@ -400,29 +405,29 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
                 h1_sub = ikpt1.h_myt[sub_loc]
                 h2_sub = ikpt2.h_myt[sub_loc]
+                if ifft_cache is not None:
+                    n1_sub = n1_myt[sub_loc]
+                    s1_sub = s1_myt[sub_loc]
+                    n2_sub = n2_myt[sub_loc]
+                    s2_sub = s2_myt[sub_loc]
 
                 with self.context.timer('Calculate pseudo matrix element'):
-                    u1, inv1 = np.unique(h1_sub, return_inverse=True)
+                    u1, first1, inv1 = np.unique(
+                        h1_sub, return_index=True, return_inverse=True)
+                    if ifft_cache is not None:
+                        u1_s = s1_sub[first1]
+                        u1_n = n1_sub[first1]
                     for i1_0 in range(0, len(u1), B_h):
                         i1_1 = min(i1_0 + B_h, len(u1))
                         h1_chunk = u1[i1_0:i1_1]
-                        key1 = tuple(h1_chunk.tolist())
-                        ut1_chunk = ut1_cache.get(key1)
-                        if ut1_chunk is not None:
-                            ut1_cache.move_to_end(key1)
+                        if ifft_cache is not None:
+                            ut1_chunk = ifft_cache.get_bands(
+                                self.gs, kptpair.K1,
+                                u1_s[i1_0:i1_1], u1_n[i1_0:i1_1])
                         else:
                             ut1_chunk = ibz2bz1.map_pseudo_waves(
                                 global_pd.ifft_many(
                                     ikpt1.psit_hG[h1_chunk], ikpt1.ik))
-                            c1_bytes = int(ut1_chunk.nbytes)
-                            if c1_bytes <= max_ut1_bytes:
-                                while (ut1_cache
-                                       and ut1_cache_bytes + c1_bytes
-                                       > max_ut1_bytes):
-                                    _, ev1 = ut1_cache.popitem(last=False)
-                                    ut1_cache_bytes -= int(ev1.nbytes)
-                                ut1_cache[key1] = ut1_chunk
-                                ut1_cache_bytes += c1_bytes
 
                         p0 = int(np.searchsorted(
                             h1_sub, h1_chunk[0], side='left'))
@@ -430,27 +435,22 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                             h1_sub, h1_chunk[-1], side='right'))
                         h1_p = inv1[p0:p1] - i1_0
                         h2_p = h2_sub[p0:p1]
-                        u2, inv2 = np.unique(h2_p, return_inverse=True)
+                        u2, first2, inv2 = np.unique(
+                            h2_p, return_index=True, return_inverse=True)
+                        if ifft_cache is not None:
+                            u2_s = s2_sub[p0:p1][first2]
+                            u2_n = n2_sub[p0:p1][first2]
                         for i2_0 in range(0, len(u2), B_h):
                             i2_1 = min(i2_0 + B_h, len(u2))
                             h2_chunk = u2[i2_0:i2_1]
-                            key2 = tuple(h2_chunk.tolist())
-                            ut2_chunk = ut2_cache.get(key2)
-                            if ut2_chunk is not None:
-                                ut2_cache.move_to_end(key2)
+                            if ifft_cache is not None:
+                                ut2_chunk = ifft_cache.get_bands(
+                                    self.gs, kptpair.K2,
+                                    u2_s[i2_0:i2_1], u2_n[i2_0:i2_1])
                             else:
                                 ut2_chunk = ibz2bz2.map_pseudo_waves(
                                     global_pd.ifft_many(
                                         ikpt2.psit_hG[h2_chunk], ikpt2.ik))
-                                c2_bytes = int(ut2_chunk.nbytes)
-                                if c2_bytes <= _MAX_UT2_CACHE_BYTES:
-                                    while (ut2_cache
-                                           and ut2_cache_bytes + c2_bytes
-                                           > _MAX_UT2_CACHE_BYTES):
-                                        _, ev2 = ut2_cache.popitem(last=False)
-                                        ut2_cache_bytes -= int(ev2.nbytes)
-                                    ut2_cache[key2] = ut2_chunk
-                                    ut2_cache_bytes += c2_bytes
                             idx2 = np.flatnonzero(
                                 (inv2 >= i2_0) & (inv2 < i2_1))
                             t_dst = p0 + idx2

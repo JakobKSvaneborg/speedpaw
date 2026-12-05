@@ -9,6 +9,7 @@ from ase.units import Ha
 from gpaw.bztools import convex_hull_volume
 from gpaw.response import timer
 from gpaw.response.frequencies import NonLinearFrequencyDescriptor
+from gpaw.response.ifft_cache import get_ifft_cache
 from gpaw.response.integrators import (Domain, Integrand, PointIntegrator,
                                        TetrahedronIntegrator,
                                        tetrahedron_weights_batch)
@@ -222,16 +223,30 @@ class Chi0Integrand(Integrand):
             k2_c = self.gs.ibz2bz[K2].map_kpoint()
             Q_G = phase_shifted_fft_indices(k1_c, k2_c, qpd)
 
+        use_ifft_cache = (
+            getattr(self.kptpair_factory.get_k_point, '__func__', None)
+            is KPointPairFactory.get_k_point
+            and hasattr(self.gs, 'kpt_ks')
+            and hasattr(self.gs, 'ibz2bz')
+            and hasattr(self.gs, 'pd'))
+        ifft_cache = get_ifft_cache(self.gs) if use_ifft_cache else None
+
+        def _get_kpt(s, K, a, b, blockcomm=None):
+            if ifft_cache is not None:
+                return ifft_cache.get_k_point(
+                    self.kptpair_factory, s, K, a, b, blockcomm=blockcomm)
+            return self.kptpair_factory.get_k_point(
+                s, K, a, b, blockcomm=blockcomm)
+
         kpt1_full = None
         if n_occ * bytes_per_grid <= 64 * 1024 * 1024 or n_occ <= B_n:
             with self.context.timer('get k-points'):
-                kpt1_full = self.kptpair_factory.get_k_point(
-                    point.spin, K1, self.n1, self.n2)
+                kpt1_full = _get_kpt(point.spin, K1, self.n1, self.n2)
 
         for m0 in range(self.m1, self.m2, B_m):
             m1 = min(m0 + B_m, self.m2)
             with self.context.timer('get k-points'):
-                kpt2 = self.kptpair_factory.get_k_point(
+                kpt2 = _get_kpt(
                     point.spin, K2, m0, m1, blockcomm=self.blockcomm)
             m_m = np.arange(m0, m1)
 
@@ -241,8 +256,7 @@ class Chi0Integrand(Integrand):
                     kpt1 = kpt1_full
                 else:
                     with self.context.timer('get k-points'):
-                        kpt1 = self.kptpair_factory.get_k_point(
-                            point.spin, K1, n0, n1)
+                        kpt1 = _get_kpt(point.spin, K1, n0, n1)
 
                 df_nm = (kpt1.f_n[n0 - kpt1.n1:n1 - kpt1.n1, np.newaxis]
                          - kpt2.f_n[np.newaxis, :])

@@ -36,6 +36,8 @@ typedef struct ALIGN(16)
 } LFVolume_gpu;
 #endif
 
+typedef struct LFCPlanCache LFCPlanCache;
+
 typedef struct
 {
   PyObject_HEAD
@@ -54,6 +56,7 @@ typedef struct
   bool bloch_boundary_conditions;  // Gamma-point calculation?
   double_complex* phase_kW;  // phase factors: exp(ik.R)
   double_complex* phase_i;   // phase factors for current volumes
+  LFCPlanCache* plan_cache;  // lazily built cached volume/batch plans
 
 #ifdef GPAW_GPU
   int use_gpu;

@@ -270,28 +270,48 @@ class WCalculator(WBaseCalculator):
                                            self.xckernel, fxc_mode)
         self.context.timer.start('Dyson eq.')
 
+        # Complete collective XC-kernel evaluation and input redistribution
+        # on all ranks first; frequency-idle ranks then exit without
+        # allocating dense (nG, nG) workspaces or V_GG outer products.
+        if dfc.mode != 'GW':
+            _ = dfc.fxc_GG
+        einv_wGG = dfc.get_epsinv_wGG(only_correlation=False)
+        if dfc.wblocks.nlocal == 0:
+            self.context.timer.stop('Dyson eq.')
+            return einv_wGG
+
         if self.integrate_gamma.is_Wigner_Seitz:
             wstc = self.get_wstc(chi0.qpd.gd.cell_cv, dfc.coulomb.N_c)
             sqrtV_G = wstc.get_potential(chi0.qpd)**0.5
+            V0, sqrtV0 = None, None
         else:
             sqrtV_G = dfc.sqrtV_G
             V0, sqrtV0 = self.get_V0sqrtV0(chi0)
 
-        # Ensure collective XC-kernel evaluation runs on all ranks even when
-        # nblocks > chi0.nw leaves some ranks with 0 local frequencies.
-        _ = dfc.fxc_GG
-        einv_wGG = dfc.get_epsinv_wGG(only_correlation=False)
-        V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
+        nG = chi0.qpd.ngmax
         if only_correlation and self.q0_corrector is None:
             W_wGG = einv_wGG
         else:
             W_wGG = np.empty_like(einv_wGG)
+
+        gamma_corr = (
+            self.q0_corrector is None
+            and ((self.integrate_gamma.is_analytical and chi0.optical_limit)
+                 or self.integrate_gamma.is_numerical))
         for iw, (einv_GG, W_GG) in enumerate(zip(einv_wGG, W_wGG)):
             # If only_correlation = True function spits out
             # W^c = sqrt(V)(epsinv - delta_GG')sqrt(V). However, full epsinv
             # is still needed for q0_corrector.
-            einvt_GG = (einv_GG - dfc.I_GG) if only_correlation else einv_GG
-            W_GG[:] = einvt_GG * V_GG
+            if gamma_corr and nG > 0:
+                einvt_00 = einv_GG[0, 0] - (1.0 if only_correlation else 0.0)
+                einvt_0G = einv_GG[0, 1:].copy()
+                einvt_G0 = einv_GG[1:, 0].copy()
+            if W_GG is not einv_GG:
+                W_GG[:] = einv_GG
+            if only_correlation and nG > 0:
+                W_GG.flat[::nG + 1] -= 1.0
+            W_GG *= sqrtV_G[:, np.newaxis]
+            W_GG *= sqrtV_G
             if self.q0_corrector is not None and chi0.optical_limit:
                 W = dfc.wblocks.a + iw
                 self.q0_corrector.add_q0_correction(chi0.qpd, W_GG,
@@ -302,14 +322,16 @@ class WCalculator(WBaseCalculator):
 
                 # The q0 correction returns only correlation results
                 # and thus we add the Coulomb interaction here manually
-                if not only_correlation:
+                if not only_correlation and nG > 0:
                     W_GG[0, 0] += V0
-                    W_GG[1:, 1:] += np.diag(sqrtV_G[1:]**2)
+                    if nG > 1:
+                        diag_idx = np.arange(1, nG)
+                        W_GG[diag_idx, diag_idx] += sqrtV_G[1:]**2
 
-            elif (self.integrate_gamma.is_analytical and chi0.optical_limit) \
-                    or self.integrate_gamma.is_numerical:
-                self.apply_gamma_correction(W_GG, einvt_GG,
-                                            V0, sqrtV0, dfc.sqrtV_G)
+            elif gamma_corr and nG > 0:
+                W_GG[0, 0] = einvt_00 * V0
+                W_GG[0, 1:] = einvt_0G * sqrtV_G[1:] * sqrtV0
+                W_GG[1:, 0] = einvt_G0 * sqrtV0 * sqrtV_G[1:]
 
         self.context.timer.stop('Dyson eq.')
         return W_wGG
@@ -676,7 +698,8 @@ class MPACalculator(WBaseCalculator):
         self.context.timer.start('Dyson eq.')
         # Ensure collective XC-kernel evaluation runs on all ranks even when
         # nblocks > chi0.nw leaves some ranks with 0 local frequencies.
-        _ = dfc.fxc_GG
+        if dfc.mode != 'GW':
+            _ = dfc.fxc_GG
         einv_wGG = dfc.get_epsinv_wGG(only_correlation=True)
         if chi0.qpd.ngmax == 0:
             einv_WgG = np.empty((chi0.nw, 0, 0), dtype=complex)

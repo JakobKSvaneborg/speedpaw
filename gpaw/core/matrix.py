@@ -536,25 +536,45 @@ class Matrix(XP):
                                         check_finite=debug)
                 else:
                     S.tril2full()
+                    M_loc = S.shape[0]
                     if np.issubdtype(S.dtype, np.complexfloating):
-                        d_idx = cp.arange(len(S.data))
-                        S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
-                    if not bool(cp.isfinite(S.data).all()):
-                        raise np.linalg.LinAlgError(
-                            'Non-finite matrix in invcholesky')
-                    if not cupy_is_fake and hasattr(cupyx, 'errstate'):
-                        with cupyx.errstate(linalg='raise'):
+                        if S.data.flags.c_contiguous:
+                            diag_view = S.data.reshape(-1)[::M_loc + 1]
+                            diag_view[:] = diag_view.real
+                        else:
+                            d_idx = cp.arange(M_loc)
+                            S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
+                    if not cupy_is_fake:
+                        ok_dev = cp.isfinite(S.data).all()
+                        if hasattr(cupyx, 'errstate'):
+                            with cupyx.errstate(linalg='raise'):
+                                L_nn = cp.linalg.cholesky(S.data)
+                        else:
                             L_nn = cp.linalg.cholesky(S.data)
+                        ok_dev = (ok_dev & cp.isfinite(L_nn).all() &
+                                  (cp.diag(L_nn).real > 0).all())
+                        S.data[:] = cupyx.scipy.linalg.solve_triangular(
+                            L_nn, cp.eye(M_loc, dtype=S.dtype),
+                            lower=True, overwrite_b=True, check_finite=False)
+                        ok_dev = ok_dev & cp.isfinite(S.data).all()
+                        if not bool(ok_dev):
+                            raise np.linalg.LinAlgError(
+                                'Matrix is not positive definite or '
+                                'non-finite in invcholesky')
                     else:
+                        if not bool(cp.isfinite(S.data).all()):
+                            raise np.linalg.LinAlgError(
+                                'Non-finite matrix in invcholesky')
                         L_nn = cp.linalg.cholesky(S.data)
-                    if (not bool(cp.isfinite(L_nn).all()) or
-                            bool((cp.diag(L_nn).real <= 0).any())):
-                        raise np.linalg.LinAlgError(
-                            'Matrix is not positive definite in invcholesky')
-                    S.data[:] = cp.tril(cp.linalg.inv(L_nn))
-                    if not bool(cp.isfinite(S.data).all()):
-                        raise np.linalg.LinAlgError(
-                            'Non-finite inverse Cholesky factor')
+                        if (not bool(cp.isfinite(L_nn).all()) or
+                                bool((cp.diag(L_nn).real <= 0).any())):
+                            raise np.linalg.LinAlgError(
+                                'Matrix is not positive definite in '
+                                'invcholesky')
+                        S.data[:] = cp.tril(cp.linalg.inv(L_nn))
+                        if not bool(cp.isfinite(S.data).all()):
+                            raise np.linalg.LinAlgError(
+                                'Non-finite inverse Cholesky factor')
             except Exception as exc:
                 if comm.size == 1:
                     raise
