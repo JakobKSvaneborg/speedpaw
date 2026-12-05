@@ -9,6 +9,7 @@ from ase.units import Bohr
 
 from gpaw.densities import Densities
 from gpaw.fftw import MEASURE
+from gpaw.gpu import as_np
 from gpaw.new import prod, zips
 from gpaw.new.density import Density
 from gpaw.new.gpw import GPWFlags
@@ -390,8 +391,9 @@ class FakeDensity:
     def D_asp(self):
         D_asp = self.setups.empty_atomic_matrix(self.ncomponents,
                                                 self.atom_partition)
-        D_asp.update({a: np.array([pack_density(D_ii) for D_ii in D_sii.real])
-                      for a, D_sii in self.D_asii.items()})
+        D_asp.update({
+            a: np.array([pack_density(D_ii) for D_ii in as_np(D_sii.real)])
+            for a, D_sii in self.D_asii.items()})
         return D_asp
 
     @cached_property

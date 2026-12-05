@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 
 def _slice_preserves_degeneracy(full_eig: np.ndarray, na: int, nb: int,
-                                tol: float = 1e-4) -> bool:
+                                tol: float = 0.05) -> bool:
     if na == 0 and nb == len(full_eig):
         return True
     inside = full_eig[na:nb]
@@ -51,7 +51,7 @@ def _slice_preserves_degeneracy(full_eig: np.ndarray, na: int, nb: int,
 
 
 def _degenerate_groups(
-    eig_n: np.ndarray, tol: float = 1e-4
+    eig_n: np.ndarray, tol: float = 0.05
 ) -> list[list[int]]:
     n = len(eig_n)
     if n <= 1:
@@ -335,6 +335,12 @@ class NonSelfConsistentHybridXCCalculator:
         deg_groups = (_degenerate_groups(eig_n)
                       if (orbit_weights is not None and len(stab_ops) > 1)
                       else [])
+        if (orbit_weights is not None and len(stab_ops) > 1 and
+                not self._verify_subspace_invariant(
+                    pw2, psit2_nG.data, deg_groups, stab_ops)):
+            orbit_weights = None
+            stab_ops = []
+            deg_groups = []
         M_grps = ([np.zeros((len(g), len(g)), dtype=complex)
                    for g in deg_groups]
                   if deg_groups else None)
@@ -412,6 +418,64 @@ class NonSelfConsistentHybridXCCalculator:
             M_acc += C_eff.T.conj() @ M_dd @ C_eff
         M_acc *= (1.0 / len(stab_ops))
         return M_acc
+
+    def _verify_subspace_invariant(self,
+                                   pw: PWDesc,
+                                   psi_nG: np.ndarray,
+                                   deg_groups: list[list[int]],
+                                   stab_ops: list,
+                                   tol: float = 1e-3) -> bool:
+        """Return True iff every group in psi_nG is closed under stab_ops."""
+        n = psi_nG.shape[0]
+        if n == 0 or len(stab_ops) <= 1:
+            return True
+        is_real = np.issubdtype(pw.dtype, np.floating)
+        eye3 = np.eye(3, dtype=int)
+        kkey = tuple(np.round(pw.kpt_c, 12))
+        grouped = {idx for grp in deg_groups for idx in grp}
+        blocks = list(deg_groups) + [[i] for i in range(n) if i not in grouped]
+
+        def _pw_gram(a, b):
+            if is_real:
+                af = a.view(float)
+                bf = b.view(float)
+                return 2.0 * (af @ bf.T) - af[:, :1] @ bf[:, :1].T
+            return a.conj() @ b.T
+
+        gram_blocks = []
+        gram_inv_blocks = []
+        for blk in blocks:
+            M_bb = _pw_gram(psi_nG[blk], psi_nG[blk])
+            try:
+                M_inv = np.linalg.inv(M_bb)
+            except np.linalg.LinAlgError:
+                return False
+            gram_blocks.append(M_bb)
+            gram_inv_blocks.append(M_inv)
+
+        for s_idx, U_cc, t_c, complex_conjugate in stab_ops:
+            if ((U_cc == eye3).all() and not complex_conjugate and
+                    not np.any(t_c != 0.0)):
+                continue
+            sym_key = (
+                kkey, float(pw.ecut), pw.dtype, s_idx, complex_conjugate)
+            sym_map = self._pw_sym_cache.get(sym_key)
+            if sym_map is None:
+                sym_map = _compute_pw_sym_map(
+                    pw, U_cc, t_c, complex_conjugate, np)
+                self._pw_sym_cache[sym_key] = sym_map
+            G1_G2, outside, phase_G = sym_map
+            for blk, M_bb, M_inv in zip(blocks, gram_blocks, gram_inv_blocks):
+                psi_b = psi_nG[blk]
+                psi_rot = _apply_pw_sym_array(
+                    psi_b, G1_G2, outside, phase_G, is_real,
+                    complex_conjugate)
+                A_bb = _pw_gram(psi_rot, psi_b)
+                proj_norm2 = np.diag((A_bb @ M_inv @ A_bb.T.conj()).real)
+                ref_norm2 = np.maximum(np.diag(M_bb).real, 1e-12)
+                if np.any(ref_norm2 - proj_norm2 > tol * ref_norm2):
+                    return False
+        return True
 
     def _get_ghat(self, pw: PWDesc):
         is_real = np.issubdtype(pw.dtype, np.floating)

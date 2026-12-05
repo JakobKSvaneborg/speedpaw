@@ -13,10 +13,11 @@ import gpaw.poisson as poisson_mod
 from gpaw import GPAW, PW
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomArraysLayout, AtomDistribution
-from gpaw.gpu import as_np
+from gpaw.gpu import as_np, cupy as real_cupy, cupy_is_fake
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
 from gpaw.mpi import serial_comm
+from gpaw.new.c import GPU_ENABLED
 from gpaw.new.fd.builder import FDDFTComponentsBuilder
 from gpaw.new.fd.hamiltonian import FDHamiltonian
 from gpaw.new.pw.hamiltonian import PWHamiltonian
@@ -33,6 +34,20 @@ from gpaw.setup import Setups
 from gpaw.utilities import pack_density
 from gpaw.xc import XC
 from gpaw.xc.libxc import LibXC
+
+
+def _detect_gpu_xp():
+    if not GPU_ENABLED and cupy_is_fake:
+        return cp, True
+    try:
+        if real_cupy.cuda.is_available():
+            return real_cupy, True
+    except Exception:
+        pass
+    return None, False
+
+
+_GPU_XP, _HAS_GPU_XP = _detect_gpu_xp()
 
 
 @pytest.mark.parametrize('xcname', ['TPSS', 'SCAN',
@@ -163,13 +178,15 @@ def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
     if comm.rank == 0:
         assert np.allclose(taut_g.data, taut_ref.data, atol=1e-12)
 
-    # cpupy GPU PW add_ked parity (serial)
-    psit_gpu = pw_ser.from_data(cp.asarray(psit_ser.data))
-    taut_gpu = grid_ser.zeros(xp=cp)
-    psit_gpu.add_ked(occ_n, taut_gpu)
-    assert np.allclose(as_np(taut_gpu.data), taut_ref.data, atol=1e-12)
+    # GPU PW add_ked parity (serial)
+    if _HAS_GPU_XP:
+        xp_gpu = _GPU_XP
+        psit_gpu = pw_ser.from_data(xp_gpu.asarray(psit_ser.data))
+        taut_gpu = grid_ser.zeros(xp=xp_gpu)
+        psit_gpu.add_ked(occ_n, taut_gpu)
+        assert np.allclose(as_np(taut_gpu.data), taut_ref.data, atol=1e-12)
 
-    # UGArray.add_ked CPU vs cpupy parity (taut is always real)
+    # UGArray.add_ked CPU vs GPU parity (taut is always real)
     grid_ug = UGDesc(cell=[5.0, 5.2, 5.4], size=[8, 8, 8],
                      kpt=[0.2, 0.0, 0.0], dtype=complex, comm=comm)
     grid_ug_real = UGDesc(cell=[5.0, 5.2, 5.4], size=[8, 8, 8], comm=comm)
@@ -180,12 +197,15 @@ def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
     ug_dist.scatter_from(ug_ser if comm.rank == 0 else None)
     taut_ug1 = grid_ug_real.zeros(xp=np)
     ug_dist.add_ked(occ_n, taut_ug1)
-    taut_ug_cp = grid_ug_real.new(comm=serial_comm).zeros(xp=cp)
-    grid_ug.new(comm=serial_comm).from_data(cp.asarray(ug_ser.data)).add_ked(
-        occ_n, taut_ug_cp)
     taut_ug1_g = taut_ug1.gather()
-    if comm.rank == 0:
-        assert np.allclose(as_np(taut_ug_cp.data), taut_ug1_g.data, atol=1e-12)
+    if _HAS_GPU_XP:
+        xp_gpu = _GPU_XP
+        taut_ug_cp = grid_ug_real.new(comm=serial_comm).zeros(xp=xp_gpu)
+        grid_ug.new(comm=serial_comm).from_data(
+            xp_gpu.asarray(ug_ser.data)).add_ked(occ_n, taut_ug_cp)
+        if comm.rank == 0:
+            assert np.allclose(as_np(taut_ug_cp.data), taut_ug1_g.data,
+                               atol=1e-12)
 
     # PWHamiltonian.apply_mgga with comm > 1 and kpt != 0 caches plan3
     dedtaut_ser = grid_ser.empty(xp=np)
@@ -209,36 +229,40 @@ def test_pw_fd_add_ked_and_apply_mgga_mpi(mpi):
         assert np.allclose(vt_g.data, 2.0 * vt_ser.data, atol=1e-12)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize('xcname', [
     'RPBE', 'PBEsol', 'BLYP', 'SCAN',
     'MGGA_X_R2SCAN+MGGA_C_R2SCAN',
 ])
 def test_universal_gpu_fine_grid_xc_and_stress(xcname):
     """Universal GPU LDA/GGA/MGGA fine-grid XC & stress match CPU."""
+    if not _HAS_GPU_XP:
+        pytest.skip('GPU/cpupy runtime not available')
+    xp_gpu = _GPU_XP
     grid = UGDesc(cell=[5.0, 5.2, 5.4], size=[10, 10, 10], comm=serial_comm)
     rng = np.random.default_rng(77)
     nt_cpu = grid.empty(2, xp=np)
     nt_cpu.data[:] = 0.15 + 0.05 * rng.uniform(size=nt_cpu.data.shape)
-    nt_gpu = grid.from_data(cp.asarray(nt_cpu.data))
+    nt_gpu = grid.from_data(xp_gpu.asarray(nt_cpu.data))
 
     taut_cpu = grid.empty(2, xp=np)
     taut_cpu.data[:] = 0.25 + 0.05 * rng.uniform(size=taut_cpu.data.shape)
-    taut_gpu = grid.from_data(cp.asarray(taut_cpu.data))
+    taut_gpu = grid.from_data(xp_gpu.asarray(taut_cpu.data))
 
     xc_cpu = create_functional(xcname, grid, xp=np)
-    xc_gpu = create_functional(xcname, grid, xp=cp)
-    assert xc_gpu.xp is cp
+    xc_gpu = create_functional(xcname, grid, xp=xp_gpu)
+    assert xc_gpu.xp is xp_gpu
 
     e_cpu, v_cpu, dt_cpu = xc_cpu.calculate(nt_cpu, taut_cpu)
     e_gpu, v_gpu, dt_gpu = xc_gpu.calculate(nt_gpu, taut_gpu)
-    assert isinstance(v_gpu.data, cp.ndarray)
+    assert isinstance(v_gpu.data, xp_gpu.ndarray)
     assert e_gpu == pytest.approx(e_cpu, rel=1e-12, abs=1e-12)
     assert np.allclose(as_np(v_gpu.data), v_cpu.data, atol=1e-11)
     if dt_cpu is not None:
-        assert isinstance(dt_gpu.data, cp.ndarray)
+        assert isinstance(dt_gpu.data, xp_gpu.ndarray)
         assert np.allclose(as_np(dt_gpu.data), dt_cpu.data, atol=1e-11)
 
-    # Also verify stress_contribution works cleanly for general GGA on cpupy
+    # Also verify stress_contribution works cleanly for general GGA on GPU
     if xc_cpu.type in ('LDA', 'GGA'):
         density_cpu = SimpleNamespace(nt_sR=nt_cpu)
         density_gpu = SimpleNamespace(nt_sR=nt_gpu)
@@ -248,23 +272,27 @@ def test_universal_gpu_fine_grid_xc_and_stress(xcname):
             ibz_dummy, density_cpu, lambda x: x)
         s_gpu = xc_gpu.stress_contribution(
             ibz_dummy, density_gpu, lambda x: x)
-        assert isinstance(s_gpu, cp.ndarray)
+        assert isinstance(s_gpu, xp_gpu.ndarray)
         assert np.allclose(as_np(s_gpu), s_cpu, atol=1e-11)
 
 
+@pytest.mark.gpu
 def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
     """LibXC.calculate_gpu clamps n>=1e-10 & tau>=1e-10 and handles 3D e_g."""
+    if not _HAS_GPU_XP:
+        pytest.skip('GPU/cpupy runtime not available')
+    xp_gpu = _GPU_XP
     import gpaw.cgpaw as cgpaw
     xc = LibXC('SCAN')
     shape = (2, 3, 4)
     npoints = int(np.prod(shape))
-    n_sg = cp.asarray(np.full((1,) + shape, -1e-6))
-    tau_sg = cp.asarray(np.full((1,) + shape, -1e-6))
-    sigma_xg = cp.asarray(np.full((1,) + shape, 0.01))
-    e_g = cp.empty(shape, dtype=float)
-    dedn_sg = cp.zeros_like(n_sg)
-    dedsigma_xg = cp.zeros_like(sigma_xg)
-    dedtau_sg = cp.zeros_like(tau_sg)
+    n_sg = xp_gpu.asarray(np.full((1,) + shape, -1e-6))
+    tau_sg = xp_gpu.asarray(np.full((1,) + shape, -1e-6))
+    sigma_xg = xp_gpu.asarray(np.full((1,) + shape, 0.01))
+    e_g = xp_gpu.empty(shape, dtype=float)
+    dedn_sg = xp_gpu.zeros_like(n_sg)
+    dedsigma_xg = xp_gpu.zeros_like(sigma_xg)
+    dedtau_sg = xp_gpu.zeros_like(tau_sg)
 
     recorded = {}
 
@@ -450,48 +478,48 @@ def test_pw_hybrid_nonsymmorphic_phase_and_cpupy_ace_and_ghat_cache():
         ibzwfs, dft.density.D_asii, sub_psit, wfs0.spin, sub_out)
     assert np.allclose(sub_out.data, ref_out.data[:2], atol=1e-9)
 
-    # Test GPU (cpupy) PWHybridHamiltonian ACE & _apply2/_apply3 parity
-    ham_gpu = PWHybridHamiltonian(
-        dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
-        dft.relpos_ac, None, ibzwfs.ibz.bz,
-        CuPyMPI(serial_comm), CuPyMPI(serial_comm), CuPyMPI(serial_comm),
-        xp=cp)
-    # Build GPU-backed copy of psit_nX and D_asii
-    psit_gpu = wfs0.psit_nX.desc.from_data(cp.asarray(wfs0.psit_nX.data))
-    ham_gpu.update_wave_functions(ibzwfs)
-    # Convert mypsits to cpupy for full GPU _apply2/_apply3/_build_ace_op test
-    for p in ham_gpu.mypsits:
-        p.ut_nR = p.ut_nR.desc.from_data(cp.asarray(p.ut_nR.data))
-        p.P_ani = p.P_ani.to_xp(cp)
-        p.Q_aniL = {a: cp.asarray(q) for a, q in p.Q_aniL.items()}
-    ham_gpu._ensure_xp(cp)
-    D_gpu = dft.density.D_asii.to_xp(cp)
-    ham_gpu._ace_keys.add(
-        (tuple(np.round(psit_gpu.desc.kpt_c, 12)), wfs0.spin))
-    # Run _apply2 on CPU vs cpupy, then _build_ace_op/_apply_ace on cpupy
-    V_nG_cpu = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims, xp=np)
-    P_ani_cpu = wfs0.pt_aiX.integrate(wfs0.psit_nX)
-    V_ani_cpu = P_ani_cpu.new()
-    V_ani_cpu.data[:] = 0.0
-    ham._apply2(wfs0.psit_nX, P_ani_cpu, wfs0.spin, V_nG_cpu, V_ani_cpu,
-                wfs0.myocc_n, False, wfs0.weight)
-
-    V_nG = psit_gpu.desc.zeros(psit_gpu.dims, xp=cp)
-    P_ani = P_ani_cpu.to_xp(cp)
-    V_ani = P_ani.new()
-    V_ani.data[:] = 0.0
-    ham_gpu._apply2(psit_gpu, P_ani, wfs0.spin, V_nG, V_ani,
+    # Test GPU PWHybridHamiltonian ACE & _apply2/_apply3 parity
+    if _HAS_GPU_XP:
+        xp_gpu = _GPU_XP
+        ham_gpu = PWHybridHamiltonian(
+            dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+            dft.relpos_ac, None, ibzwfs.ibz.bz,
+            CuPyMPI(serial_comm), CuPyMPI(serial_comm),
+            CuPyMPI(serial_comm), xp=xp_gpu)
+        psit_gpu = wfs0.psit_nX.desc.from_data(
+            xp_gpu.asarray(wfs0.psit_nX.data))
+        ham_gpu.update_wave_functions(ibzwfs)
+        for p in ham_gpu.mypsits:
+            p.ut_nR = p.ut_nR.desc.from_data(xp_gpu.asarray(p.ut_nR.data))
+            p.P_ani = p.P_ani.to_xp(xp_gpu)
+            p.Q_aniL = {a: xp_gpu.asarray(q) for a, q in p.Q_aniL.items()}
+        ham_gpu._ensure_xp(xp_gpu)
+        D_gpu = dft.density.D_asii.to_xp(xp_gpu)
+        ham_gpu._ace_keys.add(
+            (tuple(np.round(psit_gpu.desc.kpt_c, 12)), wfs0.spin))
+        V_nG_cpu = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims, xp=np)
+        P_ani_cpu = wfs0.pt_aiX.integrate(wfs0.psit_nX)
+        V_ani_cpu = P_ani_cpu.new()
+        V_ani_cpu.data[:] = 0.0
+        ham._apply2(wfs0.psit_nX, P_ani_cpu, wfs0.spin, V_nG_cpu, V_ani_cpu,
                     wfs0.myocc_n, False, wfs0.weight)
-    assert np.allclose(as_np(V_nG.data), V_nG_cpu.data, atol=1e-11)
-    assert np.allclose(as_np(V_ani.data), V_ani_cpu.data, atol=1e-11)
 
-    W_gpu = psit_gpu.desc.from_data(cp.asarray(ref_out.data))
-    ace_op = ham_gpu._build_ace_op(
-        psit_gpu, W_gpu, psit_gpu.dims[0], D_gpu[:, wfs0.spin])
-    out_ace_gpu = psit_gpu.desc.zeros(psit_gpu.dims, xp=cp)
-    ham_gpu._apply_ace(ace_op, psit_gpu, out_ace_gpu)
-    assert isinstance(out_ace_gpu.data, cp.ndarray)
-    assert np.allclose(as_np(out_ace_gpu.data), ref_out.data, atol=1e-10)
+        V_nG = psit_gpu.desc.zeros(psit_gpu.dims, xp=xp_gpu)
+        P_ani = P_ani_cpu.to_xp(xp_gpu)
+        V_ani = P_ani.new()
+        V_ani.data[:] = 0.0
+        ham_gpu._apply2(psit_gpu, P_ani, wfs0.spin, V_nG, V_ani,
+                        wfs0.myocc_n, False, wfs0.weight)
+        assert np.allclose(as_np(V_nG.data), V_nG_cpu.data, atol=1e-11)
+        assert np.allclose(as_np(V_ani.data), V_ani_cpu.data, atol=1e-11)
+
+        W_gpu = psit_gpu.desc.from_data(xp_gpu.asarray(ref_out.data))
+        ace_op = ham_gpu._build_ace_op(
+            psit_gpu, W_gpu, psit_gpu.dims[0], D_gpu[:, wfs0.spin])
+        out_ace_gpu = psit_gpu.desc.zeros(psit_gpu.dims, xp=xp_gpu)
+        ham_gpu._apply_ace(ace_op, psit_gpu, out_ace_gpu)
+        assert isinstance(out_ace_gpu.data, xp_gpu.ndarray)
+        assert np.allclose(as_np(out_ace_gpu.data), ref_out.data, atol=1e-10)
 
 
 def test_wstc_2d_slab_smooth_across_cap():
@@ -547,14 +575,16 @@ def test_gpu_fast_poisson_rfft_dst_and_pencil(mpi, pbc):
         phi_cpu = gd.zeros(dtype=float, xp=np)
         ps_cpu.solve(phi_cpu, rho_cpu, charge=0.0)
 
-        ps_gpu = FastPoissonSolver(nn=nn, xp=cp)
-        ps_gpu.set_grid_descriptor(gd)
-        assert ps_gpu._dst_scratch is not None
-        assert ps_gpu._use_rfft is True
-        rho_gpu = cp.asarray(rho_cpu)
-        phi_gpu = gd.zeros(dtype=float, xp=cp)
-        ps_gpu.solve(phi_gpu, rho_gpu, charge=0.0)
-        assert np.allclose(as_np(phi_gpu), phi_cpu, rtol=1e-11, atol=1e-11)
+        if _HAS_GPU_XP and (comm.size == 1 or cupy_is_fake):
+            xp_gpu = _GPU_XP
+            ps_gpu = FastPoissonSolver(nn=nn, xp=xp_gpu)
+            ps_gpu.set_grid_descriptor(gd)
+            assert ps_gpu._dst_scratch is not None
+            assert ps_gpu._use_rfft is True
+            rho_gpu = xp_gpu.asarray(rho_cpu)
+            phi_gpu = gd.zeros(dtype=float, xp=xp_gpu)
+            ps_gpu.solve(phi_gpu, rho_gpu, charge=0.0)
+            assert np.allclose(as_np(phi_gpu), phi_cpu, rtol=1e-11, atol=1e-11)
 
 
 def test_fast_poisson_bad_axes_auto_fallback():
@@ -595,22 +625,26 @@ def test_fast_poisson_bad_axes_auto_fallback():
         builder_fast.create_poisson_solver([])
 
 
+@pytest.mark.gpu
 def test_fd_builder_tauct_and_fd_ham_precond_cpupy():
     """FDDFTComponentsBuilder.get_pseudo_core_ked passes xp; FD GPU parity."""
+    if not _HAS_GPU_XP:
+        pytest.skip('GPU/cpupy runtime not available')
+    xp_gpu = _GPU_XP
     atoms = Atoms('H2', positions=[[2.0, 2.5, 2.5], [2.74, 2.5, 2.5]],
                   cell=[5.0, 5.0, 5.0], pbc=True)
     from gpaw.dft import Parameters
     params = Parameters(mode='fd', h=0.35, nbands=2, parallel={'gpu': True})
     builder = FDDFTComponentsBuilder(
         atoms, params, comm=serial_comm, log=None)
-    assert builder.xp is cp
+    assert builder.xp is xp_gpu
     tauct = builder.get_pseudo_core_ked()
-    assert tauct.xp is cp
+    assert tauct.xp is xp_gpu
 
-    # FDHamiltonian + Preconditioner cpupy vs CPU parity
+    # FDHamiltonian + Preconditioner GPU vs CPU parity
     grid = UGDesc(cell=[5.0, 5.0, 5.0], size=[16, 16, 16], comm=serial_comm)
     ham_cpu = FDHamiltonian(grid, kin_stencil=3, xp=np)
-    ham_gpu = FDHamiltonian(grid, kin_stencil=3, xp=cp)
+    ham_gpu = FDHamiltonian(grid, kin_stencil=3, xp=xp_gpu)
     rng = np.random.default_rng(88)
     psit_cpu = grid.empty(4, xp=np)
     psit_cpu.data[:] = rng.normal(size=psit_cpu.data.shape)
@@ -619,11 +653,11 @@ def test_fd_builder_tauct_and_fd_ham_precond_cpupy():
     out_cpu = grid.empty(4, xp=np)
     ham_cpu.apply_local_potential(vt_cpu, psit_cpu, out_cpu)
 
-    psit_gpu = grid.from_data(cp.asarray(psit_cpu.data))
-    vt_gpu = grid.from_data(cp.asarray(vt_cpu.data))
-    out_gpu = grid.empty(4, xp=cp)
+    psit_gpu = grid.from_data(xp_gpu.asarray(psit_cpu.data))
+    vt_gpu = grid.from_data(xp_gpu.asarray(vt_cpu.data))
+    out_gpu = grid.empty(4, xp=xp_gpu)
     ham_gpu.apply_local_potential(vt_gpu, psit_gpu, out_gpu)
-    assert isinstance(out_gpu.data, cp.ndarray)
+    assert isinstance(out_gpu.data, xp_gpu.ndarray)
     assert np.allclose(as_np(out_gpu.data), out_cpu.data, atol=1e-12)
 
     # Preconditioner parity (zero-temp in-place paths)
@@ -631,11 +665,68 @@ def test_fd_builder_tauct_and_fd_ham_precond_cpupy():
                             xp=np, fp32=False)
     pc_cpu.use_c_precond = False
     pc_gpu = Preconditioner(grid._gd, ham_gpu.kin, float, block=4,
-                            xp=cp, fp32=False)
+                            xp=xp_gpu, fp32=False)
     res_cpu = rng.normal(size=(4, 16, 16, 16))
     p_out_cpu = np.empty_like(res_cpu)
-    p_out_gpu = cp.empty_like(cp.asarray(res_cpu))
+    p_out_gpu = xp_gpu.empty_like(xp_gpu.asarray(res_cpu))
     phases = np.ones((3, 2), dtype=complex)
     pc_cpu(res_cpu, out=p_out_cpu, phases=phases)
-    pc_gpu(cp.asarray(res_cpu), out=p_out_gpu, phases=phases)
+    pc_gpu(xp_gpu.asarray(res_cpu), out=p_out_gpu, phases=phases)
     assert np.allclose(as_np(p_out_gpu), p_out_cpu, atol=1e-12)
+
+
+def test_pw_hybrid_symmetrize_littlegroup_fallbacks():
+    """Check _symmetrize_W_littlegroup guards singular M_pw & leaks."""
+    pw = PWDesc(ecut=8.0, cell=np.diag([5.0, 5.0, 5.0]),
+                kpt=[0.0, 0.0, 0.0], dtype=complex, comm=serial_comm)
+    U_rot = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=int)
+    stab_ops = [
+        (0, np.eye(3, dtype=int), np.zeros(3), False),
+        (1, U_rot, np.zeros(3), False),
+    ]
+    ham = object.__new__(PWHybridHamiltonian)
+    ham._pw_sym_cache = {}
+    G1_G2, out, ph = ham._get_pw_sym_map(pw, 1, U_rot, np.zeros(3), False, np)
+
+    rng = np.random.default_rng(101)
+    nG = pw.shape[0]
+    psi_0 = rng.normal(size=nG) + 1j * rng.normal(size=nG)
+    psi_0 /= np.linalg.norm(psi_0)
+
+    # 1. Singular M_pw (linearly dependent / zero row) returns W unchanged
+    psit_sing = np.vstack([psi_0, psi_0.copy()])
+    W_sing = rng.normal(size=(2, nG)) + 1j * rng.normal(size=(2, nG))
+    W_sing_out = ham._symmetrize_W_littlegroup(
+        pw, psit_sing, W_sing, stab_ops, np)
+    assert W_sing_out is W_sing
+    assert np.all(np.isfinite(W_sing_out))
+
+    # 2. Construct an incomplete vs closed C4 little-group subspace
+    psi_1 = _apply_pw_sym_array(psi_0[None], G1_G2, out, ph, False, False)[0]
+    assert np.linalg.norm(psi_1 - np.vdot(psi_0, psi_1) * psi_0) > 1e-3
+    psit_sub = np.vstack([psi_0])
+    W_sub = rng.normal(size=(1, nG)) + 1j * rng.normal(size=(1, nG))
+    W_leak = ham._symmetrize_W_littlegroup(
+        pw, psit_sub, W_sub, stab_ops, np)
+    assert W_leak is W_sub
+
+    # Full closed cyclic span under {I, U_rot, U_rot^2, U_rot^3}:
+    stab_c4 = []
+    U_cur = np.eye(3, dtype=int)
+    basis = [psi_0]
+    for s in range(4):
+        stab_c4.append((s, U_cur.copy(), np.zeros(3), False))
+        if s > 0:
+            G_s, o_s, p_s = ham._get_pw_sym_map(
+                pw, s, U_cur, np.zeros(3), False, np)
+            rot_0 = _apply_pw_sym_array(
+                psi_0[None], G_s, o_s, p_s, False, False)[0]
+            basis.append(rot_0)
+        U_cur = U_cur @ U_rot
+    psit_closed = np.vstack(basis)
+    W_closed = rng.normal(size=psit_closed.shape) + 1j * rng.normal(
+        size=psit_closed.shape)
+    W_sym = ham._symmetrize_W_littlegroup(
+        pw, psit_closed, W_closed, stab_c4, np)
+    assert W_sym is not W_closed
+    assert np.all(np.isfinite(W_sym))

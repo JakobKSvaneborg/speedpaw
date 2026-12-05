@@ -571,10 +571,18 @@ class PWHybridHamiltonian(PWHamiltonian):
         if is_real:
             p_f = psit_all_data.view(float)
             M_pw = 2.0 * (p_f @ p_f.T) - p_f[:, :1] @ p_f[:, :1].T
+            M_diag = xp.diag(M_pw)
         else:
             M_pw = psit_all_data.conj() @ psit_all_data.T
-        M_pw_inv = xp.linalg.inv(M_pw)
+            M_diag = xp.real(xp.diag(M_pw))
+        try:
+            M_pw_inv = xp.linalg.inv(M_pw)
+        except Exception:
+            return W_all_data
+        if not bool(xp.all(xp.isfinite(M_pw_inv))):
+            return W_all_data
         M_pw_inv_conj = M_pw_inv if is_real else M_pw_inv.conj()
+        M_diag_safe = xp.maximum(M_diag, 1e-12)
 
         W_acc = xp.zeros_like(W_all_data)
         eye3 = np.eye(3, dtype=int)
@@ -594,12 +602,17 @@ class PWHybridHamiltonian(PWHamiltonian):
             if is_real:
                 pr_f = psit_rot.view(float)
                 O_mn = 2.0 * (pr_f @ p_f.T) - pr_f[:, :1] @ p_f[:, :1].T
+                C_eff = M_pw_inv @ O_mn
+                proj_norm2 = xp.sum(O_mn * C_eff, axis=0)
             else:
                 O_mn = psit_rot.conj() @ psit_all_data.T
-            if complex_conjugate and not is_real:
-                C_eff = M_pw_inv_conj @ O_mn
-            else:
-                C_eff = M_pw_inv @ O_mn
+                C_eff = (M_pw_inv_conj @ O_mn
+                         if complex_conjugate else M_pw_inv @ O_mn)
+                proj_norm2 = xp.real(xp.sum(O_mn.conj() * C_eff, axis=0))
+            if (not bool(xp.all(xp.isfinite(C_eff))) or
+                    float(xp.max(xp.abs(M_diag - proj_norm2) / M_diag_safe))
+                    > 1e-3):
+                return W_all_data
             if is_real:
                 _xp_mmm(xp, 1.0, xp.ascontiguousarray(C_eff.T), 'N',
                         W_rot.view(float), 'N', 1.0, W_acc.view(float))

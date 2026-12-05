@@ -603,3 +603,210 @@ def test_ibz2bz_species_u_aii_lazy_gpw_and_nlopt_tags(gpw_files):
         last_k = nk - size + r
         np.testing.assert_allclose(k_info_r[last_k][2], E_skn[0, last_k])
     assert len(k_info0) == nk // size
+
+
+def test_lazy_projections_interface_slicing_and_soc(gpw_files):
+    """Verify _LazyProjections full Projections API, uncached slicing & SOC."""
+    gpw = gpw_files['si_pw']
+    gs_eager = ResponseGroundStateAdapter.from_gpw_file(gpw, lazy=False)
+    gs_lazy = ResponseGroundStateAdapter.from_gpw_file(gpw, lazy=True)
+
+    lp = gs_lazy.kpt_u[0].projections
+    ep = gs_eager.kpt_u[0].projections
+
+    # Full Projections API parity (.matrix.array, .collect, .broadcast, dicts)
+    np.testing.assert_allclose(lp.matrix.array, ep.matrix.array, atol=1e-14)
+    np.testing.assert_allclose(lp.collect(), ep.collect(), atol=1e-14)
+    np.testing.assert_allclose(
+        gs_lazy._wfs.collect_projections(0, 0),
+        gs_eager._wfs.collect_projections(0, 0), atol=1e-14)
+    np.testing.assert_allclose(
+        lp.broadcast().array, ep.broadcast().array, atol=1e-14)
+    d_lazy = lp.toarraydict()
+    d_eager = ep.toarraydict()
+    m_lazy = lp.as_dict_on_master(1, 4)
+    m_eager = ep.as_dict_on_master(1, 4)
+    for a in d_eager:
+        np.testing.assert_allclose(d_lazy[a], d_eager[a], atol=1e-14)
+        np.testing.assert_allclose(m_lazy[a], m_eager[a], atol=1e-14)
+
+    # Uncached slicing path (max_bytes=1): no cache entries, no full-buffer pin
+    store = gs_lazy._lazy_proj_store
+    orig_max = store._max_bytes
+    store._cache.clear()
+    store._cached_bytes = 0
+    store._max_bytes = 1
+    try:
+        arr_e = np.asarray(ep.array)
+        s_int = lp.array[np.int64(1)]
+        np.testing.assert_allclose(s_int, arr_e[1], atol=1e-14)
+
+        s_inv = lp.array[3:1]
+        assert s_inv.shape == (0, *arr_e.shape[1:])
+
+        s_arr = lp.array[np.arange(1, 3)]
+        np.testing.assert_allclose(s_arr, arr_e[1:3], atol=1e-14)
+
+        s_tup = lp.array[1:3, :2]
+        np.testing.assert_allclose(s_tup, arr_e[1:3, :2], atol=1e-14)
+        assert s_tup.base is None
+
+        s_atom = lp[0]
+        np.testing.assert_allclose(s_atom, ep[0], atol=1e-14)
+        assert s_atom.base is None
+
+        # IBZ2BZ map_projections & _LazyKPT.P_ani reuse single materialization
+        p_ani = gs_lazy.kpt_u[0].P_ani
+        for a, P_e in gs_eager.kpt_u[0].P_ani.items():
+            np.testing.assert_allclose(p_ani[a], P_e, atol=1e-14)
+        mapped_l = gs_lazy.ibz2bz[0].map_projections(lp)
+        mapped_e = gs_eager.ibz2bz[0].map_projections(ep)
+        np.testing.assert_allclose(mapped_l.array, mapped_e.array, atol=1e-14)
+        assert len(store._cache) == 0
+    finally:
+        store._max_bytes = orig_max
+
+    # SOC eigenstates works on deferred lazy ground state
+    soc_eager = gs_eager.soc_eigenstates(zora=True)
+    soc_lazy = gs_lazy.soc_eigenstates(zora=True)
+    np.testing.assert_allclose(
+        soc_lazy.eigenvalues(), soc_eager.eigenvalues(), atol=1e-12)
+
+
+def test_matrix_element_paw_nonsymmetric_and_noisy_rshe(gpw_files):
+    """Check non-symmetric Fbar transpose contraction & noisy RSHE dedup."""
+    gs = ResponseGroundStateAdapter.from_gpw_file(gpw_files['si_pw'])
+    pawdata = gs.pawdatasets.by_atom[0]
+    rgd = pawdata.xc_correction.rgd
+    ni = pawdata.ni
+    qpd = SingleQPWDescriptor.from_q([0.0, 0.0, 0.0], 25.0 / Ha, gs.gd)
+    nG = qpd.ngmax
+
+    rng = np.random.default_rng(19)
+    Fbar_ns = [
+        rng.normal(size=(nG, ni, ni)) + 1j * rng.normal(size=(nG, ni, ni))
+        for _ in range(2)]
+    assert not np.allclose(Fbar_ns[0], Fbar_ns[0].transpose(0, 2, 1))
+    spos_2 = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    pos_av = spos_2 @ qpd.gd.cell_cv
+    qG_Gv = qpd.get_reciprocal_vectors(add_q=True)
+    x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
+
+    F_obj = MatrixElementPAWCorrectionData(
+        Fbar_ns, np.array([0, 1]), x_aG)
+    for nh1, nh2 in [(3, 7), (7, 3)]:
+        P1h = [rng.normal(size=(nh1, ni)) + 1j * rng.normal(size=(nh1, ni))
+               for _ in range(2)]
+        P2h = [rng.normal(size=(nh2, ni)) + 1j * rng.normal(size=(nh2, ni))
+               for _ in range(2)]
+        h1_t = np.repeat(np.arange(nh1), nh2)
+        h2_t = np.tile(np.arange(nh2), nh1)
+        out_fast = np.zeros((len(h1_t), nG), dtype=complex)
+        out_ref = np.zeros((len(h1_t), nG), dtype=complex)
+        F_obj.contract_transitions(P1h, P2h, h1_t, h2_t, out_fast)
+        for a in range(2):
+            out_ref += np.einsum(
+                'ti,Gij,tj->tG',
+                P1h[a][h1_t].conj(), F_obj[a], P2h[a][h2_t])
+        np.testing.assert_allclose(out_fast, out_ref, atol=1e-12)
+
+    # RSHE deduplication tolerates ~1e-13 SCF noise, keeps 1e-3 shift separate
+    class _NoisyRSHE:
+        def __init__(self, f_gM):
+            self.rgd = rgd
+            self.l_M = np.array([0])
+            self.L_M = np.array([0])
+            self.f_gM = f_gM
+
+    f_base = np.exp(-rgd.r_g)[:, None]
+    noise = rng.uniform(-1.0, 1.0, size=f_base.shape)
+    paw_3 = SimpleNamespace(
+        by_atom=[pawdata] * 3, id_by_atom=['Si', 'Si', 'Si'])
+    rshe_3 = [
+        _NoisyRSHE(f_base),
+        _NoisyRSHE(f_base + 1e-13 * noise),
+        _NoisyRSHE(f_base + 1e-3 * f_base),
+    ]
+    spos_3 = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25], [0.5, 0.5, 0.5]])
+    F_dedup = get_matrix_element_paw_corrections(
+        qpd, paw_3, rshe_3, spos_3, comm=serial_comm)
+    assert len(F_dedup._Fbar_rGii) == 2
+    assert F_dedup._r_by_atom[0] == F_dedup._r_by_atom[1]
+    assert F_dedup._r_by_atom[2] != F_dedup._r_by_atom[0]
+
+
+def test_kuhn_delaunay_hex_and_sheared_anisotropic_curved_band():
+    """Regular non-orthorhombic grids use Delaunay shortest diagonal."""
+    class _CurvedIntegrand(Integrand):
+        def matrix_element(self, point):
+            return np.array([[1.0]], dtype=complex)
+
+        def eigenvalues(self, point):
+            k = point.kpt_c
+            return np.array([0.4 + 0.6 * np.sum(k**2)], dtype=float)
+
+    wd = FrequencyGridDescriptor(np.linspace(0.2, 2.5, 16))
+    ctx = ResponseContext(comm=serial_comm)
+    task = HilbertTetrahedron(blockcomm=serial_comm)
+
+    # 1. 60-deg hexagonal 4x4x4 grid
+    hx = np.linspace(0.0, 0.75, 4)
+    k_hex_grid = np.array(
+        [[x, y, z] for x in hx for y in hx for z in hx], dtype=float)
+    b_hex = np.array([
+        [1.0, 0.0, 0.0],
+        [0.5, np.sqrt(3.0) / 2.0, 0.0],
+        [0.0, 0.0, 1.4],
+    ])
+    k_hex = k_hex_grid @ b_hex
+
+    # 2. Sheared + anisotropic monoclinic grid (b3 = 0.5*b1 + bz on 6x6x4)
+    ux = np.linspace(0.0, 5.0 / 6.0, 6)
+    uz = np.linspace(0.0, 0.75, 4)
+    k_ani_grid = np.array(
+        [[x, y, z] for x in ux for y in ux for z in uz], dtype=float)
+    b_ani = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.5, 0.0, 1.1],
+    ])
+    k_ani = k_ani_grid @ b_ani
+
+    for kpts, cell_cv in [(k_hex, b_hex), (k_ani, b_ani)]:
+        tess = KPointTesselation(kpts, use_kuhn=True)
+        assert tess.is_kuhn
+
+        domain = Domain(kpts, [1])
+        out_fast = np.zeros((len(wd), 1, 1), dtype=complex)
+        out_del = np.zeros((len(wd), 1, 1), dtype=complex)
+        integ = TetrahedronIntegrator(
+            cell_cv=cell_cv, context=ctx,
+            blockcomm=serial_comm, kncomm=serial_comm)
+        integ.integrate(domain=domain, integrand=_CurvedIntegrand(),
+                        wd=wd, out_wxx=out_fast, task=task)
+        with patch('gpaw.response.integrators._try_kuhn_decomposition',
+                   return_value=None):
+            integ.integrate(domain=domain, integrand=_CurvedIntegrand(),
+                            wd=wd, out_wxx=out_del, task=task)
+        np.testing.assert_allclose(out_fast, out_del, atol=1e-12, rtol=1e-12)
+
+
+def test_ibz2bz_4d_ndarray_no_id_aliasing(gpw_files):
+    """IBZ2BZMaps content-hashes R_asii so transient 4D views never alias."""
+    from gpaw.ibz2bz import IBZ2BZMaps
+
+    gs = ResponseGroundStateAdapter.from_gpw_file(gpw_files['si_pw'])
+    nsym = len(gs.kd.symmetry.op_scc)
+    rng = np.random.default_rng(202)
+    R_4d = rng.normal(size=(4, nsym, 3, 3))
+    spos_4 = np.array([
+        [0.0, 0.0, 0.0],
+        [0.25, 0.25, 0.25],
+        [0.5, 0.5, 0.5],
+        [0.75, 0.75, 0.75],
+    ])
+    ibz2bz = IBZ2BZMaps(gs.kd, spos_4, R_4d, gs.gd.N_c)
+    assert len(ibz2bz._R_species_sii_T) == 4
+    s0 = int(ibz2bz.kd.sym_k[0])
+    for a in range(4):
+        np.testing.assert_allclose(ibz2bz[0].R_aii[a], R_4d[a, s0], atol=1e-14)

@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from collections.abc import Sequence
 from functools import cached_property
+import hashlib
 
 import numpy as np
 
@@ -43,15 +44,22 @@ class IBZ2BZMaps(Sequence):
         self._R_species_sii_T = []
         self._species_id_a = []
         species_atoms: dict[int, list[int]] = {}
-        seen: dict[int, int] = {}
+        seen: dict[tuple, int] = {}
         for a, R_sii in enumerate(R_asii):
-            key = id(R_sii)
+            R_arr = np.asarray(R_sii)
+            key = (
+                R_arr.shape,
+                R_arr.dtype.str,
+                hashlib.blake2b(
+                    np.ascontiguousarray(R_arr).tobytes(),
+                    digest_size=16).digest(),
+            )
             sid = seen.get(key)
             if sid is None:
                 sid = len(self._R_species_sii_T)
                 seen[key] = sid
                 self._R_species_sii_T.append(
-                    np.ascontiguousarray(np.asarray(R_sii).swapaxes(1, 2)))
+                    np.ascontiguousarray(R_arr.swapaxes(1, 2)))
             self._species_id_a.append(sid)
             species_atoms.setdefault(sid, []).append(a)
         self._species_atoms = {
@@ -306,6 +314,8 @@ class IBZ2BZMap:
                 return mapped_projections
 
             phase_a = self._get_phase_a()
+            P_src = np.asarray(projections.array)
+            p_map = projections.map
             if self._R_species_ii_T is not None:
                 lead_shape = mapped_projections.array.shape[:-1]
                 nb = int(np.prod(lead_shape))
@@ -318,14 +328,18 @@ class IBZ2BZMap:
                     if Ka == 1:
                         a = int(atom_idx[0])
                         b = int(self.b_a[a])
-                        Pout_ni = (projections[b] @ R_ii_T) * phase_a[a]
+                        I1_b, I2_b = p_map[b]
+                        Pout_ni = (
+                            P_src[..., I1_b:I2_b] @ R_ii_T) * phase_a[a]
                         if self.time_reversal:
                             np.conj(Pout_ni, out=Pout_ni)
                         I1, I2 = mapped_projections.map[a]
                         mapped_projections.array[..., I1:I2] = Pout_ni
                     else:
                         Pin_ani = np.stack(
-                            [projections[int(self.b_a[a])] for a in atom_idx],
+                            [P_src[..., p_map[int(self.b_a[a])][0]:
+                                   p_map[int(self.b_a[a])][1]]
+                             for a in atom_idx],
                             axis=0)
                         Pout_ani = (
                             Pin_ani.reshape(Ka * nb, ni) @ R_ii_T
@@ -340,7 +354,8 @@ class IBZ2BZMap:
                             mapped_projections.array[..., I1:I2] = Pout_ani[k]
             else:
                 for a, (b, R_ii) in enumerate(zip(self.b_a, self.R_aii)):
-                    Pout_ni = (projections[b] @ R_ii.T) * phase_a[a]
+                    I1_b, I2_b = p_map[b]
+                    Pout_ni = (P_src[..., I1_b:I2_b] @ R_ii.T) * phase_a[a]
                     if self.time_reversal:
                         np.conj(Pout_ni, out=Pout_ni)
                     I1, I2 = mapped_projections.map[a]

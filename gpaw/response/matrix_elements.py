@@ -367,6 +367,9 @@ class PlaneWaveMatrixElementCalculator(MatrixElementCalculator):
         if nt == 0:
             return
         F_aGii = self.get_paw_corrections(matrix_element.qpd)
+        if hasattr(F_aGii, 'contract_transitions'):
+            F_aGii.contract_transitions(P1h, P2h, h1_myt, h2_myt, f_mytG)
+            return
         for a, F_Gii in enumerate(F_aGii):
             P1_h1i = np.ascontiguousarray(P1h[a], dtype=complex)
             P2_h2i = np.ascontiguousarray(P2h[a], dtype=complex)

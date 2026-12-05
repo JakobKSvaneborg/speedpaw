@@ -458,7 +458,14 @@ class KohnShamKPointPairExtractor:
 
         # Get projections
         assert kpt.projections.atom_partition.comm.size == 1
-        P_ehI = kpt.projections.array[myn_eh]
+        if (isinstance(myn_eh, (list, tuple, np.ndarray))
+                and len(myn_eh) > 0
+                and myn_eh[-1] - myn_eh[0] + 1 == len(myn_eh)
+                and (len(myn_eh) == 1 or np.all(np.diff(myn_eh) == 1))):
+            P_ehI = kpt.projections.array[
+                int(myn_eh[0]):int(myn_eh[-1]) + 1]
+        else:
+            P_ehI = kpt.projections.array[myn_eh]
 
         return eps_eh, f_eh, P_ehI
 
@@ -585,16 +592,23 @@ class KohnShamKPointPairExtractor:
         # Extract data from the ground state
         for myu, myn_rn, h_rn in zip(myu_eu, myn_eurn, h_eurn):
             kpt = self.gs.kpt_u[myu]
+            contiguous = (len(myn_rn) > 0
+                          and myn_rn[-1] - myn_rn[0] + 1 == len(myn_rn)
+                          and (len(myn_rn) == 1
+                               or np.all(np.diff(myn_rn) == 1)))
+            band_slice = (slice(int(myn_rn[0]), int(myn_rn[-1]) + 1)
+                          if contiguous else None)
             with self.context.timer('Extracting eps, f and P_I from wfs'):
                 eps_h[h_rn] = kpt.eps_n[myn_rn]
                 f_h[h_rn] = kpt.f_n[myn_rn] / kpt.weight
-                Ph.array[h_rn] = kpt.projections.array[myn_rn]
+                if band_slice is not None:
+                    Ph.array[h_rn] = kpt.projections.array[band_slice]
+                else:
+                    Ph.array[h_rn] = kpt.projections.array[myn_rn]
 
             with self.context.timer('Extracting wave function from wfs'):
-                if (len(myn_rn) > 0
-                        and myn_rn[-1] - myn_rn[0] + 1 == len(myn_rn)):
-                    psit_hG[h_rn] = kpt.psit_nG[
-                        int(myn_rn[0]):int(myn_rn[-1]) + 1]
+                if band_slice is not None:
+                    psit_hG[h_rn] = kpt.psit_nG[band_slice]
                 else:
                     for myn, h in zip(myn_rn, h_rn):
                         psit_hG[h] = kpt.psit_nG[myn]

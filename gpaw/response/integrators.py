@@ -435,22 +435,16 @@ class Domain:
         return tesselation, tesselated_domains
 
 
-_KUHN_CORNERS = np.array([
-    [[0, 0, 0], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
-    [[0, 0, 0], [1, 0, 0], [1, 0, 1], [1, 1, 1]],
-    [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 1, 1]],
-    [[0, 0, 0], [0, 1, 0], [0, 1, 1], [1, 1, 1]],
-    [[0, 0, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1]],
-    [[0, 0, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]],
-], dtype=np.int32)
-
-
 def _try_kuhn_decomposition(kpts: np.ndarray):
     """Detect a regular 3D parallelepiped grid and return (simplices, vol).
 
+    Uses ``gpaw.tetrahedron.triangulate_submesh`` on the recovered grid basis
+    so non-orthorhombic cells obey the Delaunay shortest-diagonal criterion.
     Returns ``None`` for irregular/symmetry-reduced meshes so caller falls
     back to Qhull ``Delaunay``.
     """
+    from gpaw.tetrahedron import triangulate_submesh
+
     kpts = np.asarray(kpts, dtype=float)
     if kpts.ndim != 2 or kpts.shape[1] != 3 or len(kpts) < 8:
         return None
@@ -483,31 +477,63 @@ def _try_kuhn_decomposition(kpts: np.ndarray):
             return None
         icoords -= icoords.min(axis=0)
         N_c = icoords.max(axis=0) + 1
-        if np.any(N_c < 2) or int(np.prod(N_c)) != nk:
+        if np.any(N_c < 2):
             return None
+        if int(np.prod(N_c)) != nk:
+            # Recover true parallelepiped edge when the nearest layer-1 point
+            # differs from the periodic grid vector by an in-plane shift.
+            m0 = icoords[:, 2] == 0
+            m1 = icoords[:, 2] == 1
+            if np.any(m0) and np.any(m1):
+                s0 = int(icoords[m1, 0].min() - icoords[m0, 0].min())
+                s1 = int(icoords[m1, 1].min() - icoords[m0, 1].min())
+                if s0 != 0 or s1 != 0:
+                    V_mat = np.array([
+                        V_mat[0], V_mat[1],
+                        V_mat[2] + s0 * V_mat[0] + s1 * V_mat[1]])
+                    coords = diffs @ np.linalg.inv(V_mat)
+                    icoords = np.round(coords).astype(int)
+                    if not np.allclose(coords, icoords, atol=1e-6):
+                        return None
+                    icoords -= icoords.min(axis=0)
+                    N_c = icoords.max(axis=0) + 1
+                    if np.any(N_c < 2) or int(np.prod(N_c)) != nk:
+                        return None
+                else:
+                    return None
+            else:
+                return None
         flat = (
             (icoords[:, 0] * N_c[1] + icoords[:, 1]) * N_c[2] + icoords[:, 2])
         grid_to_k = np.full(nk, -1, dtype=np.int32)
         grid_to_k[flat] = np.arange(nk, dtype=np.int32)
         if np.any(grid_to_k < 0):
             return None
-        return grid_to_k.reshape(tuple(int(n) for n in N_c)), abs(det) / 6.0
+        return (grid_to_k.reshape(tuple(int(n) for n in N_c)),
+                abs(det) / 6.0, V_mat)
 
     for i1 in cand1_idx:
         v1 = diffs[i1]
         n_plane = np.cross(v0, v1)
         n_norm2 = float(np.dot(n_plane, n_plane))
         proj = np.abs(diffs @ n_plane)
-        cand2_idx = np.flatnonzero(proj**2 > 1e-12 * dists2 * n_norm2)
-        if len(cand2_idx) == 0:
+        nz2 = np.flatnonzero(proj**2 > 1e-12 * dists2 * n_norm2)
+        if len(nz2) == 0:
             continue
-        cand2_idx = cand2_idx[np.argsort(dists2[cand2_idx])[:6]]
+        min_proj = float(np.min(proj[nz2]))
+        layer1 = nz2[proj[nz2] <= min_proj * 1.05]
+        cand2_idx = layer1[np.argsort(dists2[layer1])[:6]]
         for v1_try in (v1, v1 - v0, v1 + v0):
             for i2 in cand2_idx:
                 v2 = diffs[i2]
                 res = _check_basis(np.array([v0, v1_try, v2]))
                 if res is not None:
-                    grid_to_k, vol = res
+                    grid_to_k, vol, V_mat = res
+                    try:
+                        sub_corners = triangulate_submesh(
+                            V_mat).astype(np.int32)
+                    except AssertionError:
+                        return None
                     N0, N1, N2 = grid_to_k.shape
                     g0, g1, g2 = np.meshgrid(
                         np.arange(N0 - 1, dtype=np.int32),
@@ -517,7 +543,7 @@ def _try_kuhn_decomposition(kpts: np.ndarray):
                     base = np.stack(
                         [g0.ravel(), g1.ravel(), g2.ravel()], axis=1)
                     pts = (base[:, np.newaxis, np.newaxis, :]
-                           + _KUHN_CORNERS[np.newaxis, :, :, :])
+                           + sub_corners[np.newaxis, :, :, :])
                     simplices = grid_to_k[
                         pts[..., 0], pts[..., 1], pts[..., 2]].reshape(-1, 4)
                     return simplices, vol
