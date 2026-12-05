@@ -688,9 +688,17 @@ class PPCG(PWFDEigensolver):
                             S_2b_save = S_bb[:2 * block, :2 * block].copy()
                             try:
                                 eig_b = MH_bb.eigh(MS_bb)
+                                need_fallback = not (
+                                    bool(xp.isfinite(eig_b[:block]).all()) and
+                                    bool(xp.isfinite(
+                                        H_bb[:block, :nblocks]).all()) and
+                                    bool(xp.max(xp.abs(
+                                        H_bb[:block, :nblocks])) < 1e8))
                             except (np.linalg.LinAlgError,
                                     getattr(xp.linalg, 'LinAlgError',
                                             np.linalg.LinAlgError)):
+                                need_fallback = True
+                            if need_fallback:
                                 nblocks = 2 * block
                                 H_bb[:nblocks, :nblocks] = H_2b_save
                                 S_bb[:nblocks, :nblocks] = S_2b_save

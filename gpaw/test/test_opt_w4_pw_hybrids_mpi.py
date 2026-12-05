@@ -10,7 +10,7 @@ import gpaw.core.pwacf as pwacf_mod
 from gpaw import GPAW, PW
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomDistribution
-from gpaw.gpu import cpupy, cupy_is_fake
+from gpaw.gpu import as_np, cpupy, cupy as cp, cupy_is_fake
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
 from gpaw.mpi import serial_comm, world
@@ -48,7 +48,7 @@ def test_wstc_16m_cap_anisotropic_scales_a():
 @pytest.mark.parametrize('use_cpupy', [False, True])
 def test_distributed_ug_fft_interpolate_restrict(
         dtype, size1, size2, use_cpupy):
-    xp = cpupy if use_cpupy else np
+    xp = cp if use_cpupy else np
     comm = CuPyMPI(world) if use_cpupy else world
     kpt = [0.15, -0.2, 0.1] if dtype is complex else None
     cell = [5.0, 5.5, 6.0]
@@ -121,7 +121,7 @@ def test_distributed_ug_fft_interpolate_restrict(
 
 @pytest.mark.parametrize('use_cpupy', [False, True])
 def test_distributed_ug_interpolate_plan1_compat(use_cpupy):
-    xp = cpupy if use_cpupy else np
+    xp = cp if use_cpupy else np
     comm = CuPyMPI(world) if use_cpupy else world
     g1_dist = UGDesc(cell=[4.5, 4.5, 4.5], size=(16, 16, 16), comm=comm)
     g2_dist = UGDesc(cell=[4.5, 4.5, 4.5], size=(32, 32, 32), comm=comm)
@@ -147,8 +147,7 @@ def test_distributed_ug_interpolate_plan1_compat(use_cpupy):
     ok = True
     if out_dist_g is not None:
         got = out_dist_g.to_xp(np).data
-        q_got = (plan1_dist.tmp_Q.get()
-                 if hasattr(plan1_dist.tmp_Q, 'get') else plan1_dist.tmp_Q)
+        q_got = as_np(plan1_dist.tmp_Q)
         ok = (
             bool(np.allclose(got, out_ser.data, atol=1e-12, rtol=1e-12)) and
             bool(np.allclose(
@@ -177,6 +176,7 @@ def test_ppcg_blocksize_alignment_and_cpupy():
         nbands=4,
         eigensolver={'name': 'ppcg', 'niter': 3},
         convergence={'energy': 1e-6, 'eigenstates': 1e-8},
+        parallel={'gpu': False},
         communicator=world,
         txt=None,
     )
@@ -243,6 +243,7 @@ def test_pw_hybrid_ace_indefinite_m_and_scf_accuracy():
         nbands=4,
         eigensolver={'name': 'ppcg', 'niter': 2},
         convergence={'energy': 1e-6, 'eigenstates': 1e-7},
+        parallel={'gpu': False},
         communicator=world,
         txt=None,
     )
@@ -304,6 +305,7 @@ def test_pw_hybrid_ace_indefinite_m_and_scf_accuracy():
         nbands=4,
         eigensolver={'name': 'davidson', 'niter': 2},
         convergence={'energy': 1e-6, 'eigenstates': 1e-7},
+        parallel={'gpu': False},
         communicator=world,
         txt=None,
     )
@@ -322,6 +324,7 @@ def test_pw_hybrid_spinpol_and_kpts_nsc():
         kpts=(2, 2, 2),
         nbands=6,
         convergence={'density': 1e-5},
+        parallel={'gpu': False},
         communicator=world,
         txt=None,
     )
@@ -346,6 +349,7 @@ def test_pw_hybrid_spinpol_and_kpts_nsc():
         xc='PBE0',
         nbands=4,
         convergence={'energy': 1e-5, 'eigenstates': 1e-6},
+        parallel={'gpu': False},
         communicator=world,
         txt=None,
     )
@@ -470,6 +474,7 @@ def test_hybrids_ace_virtuals_mp_fixed_density_and_apply1(in_tmp_dir):
               occupations={'name': 'methfessel-paxton', 'width': 0.2,
                            'order': 1},
               convergence={'energy': 1e-5, 'eigenstates': 1e-6},
+              parallel={'gpu': False},
               communicator=world,
               txt=None)
     dft.converge()

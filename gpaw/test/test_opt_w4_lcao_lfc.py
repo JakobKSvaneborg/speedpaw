@@ -184,7 +184,7 @@ def test_sparse_tci_and_streaming_nq_forces(monkeypatch):
                 basis='sz(dzp)',
                 h=0.25,
                 kpts=(2, 1, 1),
-                parallel={'domain': world.size},
+                parallel={'domain': world.size, 'gpu': False},
                 symmetry='off',
                 xc='LDA',
                 communicator=world,
@@ -252,6 +252,7 @@ def test_noncollinear_lcao_forces_issue21(monkeypatch):
                 magmoms=[[0.3, 0.4, 0.8], [-0.2, 0.5, 0.7]],
                 symmetry='off',
                 xc='LDA',
+                parallel={'gpu': False},
                 communicator=world,
                 txt=None)
     atoms.calc = calc
@@ -288,6 +289,7 @@ def test_v3cl6_2n_noncollinear_forces():
                 magmoms=getattr(atoms, '_magmoms', None),
                 symmetry='off',
                 xc='LDA',
+                parallel={'gpu': False},
                 convergence={'maximum iterations': 2, 'density': 1e-1},
                 txt=None)
     atoms.calc = calc
@@ -498,12 +500,14 @@ def test_lcao_forces_global_ni_parity(monkeypatch):
                   cell=[8.0, 8.0, 8.0], pbc=True)
     a1 = atoms.copy()
     a1.calc = GPAW(mode='lcao', basis='sz(dzp)', xc='LDA',
+                   parallel={'gpu': False},
                    communicator=world, txt=None)
     f_ref = a1.get_forces()
 
     monkeypatch.setattr(lcao_forces, '_MAX_TCI_CACHE_BYTES', 1)
     a2 = atoms.copy()
     a2.calc = GPAW(mode='lcao', basis='sz(dzp)', xc='LDA',
+                   parallel={'gpu': False},
                    communicator=world, txt=None)
     f_stream = a2.get_forces()
     assert np.allclose(f_stream, f_ref, atol=1e-11)
