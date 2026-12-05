@@ -47,7 +47,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         sdisp_rest = self.basis.sdisp_xc[1:]
         V_rest = V_xMM[1:]
         if len(sdisp_rest) == 0 or V_rest.size == 0:
-            result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
+            result = (sdisp_rest[:0], V_rest[:0].reshape((0, 0)))
             self._V_rest_cache[key] = (V_xMM, result, 0)
             return result
 
