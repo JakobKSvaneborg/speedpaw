@@ -604,9 +604,23 @@ class AtomArrays:
         if index is not None:
             data = data[index]
         if self.data.size > 0:
-            realdtype = as_real_dtype(self.data.dtype)
-            dH_aii_times_P_ani_gpu(xp.asarray(data, dtype=realdtype),
-                                   ni_a, self.data, out_ani.data)
+            if (self.data.flags.c_contiguous and
+                    out_ani.data.flags.c_contiguous):
+                realdtype = as_real_dtype(self.data.dtype)
+                nI = self.data.shape[-1]
+                dH_aii_times_P_ani_gpu(
+                    xp.asarray(data, dtype=realdtype),
+                    ni_a,
+                    self.data.reshape((-1, nI)),
+                    out_ani.data.reshape((-1, nI)))
+            else:
+                if index is not None:
+                    block_diag_matrix_axii = block_diag_matrix_axii[:, index]
+                for P_ni, dX_ii, out_ni in zips(
+                        self.values(),
+                        block_diag_matrix_axii.values(),
+                        out_ani.values()):
+                    out_ni[:] = P_ni @ dX_ii
 
 
 _SPARSE_BDP_FN = None

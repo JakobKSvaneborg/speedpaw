@@ -353,6 +353,8 @@ class PWDesc(Domain['PWArray']):
                 pw_insert(coef_nG, Q_G, 1.0, array_nQ)
         else:
             # GPU
+            if not coef_nG.flags.c_contiguous:
+                coef_nG = cp.ascontiguousarray(coef_nG)
             array_nX: ArrayND
             if coef_nG.ndim > 1:
                 array_nX = array_nQ.reshape((coef_nG.shape[0], -1))

@@ -199,7 +199,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         psit_nsG = self.psit_nX
         assert isinstance(psit_nsG, PWArray)
 
-        tmp_sR = nt_sR.desc.new(dtype=complex).empty(2)
+        tmp_sR = nt_sR.desc.new(dtype=complex).empty(2, xp=self.xp)
         p1_R, p2_R = tmp_sR.data
         nt_xR = nt_sR.data
 

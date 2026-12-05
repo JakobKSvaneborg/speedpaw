@@ -796,3 +796,49 @@ def test_ug_transformer_and_fd_ham_mixed_dtype_parity(monkeypatch):
             as_np(fd_out_sp.data),
             as_np(psi.data * vt.data),
             rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+def test_pw_paste_noncontig_and_spinor_block_diag_gpu():
+    """PWDesc.paste (non-contiguous GPU) and 3D spinor block_diag_multiply."""
+    if world.size > 1:
+        return
+    from gpaw.core.atom_arrays import AtomArraysLayout
+
+    grid = UGDesc(cell=[4.5, 4.5, 4.5], size=(10, 10, 10), dtype=complex,
+                  comm=serial_comm)
+    pw = PWDesc(ecut=10.0, cell=grid.cell_cv, kpt=[0.1, 0.0, 0.0],
+                dtype=complex, comm=serial_comm)
+    rng = np.random.default_rng(624)
+    nG = pw.myshape[0]
+    buf = cp.asarray(
+        rng.normal(size=(3, 4, nG)) + 1j * rng.normal(size=(3, 4, nG)))
+    noncontig = buf[:, :1, :].reshape((3, nG))
+    assert not noncontig.flags.c_contiguous
+
+    arr_gpu = cp.empty((3, *grid.size_c), dtype=complex)
+    pw.paste(noncontig, arr_gpu, grid.size_c)
+    arr_ref = cp.empty((3, *grid.size_c), dtype=complex)
+    pw.paste(cp.ascontiguousarray(noncontig), arr_ref, grid.size_c)
+    np.testing.assert_allclose(as_np(arr_gpu), as_np(arr_ref), atol=1e-13)
+
+    # 3D spinor P_ani (nb, 2, nI) block_diag_multiply parity
+    setups = Setups([1, 1], 'paw', {}, 'LDA', world=serial_comm, filter=None)
+    atomdist = AtomDistribution([0, 0], serial_comm)
+    p_layout = AtomArraysLayout([s.ni for s in setups], atomdist,
+                                dtype=complex, xp=np)
+    dS_layout = AtomArraysLayout([(s.ni, s.ni) for s in setups], atomdist,
+                                 dtype=float, xp=np)
+    P_cpu = p_layout.empty((4, 2))
+    P_cpu.data[:] = (rng.normal(size=P_cpu.data.shape) +
+                     1j * rng.normal(size=P_cpu.data.shape))
+    dS_cpu = dS_layout.empty()
+    dS_cpu.data[:] = rng.normal(size=dS_cpu.data.shape)
+    out_cpu = P_cpu.new()
+    P_cpu.block_diag_multiply(dS_cpu, out_ani=out_cpu)
+
+    P_gpu = P_cpu.to_xp(cp)
+    dS_gpu = dS_cpu.to_xp(cp)
+    out_gpu = P_gpu.new()
+    P_gpu.block_diag_multiply(dS_gpu, out_ani=out_gpu)
+    np.testing.assert_allclose(as_np(out_gpu.data), out_cpu.data, atol=1e-12)

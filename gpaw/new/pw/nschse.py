@@ -36,6 +36,8 @@ from gpaw.utilities import pack_density, unpack_hermitian
 if TYPE_CHECKING:
     from gpaw.dft import DFT
 
+_SPECIES_PAW_MIN_ATOMS = 6
+
 
 def _slice_preserves_degeneracy(full_eig: np.ndarray, na: int, nb: int,
                                 tol: float = 1e-3) -> bool:
@@ -688,90 +690,118 @@ class NonSelfConsistentHybridXCCalculator:
         NG = pw.myshape[0]
         Q_G = pw.indices(grid_shape, gpu=(xp is not np))
 
-        # Species-batched PAW contraction P2_ani @ Q1_aniL[n1]
+        # Use species-batched PAW for medium/large cells; direct loop avoids
+        # kernel/buffer overhead on small cells (< _SPECIES_PAW_MIN_ATOMS).
         N1_act = len(active_n1)
+        use_species_paw = len(Q1_aniL) >= _SPECIES_PAW_MIN_ATOMS
         q_dtype = Q_anL.data.dtype
         q_is_real = bool(np.issubdtype(q_dtype, np.floating))
-        eikR_xp = (eikR_a if (xp is np or not isinstance(eikR_a, np.ndarray))
-                   else xp.asarray(eikR_a))
-        species_groups = self._get_species_paw_groups(
-            P2_ani, Q_anL, Q1_aniL, xp)
-        prepared_species = []
-        total_q_cols = 0
-        total_q1_elems = 0
-        for (atoms_g, atoms_idx, S, ni, nL,
-             p_contig, p_slice, p_cols,
-             q_contig, q_slice, q_cols) in species_groups:
-            total_q_cols += S * nL
-            total_q1_elems += S * ni * nL
-            p_mat = (P2_ani.data[:, p_slice]
-                     if p_contig else P2_ani.data[:, p_cols])
-            P2_g = xp.ascontiguousarray(
-                xp.moveaxis(p_mat.reshape((N2, S, ni)), 0, 1))
-            if xp is not np and P2_g.dtype != q_dtype:
-                P2_g = P2_g.astype(q_dtype)
-            eikR_g = eikR_xp[atoms_idx]
-            eikR_conj = eikR_g.real if q_is_real else eikR_g.conj()
-            if eikR_conj.dtype != q_dtype:
-                eikR_conj = eikR_conj.astype(q_dtype)
-            prepared_species.append((
-                atoms_g, S, ni, nL,
-                q_contig, q_slice, q_cols, P2_g, eikR_conj))
-
-        itemsize = np.dtype(q_dtype).itemsize
-        bytes_per_n1 = max(
-            1, max(N2 * total_q_cols, total_q1_elems) * itemsize)
-        B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
         grp_idx_list = (
             [grp if xp is np else xp.asarray(grp) for grp in deg_groups]
             if deg_groups else None)
 
+        if use_species_paw:
+            eikR_xp = (eikR_a
+                       if (xp is np or not isinstance(eikR_a, np.ndarray))
+                       else xp.asarray(eikR_a))
+            species_groups = self._get_species_paw_groups(
+                P2_ani, Q_anL, Q1_aniL, xp)
+            prepared_species = []
+            total_q_cols = 0
+            total_q1_elems = 0
+            for (atoms_g, atoms_idx, S, ni, nL,
+                 p_contig, p_slice, p_cols,
+                 q_contig, q_slice, q_cols) in species_groups:
+                total_q_cols += S * nL
+                total_q1_elems += S * ni * nL
+                p_mat = (P2_ani.data[:, p_slice]
+                         if p_contig else P2_ani.data[:, p_cols])
+                P2_g = xp.ascontiguousarray(
+                    xp.moveaxis(p_mat.reshape((N2, S, ni)), 0, 1))
+                if xp is not np and P2_g.dtype != q_dtype:
+                    P2_g = P2_g.astype(q_dtype)
+                eikR_g = eikR_xp[atoms_idx]
+                eikR_conj = eikR_g.real if q_is_real else eikR_g.conj()
+                if eikR_conj.dtype != q_dtype:
+                    eikR_conj = eikR_conj.astype(q_dtype)
+                prepared_species.append((
+                    atoms_g, S, ni, nL,
+                    q_contig, q_slice, q_cols, P2_g, eikR_conj))
+
+            itemsize = np.dtype(q_dtype).itemsize
+            bytes_per_n1 = max(
+                1, max(N2 * total_q_cols, total_q1_elems) * itemsize)
+            B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
+        else:
+            eikR_is_np = isinstance(eikR_a, np.ndarray)
+            direct_atoms = []
+            for a, Q1_niL in Q1_aniL.items():
+                Q1_xp = (xp.asarray(Q1_niL)
+                         if (xp is not np and isinstance(Q1_niL, np.ndarray))
+                         else Q1_niL)
+                if eikR_is_np:
+                    phase_conj = (float(eikR_a[a].real) if q_is_real
+                                  else complex(eikR_a[a]).conjugate())
+                else:
+                    phase_conj = (eikR_a[a].real if q_is_real
+                                  else eikR_a[a].conj())
+                direct_atoms.append((a, Q1_xp, phase_conj))
+            B1 = N1_act
+
         for c0 in range(0, N1_act, B1):
             c1 = min(c0 + B1, N1_act)
             nc = c1 - c0
-            sub_n1 = active_n1[c0:c1]
-            sub_contig = (sub_n1[-1] - sub_n1[0] + 1 == nc)
-            sub_np = (slice(sub_n1[0], sub_n1[-1] + 1)
-                      if sub_contig else np.asarray(sub_n1, dtype=int))
-            sub_xp = (sub_np if (sub_contig or xp is np)
-                      else xp.asarray(sub_np))
             fwd_chunks = []
-            for (atoms_g, S, ni, nL, q_contig, q_slice, q_cols,
-                 P2_g, eikR_conj) in prepared_species:
-                if xp is not np and all(
-                        isinstance(Q1_aniL[a], np.ndarray) for a in atoms_g):
-                    q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
-                    for s_i, a in enumerate(atoms_g):
-                        q1_host[s_i] = np.moveaxis(Q1_aniL[a][sub_np], 0, 1)
-                    Q1_fwd_4d = xp.asarray(q1_host)
-                else:
-                    Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
-                    for s_i, a in enumerate(atoms_g):
-                        q1_arr = Q1_aniL[a]
-                        if isinstance(q1_arr, np.ndarray):
-                            q1_c = xp.asarray(q1_arr[sub_np], dtype=q_dtype)
-                        else:
-                            q1_c = q1_arr[sub_xp]
-                            if q1_c.dtype != q_dtype:
-                                q1_c = q1_c.astype(q_dtype)
-                        Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
-                Q1_fwd_4d *= eikR_conj[:, None, None, None]
-                Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
-                Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
-                Q_fwd_flat = xp.ascontiguousarray(
-                    xp.moveaxis(Q_fwd, (0, 2), (2, 0))
-                ).reshape((nc, N2, S * nL))
-                fwd_chunks.append((q_contig, q_slice, q_cols, Q_fwd_flat))
+            if use_species_paw:
+                sub_n1 = active_n1[c0:c1]
+                sub_contig = (sub_n1[-1] - sub_n1[0] + 1 == nc)
+                sub_np = (slice(sub_n1[0], sub_n1[-1] + 1)
+                          if sub_contig else np.asarray(sub_n1, dtype=int))
+                sub_xp = (sub_np if (sub_contig or xp is np)
+                          else xp.asarray(sub_np))
+                for (atoms_g, S, ni, nL, q_contig, q_slice, q_cols,
+                     P2_g, eikR_conj) in prepared_species:
+                    if xp is not np and all(
+                            isinstance(Q1_aniL[a], np.ndarray)
+                            for a in atoms_g):
+                        q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
+                        for s_i, a in enumerate(atoms_g):
+                            q1_host[s_i] = np.moveaxis(
+                                Q1_aniL[a][sub_np], 0, 1)
+                        Q1_fwd_4d = xp.asarray(q1_host)
+                    else:
+                        Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
+                        for s_i, a in enumerate(atoms_g):
+                            q1_arr = Q1_aniL[a]
+                            if isinstance(q1_arr, np.ndarray):
+                                q1_c = xp.asarray(
+                                    q1_arr[sub_np], dtype=q_dtype)
+                            else:
+                                q1_c = q1_arr[sub_xp]
+                                if q1_c.dtype != q_dtype:
+                                    q1_c = q1_c.astype(q_dtype)
+                            Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
+                    Q1_fwd_4d *= eikR_conj[:, None, None, None]
+                    Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
+                    Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
+                    Q_fwd_flat = xp.ascontiguousarray(
+                        xp.moveaxis(Q_fwd, (0, 2), (2, 0))
+                    ).reshape((nc, N2, S * nL))
+                    fwd_chunks.append((q_contig, q_slice, q_cols, Q_fwd_flat))
 
             for slot, act_pos in enumerate(range(c0, c1)):
                 n1 = active_n1[act_pos]
                 ut1_R = ut1_nR.data[n1]
                 f1 = f1_n[n1]
-                for q_contig, q_slice, q_cols, Q_fwd_flat in fwd_chunks:
-                    if q_contig:
-                        Q_anL.data[:, q_slice] = Q_fwd_flat[slot]
-                    else:
-                        Q_anL.data[:, q_cols] = Q_fwd_flat[slot]
+                if use_species_paw:
+                    for q_contig, q_slice, q_cols, Q_fwd_flat in fwd_chunks:
+                        if q_contig:
+                            Q_anL.data[:, q_slice] = Q_fwd_flat[slot]
+                        else:
+                            Q_anL.data[:, q_cols] = Q_fwd_flat[slot]
+                else:
+                    for a, Q1_xp, phase_conj in direct_atoms:
+                        Q_anL[a] = P2_ani[a] @ Q1_xp[n1] * phase_conj
                 ut1_conj = ut1_R if is_real else ut1_R.conj()
                 for b1 in range(0, N2, B):
                     b2 = min(b1 + B, N2)
@@ -882,7 +912,7 @@ class NonSelfConsistentHybridXCCalculator:
             if dedtaut_hyb_R is not None:
                 tau_cols.append(dedtaut_hyb_R.data.ravel())
             tau_mat = xp.stack(tau_cols, axis=1)
-            iG_buf = xp.empty((3, tau_b, nG), dtype=psit2_nG.data.dtype)
+            iG_buf = xp.empty((3 * tau_b, nG), dtype=psit2_nG.data.dtype)
             out_tau = xp.empty((nb, len(tau_cols)), dtype=float)
             tau_is_cplx = bool(
                 np.issubdtype(tau_plan.tmp_R.dtype, np.complexfloating))
@@ -890,9 +920,10 @@ class NonSelfConsistentHybridXCCalculator:
                 b1 = min(b0 + tau_b, nb)
                 ny = b1 - b0
                 coef_yG = psit2_nG.data[b0:b1]
-                tmp_3yG = iG_buf[:, :ny, :]
+                tmp_flat = iG_buf[:3 * ny]
+                tmp_3yG = tmp_flat.reshape((3, ny, nG))
                 xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
-                tau_plan.ifft_sphere(tmp_3yG.reshape((3 * ny, nG)), pw2)
+                tau_plan.ifft_sphere(tmp_flat, pw2)
                 g_3yR = tau_plan.tmp_R[:3 * ny].reshape((3, ny, nR))
                 if tau_is_cplx:
                     grad2_yR = 0.5 * (

@@ -655,16 +655,17 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
         iG_vG = xp.asarray(
             1j * pw1.reciprocal_vectors().T, dtype=psit_nG.data.dtype)
         nG = pw1.myshape[0]
-        iG_buf = xp.empty((3, B, nG), dtype=psit_nG.data.dtype)
+        iG_buf = xp.empty((3 * B, nG), dtype=psit_nG.data.dtype)
         taut_6R = taut1_swR[wfs.spin].data.reshape((6, -1))
         nR = int(taut_6R.shape[1])
 
         def _accum_batch(coef_yG, f_y):
             ny = len(f_y)
             ny3 = 3 * ny
-            tmp_3yG = iG_buf[:, :ny, :]
+            tmp_flat = iG_buf[:ny3]
+            tmp_3yG = tmp_flat.reshape((3, ny, nG))
             xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
-            plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw1)
+            plan.ifft_sphere(tmp_flat, pw1)
             g_3yR = plan.tmp_R[:ny3].reshape((3, ny, nR))
             if (real_gpu
                     and g_3yR.dtype in (
