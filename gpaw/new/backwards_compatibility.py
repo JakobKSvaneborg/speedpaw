@@ -82,6 +82,7 @@ class LazyPWDescriptor(PWDescriptor):
     def __init__(self, ecut, gd, dtype=None, kd=None,
                  fftwflags=fftw.MEASURE, gammacentered=False,
                  _new=False, blocksize=None, ng_q=None,
+                 ngmin: int | None = None, ngmax: int | None = None,
                  max_cache_entries: int = 16,
                  max_cache_bytes: int = 64 * 1024 * 1024):
         assert gd.pbc_c.all()
@@ -171,16 +172,20 @@ class LazyPWDescriptor(PWDescriptor):
         self.myng_q = _LazyPWGridSeq(self, 'myng')
         self.maxmyng_q = _LazyPWGridSeq(self, 'maxmyng')
 
-        self._ensure_all_ng()
-        if self._ng_q:
-            ngmin = min(self._ng_q)
-            ngmax = max(self._ng_q)
+        if ngmin is not None and ngmax is not None:
+            ngmin = int(ngmin)
+            ngmax = int(ngmax)
         else:
-            ngmin = int(prod(N_c))
-            ngmax = 0
-        if kd is not None:
-            ngmin = int(kd.comm.min_scalar(ngmin))
-            ngmax = int(kd.comm.max_scalar(ngmax))
+            self._ensure_all_ng()
+            if self._ng_q:
+                ngmin = min(self._ng_q)
+                ngmax = max(self._ng_q)
+            else:
+                ngmin = int(prod(N_c))
+                ngmax = 0
+            if kd is not None:
+                ngmin = int(kd.comm.min_scalar(ngmin))
+                ngmax = int(kd.comm.max_scalar(ngmax))
         self.ngmin = ngmin
         self.ngmax = ngmax
         S = self.gd.comm.size
@@ -362,6 +367,26 @@ class FakeWFS:
             if hasattr(wfs.psit_nX.desc, 'ecut'):
                 self.mode = 'pw'
                 self.ecut = wfs.psit_nX.desc.ecut
+                ng_q: list[int | None] = [None] * len(self.kd.ibzk_qc)
+                for local_wfs in ibzwfs._wfs_u:
+                    if (hasattr(local_wfs, 'psit_nX')
+                            and hasattr(local_wfs.psit_nX, 'desc')
+                            and 0 <= local_wfs.q < len(ng_q)):
+                        ng_q[local_wfs.q] = int(
+                            local_wfs.psit_nX.desc.shape[-1])
+                ng_vals = [x for x in ng_q if x is not None]
+                if ng_vals:
+                    ngmin = min(ng_vals)
+                    ngmax = max(ng_vals)
+                else:
+                    ngmin = int(prod(self.gd.N_c))
+                    ngmax = 0
+                if self.kd.comm.size > 1:
+                    ngmin = int(self.kd.comm.min_scalar(ngmin))
+                    ngmax = int(self.kd.comm.max_scalar(ngmax))
+                self._pd_ng_q = ng_q
+                self._pd_ngmin = ngmin
+                self._pd_ngmax = ngmax
             else:
                 self.mode = 'fd'
         else:
@@ -394,14 +419,9 @@ class FakeWFS:
     def pd(self):
         if self.mode != 'pw':
             return None
-        ng_q = [None] * len(self.kd.ibzk_qc)
-        for wfs in self.ibzwfs._wfs_u:
-            if (hasattr(wfs, 'psit_nX')
-                    and hasattr(wfs.psit_nX, 'desc')
-                    and 0 <= wfs.q < len(ng_q)):
-                ng_q[wfs.q] = int(wfs.psit_nX.desc.shape[-1])
         return LazyPWDescriptor(
-            self.ecut, self.gd, self.dtype, self.kd, _new=True, ng_q=ng_q)
+            self.ecut, self.gd, self.dtype, self.kd, _new=True,
+            ng_q=self._pd_ng_q, ngmin=self._pd_ngmin, ngmax=self._pd_ngmax)
 
     @cached_property
     def pwgrid(self):

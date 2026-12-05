@@ -705,3 +705,69 @@ def test_gpu_chunked_sparse_projectors_heterogeneous_and_slices(
         np.testing.assert_allclose(sub_np, out_ref.data[M1:M2], atol=atol)
         assembled[M1:M2] = sub_np
     np.testing.assert_allclose(assembled, out_ref.data, atol=atol)
+
+
+@pytest.mark.parametrize('dtype,kpts', [
+    (np.float32, (1, 1, 1)),
+    (np.complex64, (2, 1, 1)),
+])
+def test_distributed_sp_tci_tril2full_parity(dtype, kpts, monkeypatch):
+    """Distributed SP eager & lazy TCI assemble/tril2full safely."""
+    atoms = bulk('Si', 'diamond', a=5.43)
+    calc = GPAW(mode='lcao', basis='dzp', xc='LDA', kpts=kpts,
+                parallel={'band': world.size, 'domain': 1},
+                convergence={'maximum iterations': 1},
+                txt=None)
+    atoms.calc = calc
+    atoms.get_potential_energy()
+    ibzwfs = calc.dft.ibzwfs
+    wfs0 = ibzwfs._wfs_u[0]
+    ref_dtype = (np.complex128 if np.issubdtype(dtype, np.complexfloating)
+                 else np.float64)
+
+    S_ref, T_ref, _, _, _ = lcao_builder.tci_helper(
+        wfs0.basis, ibzwfs.ibz, ibzwfs.domain_comm, ibzwfs.band_comm,
+        ibzwfs.kpt_comm, wfs0.relpos_ac, wfs0.atomdist,
+        ibzwfs.grid, ref_dtype, wfs0.setups, np, nspins=1)
+    S_eag, T_eag, _, _, _ = lcao_builder.tci_helper(
+        wfs0.basis, ibzwfs.ibz, ibzwfs.domain_comm, ibzwfs.band_comm,
+        ibzwfs.kpt_comm, wfs0.relpos_ac, wfs0.atomdist,
+        ibzwfs.grid, dtype, wfs0.setups, np, nspins=1)
+
+    monkeypatch.setattr(lcao_builder, '_MAX_DENSE_ST_BYTES', 1)
+    S_laz, T_laz, _, _, _ = lcao_builder.tci_helper(
+        wfs0.basis, ibzwfs.ibz, ibzwfs.domain_comm, ibzwfs.band_comm,
+        ibzwfs.kpt_comm, wfs0.relpos_ac, wfs0.atomdist,
+        ibzwfs.grid, dtype, wfs0.setups, np, nspins=1)
+    assert isinstance(S_laz[0], LazyTCIMatrix)
+    assert isinstance(T_laz[0], LazyTCIMatrix)
+
+    def _gather_dp(mat):
+        if mat.dist.comm.size == 1:
+            return mat.data
+        tmp = Matrix(
+            *mat.shape,
+            data=np.ascontiguousarray(mat.data.astype(ref_dtype)),
+            dist=(mat.dist.comm, mat.dist.rows, mat.dist.columns))
+        return tmp.gather(broadcast=True).data
+
+    for q in range(len(S_ref)):
+        s_ref_d = S_ref[q].gather(broadcast=True).data
+        t_ref_d = T_ref[q].gather(broadcast=True).data
+        M1, M2 = S_ref[q].dist.my_row_range()
+        assert S_eag[q].dtype == np.dtype(dtype)
+        assert T_eag[q].dtype == np.dtype(dtype)
+        assert S_laz[q].dtype == np.dtype(dtype)
+        assert T_laz[q].dtype == np.dtype(dtype)
+        np.testing.assert_allclose(
+            S_eag[q].data, s_ref_d[M1:M2], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            T_eag[q].data, t_ref_d[M1:M2], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            S_laz[q].data, s_ref_d[M1:M2], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            T_laz[q].data, t_ref_d[M1:M2], rtol=1e-5, atol=1e-5)
+        s_eag_d = _gather_dp(S_eag[q])
+        t_laz_d = _gather_dp(T_laz[q])
+        np.testing.assert_allclose(s_eag_d, s_eag_d.T.conj(), atol=1e-6)
+        np.testing.assert_allclose(t_laz_d, t_laz_d.T.conj(), atol=1e-6)

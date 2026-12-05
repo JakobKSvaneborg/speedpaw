@@ -142,6 +142,7 @@ class FDHamiltonian(Hamiltonian):
                 and out_data.flags.c_contiguous
                 and vt_data.flags.c_contiguous
                 and psit_data.shape == out_data.shape
+                and out_data.dtype == psit_data.dtype
                 and psit_data.shape[-3:] == vt_data.shape
                 and vt_data.size > 0
                 and psit_data.dtype in (

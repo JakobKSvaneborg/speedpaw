@@ -557,14 +557,18 @@ class UGDesc(Domain['UGArray']):
                              or (in_4d.dtype == t_dtype
                                  and out_4d.dtype == t_dtype))):
                     if xp is not np and not cupy_is_fake:
-                        padded_points = int(
-                            np.prod(np.asarray(other._gd.n_c) + 6))
+                        pad = 2 * stencil_range
+                        padded_points = max(
+                            int(np.prod(np.asarray(self._gd.n_c) + pad)),
+                            int(np.prod(np.asarray(other._gd.n_c) + pad)))
                         B = max(
                             1,
                             min(in_4d.shape[0],
                                 (256 * 1024**2) // max(
                                     1, 17 * padded_points *
                                     in_4d.dtype.itemsize)))
+                        if self._gd.comm.size > 1:
+                            B = int(self._gd.comm.min_scalar(B))
                         for b0 in range(0, in_4d.shape[0], B):
                             b1 = min(b0 + B, in_4d.shape[0])
                             apply(in_4d[b0:b1], out_4d[b0:b1])
@@ -578,15 +582,25 @@ class UGDesc(Domain['UGArray']):
                          for idx in np.ndindex(functions.mydims)]
             for inp, outp in pairs:
                 if t_dtype is None or (inp.flags.c_contiguous
-                                       and outp.flags.c_contiguous):
+                                       and outp.flags.c_contiguous
+                                       and inp.dtype == t_dtype
+                                       and outp.dtype == t_dtype):
                     apply(inp, outp)
                 else:
-                    inp_c = (inp if inp.flags.c_contiguous
-                             else xp.ascontiguousarray(inp))
-                    if outp.flags.c_contiguous:
+                    if (np.iscomplexobj(inp)
+                            and not np.iscomplexobj(
+                                np.empty(0, dtype=t_dtype))):
+                        raise TypeError(
+                            f'Transformer with dtype={t_dtype} cannot '
+                            f'transform complex array of dtype={inp.dtype}')
+                    inp_c = (inp if inp.dtype == t_dtype
+                             else inp.astype(t_dtype))
+                    if not inp_c.flags.c_contiguous:
+                        inp_c = xp.ascontiguousarray(inp_c)
+                    if outp.flags.c_contiguous and outp.dtype == t_dtype:
                         apply(inp_c, outp)
                     else:
-                        tmp_out = xp.empty(outp.shape, dtype=outp.dtype)
+                        tmp_out = xp.empty(outp.shape, dtype=t_dtype)
                         apply(inp_c, tmp_out)
                         outp[:] = tmp_out
             return out

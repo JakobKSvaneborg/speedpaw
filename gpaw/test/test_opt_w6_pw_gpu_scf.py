@@ -724,3 +724,75 @@ def test_precondition_scale1_cache_and_noncollinear_force_parity():
     wfs1_gpu._non_collinear_force_contribution(
         {0: cp.asarray(dH_0)}, cp.asarray(wfs1_gpu.myocc_n), F_gpu)
     np.testing.assert_allclose(as_np(F_gpu)[0], F_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_ug_transformer_and_fd_ham_mixed_dtype_parity(monkeypatch):
+    """Mixed-dtype UGDesc.transformer and FDHamiltonian destination guards."""
+    import gpaw.new.fd.hamiltonian as fd_ham_mod
+    from gpaw.new.fd.hamiltonian import FDHamiltonian
+
+    coarse = UGDesc(
+        cell=[4.5, 4.5, 4.5], size=(8, 8, 8), dtype=float, comm=serial_comm)
+    fine = coarse.new(size=(16, 16, 16))
+    in_f64 = coarse.empty(3, xp=cp)
+    in_f64.randomize(seed=621)
+    in_f32 = coarse.new(dtype=np.float32).from_data(
+        in_f64.data.astype(np.float32))
+
+    tr = coarse.transformer(fine, xp=cp)
+    out_f64 = fine.empty(3, xp=cp)
+    out_f64_f32 = fine.new(dtype=np.float32).empty(3, xp=cp)
+    tr(in_f64, out=out_f64)
+    tr(in_f64, out=out_f64_f32)
+    np.testing.assert_allclose(
+        as_np(out_f64_f32.data), as_np(out_f64.data), rtol=1e-5, atol=1e-5)
+
+    out_f32_f64 = fine.empty(3, xp=cp)
+    out_f32_f32 = fine.new(dtype=np.float32).empty(3, xp=cp)
+    tr(in_f32, out=out_f32_f64)
+    tr(in_f32, out=out_f32_f32)
+    np.testing.assert_allclose(
+        as_np(out_f32_f64.data), as_np(out_f64.data), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        as_np(out_f32_f32.data), as_np(out_f64.data), rtol=1e-5, atol=1e-5)
+
+    in_c128 = coarse.new(dtype=complex).empty(2, xp=cp)
+    in_c128.randomize(seed=622)
+    with pytest.raises(TypeError):
+        tr(in_c128)
+
+    for grid_dtype, out_dtype in [
+        (float, np.float32),
+        (complex, np.complex64),
+    ]:
+        fd_grid = UGDesc(
+            cell=[4.5, 4.5, 4.5], size=(10, 10, 10),
+            dtype=grid_dtype, comm=serial_comm)
+        ham = FDHamiltonian(fd_grid, xp=cp)
+        vt = fd_grid.new(dtype=float).zeros(xp=cp)
+        vt.data[:] = 0.35
+        psi = fd_grid.empty(2, xp=cp)
+        psi.randomize(seed=623)
+        fd_out_sp = fd_grid.new(dtype=out_dtype).zeros(2, xp=cp)
+
+        class _ZeroKin:
+            xp = cp
+            dtype = fd_grid.dtype
+
+            def __call__(self, in_arr, out_arr):
+                out_arr.data[:] = 0.0
+
+        monkeypatch.setattr(ham, 'kin', _ZeroKin())
+        monkeypatch.setattr(fd_ham_mod, 'cupy_is_fake', False)
+        monkeypatch.setattr(cp, 'RawKernel', object(), raising=False)
+        called = []
+        monkeypatch.setattr(
+            fd_ham_mod, '_get_gpu_fd_vt_kernel',
+            lambda *a, **kw: called.append(a))
+
+        ham.apply_local_potential(vt, psi, fd_out_sp)
+        assert called == []
+        np.testing.assert_allclose(
+            as_np(fd_out_sp.data),
+            as_np(psi.data * vt.data),
+            rtol=1e-5, atol=1e-5)

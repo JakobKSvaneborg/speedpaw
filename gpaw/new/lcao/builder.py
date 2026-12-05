@@ -209,6 +209,27 @@ _MUTATING_MATRIX_METHODS = frozenset((
 ))
 
 
+def _tril2full_dist_safe(
+        mat: Matrix, band_comm, out_dtype: np.dtype) -> Matrix:
+    """Complete tril2full in double precision for distributed SP matrices."""
+    out_dtype = np.dtype(out_dtype)
+    if band_comm.size > 1 and out_dtype not in (np.float64, np.complex128):
+        work_dtype = np.dtype(
+            np.complex128 if np.issubdtype(out_dtype, np.complexfloating)
+            else np.float64)
+        tmp = Matrix(
+            mat.shape[0], mat.shape[1],
+            data=np.ascontiguousarray(mat.data.astype(work_dtype)),
+            dist=(band_comm, band_comm.size, 1))
+        tmp.tril2full()
+        return Matrix(
+            mat.shape[0], mat.shape[1],
+            data=np.ascontiguousarray(tmp.data.astype(out_dtype)),
+            dist=(band_comm, band_comm.size, 1))
+    mat.tril2full()
+    return mat
+
+
 class LazyTCIStore:
     """Memory-bounded on-demand S_MM / T_MM materializer from displaced TCI."""
 
@@ -262,11 +283,27 @@ class LazyTCIStore:
             return entry[0]
 
         if kind == 'T':
-            data = self.displaced_ot.materialize(
-                'T', self.kpt_qc[q], self.dtype)
-            mat = Matrix(self.nao, self.nao, data=data,
-                         dist=(self.band_comm, self.band_comm.size, 1))
-            mat.tril2full()
+            if (self.band_comm.size > 1
+                    and self.dtype not in (np.float64, np.complex128)):
+                work_dtype = np.dtype(
+                    np.complex128
+                    if np.issubdtype(self.dtype, np.complexfloating)
+                    else np.float64)
+                data = self.displaced_ot.materialize(
+                    'T', self.kpt_qc[q], work_dtype)
+                mat = Matrix(self.nao, self.nao, data=data,
+                             dist=(self.band_comm, self.band_comm.size, 1))
+                mat.tril2full()
+                mat = Matrix(
+                    self.nao, self.nao,
+                    data=np.ascontiguousarray(mat.data.astype(self.dtype)),
+                    dist=(self.band_comm, self.band_comm.size, 1))
+            else:
+                data = self.displaced_ot.materialize(
+                    'T', self.kpt_qc[q], self.dtype)
+                mat = Matrix(self.nao, self.nao, data=data,
+                             dist=(self.band_comm, self.band_comm.size, 1))
+                mat.tril2full()
         else:
             data = self.displaced_ot.materialize(
                 'O', self.kpt_qc[q], self.dtype)
@@ -275,7 +312,7 @@ class LazyTCIStore:
             P_aMi_cpu = self.P_qaMi[q].to_cpu()
             block_diag_product(P_aMi_cpu, self.dO_aii, mat)
             self.domain_comm.sum(mat.data)
-            mat.tril2full()
+            mat = _tril2full_dist_safe(mat, self.band_comm, self.dtype)
 
         mat = mat.to_xp(self.xp)
         nbytes = self._st_entry_bytes
@@ -415,7 +452,9 @@ def tci_helper(basis,
             np.negative(T0_qMM.imag, T0_qMM.imag)
         if S0_qMM.dtype != np.dtype(dtype):
             S0_qMM = S0_qMM.astype(dtype)
-            T0_qMM = T0_qMM.astype(dtype)
+            if (band_comm.size == 1
+                    or np.dtype(dtype) in (np.float64, np.complex128)):
+                T0_qMM = T0_qMM.astype(dtype)
 
     atomdist = AtomDistribution.from_atom_indices(
         my_atom_indices,
@@ -514,10 +553,15 @@ def tci_helper(basis,
         block_diag_product(P_aMi, dO_aii, S_MM)
         domain_comm.sum(S_MM.data)
 
-    for S_MM in S_qMM:
-        S_MM.tril2full()
-    for T_MM in T_qMM:
+    for i, S_MM in enumerate(S_qMM):
+        S_qMM[i] = _tril2full_dist_safe(S_MM, band_comm, dtype)
+    for i, T_MM in enumerate(T_qMM):
         T_MM.tril2full()
+        if T_MM.dtype != np.dtype(dtype):
+            T_qMM[i] = Matrix(
+                nao, nao,
+                data=np.ascontiguousarray(T_MM.data.astype(dtype)),
+                dist=(band_comm, band_comm.size, 1))
 
     # Copy to GPU if needed:
     S_qMM = [S_MM.to_xp(xp) for S_MM in S_qMM]

@@ -181,6 +181,13 @@ class PlaneWaveBlockDistributor:
         if to_freq is None:
             to_freq = (len(in_wGG) == nw)
 
+        if nw == 0 or nG == 0:
+            if to_freq:
+                wblocks = Blocks1D(comm, nw)
+                return np.empty((wblocks.nlocal, nG, nG), dtype=in_wGG.dtype)
+            gblocks = Blocks1D(comm, nG)
+            return np.empty((nw, gblocks.nlocal, nG), dtype=in_wGG.dtype)
+
         # Keep BLACS global column count well below int32 limits (2**31 - 1)
         # even when nG >= 46,341 (where nG**2 overflows signed 32-bit int).
         max_blacs_elems = _MAX_BLACS_ELEMS
@@ -286,16 +293,17 @@ class PlaneWaveBlockDistributor:
         # ZgG are complex frequency aliases for wGG and WgG respectively
         assert len(array.shape) == 3
         nG = array.shape[2]
-        if array.shape[1] < array.shape[2]:
-            # Looks like array is WgG/ZgG distributed
-            gblocks = Blocks1D(comm, nG)
-            assert array.shape == (nw, gblocks.nlocal, nG)
-            return distribution in ['WgG', 'ZgG']
-        else:
-            # Looks like array is wGG/zGG distributed
-            wblocks = Blocks1D(comm, nw)
-            assert array.shape == (wblocks.nlocal, nG, nG)
-            return distribution in ['wGG', 'zGG']
+        wblocks = Blocks1D(comm, nw)
+        gblocks = Blocks1D(comm, nG)
+        is_wGG = bool(
+            comm.min_scalar(int(array.shape == (wblocks.nlocal, nG, nG))))
+        is_WgG = bool(
+            comm.min_scalar(int(array.shape == (nw, gblocks.nlocal, nG))))
+        assert is_wGG or is_WgG, (
+            f'Unexpected array shape {array.shape} for nw={nw}, nG={nG}')
+        if distribution in ['WgG', 'ZgG']:
+            return is_WgG
+        return is_wGG
 
     def distribute_as(self, array, nw, distribution):
         """Redistribute array.

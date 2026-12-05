@@ -365,6 +365,8 @@ class PWLFC:  # (BaseLFC)
                              (2 if self.real else 1))
                 blk_budget = min(128 * 1024 * 1024,
                                  _pwlfc_scratch_cap_bytes(xp))
+                if pw.comm.size > 1:
+                    blk_budget = int(pw.comm.min_scalar(blk_budget))
                 blocksize = max(
                     5000, min(32768, blk_budget // max(1, row_bytes)))
             else:

@@ -123,6 +123,8 @@ class PWHamiltonian(Hamiltonian):
                     1024 * 1024**2,
                     max(256 * 1024**2, _gpu_free_vram_bytes(xp) // 16))
                 blocksize = max(1, min(16, gpu_fft_budget // bytes_per_grid))
+                if grid.comm.size > 1:
+                    blocksize = max(1, int(grid.comm.min_scalar(blocksize)))
         self.blocksize = blocksize
         self.grid = grid
         self.grid_local = grid.new(comm=None, dtype=dtype)
@@ -470,18 +472,22 @@ class SpinorPWHamiltonian(Hamiltonian):
         self.grid_local = None
         self.plan = None
         self.blocksize = 0
+        self._plan_comm_size = 1
         self.pw_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._ab_buf = None
         self._psit_buf = None
 
-    def _ensure_plan(self, grid, xp, dtype=None):
+    def _ensure_plan(self, grid, xp, dtype=None, comm=None):
         target_dtype = as_complex_dtype(grid.dtype if dtype is None else dtype)
+        comm_size = 1 if comm is None else comm.size
         if (self.grid_local is None or
                 self.plan is None or
                 self.plan.xp is not xp or
                 self.grid_local.dtype != target_dtype or
+                self._plan_comm_size != comm_size or
                 not np.array_equal(self.grid_local.size_c, grid.size_c)):
             self.grid_local = grid.new(comm=None, dtype=target_dtype)
+            self._plan_comm_size = comm_size
             if xp is np:
                 self.blocksize = 2
             else:
@@ -493,7 +499,10 @@ class SpinorPWHamiltonian(Hamiltonian):
                     1024 * 1024**2,
                     max(256 * 1024**2, _gpu_free_vram_bytes(xp) // 16))
                 cap = max(2, min(16, gpu_fft_budget // bytes_per_grid))
-                self.blocksize = max(2, (cap // 2) * 2)
+                bs = max(2, (cap // 2) * 2)
+                if comm is not None and comm.size > 1:
+                    bs = max(2, (int(comm.min_scalar(bs)) // 2) * 2)
+                self.blocksize = bs
             self.plan = self.grid_local.fft_plans(
                 xp=xp, blocksize=self.blocksize, flags=MEASURE)
             self._ab_buf = xp.empty(
@@ -515,7 +524,8 @@ class SpinorPWHamiltonian(Hamiltonian):
         xp = psit_nsG.xp
         vt_xR = vt_xR.gather(broadcast=True)
 
-        self._ensure_plan(vt_xR.desc, xp, dtype=psit_nsG.desc.dtype)
+        self._ensure_plan(
+            vt_xR.desc, xp, dtype=psit_nsG.desc.dtype, comm=pw.comm)
         plan = self.plan
         assert plan is not None
         tmp_R = plan.tmp_R
@@ -579,7 +589,8 @@ class SpinorPWHamiltonian(Hamiltonian):
                 plan.ifft_sphere(p_yG, pw_local)
 
                 tmp_yR = tmp_R[:nb2]
-                if use_gpu_spinor and tmp_yR.flags.c_contiguous:
+                if (use_gpu_spinor and hasattr(cp, 'ElementwiseKernel')
+                        and tmp_yR.flags.c_contiguous):
                     _get_gpu_spinor_pot_inplace_kernel()(
                         tmp_yR[0::2], tmp_yR[1::2], v, x, y, z, nR,
                         tmp_yR[0::2], tmp_yR[1::2])
@@ -600,7 +611,8 @@ class SpinorPWHamiltonian(Hamiltonian):
 
                 plan.fft(nb2)
                 scale = nb2 / tmp_yR.size
-                if (use_gpu_spinor and self.qspiral_v is None and
+                if (use_gpu_spinor and hasattr(cp, 'ElementwiseKernel') and
+                        self.qspiral_v is None and
                         Q_G.dtype == xp.int32 and
                         tmp_Q[:nb2].flags.c_contiguous and
                         psit_nsG.data[n1:n2].flags.c_contiguous and

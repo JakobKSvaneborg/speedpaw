@@ -1452,6 +1452,11 @@ class BSEBackend:
         self.context.print(
             f'Calculating response function at {len(w_w)} frequency points '
             f'via matrix-free Haydock-Lanczos (max_iter={max_iter})')
+        if len(w_w) == 0:
+            vchi_w = np.zeros(0, dtype=complex)
+            self._finalize_vchi(
+                w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
+            return vchi_w
 
         exclude_S = np.where(np.abs(self.deps_S) > self.deps_max)[0]
         keep_mask = np.ones(self.nS, dtype=bool)
@@ -1576,10 +1581,20 @@ class BSEBackend:
                     not self.add_soc and self.nspins == 1
                     and pair_calc.blockcomm.size == 1)
 
+                spill_err: Exception | None = None
                 for iq_idx in range(self.qd.nibzkpts):
                     q_c = self.qd.ibzk_kc[iq_idx]
                     bz_indices = iq_to_bz_indices[iq_idx]
-                    W_GG_c, pawcorr_q, qpd_q = get_W_for_q(iq_idx)
+                    try:
+                        W_GG_c, pawcorr_q, qpd_q = get_W_for_q(iq_idx)
+                    except Exception as exc:
+                        if spill_err is None:
+                            spill_err = exc
+                        if iq_idx in W_cache or iq_idx in W_spill:
+                            break
+                        continue
+                    if spill_err is not None:
+                        continue
                     nG = qpd_q.ngmax
                     if nG == 0:
                         continue
@@ -1771,6 +1786,15 @@ class BSEBackend:
                                         (factor / vol)
                                         * (rho3_v_vG @ U_vG_c))
 
+                if comm.size > 1:
+                    if comm.max_scalar(1 if spill_err is not None else 0):
+                        if spill_err is not None:
+                            raise spill_err
+                        raise RuntimeError(
+                            'BSE Haydock W spill I/O failed on a peer rank.')
+                elif spill_err is not None:
+                    raise spill_err
+
                 if mySsize > 0:
                     y_loc += df_sqrt_loc * y_dir_loc.reshape(mySsize)
 
@@ -1798,7 +1822,8 @@ class BSEBackend:
         evals = np.empty(0)
         C_T = np.empty(0)
         vchi_w = np.zeros(len(w_w), dtype=complex)
-        ctrl = np.zeros(3, dtype=np.float64)
+        ctrl = np.zeros(4, dtype=np.float64)
+        root_exc: Exception | None = None
 
         def _eval_tridiag():
             m = len(alphas)
@@ -1854,35 +1879,47 @@ class BSEBackend:
                 beta = float(np.sqrt(max(beta_sq_buf[0], 0.0)))
 
                 stop_flag = 0.0
+                err_flag = 0.0
                 if comm.rank == 0:
-                    alphas.append(alpha)
-                    check_now = (
-                        it + 1 == n_basis
-                        or beta < 1e-12
-                        or (it + 1 >= 10 and (it + 1) % 5 == 0))
-                    if check_now:
-                        evals, C_T, vchi_w = _eval_tridiag()
-                        if beta < 1e-12:
-                            stop_flag = 1.0
-                        else:
-                            if vchi_prev is not None:
-                                denom = max(
-                                    float(np.max(np.abs(vchi_w))), 1e-12)
-                                last_rel = (
-                                    float(np.max(np.abs(vchi_w - vchi_prev)))
-                                    / denom)
-                                if last_rel < tol:
-                                    conv_hits += 1
-                                else:
-                                    conv_hits = 0
-                                if conv_hits >= 2:
-                                    stop_flag = 1.0
-                            vchi_prev = vchi_w
-                    ctrl[:] = (alpha, beta, stop_flag)
+                    try:
+                        alphas.append(alpha)
+                        check_now = (
+                            it + 1 == n_basis
+                            or beta < 1e-12
+                            or (it + 1 >= 10 and (it + 1) % 5 == 0))
+                        if check_now:
+                            evals, C_T, vchi_w = _eval_tridiag()
+                            if beta < 1e-12:
+                                stop_flag = 1.0
+                            else:
+                                if vchi_prev is not None:
+                                    denom = max(
+                                        float(np.max(np.abs(vchi_w))), 1e-12)
+                                    last_rel = (
+                                        float(
+                                            np.max(np.abs(vchi_w - vchi_prev)))
+                                        / denom)
+                                    if last_rel < tol:
+                                        conv_hits += 1
+                                    else:
+                                        conv_hits = 0
+                                    if conv_hits >= 2:
+                                        stop_flag = 1.0
+                                vchi_prev = vchi_w
+                    except Exception as exc:
+                        root_exc = exc
+                        stop_flag = 1.0
+                        err_flag = 1.0
+                    ctrl[:] = (alpha, beta, stop_flag, err_flag)
                 if comm.size > 1:
                     comm.broadcast(ctrl, 0)
                     if comm.rank != 0:
                         alphas.append(float(ctrl[0]))
+                if ctrl[3] != 0.0:
+                    if root_exc is not None:
+                        raise root_exc
+                    raise RuntimeError(
+                        'BSE Haydock tridiagonal solve failed on rank 0.')
                 beta = float(ctrl[1])
                 stop_flag = float(ctrl[2])
                 if stop_flag != 0.0:
@@ -1897,7 +1934,10 @@ class BSEBackend:
                     beta_prev = beta
         finally:
             if w_spill_dir is not None:
-                w_spill_dir.cleanup()
+                try:
+                    w_spill_dir.cleanup()
+                except OSError:
+                    pass
 
         if comm.size > 1:
             m_final = len(alphas)

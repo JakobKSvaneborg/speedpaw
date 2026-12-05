@@ -465,3 +465,34 @@ def test_bse_matrix_free_haydock_vs_dense_si(in_tmp_dir, mpi):
     if mpi.comm.rank == 0:
         warn_txt = Path('bse_haydock_warn.txt').read_text()
         assert 'WARNING: Haydock BSE did not converge' in warn_txt
+
+    vchi_empty = bse_rpa.get_vchi(
+        w_w=np.array([]), eta=0.2, optical=True,
+        write_eig=None, solver='haydock')
+    assert vchi_empty.shape == (0,)
+
+
+@pytest.mark.response
+@pytest.mark.parametrize('nG', [0, 1])
+def test_blockdist_nG_zero_one_distribute_as(nG):
+    """Verify PlaneWaveBlockDistributor at nG=0 and nG=1 across MPI ranks."""
+    from gpaw.mpi import world
+
+    blockdist = PlaneWaveBlockDistributor(world, world, serial_comm)
+    nw = 5
+    gblocks = Blocks1D(world, nG)
+    wblocks = Blocks1D(world, nw)
+
+    arr_WgG = np.zeros((nw, gblocks.nlocal, nG), dtype=complex)
+    assert blockdist.has_distribution(arr_WgG, nw, 'WgG')
+    if world.size > 1:
+        assert not blockdist.has_distribution(arr_WgG, nw, 'wGG')
+
+    arr_wGG = blockdist.distribute_as(arr_WgG, nw, 'wGG')
+    assert arr_wGG.shape == (wblocks.nlocal, nG, nG)
+    assert blockdist.has_distribution(arr_wGG, nw, 'wGG')
+    if world.size > 1:
+        assert not blockdist.has_distribution(arr_wGG, nw, 'WgG')
+
+    arr_back = blockdist.distribute_as(arr_wGG, nw, 'WgG')
+    assert arr_back.shape == arr_WgG.shape
