@@ -21,7 +21,9 @@ typedef int* MPI_Comm;
 #include <stddef.h>
 #include <complex>
 
+#ifndef float_complex
 using float_complex = std::complex<float>;
+#endif
 
 typedef struct
 {
