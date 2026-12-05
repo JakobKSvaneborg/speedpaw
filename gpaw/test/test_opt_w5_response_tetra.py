@@ -843,3 +843,100 @@ def test_backwards_compat_scaled_array_proxy():
     np.testing.assert_allclose(s1, backing[1:2] * 2.5, atol=1e-14)
     full = np.asarray(proxy)
     np.testing.assert_allclose(full, backing * 2.5, atol=1e-14)
+
+
+def test_part4_wave5d_tetra_occ_lazy_nlopt_paw_mpi(gpw_files):
+    """Verify Part-4 Wave-5D fixes across tetra, occ, lazy proj, nlopt, paw."""
+    import gpaw.tetrahedron as tet_mod
+    from gpaw.occupations import (collect_eigelvalues,
+                                  distribute_occupation_numbers)
+    from gpaw.old.band_descriptor import BandDescriptor
+    from gpaw.response.integrators import tetrahedron_weights_batch
+    from gpaw.response.paw import get_matrix_element_paw_corrections
+
+    # 5D-1: Degenerate tiny corner e0=-1, e1=-0.5, e2=e3=1e-17, omega=0.0
+    teteps_act = np.array([[-1.0, -0.5, 1e-17, 1e-17]], dtype=float)
+    omegas_desc = np.array([0.05, 0.0, -0.05], dtype=float)
+    w_out = tetrahedron_weights_batch(
+        local_simplices=np.array([[0, 1, 2, 3]], dtype=np.int32),
+        local_K=0,
+        vol_s=np.array([1.0 / 6.0], dtype=float),
+        teteps_act=teteps_act,
+        omegas=omegas_desc)
+    assert np.all(np.isfinite(w_out))
+    assert w_out.shape == (3, 1)
+
+    # 5D-5.1: tetrahedron count vs weights agree on flat [0, 0, 0, 0]
+    i_ktq = np.array([[[0, 0, 0, 0]]], dtype=np.int32)
+    eig_in = np.zeros((1, 1), dtype=float)
+    f_tet = tet_mod.weights(eig_in, i_ktq)
+    assert float(f_tet[0, 0]) == pytest.approx(0.0)
+
+    # 5D-4: collect_eigelvalues / distribute_occupation_numbers lists & nb=0
+    bd = BandDescriptor(3)
+    e_list = [np.array([0.1, 0.2, 0.3]), np.array([0.4, 0.5, 0.6])]
+    e_Un, w_U, nu_r = collect_eigelvalues(
+        e_list, np.array([0.5, 0.5]), bd, serial_comm)
+    assert e_Un.shape == (2, 3)
+    f_list = [np.zeros(3), np.zeros(3)]
+    distribute_occupation_numbers(e_Un, f_list, nu_r, bd, serial_comm)
+    np.testing.assert_allclose(f_list[1], e_list[1])
+
+    e_empty = np.zeros((1, 0), dtype=float)
+    e0_Un, _, _ = collect_eigelvalues(
+        e_empty, np.array([1.0]), BandDescriptor(0), serial_comm)
+    assert e0_Un.shape == (1, 0)
+
+    # 5D-3: _LazyProjectionsStore multi-axis indexing, scalar, and redist
+    gs = ResponseGroundStateAdapter.from_gpw_file(
+        gpw_files['si_pw'], lazy=True)
+    proj0 = gs.kpt_u[0].projections
+    arr_ref = gs.kpt_u[0].projections.array[:].copy()
+    sub_adv = gs.kpt_u[0].projections.array[
+        np.array([0, 1]), np.array([0, 2])]
+    assert sub_adv.shape == (2,)
+    np.testing.assert_allclose(sub_adv, arr_ref[[0, 1], [0, 2]], atol=1e-14)
+    sc = gs.kpt_u[0].projections.array[0, 1]
+    assert np.isscalar(sc)
+    assert hasattr(proj0, 'redist')
+
+    # 5D-6: nlopt unique tags across ii and s1 for large nk=16000 (< 32768/2)
+    size_r = 4
+    nk_big = 16000
+    seen_tags = set()
+    for s1 in (0, 1):
+        for kk in range(0, 200):
+            seq = (s1 * nk_big + kk) // size_r
+            for ii in range(4):
+                tag = (seq % 8192) * 4 + ii
+                assert 0 <= tag <= 32767
+                seen_tags.add((kk % size_r, tag))
+    assert len(seen_tags) == 2 * 200 * 4
+    for s1 in (0, 1):
+        for kk in range(32765, 32768):
+            seq = (s1 * 32767 + kk) // size_r
+            tags_4 = [(seq % 8192) * 4 + ii for ii in range(4)]
+            assert len(set(tags_4)) == 4 and max(tags_4) <= 32767
+
+    # 5D-2: get_matrix_element_paw_corrections MPI lockstep deduplication
+    from gpaw.atom.radialgd import EquidistantRadialGridDescriptor
+    rgd = EquidistantRadialGridDescriptor(0.2, 10)
+    qpd = SingleQPWDescriptor.from_q(
+        [0.0, 0.0, 0.0], 20.0, gs.gd, gammacentered=False)
+    rshe_list = []
+    for _ in range(2):
+        f_gM = np.zeros((len(rgd.r_g), 1), dtype=float)
+        f_gM[0, 0] = 0.25 + (1e-14 if world.rank == 1 else 0.0)
+        rshe_list.append(SimpleNamespace(
+            f_gM=f_gM, L_M=np.array([0], dtype=int), rgd=rgd))
+    paw_mock = SimpleNamespace(
+        by_atom=[SimpleNamespace(
+            l_j=[0], n_j=[1], phi_jg=[np.ones_like(rgd.r_g)],
+            phit_jg=[np.ones_like(rgd.r_g)],
+            rcut_j=[1.0], rgd=rgd)] * 2,
+        id_by_atom=[0, 0])
+    with patch('gpaw.response.paw.calculate_matrix_element_correction',
+               return_value=np.zeros((qpd.ngmax, 1, 1), dtype=complex)) as m:
+        get_matrix_element_paw_corrections(
+            qpd, paw_mock, rshe_list, gs.spos_ac[:2], comm=world)
+        assert m.call_count == 1

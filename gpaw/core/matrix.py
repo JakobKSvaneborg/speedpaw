@@ -12,7 +12,7 @@ import scipy.linalg.blas as sblas
 import gpaw.cgpaw as cgpaw
 import gpaw.utilities.blas as blas
 from gpaw import debug
-from gpaw.gpu import XP, gpu_gemm
+from gpaw.gpu import XP, cupy_is_fake, cupyx, gpu_gemm
 from gpaw.gpu import cupy as cp
 from gpaw.gpu.diagonalization import suggest_diagonalizer
 from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
@@ -460,53 +460,78 @@ class Matrix(XP):
                 self.dtype in (np.float64, np.complex128)):
             dist = self.dist
             if dist.br == dist.bc and dist.rows * dist.columns > 1:
+                info = 0
                 if comm.rank < dist.rows * dist.columns:
                     info = cgpaw.scalapack_inverse_cholesky(
                         self.data, dist.desc, 'U')
-                    if info != 0:
-                        raise RuntimeError(
-                            f'scalapack_inverse_cholesky error: {info}')
+                err_info = comm.max_scalar(abs(int(info)))
+                if err_info != 0:
+                    raise RuntimeError(
+                        f'scalapack_inverse_cholesky error: {err_info}')
                 return
             r, c, b = suggest_blocking(M, comm.size)
             if r * c > 1:
                 S = self.new(dist=(comm, r, c, b))
                 self.redist(S)
+                info = 0
                 if comm.rank < r * c:
                     info = cgpaw.scalapack_inverse_cholesky(
                         S.data, S.dist.desc, 'U')
-                    if info != 0:
-                        raise RuntimeError(
-                            f'scalapack_inverse_cholesky error: {info}')
+                err_info = comm.max_scalar(abs(int(info)))
+                if err_info != 0:
+                    raise RuntimeError(
+                        f'scalapack_inverse_cholesky error: {err_info}')
                 S.redist(self)
                 return
 
         S = self.gather()
+        err_flag = 0
+        err_obj = None
         # Skip an empty array (fails for SciPy < 1.14)
         if S is not None and S.data.size > 0:
-            if isinstance(S.data, np.ndarray):
-                if debug:
-                    S.data[np.triu_indices(S.shape[0], 1)] = 42.0
-                L_nn = sla.cholesky(S.data,
-                                    lower=True,
-                                    overwrite_a=True,
-                                    check_finite=debug)
-                S.data[:] = sla.inv(L_nn,
-                                    overwrite_a=True,
-                                    check_finite=debug)
-            else:
-                S.tril2full()
-                if not bool(cp.isfinite(S.data).all()):
-                    raise np.linalg.LinAlgError(
-                        'Non-finite matrix in invcholesky')
-                L_nn = cp.linalg.cholesky(S.data)
-                if (not bool(cp.isfinite(L_nn).all()) or
-                        bool((cp.diag(L_nn).real <= 0).any())):
-                    raise np.linalg.LinAlgError(
-                        'Matrix is not positive definite in invcholesky')
-                S.data[:] = cp.linalg.inv(L_nn)
-                if not bool(cp.isfinite(S.data).all()):
-                    raise np.linalg.LinAlgError(
-                        'Non-finite inverse Cholesky factor')
+            try:
+                if isinstance(S.data, np.ndarray):
+                    if debug:
+                        S.data[np.triu_indices(S.shape[0], 1)] = 42.0
+                    L_nn = sla.cholesky(S.data,
+                                        lower=True,
+                                        overwrite_a=True,
+                                        check_finite=debug)
+                    S.data[:] = sla.inv(L_nn,
+                                        overwrite_a=True,
+                                        check_finite=debug)
+                else:
+                    S.tril2full()
+                    if np.issubdtype(S.dtype, np.complexfloating):
+                        d_idx = cp.arange(len(S.data))
+                        S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
+                    if not bool(cp.isfinite(S.data).all()):
+                        raise np.linalg.LinAlgError(
+                            'Non-finite matrix in invcholesky')
+                    if not cupy_is_fake and hasattr(cupyx, 'errstate'):
+                        with cupyx.errstate(linalg='raise'):
+                            L_nn = cp.linalg.cholesky(S.data)
+                    else:
+                        L_nn = cp.linalg.cholesky(S.data)
+                    if (not bool(cp.isfinite(L_nn).all()) or
+                            bool((cp.diag(L_nn).real <= 0).any())):
+                        raise np.linalg.LinAlgError(
+                            'Matrix is not positive definite in invcholesky')
+                    S.data[:] = cp.tril(cp.linalg.inv(L_nn))
+                    if not bool(cp.isfinite(S.data).all()):
+                        raise np.linalg.LinAlgError(
+                            'Non-finite inverse Cholesky factor')
+            except Exception as exc:
+                if comm.size == 1:
+                    raise
+                err_flag = 1
+                err_obj = exc
+
+        if comm.size > 1 and comm.sum_scalar(err_flag) > 0:
+            if err_obj is not None:
+                raise err_obj
+            raise np.linalg.LinAlgError(
+                'Matrix is not positive definite in invcholesky')
 
         self.scatter_from(S)
 
@@ -613,10 +638,10 @@ class Matrix(XP):
             S = H.new()
             S0.redist(S)
 
-        if slcomm.rank < rows * columns:
+        if slcomm is not None and slcomm.rank < rows * columns:
             eigh_parallel(H, S, eigs, cc, limit)
 
-        if slcomm.size > 1:
+        if slcomm is not None and slcomm.size > 1:
             slcomm.broadcast(eigs, 0)
         if self.dist.comm is not slcomm and self.dist.comm.size > 1:
             self.dist.comm.broadcast(eigs, 0)
@@ -1354,14 +1379,12 @@ class CuPyDistribution(MatrixDistribution):
         else:
             raise ValueError
         n = N if col == 0 else 0
-        if col > 0:
-            self.all_data_on_rank_zero = False
         self.shape = (m, n)
 
     def __str__(self):
         M, N = self.full_shape
-        m, N = self.shape
-        return f'CuPyDistribution(global={M}x{N}, local={m}x{N})'
+        m, n = self.shape
+        return f'CuPyDistribution(global={M}x{N}, local={m}x{n})'
 
     def to_xp(self, xp):
         if xp is not np:
@@ -1465,7 +1488,8 @@ class CuPyDistribution(MatrixDistribution):
         diagonalizer, options = suggest_diagonalizer(H)
         options.uplo = 'L'
         options.inplace = True
-        eigs[:], _ = diagonalizer.eigh(H, options)
+        eig_all, _ = diagonalizer.eigh(H, options)
+        eigs[:] = eig_all[:limit] if limit else eig_all
 
     def eighl(self, H, L, n_vecs: int | None = None):
         """

@@ -97,7 +97,14 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                          wfs: LCAOWaveFunctions) -> Matrix:
         if self.include_kinetic:
             return self._calculate_matrix_with_kinetic(wfs)
-        return self._calculate_matrix_without_kinetic(wfs)
+        H_MM = self._calculate_matrix_without_kinetic(wfs)
+        wfs.domain_comm.sum(H_MM.data, 0)
+        if wfs.domain_comm.rank == 0:
+            if np.issubdtype(wfs.dtype, np.complexfloating):
+                H_MM.add_hermitian_conjugate(scale=0.5)
+            else:
+                H_MM.tril2full()
+        return H_MM
 
     def _calculate_potential_matrix(self,
                                     wfs: LCAOWaveFunctions,
@@ -109,7 +116,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                               dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
                 V_xMM.accumulate_kpt(wfs.kpt_c, V_MM.data)
                 return V_MM
-            return Matrix(M, M, data=V_xMM.V_0,
+            return Matrix(M, M, data=wfs.xp.asarray(V_xMM.V_0).copy(),
                           dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
 
         data = V_xMM[0]
@@ -167,7 +174,8 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                 V_MM.data.real[:] = V_MM.xp.asarray(data)
                 V_MM.data.imag[:] = 0.0
             return V_MM
-        return Matrix(M, M, data=data, dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
+        return Matrix(M, M, data=wfs.xp.asarray(data).copy(),
+                      dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
 
     def _calculate_matrix_without_kinetic(self,
                                           wfs: LCAOWaveFunctions,
@@ -229,8 +237,8 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
                             dist=(wfs.band_comm,), xp=wfs.xp)
             H_sMsM.data[:M, :M] = v_MM + z_MM
-            H_sMsM.data[:M, M:] = x_MM + 1j * y_MM
-            H_sMsM.data[M:, :M] = x_MM - 1j * y_MM
+            H_sMsM.data[:M, M:] = x_MM - 1j * y_MM
+            H_sMsM.data[M:, :M] = x_MM + 1j * y_MM
             H_sMsM.data[M:, M:] = v_MM - z_MM
             return H_sMsM
 
@@ -244,12 +252,12 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             a1 = max(r1, 0)
             a2 = min(r2, M)
             H_sMsM.data[a1 - r1:a2 - r1, :M] = v_MM[a1:a2] + z_MM[a1:a2]
-            H_sMsM.data[a1 - r1:a2 - r1, M:] = x_MM[a1:a2] + 1j * y_MM[a1:a2]
+            H_sMsM.data[a1 - r1:a2 - r1, M:] = x_MM[a1:a2] - 1j * y_MM[a1:a2]
         if r2 > M:
             b1 = max(r1, M)
             b2 = min(r2, 2 * M)
             H_sMsM.data[b1 - r1:b2 - r1, :M] = (
-                x_MM[b1 - M:b2 - M] - 1j * y_MM[b1 - M:b2 - M])
+                x_MM[b1 - M:b2 - M] + 1j * y_MM[b1 - M:b2 - M])
             H_sMsM.data[b1 - r1:b2 - r1, M:] = (
                 v_MM[b1 - M:b2 - M] - z_MM[b1 - M:b2 - M])
         return H_sMsM

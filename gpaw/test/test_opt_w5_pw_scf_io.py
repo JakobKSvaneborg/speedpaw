@@ -507,3 +507,77 @@ def test_distribute_occupation_numbers_empty_bands_medium12():
     nu_r = np.ones(world.size, dtype=int)
     distribute_occupation_numbers(None, f_un, nu_r, bd, world)
     assert f_un.shape == (1, 0)
+
+
+def test_part4_wave5a_matrix_mpi_builder_pwlfc_ppcg():
+    """Verify Part-4 Wave-5A fixes across Matrix, MPI, PWLFC, and PPCG."""
+    from gpaw.gpu import cupy as cp_mod
+    from gpaw.gpu.mpi import copy_from_host_buffer
+    from gpaw.mpi import serial_comm
+
+    # 5A-3: CuPyDistribution all_data_on_rank_zero agrees on all ranks + str
+    if world.size >= 2:
+        d_blk = matrix_mod.CuPyDistribution(8, 8, world, 1, world.size, 8, 8)
+        assert d_blk.all_data_on_rank_zero is True
+        d_blk.to_xp(np)
+        assert 'local=' in str(d_blk)
+
+    # 5A-4 & 5A-5: Matrix.eigh(limit < M) and invcholesky guards on cpupy
+    rng = np.random.default_rng(701)
+    A = rng.normal(size=(6, 6)) + 1j * rng.normal(size=(6, 6))
+    H_cpu = A + A.T.conj() + 10.0 * np.eye(6)
+    H_cp = Matrix(6, 6, dtype=complex, xp=cp_mod)
+    H_cp.data[:] = cp_mod.asarray(H_cpu)
+    eigs_lim = H_cp.eigh(limit=3)
+    assert len(eigs_lim) == 3
+    np.testing.assert_allclose(
+        as_np(eigs_lim), np.linalg.eigvalsh(H_cpu)[:3], atol=1e-12)
+
+    S_bad = Matrix(2, 2, dtype=float, xp=cp_mod)
+    S_bad.data[:] = cp_mod.asarray([[1.0, 2.0], [2.0, 1.0]])
+    with pytest.raises(np.linalg.LinAlgError):
+        S_bad.invcholesky()
+
+    S_ok = Matrix(4, 4, dtype=complex, xp=cp_mod)
+    S_ok.data[:] = cp_mod.asarray(H_cpu[:4, :4])
+    S_ok.invcholesky()
+    if np.issubdtype(S_ok.dtype, np.complexfloating):
+        np.testing.assert_allclose(
+            np.triu(as_np(S_ok.data), 1), 0.0, atol=1e-13)
+
+    # 5A-2: copy_from_host_buffer handles non-contiguous strided slice
+    dst_full = cp_mod.zeros((4, 4), dtype=float)
+    dst_slice = dst_full[:, ::2]
+    src_host = np.arange(8, dtype=float).reshape((4, 2))
+    copy_from_host_buffer(dst_slice, src_host)
+    np.testing.assert_allclose(as_np(dst_slice), src_host)
+
+    # 5A-9: PWLFC copies spos_ac, handles nx==0, and 0D scalar stress
+    pw = PWDesc(ecut=8.0, cell=[6.0, 6.0, 6.0], comm=serial_comm)
+    s0 = Spline.from_data(0, 1.2, np.linspace(1.0, 0.0, 15))
+    spos = np.array([[0.1, 0.2, 0.3]])
+    lfc = pw.atom_centered_functions([[s0]], spos)
+    lfc._lazy_init()
+    spos[0, 0] += 0.25
+    assert lfc._lfc._spos_ac[0, 0] == pytest.approx(0.1)
+
+    empty_xG = pw.empty(0)
+    assert lfc.integrate(empty_xG) is not None
+    c_zero = lfc.derivative(empty_xG)
+    assert c_zero is not None and len(c_zero) == 1
+
+    psit_2 = pw.empty(2)
+    psit_2.data[:] = 0.0
+    psit_2.data[:, 0] = 1.0
+    c_0d = {0: np.float64(1.0)}
+    st = lfc.stress_contribution(psit_2, c_0d)
+    assert np.all(np.isfinite(st))
+
+    # 5A-11: ppcg allows max_blocksize > 128 when S > 128
+    assert _align_pw_blocksize(256, 256, 256) == 256
+
+    # 5B-7: LCAO memory estimate scales with nao^2, not n_gpts * nbands
+    est_lcao = builder_mod._estimate_rank_memory_bytes(
+        nibzkpts=16, kpt_size=1, domain_band=1, nbands=64,
+        size_c=(100, 100, 100), mode='lcao', nao=80)
+    assert est_lcao < 100 * 1024 * 1024

@@ -393,6 +393,8 @@ class TiledTetrahedronIntegrator(TetrahedronIntegrator):
             tesselation, 'local_tessellation')
         for _, point in pb.enumerate(mydomain):
             neigh = tesselation.neighbours_k[point.K]
+            if len(neigh) == 0:
+                continue
             sidx = spin_to_idx[point.spin]
             e1_nk = eps1_snk[sidx]
             e2_mk = eps2_smk[sidx]

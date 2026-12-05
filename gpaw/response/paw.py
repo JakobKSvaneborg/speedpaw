@@ -1047,41 +1047,52 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
     qG_Gv = qpd.get_reciprocal_vectors(add_q=True)
 
     shared_cache = {}
-    Fbar_buckets: dict[tuple, list[tuple[np.ndarray, int]]] = {}
+    natoms = len(rshe_a)
+    r_by_atom_arr = np.empty(natoms, dtype=np.int32)
+    unique_atoms: list[int] = []
+    if comm.rank == 0:
+        Fbar_buckets: dict[tuple, list[tuple[np.ndarray, int]]] = {}
+        id_by_atom = getattr(pawdata_a, 'id_by_atom', None)
+        for a, (pawdata, rshe) in enumerate(zip(pawdata_a.by_atom, rshe_a)):
+            # Deduplicate across atoms with identical species and matching
+            # RSHE expansion on rank 0, then broadcast r_by_atom so every MPI
+            # rank enters calculate_matrix_element_correction in lockstep.
+            species_id = (id_by_atom[a] if id_by_atom is not None
+                          else id(pawdata))
+            f_gM = np.ascontiguousarray(rshe.f_gM, dtype=np.float64)
+            rshe_key = (
+                species_id,
+                id(pawdata),
+                tuple(int(L) for L in rshe.L_M),
+                f_gM.shape,
+            )
+            bucket = Fbar_buckets.get(rshe_key)
+            r_idx = None
+            if bucket is not None:
+                for ref_f, cand_idx in bucket:
+                    if np.allclose(f_gM, ref_f, rtol=1e-7, atol=1e-9):
+                        r_idx = cand_idx
+                        break
+            if r_idx is None:
+                r_idx = len(unique_atoms)
+                unique_atoms.append(a)
+                Fbar_buckets.setdefault(rshe_key, []).append((f_gM, r_idx))
+            r_by_atom_arr[a] = r_idx
+
+    if comm.size > 1:
+        comm.broadcast(r_by_atom_arr, 0)
+        if comm.rank != 0:
+            n_unique = int(r_by_atom_arr.max()) + 1 if natoms > 0 else 0
+            unique_atoms = [int(np.flatnonzero(r_by_atom_arr == r)[0])
+                            for r in range(n_unique)]
+
     Fbar_rGii: list[np.ndarray] = []
-    r_by_atom: list[int] = []
-    id_by_atom = getattr(pawdata_a, 'id_by_atom', None)
-    for a, (pawdata, rshe) in enumerate(zip(pawdata_a.by_atom, rshe_a)):
-        # Deduplicate atom-centered PAW correction across atoms of the same
-        # species when their RSHE expansion coefficients match within tolerance
-        # (preserving distinct spin/magnetic sublattices automatically).
-        species_id = id_by_atom[a] if id_by_atom is not None else id(pawdata)
-        f_gM = np.ascontiguousarray(rshe.f_gM, dtype=np.float64)
-        scale = max(float(np.max(np.abs(f_gM))), 1.0) if f_gM.size else 1.0
-        q_fgM = np.round(f_gM / (scale * 1e-6)).astype(np.int64)
-        rshe_key = (
-            species_id,
-            id(pawdata),
-            tuple(int(L) for L in rshe.L_M),
-            f_gM.shape,
-            hashlib.blake2b(q_fgM.tobytes(), digest_size=16).digest(),
-        )
-        bucket = Fbar_buckets.get(rshe_key)
-        r_idx = None
-        if bucket is not None:
-            for ref_f, cand_idx in bucket:
-                if np.allclose(f_gM, ref_f, rtol=1e-7, atol=1e-9):
-                    r_idx = cand_idx
-                    break
-        if r_idx is None:
-            Fbar_Gii = np.ascontiguousarray(
-                calculate_matrix_element_correction(
-                    qG_Gv, pawdata, rshe, comm=comm,
-                    _shared_cache=shared_cache))
-            r_idx = len(Fbar_rGii)
-            Fbar_rGii.append(Fbar_Gii)
-            Fbar_buckets.setdefault(rshe_key, []).append((f_gM, r_idx))
-        r_by_atom.append(r_idx)
+    for a in unique_atoms:
+        Fbar_Gii = np.ascontiguousarray(
+            calculate_matrix_element_correction(
+                qG_Gv, pawdata_a.by_atom[a], rshe_a[a], comm=comm,
+                _shared_cache=shared_cache))
+        Fbar_rGii.append(Fbar_Gii)
 
     if len(spos_ac) > 0:
         pos_av = spos_ac @ qpd.gd.cell_cv
@@ -1089,5 +1100,4 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
     else:
         x_aG = np.zeros((0, len(qG_Gv)), dtype=complex)
 
-    return MatrixElementPAWCorrectionData(
-        Fbar_rGii, np.asarray(r_by_atom), x_aG)
+    return MatrixElementPAWCorrectionData(Fbar_rGii, r_by_atom_arr, x_aG)

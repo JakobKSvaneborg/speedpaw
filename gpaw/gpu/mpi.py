@@ -13,8 +13,12 @@ class _PinnedSlot:
         self._raw: np.ndarray | None = None
         self._nbytes = 0
         self._is_pinned = False
+        self._h2d_event = None
 
     def get(self, shape, dtype) -> np.ndarray:
+        if self._h2d_event is not None:
+            self._h2d_event.synchronize()
+            self._h2d_event = None
         dt = np.dtype(dtype)
         count = 1
         for s in shape:
@@ -93,9 +97,18 @@ def copy_from_host_buffer(array, host_buf: np.ndarray) -> None:
     if isinstance(array, np.ndarray):
         array[...] = host_buf
     elif cupy_is_fake:
-        array.set(host_buf)
+        if (array.ndim > 0 and array.flags.c_contiguous and
+                host_buf.flags.c_contiguous):
+            array.set(host_buf)
+        else:
+            array[...] = cp.asarray(host_buf)
     else:
-        array.set(host_buf)
+        if (array.ndim > 0 and array.flags.c_contiguous and
+                host_buf.flags.c_contiguous):
+            array.set(host_buf)
+            cp.cuda.get_current_stream().synchronize()
+        else:
+            array[...] = cp.asarray(host_buf)
 
 
 class CuPyMPI:
@@ -285,7 +298,7 @@ class CuPyMPI:
             return self.comm.wait(request)
         self.comm.wait(request.request)
         if request.target is not None:
-            request.target.set(request.buffer)
+            copy_from_host_buffer(request.target, request.buffer)
             request.target = None
 
     def waitall(self, requests):
@@ -294,7 +307,7 @@ class CuPyMPI:
         self.comm.waitall(raw)
         for request in requests:
             if isinstance(request, CuPyRequest) and request.target is not None:
-                request.target.set(request.buffer)
+                copy_from_host_buffer(request.target, request.buffer)
                 request.target = None
 
     def test(self, request):
@@ -302,7 +315,7 @@ class CuPyMPI:
             return self.comm.test(request)
         done = self.comm.test(request.request)
         if done and request.target is not None:
-            request.target.set(request.buffer)
+            copy_from_host_buffer(request.target, request.buffer)
             request.target = None
         return done
 
@@ -314,7 +327,7 @@ class CuPyMPI:
             for request in requests:
                 if isinstance(request, CuPyRequest) and (
                         request.target is not None):
-                    request.target.set(request.buffer)
+                    copy_from_host_buffer(request.target, request.buffer)
                     request.target = None
         return done
 

@@ -639,7 +639,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                 data_nX = psit_nX.matrix.gather()  # gather n
                 if data_nX is not None:
                     # XXX PW-gamma-point mode: float or complex matrix.dtype?
-                    return data_nX.data.view(
+                    return as_np(data_nX.data).view(
                         psit_nX.data.dtype).reshape(
                             (-1,) + psit_nX.data.shape[1:])
             return None

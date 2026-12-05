@@ -166,9 +166,15 @@ class _LazyProjectionsStore:
                         if not rest:
                             return sub
                         if isinstance(item[0], numbers.Integral):
-                            return np.ascontiguousarray(sub[rest]).copy()
-                        return np.ascontiguousarray(
-                            sub[(slice(None), *rest)]).copy()
+                            val = sub[rest]
+                            return (val.copy() if isinstance(val, np.ndarray)
+                                    else val)
+                        basic_types = (slice, type(Ellipsis), type(None),
+                                       numbers.Integral)
+                        if isinstance(item[0], slice) or all(
+                                isinstance(r, basic_types) for r in rest):
+                            return np.ascontiguousarray(
+                                sub[(slice(None), *rest)]).copy()
             else:
                 reader = self._ensure_reader()
                 proxy = reader.wave_functions.proxy('projections', *index)
@@ -288,6 +294,9 @@ class _LazyProjections(Mapping):
 
     def toarraydict(self):
         return self._materialize_projections().toarraydict()
+
+    def redist(self, atom_partition) -> Projections:
+        return self._materialize_projections().redist(atom_partition)
 
     def as_dict_on_master(self, n1: int, n2: int):
         if self.bcomm.size == 1 and self.atom_partition.comm.size == 1:

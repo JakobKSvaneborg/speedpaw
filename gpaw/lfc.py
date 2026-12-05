@@ -698,12 +698,16 @@ class LocalizedFunctionsCollection(BaseLFC):
             # assert q == -1
             assert a_xG.ndim == 3
             assert a_xG.dtype == float
-            self._normalized_derivative(a_xG, c_axiv)
+            a_cpu = (a_xG if self.xp is np
+                     else np.ascontiguousarray(as_np(a_xG)))
+            self._normalized_derivative(a_cpu, c_axiv)
             return
 
         dtype = a_xG.dtype
+        a_xG_cpu = (a_xG if self.xp is np
+                    else np.ascontiguousarray(as_np(a_xG)))
 
-        xshape = a_xG.shape[:-3]
+        xshape = a_xG_cpu.shape[:-3]
         c_xMv = np.zeros(xshape + (self.Mmax, 3), dtype)
         cspline_M = []
         for a in self.atom_indices:
@@ -712,7 +716,7 @@ class LocalizedFunctionsCollection(BaseLFC):
                 cspline_M.extend([spline.spline] * nm)
 
         gd = self.gd
-        self.lfc.derivative(a_xG, c_xMv, np.ascontiguousarray(gd.h_cv),
+        self.lfc.derivative(a_xG_cpu, c_xMv, np.ascontiguousarray(gd.h_cv),
                             gd.n_c, cspline_M,
                             gd.beg_c, self.pos_Wv, q)
 
@@ -751,9 +755,10 @@ class LocalizedFunctionsCollection(BaseLFC):
             M2 = M1 + sphere.Mmax
             if c_xiv is not None:
                 if len(sphere.ranks) > 0:
-                    c_xiv[:] = c_xMv[..., M1:M2, :] + c_arxiv[a].sum(axis=0)
+                    val = c_xMv[..., M1:M2, :] + c_arxiv[a].sum(axis=0)
                 else:
-                    c_xiv[:] = c_xMv[..., M1:M2, :]
+                    val = c_xMv[..., M1:M2, :]
+                c_xiv[:] = val if self.xp is np else as_xp(val, self.xp)
             M1 = M2
 
         for request in srequests:
@@ -816,7 +821,8 @@ class LocalizedFunctionsCollection(BaseLFC):
                 nm = 2 * spline.get_angular_momentum_number() + 1
                 cspline_M.extend([spline.spline] * nm)
         gd = self.gd
-        self.lfc.normalized_derivative(a_G, c_Mv,
+        a_cpu = a_G if self.xp is np else np.ascontiguousarray(as_np(a_G))
+        self.lfc.normalized_derivative(a_cpu, c_Mv,
                                        np.ascontiguousarray(gd.h_cv), gd.n_c,
                                        cspline_M,
                                        gd.beg_c, self.pos_Wv)
@@ -862,12 +868,14 @@ class LocalizedFunctionsCollection(BaseLFC):
                     c_Lv = c_Mv[M1:M2, :3]
                     b_Lv = c_Mv[M1:M2, 3:6]
                     A0 = c_Mv[M1, 6]
-                    c_iv[0, :] = (I / I0 * c_Lv[0] -
-                                  I / I0**2 * b_Lv[0] * A0)
-                    c_iv[1:, :] = (c_Lv[1:] -
-                                   np.outer(I_L[1:] / I0, c_Lv[0]) -
-                                   A0 / I0 * b_Lv[1:] +
-                                   A0 / I0**2 * np.outer(I_L[1:], b_Lv[0]))
+                    val = np.empty((M2 - M1, 3), dtype=c_iv.dtype)
+                    val[0, :] = (I / I0 * c_Lv[0] -
+                                 I / I0**2 * b_Lv[0] * A0)
+                    val[1:, :] = (c_Lv[1:] -
+                                  np.outer(I_L[1:] / I0, c_Lv[0]) -
+                                  A0 / I0 * b_Lv[1:] +
+                                  A0 / I0**2 * np.outer(I_L[1:], b_Lv[0]))
+                    c_iv[:] = val if self.xp is np else as_xp(val, self.xp)
                 else:
                     c_iv[:] = 0.0
 
@@ -1073,50 +1081,41 @@ class SparseDisplacedPotentialMatrices:
                 out[x] = self._get_single(x)
         return out if self.xp is np else self.xp.asarray(out)
 
+    def _accumulate_kpt_cpu(self, kpt_c: np.ndarray,
+                            out_MM_data: np.ndarray) -> None:
+        out_MM_data.real[:] = self.V_0
+        out_MM_data.imag[:] = 0.0
+        if len(self.sdisp_xc) <= 1:
+            return
+        phase_x = np.exp(-2j * np.pi * (self.sdisp_xc[1:] @ kpt_c))
+        for x in range(1, len(self.sdisp_xc)):
+            V_sub = self.V_sub[x]
+            if V_sub is None or V_sub.size == 0:
+                continue
+            ph = 2.0 * phase_x[x - 1]
+            r_slices = self.row_slices_x[x]
+            c_slices = self.col_slices_x[x]
+            if len(r_slices) == 1 and len(c_slices) == 1:
+                r0, r1, ri0, ri1 = r_slices[0]
+                c0, c1, ci0, ci1 = c_slices[0]
+                out_MM_data[r0:r1, c0:c1] += ph * V_sub[ri0:ri1, ci0:ci1]
+            else:
+                scaled = ph * V_sub
+                for r0, r1, ri0, ri1 in r_slices:
+                    dst_r = out_MM_data[r0:r1]
+                    src_r = scaled[ri0:ri1]
+                    for c0, c1, ci0, ci1 in c_slices:
+                        dst_r[:, c0:c1] += src_r[:, ci0:ci1]
+
     def accumulate_kpt(self, kpt_c: np.ndarray, out_MM_data) -> None:
         if self.Mloc == 0 or self.Mmax == 0:
             return
         if self.xp is np:
-            out_MM_data.real[:] = self.V_0
-            out_MM_data.imag[:] = 0.0
-            if len(self.sdisp_xc) <= 1:
-                return
-            phase_x = np.exp(-2j * np.pi * (self.sdisp_xc[1:] @ kpt_c))
-            for x in range(1, len(self.sdisp_xc)):
-                V_sub = self.V_sub[x]
-                if V_sub is None or V_sub.size == 0:
-                    continue
-                ph = 2.0 * phase_x[x - 1]
-                r_slices = self.row_slices_x[x]
-                c_slices = self.col_slices_x[x]
-                if len(r_slices) == 1 and len(c_slices) == 1:
-                    r0, r1, ri0, ri1 = r_slices[0]
-                    c0, c1, ci0, ci1 = c_slices[0]
-                    out_MM_data[r0:r1, c0:c1] += ph * V_sub[ri0:ri1, ci0:ci1]
-                else:
-                    scaled = ph * V_sub
-                    for r0, r1, ri0, ri1 in r_slices:
-                        dst_r = out_MM_data[r0:r1]
-                        src_r = scaled[ri0:ri1]
-                        for c0, c1, ci0, ci1 in c_slices:
-                            dst_r[:, c0:c1] += src_r[:, ci0:ci1]
+            self._accumulate_kpt_cpu(kpt_c, out_MM_data)
         else:
-            xp = self.xp
-            out_MM_data[:] = xp.asarray(self.V_0)
-            if len(self.sdisp_xc) <= 1:
-                return
-            phase_x = np.exp(-2j * np.pi * (self.sdisp_xc[1:] @ kpt_c))
-            for x in range(1, len(self.sdisp_xc)):
-                V_sub = self.V_sub[x]
-                if V_sub is None or V_sub.size == 0:
-                    continue
-                ph = 2.0 * phase_x[x - 1]
-                scaled = xp.asarray(ph * V_sub)
-                for r0, r1, ri0, ri1 in self.row_slices_x[x]:
-                    dst_r = out_MM_data[r0:r1]
-                    src_r = scaled[ri0:ri1]
-                    for c0, c1, ci0, ci1 in self.col_slices_x[x]:
-                        dst_r[:, c0:c1] += src_r[:, ci0:ci1]
+            tmp_MM = np.empty((self.Mloc, self.Mmax), dtype=complex)
+            self._accumulate_kpt_cpu(kpt_c, tmp_MM)
+            out_MM_data[:] = self.xp.asarray(tmp_MM)
 
 
 class BasisFunctions(LocalizedFunctionsCollection):
@@ -1457,9 +1456,13 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 nm = 2 * spline.get_angular_momentum_number() + 1
                 cspline_M.extend([spline.spline] * nm)
         gd = self.gd
+        vt_cpu = np.ascontiguousarray(as_np(vt_G))
+        is_np_dst = isinstance(DVt_vMM, np.ndarray)
+        DVt_cpu = (DVt_vMM if is_np_dst
+                   else np.ascontiguousarray(as_np(DVt_vMM)))
         for v in range(3):
             self.lfc.calculate_potential_matrix_derivative(
-                vt_G, DVt_vMM[v],
+                vt_cpu, DVt_cpu[v],
                 np.ascontiguousarray(gd.h_cv),
                 gd.n_c, q, v,
                 np.array(cspline_M),
@@ -1467,6 +1470,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 self.pos_Wv,
                 self.Mstart,
                 self.Mstop)
+        if not is_np_dst:
+            DVt_vMM[:] = as_xp(DVt_cpu, self.xp)
 
     def calculate_force_contribution(self, vt_G, rhoT_MM, q):
         """Calculate derivatives of potential matrix elements.
@@ -1482,6 +1487,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
         Results are added to DVt_vMM.
         """
+        vt_G = np.ascontiguousarray(as_np(vt_G))
+        rhoT_MM = np.ascontiguousarray(as_np(rhoT_MM))
         assert np.all(vt_G.shape == self.gd.n_c)
         cspline_M = getattr(self, '_cspline_M_arr', None)
         if cspline_M is None:

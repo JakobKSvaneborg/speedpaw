@@ -455,7 +455,7 @@ class PWLFC:  # (BaseLFC)
         self.initialize()
 
         xp = self.xp
-        self._spos_ac = np.asarray(spos_ac, dtype=np.float64)
+        self._spos_ac = np.array(spos_ac, dtype=np.float64, copy=True)
 
         if self.real:
             self.eikR_a = xp.ones(len(spos_ac),
@@ -961,9 +961,9 @@ class PWLFC:  # (BaseLFC)
         f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
 
         a_2d = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
-        is_scalar = isinstance(c_axi, float)
+        is_scalar = isinstance(c_axi, (float, int, np.number))
         c_flat = (None if is_scalar else
-                  {a: c_axi[a].reshape((nx, -1))
+                  {a: xp.asarray(c_axi[a]).reshape((nx, -1))
                    for a, _, _ in self.my_indices})
 
         for tile in tiles:
@@ -1007,10 +1007,10 @@ class PWLFC:  # (BaseLFC)
             return c_axi
         xshape = a_xG.shape[:-1]
         nx = prod(xshape)
-        if nx == 0:
-            return
         if c_axi is None:
             c_axi = self.dict(xshape)
+        if nx == 0:
+            return c_axi
         if self._use_atom_blocking(nx):
             return self._integrate_atom_blocked(
                 a_xG, c_axi, add_to, xshape, nx)
@@ -1140,10 +1140,10 @@ class PWLFC:  # (BaseLFC)
         xp = self.xp
         xshape = a_xG.shape[:-1]
         nx = prod(xshape)
-        if nx == 0:
-            return
         if c_axiv is None:
             c_axiv = self.dict(xshape, derivative=True)
+        if nx == 0:
+            return c_axiv
         if self.nI == 0:
             return c_axiv
         if self._use_atom_blocking(nx):
@@ -1594,7 +1594,8 @@ class PWLFC:  # (BaseLFC)
                         .reshape((3, 3, wnx, nI_t)))
                     for a_glob, tI1, tI2 in tile.local_indices:
                         ca = c_axi[a_glob]
-                        if hasattr(ca, 'reshape'):
+                        if (getattr(ca, 'ndim', 0) > 0
+                                and ca.size > (tI2 - tI1)):
                             ca_w = ca.reshape((nx, -1))[x1:x2]
                         else:
                             ca_w = ca

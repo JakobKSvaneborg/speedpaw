@@ -5,6 +5,7 @@ from math import pi
 import numpy as np
 
 from gpaw.core import UGDesc
+from gpaw.gpu import as_np
 from gpaw.new import spinsum, trace, zips
 from gpaw.new.pot_calc import PotentialCalculator
 from gpaw.mpi import serial_comm
@@ -174,11 +175,12 @@ class FDPotentialCalculator(PotentialCalculator):
         F_avL = self.ghat_aLr.derivative(potential.vHt_x)
         force_av = np.zeros((len(Q_aL), 3))
         for a, dF_vL in F_avL.items():
-            force_av[a] += dF_vL @ Q_aL[a]
+            force_av[a] += as_np(dF_vL @ Q_aL[a])
 
         ext_force_av = np.zeros((len(self.setups), 3))
         for ext in self.extensions:
-            ext_force_av += ext.force_contribution(nt_r, potential.vHt_x)
+            ext_force_av += as_np(
+                ext.force_contribution(nt_r, potential.vHt_x))
 
         return (force_av,
                 density.nct_aX.derivative(vt_R),

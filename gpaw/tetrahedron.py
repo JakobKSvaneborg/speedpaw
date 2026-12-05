@@ -400,7 +400,8 @@ def weights(eig_in: Array2D, i_ktq: Array3D, improved=False) -> Array2D:
                     f_Tq[mask_T] += (
                         d_T * (e_Tq.sum(1) - 4 * e_Tq.T)).T / 40
 
-        mask4_T = ~mask0_T & ~mask1_T & ~mask2_T & ~mask3_T
+        mask4_T = (~mask0_T & ~mask1_T & ~mask2_T & ~mask3_T
+                   & (eig_Tq[:, 0] < 0.0))
         f_Tq[mask4_T] += 0.25
 
         f_ktnc = f_Tq.reshape((nbzk, 6, bw, 4))

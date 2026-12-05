@@ -64,7 +64,8 @@ def _align_pw_blocksize(target: int, S: int, max_allowed: int) -> int:
         return max(1, max_allowed)
     # For S > 128, find a clean divisor of S within cap to avoid O(S^3)
     # block eigensolves while preserving load balance without a cliff at 129.
-    cap = min(max_allowed, 128) if max_allowed > 0 else 128
+    cap = min(max_allowed, max(128, target)) if max_allowed > 0 else max(
+        128, target)
     best_ge = None
     best_le = 1
     limit = min(cap, int(S**0.5))

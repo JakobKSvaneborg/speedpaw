@@ -473,13 +473,17 @@ def collect_eigelvalues(eig_un: np.ndarray,
     weight_U[U1:U2] = weight_u
     kpt_comm.sum(weight_U, 0)
 
-    if bd.comm.size == 1:
+    if bd.comm.size == 1 and isinstance(eig_un, np.ndarray):
         if kpt_comm.size == 1:
             eig_Un = (np.asarray(eig_un, dtype=float).copy()
                       if nU > 0 else np.zeros((0, 0)))
             return eig_Un, weight_U, nu_r
         if nU > 0:
             nbands = kpt_comm.max_scalar(eig_un.shape[1] if len(eig_un) else 0)
+            if nbands == 0:
+                eig_Un = (np.zeros((nU, 0), dtype=float)
+                          if kpt_comm.rank == 0 else np.zeros((0, 0)))
+                return eig_Un, weight_U, nu_r
             if nU * nbands * 8 <= 32 * 1024 * 1024:
                 buf_Un = np.zeros((nU, nbands), dtype=float)
                 if len(eig_un):
@@ -520,15 +524,19 @@ def distribute_occupation_numbers(f_Un: np.ndarray,  # input
     * U: global (k-point, spin) pair
     * r: kpt_comm rank
     """
-    if bd.comm.size == 1:
+    if bd.comm.size == 1 and isinstance(f_un, np.ndarray):
         if kpt_comm.size == 1:
-            if len(f_un) and f_Un is not None:
+            if len(f_un) and f_Un is not None and f_un.shape[1] > 0:
                 f_un[:] = f_Un
             return
         nU = int(nu_r.sum())
         if nU > 0:
             nbands = kpt_comm.max_scalar(f_un.shape[1] if len(f_un) else 0)
             if nbands == 0:
+                return
+            has_f = bool(kpt_comm.sum_scalar(
+                int(kpt_comm.rank == 0 and f_Un is not None)))
+            if not has_f:
                 return
             if nU * nbands * 8 <= 32 * 1024 * 1024:
                 U1 = int(nu_r[:kpt_comm.rank].sum())

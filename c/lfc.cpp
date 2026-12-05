@@ -1212,6 +1212,18 @@ PyObject* active_x_masks(LFCObject *lfc, PyObject *args)
         n_x_map = (int)PyArray_SIZE((PyArrayObject*)x_map_obj);
     }
 
+    int req_M = 0;
+    for (int W = 0; W < lfc->nW; W++) {
+        int end_M = lfc->volume_W[W].M + lfc->volume_W[W].nm;
+        if (end_M > req_M)
+            req_M = end_M;
+    }
+    if (Mstart < 0 || (lfc->nW > 0 && nM < req_M)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "active_x_masks Mstart/nM out of bounds for LFC.");
+        return NULL;
+    }
+
     int Mloc = MAX(0, Mstop - Mstart);
     npy_intp rdims[2] = {MAX(0, n_x_out), Mloc};
     npy_intp cdims[2] = {MAX(0, n_x_out), MAX(0, nM)};
@@ -2008,7 +2020,7 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
             C_buf.resize((size_t)nM_row * nM_a);
 #ifndef GPAW_WITHOUT_BLAS
             double one = 1.0, zero = 0.0;
-            dgemm_("T", "N", &ni, &nM_row, &ni, &one,
+            dgemm_("N", "N", &ni, &nM_row, &ni, &one,
                    dH, &ni, P1, &ni, &zero, PB_buf.data(), &ni);
             dgemm_("T", "N", &nM_a, &nM_row, &ni, &one,
                    P_loc, &ni, PB_buf.data(), &ni, &zero, C_buf.data(), &nM_a);
@@ -2059,7 +2071,7 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
         const double_complex* dH_flat = (const double_complex*)PyArray_DATA(dH_flat_obj);
         double_complex* out_MM = (double_complex*)PyArray_DATA(out_obj);
 
-        auto run_atom_c = [&](int a, std::vector<double_complex>& P1_conj,
+        auto run_atom_c = [&](int a,
                               std::vector<double_complex>& PB_buf,
                               std::vector<double_complex>& C_buf, LFCLock* lk) {
             const npy_int64* m = meta + (size_t)a * 7;
@@ -2074,16 +2086,16 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
             const double_complex* dH = dH_flat + d_off;
             const int* cols = col_flat + c_off;
 
-            P1_conj.resize((size_t)nM_row * ni);
-            for (size_t k = 0; k < (size_t)nM_row * ni; k++)
-                P1_conj[k] = double_complex(creal(P1[k]), -cimag(P1[k]));
             PB_buf.resize((size_t)nM_row * ni);
             C_buf.resize((size_t)nM_row * nM_a);
 #ifndef GPAW_WITHOUT_BLAS
             double_complex one(1.0, 0.0), zero(0.0, 0.0);
-            myzgemm("T", "N", &ni, &nM_row, &ni, &one,
+            myzgemm("N", "N", &ni, &nM_row, &ni, &one,
                     const_cast<double_complex*>(dH), &ni,
-                    P1_conj.data(), &ni, &zero, PB_buf.data(), &ni);
+                    const_cast<double_complex*>(P1), &ni,
+                    &zero, PB_buf.data(), &ni);
+            for (size_t k = 0; k < (size_t)nM_row * ni; k++)
+                PB_buf[k] = double_complex(creal(PB_buf[k]), -cimag(PB_buf[k]));
             myzgemm("T", "N", &nM_a, &nM_row, &ni, &one,
                     const_cast<double_complex*>(P_loc), &ni,
                     PB_buf.data(), &ni, &zero, C_buf.data(), &nM_a);
@@ -2092,8 +2104,9 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
                 for (int j = 0; j < ni; j++) {
                     double_complex s(0.0, 0.0);
                     for (int i = 0; i < ni; i++)
-                        s += P1_conj[(size_t)r * ni + i] * dH[(size_t)i * ni + j];
-                    PB_buf[(size_t)r * ni + j] = s;
+                        s += P1[(size_t)r * ni + i] * dH[(size_t)i * ni + j];
+                    PB_buf[(size_t)r * ni + j] =
+                        double_complex(creal(s), -cimag(s));
                 }
                 for (int c = 0; c < nM_a; c++) {
                     double_complex s(0.0, 0.0);
@@ -2117,16 +2130,16 @@ PyObject* sparse_block_diag_product(PyObject* /*self*/, PyObject* args)
         };
 
         if (!use_omp) {
-            std::vector<double_complex> P1_conj, PB_buf, C_buf;
+            std::vector<double_complex> PB_buf, C_buf;
             for (int a = 0; a < nat; a++)
-                run_atom_c(a, P1_conj, PB_buf, C_buf, nullptr);
+                run_atom_c(a, PB_buf, C_buf, nullptr);
         } else {
             #pragma omp parallel
             {
-                std::vector<double_complex> P1_conj, PB_buf, C_buf;
+                std::vector<double_complex> PB_buf, C_buf;
                 #pragma omp for schedule(dynamic, 1)
                 for (int a = 0; a < nat; a++)
-                    run_atom_c(a, P1_conj, PB_buf, C_buf, locks.data());
+                    run_atom_c(a, PB_buf, C_buf, locks.data());
             }
         }
     }
@@ -3834,6 +3847,16 @@ PyObject* calculate_potential_matrix_derivative(LFCObject *lfc, PyObject *args)
                         &pos_Wc_obj, &Mstart, &Mstop))
     return NULL;
 
+  if (!PyArray_Check(vt_G_obj) || !PyArray_ISCARRAY_RO(vt_G_obj) ||
+      !PyArray_Check(DVt_MM_obj) || !PyArray_ISCARRAY(DVt_MM_obj) ||
+      !PyArray_Check(h_cv_obj) || !PyArray_ISCARRAY_RO(h_cv_obj) ||
+      !PyArray_Check(n_c_obj) || !PyArray_Check(beg_c_obj) ||
+      !PyArray_Check(spline_obj_M_obj) || !PyArray_Check(pos_Wc_obj)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "calculate_potential_matrix_derivative expects contiguous NumPy arrays.");
+    return NULL;
+  }
+
   const double* vt_G = (const double*)PyArray_DATA(vt_G_obj);
   const double* h_cv = (const double*)PyArray_DATA(h_cv_obj);
   const long* n_c = (const long*)PyArray_DATA(n_c_obj);
@@ -4240,6 +4263,17 @@ PyObject* calculate_potential_matrix_force_contribution(LFCObject *lfc, PyObject
                         &spline_obj_M_obj, &beg_c_obj,
                         &pos_Wc_obj, &Mstart, &Mstop))
     return NULL;
+
+  if (!PyArray_Check(vt_G_obj) || !PyArray_ISCARRAY_RO(vt_G_obj) ||
+      !PyArray_Check(rho_MM_obj) || !PyArray_ISCARRAY_RO(rho_MM_obj) ||
+      !PyArray_Check(F_M_obj) || !PyArray_ISCARRAY(F_M_obj) ||
+      !PyArray_Check(h_cv_obj) || !PyArray_ISCARRAY_RO(h_cv_obj) ||
+      !PyArray_Check(n_c_obj) || !PyArray_Check(beg_c_obj) ||
+      !PyArray_Check(spline_obj_M_obj) || !PyArray_Check(pos_Wc_obj)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "calculate_potential_matrix_force_contribution expects contiguous NumPy arrays.");
+    return NULL;
+  }
 
   const double* vt_G = (const double*)PyArray_DATA(vt_G_obj);
   const double* h_cv = (const double*)PyArray_DATA(h_cv_obj);

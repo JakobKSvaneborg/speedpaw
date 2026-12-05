@@ -10,10 +10,11 @@ from ase.io.ulm import Writer
 from ase.units import Bohr, Ha
 
 from gpaw.core import UGArray
-from gpaw.core.atom_arrays import AtomArrays
+from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
+                                   AtomDistribution)
 from gpaw.gpu import as_np
 # from gpaw.gpu.mpi import CuPyMPI
-from gpaw.mpi import MPIComm, serial_comm
+from gpaw.mpi import MPIComm, receive, send, serial_comm
 from gpaw.new import prod, zips
 from gpaw.new.brillouin import IBZ
 from gpaw.new.potential import Potential
@@ -296,24 +297,62 @@ class IBZWaveFunctions(Generic[WFT]):
                                        spin=0,
                                        grid_spacing=0.05,
                                        skip_paw_correction=False):
-        wfs = self.get_wfs_on_master(kpt=kpt, spin=spin, n1=band, n2=band + 1)
-        if wfs is None:
-            return None
-
-        if isinstance(wfs, PWFDWaveFunctions):
+        if isinstance(self._wfs_u[0], PWFDWaveFunctions):
+            wfs = self.get_wfs_on_master(
+                kpt=kpt, spin=spin, n1=band, n2=band + 1)
+            if wfs is None:
+                return None
             psit_X = wfs.psit_nX[0].to_pbc_grid()
+            P_ai = None if skip_paw_correction else wfs.P_ani[:, 0]
+            setups = wfs.setups
+            relpos_ac = wfs.relpos_ac
         else:
-            # LCAO mode
-            # we only have one band in wfs by construction
-            psit_X = wfs.to_uniform_grid(0, 1)[0].to_pbc_grid()
+            krank = self.rank_ks[kpt][spin]
+            psit_X = None
+            P_ai = None
+            wfs0 = self._wfs_u[0]
+            setups = wfs0.setups
+            relpos_ac = wfs0.relpos_ac
+            if krank == self.kpt_comm.rank:
+                wfs = self._get_wfs(kpt, spin)
+                psit_bR = wfs.to_uniform_grid(band, band + 1)
+                psit_ser = psit_bR.to_xp(np).gather()
+                P_ani_ser = None
+                if not skip_paw_correction:
+                    wfs1 = wfs.collect_bands(band, band + 1)
+                    if wfs1 is not None:
+                        P_ani_ser = wfs1.P_ani.to_xp(np).gather()
+                if wfs.domain_band_comm.rank == 0:
+                    P_data = (None if P_ani_ser is None
+                              else as_np(P_ani_ser.data))
+                    if krank > 0:
+                        send((psit_ser, P_data), 0, self.kpt_comm)
+                        return None
+                    psit_X = psit_ser[0].to_pbc_grid()
+                    if P_ani_ser is not None:
+                        P_ai = P_ani_ser[:, 0]
+            elif self.comm.rank == 0:
+                psit_ser, P_data = receive(krank, self.kpt_comm)
+                psit_X = psit_ser[0].to_pbc_grid()
+                if P_data is not None:
+                    layout = AtomArraysLayout(
+                        [s.ni for s in setups],
+                        atomdist=AtomDistribution.from_number_of_atoms(
+                            len(setups), serial_comm),
+                        dtype=self.dtype)
+                    P_ani_ser = layout.empty(P_data.shape[:-1])
+                    P_ani_ser.data[:] = P_data
+                    P_ai = P_ani_ser[:, 0]
+            if psit_X is None:
+                return None
 
         grid = psit_X.desc.uniform_grid_with_grid_spacing(grid_spacing)
         psi_r = psit_X.interpolate(grid=grid)
 
         if not skip_paw_correction:
-            dphi_aj = wfs.setups.partial_wave_corrections()
-            dphi_air = grid.atom_centered_functions(dphi_aj, wfs.relpos_ac)
-            dphi_air.add_to(psi_r, wfs.P_ani[:, 0])
+            dphi_aj = setups.partial_wave_corrections()
+            dphi_air = grid.atom_centered_functions(dphi_aj, relpos_ac)
+            dphi_air.add_to(psi_r, P_ai)
 
         return psi_r
 

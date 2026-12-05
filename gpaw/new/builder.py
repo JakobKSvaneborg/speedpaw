@@ -191,6 +191,8 @@ class DFTComponentsBuilder:
             nao = self.setups.nao
             allow_band = (
                 es_name not in ('etdm-fdpw', 'hybrid-lcao', 'scissors')
+                and (type(params.eigensolver).__name__
+                     != 'HybridLCAOEigensolver')
                 and self.ncomponents < 4
                 and (
                     (not is_lcao and es_name != 'lcao')
@@ -529,7 +531,8 @@ class DFTComponentsBuilder:
 
             if have_projections:
                 P_ani.scatter_from(data)  # distribute over atoms
-                wfs._P_ani = P_ani
+                wfs._P_ani = (
+                    P_ani.to_xp(self.xp) if self.xp is not np else P_ani)
             else:
                 wfs._P_ani = None
 
@@ -558,13 +561,13 @@ def _valid_domain_for_size(size_c, domain: int, mode: str) -> bool:
 
 def _available_rank_memory_bytes(xp: ModuleType, comm: MPIComm) -> int | None:
     """Return conservative available memory per rank in bytes, or None."""
-    avail: float | None = None
+    avail: float = -1.0
     if xp is not np:
         try:
             free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
             avail = float(free_bytes)
         except Exception:
-            return None
+            avail = -1.0
     else:
         mem_avail_bytes: int | None = None
         try:
@@ -583,19 +586,19 @@ def _available_rank_memory_bytes(xp: ModuleType, comm: MPIComm) -> int | None:
                     mem_avail_bytes = int(pages) * int(psize)
             except (AttributeError, ValueError, OSError):
                 mem_avail_bytes = None
-        if mem_avail_bytes is None:
-            return None
-        local_ranks = max(1, min(comm.size, os.cpu_count() or comm.size))
-        per_rank = mem_avail_bytes // local_ranks
-        try:
-            soft, _ = resource.getrlimit(resource.RLIMIT_AS)
-            if soft > 0 and soft != resource.RLIM_INFINITY:
-                per_rank = min(per_rank, int(soft))
-        except (ValueError, OSError):
-            pass
-        avail = float(per_rank)
+        if mem_avail_bytes is not None:
+            local_ranks = max(1, min(comm.size, os.cpu_count() or comm.size))
+            per_rank = mem_avail_bytes // local_ranks
+            try:
+                soft, _ = resource.getrlimit(resource.RLIMIT_AS)
+                if soft > 0 and soft != resource.RLIM_INFINITY:
+                    per_rank = min(per_rank, int(soft))
+            except (ValueError, OSError):
+                pass
+            avail = float(per_rank)
 
-    return int(comm.min_scalar(avail))
+    min_avail = comm.min_scalar(avail)
+    return int(min_avail) if min_avail >= 0.0 else None
 
 
 def _estimate_rank_memory_bytes(nibzkpts: int,
@@ -606,16 +609,25 @@ def _estimate_rank_memory_bytes(nibzkpts: int,
                                 mode: str,
                                 nao: int | None = None) -> int:
     n_gpts = int(np.prod(size_c))
-    wf_elems = max(1, n_gpts // 4 if mode == 'pw' else n_gpts)
-    wf_band_bytes = wf_elems * 16
     nk_local = (max(1, nibzkpts) + max(1, kpt_size) - 1) // max(1, kpt_size)
     db = max(1, domain_band)
+    if mode == 'lcao':
+        n_basis = max(1, nao or 1)
+        wf_elems = n_basis
+        wf_band_bytes = wf_elems * 16
+        wfs_mem = nk_local * nbands * wf_band_bytes
+        work_mem = 4 * nbands * wf_band_bytes
+        subspace_mem = 128 * nbands * nbands
+        grid_mem = (12 * n_gpts * 8) // db
+        lcao_mem = (nk_local * 32 + 64) * n_basis * n_basis
+        return int(wfs_mem + work_mem + subspace_mem + grid_mem + lcao_mem)
+    wf_elems = max(1, n_gpts // 4 if mode == 'pw' else n_gpts)
+    wf_band_bytes = wf_elems * 16
     wfs_mem = (nk_local * nbands * wf_band_bytes) // db
     work_mem = (4 * nbands * wf_band_bytes) // db
     subspace_mem = (128 * nbands * nbands) // db
     grid_mem = (128 * n_gpts) // db
-    lcao_mem = ((64 * nao * nao) // db) if (mode == 'lcao' and nao) else 0
-    return int(wfs_mem + work_mem + subspace_mem + grid_mem + lcao_mem)
+    return int(wfs_mem + work_mem + subspace_mem + grid_mem)
 
 
 def _choose_band_parallelization(navail: int,
@@ -709,28 +721,37 @@ def create_communicators(comm: MPIComm,
                     nibzkpts, k_opt, parallelization.navail // k_opt,
                     nbands, size_c, mode, nao=nao)
                 if est_opt > headroom:
+                    def _can_split_db(db_size: int) -> bool:
+                        if _valid_domain_for_size(size_c, db_size, mode):
+                            return True
+                        return bool(
+                            allow_band_parallelization
+                            and compiled_with_sl()
+                            and xp is np
+                            and _choose_band_parallelization(
+                                db_size, nbands, size_c, mode, nao=nao) > 1)
+
                     k_candidates, _ = (
                         parallelization.find_kpt_parallelizations())
                     smaller = sorted(
                         (int(x) for x in k_candidates if int(x) < k_opt),
                         reverse=True)
+                    valid_smaller = [
+                        k_c for k_c in smaller
+                        if (parallelization.navail // k_c) > 1
+                        and _can_split_db(parallelization.navail // k_c)
+                    ]
                     chosen = None
-                    for k_cand in smaller:
+                    for k_cand in valid_smaller:
                         db = parallelization.navail // k_cand
-                        if db <= 1:
-                            continue
-                        if not _valid_domain_for_size(size_c, db, mode) and (
-                                not (allow_band_parallelization and
-                                     compiled_with_sl() and xp is np)):
-                            continue
                         est_cand = _estimate_rank_memory_bytes(
                             nibzkpts, k_cand, db, nbands, size_c, mode,
                             nao=nao)
                         if est_cand <= headroom:
                             chosen = k_cand
                             break
-                    if chosen is None and smaller:
-                        chosen = smaller[-1]
+                    if chosen is None and valid_smaller:
+                        chosen = valid_smaller[-1]
                     if chosen is not None:
                         k_opt = chosen
         parallelization.set(kpt=k_opt)

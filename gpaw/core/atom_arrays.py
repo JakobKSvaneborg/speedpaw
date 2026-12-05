@@ -729,10 +729,19 @@ class SparseAtomProjectors:
             blocks = {a: cp.asnumpy(b) for a, b in self.blocks_a.items()}
             col_xp = self.col_idx_a
         else:
-            blocks = {a: cp.asarray(b) for a, b in self.blocks_a.items()}
-            col_xp = {a: cp.asarray(c) for a, c in self.col_idx_a.items()}
+            blocks = {a: xp.asarray(b) for a, b in self.blocks_a.items()}
+            col_xp = {a: xp.asarray(c) for a, c in self.col_idx_a.items()}
         return SparseAtomProjectors(
             layout, self.nao, self.col_idx_a, blocks, col_idx_xp_a=col_xp)
+
+    def to_cpu(self):
+        return self.to_xp(np)
+
+    def copy(self):
+        blocks = {a: b.copy() for a, b in self.blocks_a.items()}
+        return SparseAtomProjectors(
+            self.layout, self.nao, self.col_idx_a, blocks,
+            col_idx_xp_a=self._col_idx_xp_a)
 
     def _get_cpp_buffers(self, M1: int, M2: int):
         key = (M1, M2)
@@ -815,12 +824,14 @@ class SparseAtomProjectors:
             i2 = int(np.searchsorted(cols_np, M2, side='left'))
             if i1 >= i2:
                 continue
-            P_loc = self.blocks_a[a]
-            cols = self._col_idx_xp_a[a]
+            P_loc = (xp.asarray(self.blocks_a[a]) if self.xp is not xp
+                     else self.blocks_a[a])
+            cols = (xp.asarray(cols_np) if self.xp is not xp
+                    else self._col_idx_xp_a[a])
             P1 = P_loc[i1:i2]
             dH = xp.asarray(block_aii[a], dtype=self.dtype)
-            C = (P1.conj() @ dH) @ P_loc.T
-            rows = cols[i1:i2] - M1
+            C = (P1 @ dH).conj() @ P_loc.T
+            rows = xp.asarray(cols_np[i1:i2] - M1)
             out_MM.data[rows[:, None], cols[None, :]] += C
 
 

@@ -359,19 +359,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             P_ni = P_occ_data[:, I1:I2]
             D_sii[self.spin] += ((P_ni.T.conj() * f_occ) @ P_ni).real
 
-    def gather_wave_function_coefficients(
-            self,
-            n1: int | None = None,
-            n2: int | None = None) -> np.ndarray | None:
-        if n1 is None and n2 is None:
-            C_nM = self.C_nM.gather()
-            if C_nM is not None:
-                return C_nM.data
-            return None
-        n1 = 0 if n1 is None else n1
-        n2 = self.nbands if n2 is None else n2
+    def _gather_band_coefficients(self, n1: int, n2: int) -> np.ndarray | None:
         if self.band_comm.size == 1:
-            return self.C_nM.data[n1:n2]
+            return as_np(self.C_nM.data[n1:n2])
         r1, r2 = self.C_nM.dist.my_row_range()
         o1 = max(r1, n1)
         o2 = min(r2, n2)
@@ -390,12 +380,27 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 if ro2 > ro1:
                     self.band_comm.receive(
                         out[ro1 - n1:ro2 - n1], rank, tag=41)
-            return out if self.xp is np else self.xp.asarray(out)
+            return out
         if o2 > o1:
             self.band_comm.send(
                 np.ascontiguousarray(as_np(self.C_nM.data[o1 - r1:o2 - r1])),
                 0, tag=41)
         return None
+
+    def gather_wave_function_coefficients(
+            self,
+            n1: int | None = None,
+            n2: int | None = None) -> np.ndarray | None:
+        if self.domain_comm.rank != 0:
+            return None
+        if n1 is None and n2 is None:
+            C_nM = self.C_nM.gather()
+            if C_nM is not None:
+                return as_np(C_nM.data)
+            return None
+        n1 = 0 if n1 is None else n1
+        n2 = self.nbands if n2 is None else n2
+        return self._gather_band_coefficients(n1, n2)
 
     def calculate_density_matrix(self,
                                  *,
@@ -488,7 +493,11 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             f_n = self.xp.asarray(f_n)
             TempC_nM = self.C_nM.copy()
             TempC_nM.data *= f_n[:, None]
-            rho_MM = TempC_nM.multiply(self.C_nM, opa='C')
+            if self.xp is not np and self.band_comm.size > 1:
+                rho_MM = TempC_nM.to_cpu().multiply(
+                    self.C_nM.to_cpu(), opa='C').to_xp(self.xp)
+            else:
+                rho_MM = TempC_nM.multiply(self.C_nM, opa='C')
             if transposed:
                 rho_MM.complex_conjugate()
             rho_MM_data = rho_MM.data
@@ -511,8 +520,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         if xp is None:
             xp = self.xp
         grid = grid.new(kpt=self.kpt_c, dtype=self.dtype)
-        psit_nR = grid.zeros(self.nbands, self.band_comm, xp=xp)
-        basis.lcao_to_grid(self.C_nM.data, psit_nR.data, self.q)
+        psit_nR_cpu = grid.zeros(self.nbands, self.band_comm, xp=np)
+        basis.lcao_to_grid(as_np(self.C_nM.data), psit_nR_cpu.data, self.q)
+        psit_nR = psit_nR_cpu.to_xp(xp)
 
         wfs = PWFDWaveFunctions.from_wfs(self, psit_nR)
         if self.has_eigs:
@@ -524,10 +534,11 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                       n2: int = 0) -> LCAOWaveFunctions | None:
         n2 = n2 or self.nbands
         if self.band_comm.size > 1:
-            C_sub = self.gather_wave_function_coefficients(n1, n2)
+            C_sub = self._gather_band_coefficients(n1, n2)
             if self.band_comm.rank != 0:
                 return None
-            C_data = C_sub.copy()
+            C_data = (C_sub.copy() if self.xp is np
+                      else self.xp.asarray(C_sub))
             db_comm = self.domain_comm
         else:
             C_data = self.C_nM.data[n1:n2].copy()
@@ -563,6 +574,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         wfs = self.collect_bands(n1, n2)
         if wfs is None or self.domain_comm.size == 1:
             return wfs
+        P_ani_full = wfs.P_ani.gather()
         atomdist = self.atomdist.gather()
         if self.domain_comm.rank == 0:
             wfs1 = LCAOWaveFunctions(
@@ -584,6 +596,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 ncomponents=wfs.ncomponents)
             wfs1.eig_n = wfs.eig_n
             wfs1._occ_n = wfs._occ_n
+            wfs1._P_ani = P_ani_full
             return wfs1
         return None
 
@@ -592,7 +605,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         F_av = np.zeros_like(self.relpos_ac, order='C')
         add_force_contributions(self, potential, F_av)
         self.domain_band_comm.sum(F_av)
-        return F_av
+        return self.xp.asarray(F_av)
 
     def copy(self) -> LCAOWaveFunctions:
         wfs = LCAOWaveFunctions(setups=self.setups,
@@ -616,29 +629,33 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         return wfs
 
     def send(self, rank, comm):
+        P_data = None if self._P_ani is None else as_np(self._P_ani.data)
         stuff = (self.kpt_c,
-                 self.C_nM.data,
+                 as_np(self.C_nM.data),
                  self.spin,
                  self.q,
                  self.k,
                  self.eig_n,
                  self._occ_n,
                  self.weight,
-                 self.ncomponents)
+                 self.ncomponents,
+                 P_data)
         send(stuff, rank, comm)
 
     def receive(self, rank, comm):
         (kpt_c, data, spin, q, k,
-         eig_n, occ_n, weight, ncomponents) = receive(rank, comm)
+         eig_n, occ_n, weight, ncomponents, P_data) = receive(rank, comm)
+        atomdist = self.atomdist.gather()
         wfs = LCAOWaveFunctions(setups=self.setups,
                                 tci_derivatives=self.tci_derivatives,
                                 basis=self.basis,
-                                C_nM=Matrix(*data.shape, data=data),
+                                C_nM=Matrix(*data.shape, data=self.xp.asarray(
+                                    data)),
                                 S_MM=None,
                                 T_MM=None,
                                 P_aMi=None,
                                 relpos_ac=self.relpos_ac,
-                                atomdist=self.atomdist.gather(),
+                                atomdist=atomdist,
                                 kpt_c=kpt_c,
                                 spin=spin,
                                 q=q,
@@ -647,6 +664,15 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                                 ncomponents=ncomponents)
         wfs.eig_n = eig_n
         wfs._occ_n = occ_n
+        if P_data is not None:
+            layout = AtomArraysLayout(
+                [setup.ni for setup in self.setups],
+                atomdist=atomdist,
+                dtype=self.dtype,
+                xp=self.xp)
+            P_ani = layout.empty(P_data.shape[:-1])
+            P_ani.data[:] = self.xp.asarray(P_data)
+            wfs._P_ani = P_ani
         return wfs
 
     def _redist_C_nM_for_bands(self, n1: int, n2: int) -> np.ndarray:
@@ -726,8 +752,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             self.basis.lcao_to_grid(C_sM, psit_sR.data, self.q)
             if np.issubdtype(self.dtype, np.complexfloating):
                 psit_sR.data *= emikr_R
-            psit_sR.fft(out=psit_sG)
-        return psit_nsG
+            psit_sR.to_pbc_grid().fft(out=psit_sG)
+        return psit_nsG.to_xp(self.xp)
 
     def to_uniform_grid(self, n1, n2):
         nbands = n2 - n1

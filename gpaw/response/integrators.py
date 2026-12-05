@@ -582,8 +582,8 @@ def tetrahedron_weights_batch(local_K: int,
     vol_all = np.tile(vol_s, M_act)
 
     delta = et3 - et0
-    o_min = float(omegas[0])
-    o_max = float(omegas[-1])
+    o_min = float(np.min(omegas))
+    o_max = float(np.max(omegas))
     keep = (delta > 0.0) & (et3 >= o_min) & (et0 <= o_max)
     if not np.any(keep):
         return W_wM
@@ -636,6 +636,9 @@ def tetrahedron_weights_batch(local_K: int,
             f10 = (omega - e0[b1]) * i10[b1]
             f20 = (omega - e0[b1]) * i20[b1]
             f30 = (omega - e0[b1]) * i30[b1]
+            f01 = (e1[b1] - omega) * i10[b1]
+            f02 = (e2[b1] - omega) * i20[b1]
+            f03 = (e3[b1] - omega) * i30[b1]
             gw = 3.0 * f20 * f30 * i10[b1]
             r = rk_w[b1]
             Iw = np.empty_like(gw)
@@ -643,47 +646,46 @@ def tetrahedron_weights_batch(local_K: int,
             m1 = r == 1
             m2 = r == 2
             m3 = r == 3
-            Iw[m0] = ((1.0 - f10[m0]) + (1.0 - f20[m0])
-                      + (1.0 - f30[m0])) / 3.0
+            Iw[m0] = (f01[m0] + f02[m0] + f03[m0]) / 3.0
             Iw[m1] = f10[m1] / 3.0
             Iw[m2] = f20[m2] / 3.0
             Iw[m3] = f30[m3] / 3.0
             contrib[b1] = v_w[b1] * Iw * gw
 
         if np.any(b2):
+            i30_b2 = i30[b2]
             f20 = (omega - e0[b2]) * i20[b2]
             f21 = (omega - e1[b2]) * i21[b2]
-            f30 = (omega - e0[b2]) * i30[b2]
+            f30 = (omega - e0[b2]) * i30_b2
             f31 = (omega - e1[b2]) * i31[b2]
-            f02 = 1.0 - f20
-            f03 = 1.0 - f30
-            f12 = 1.0 - f21
-            f13 = 1.0 - f31
-            gw = 3.0 * i30[b2] * (f12 * f20 + f21 * f13)
-            inv_gw_delta = i30[b2] / gw
+            f02 = (e2[b2] - omega) * i20[b2]
+            f03 = (e3[b2] - omega) * i30_b2
+            f12 = (e2[b2] - omega) * i21[b2]
+            f13 = (e3[b2] - omega) * i31[b2]
+            gw = 3.0 * i30_b2 * (f12 * f20 + f21 * f13)
             r = rk_w[b2]
-            Iw = np.empty_like(gw)
+            Iw_gw = np.empty_like(gw)
             m0 = r == 0
             m1 = r == 1
             m2 = r == 2
             m3 = r == 3
-            Iw[m0] = (f03[m0] / 3.0
-                      + f02[m0] * f20[m0] * f12[m0] * inv_gw_delta[m0])
-            Iw[m1] = (f12[m1] / 3.0
-                      + f13[m1] * f13[m1] * f21[m1] * inv_gw_delta[m1])
-            Iw[m2] = (f21[m2] / 3.0
-                      + f20[m2] * f20[m2] * f12[m2] * inv_gw_delta[m2])
-            Iw[m3] = (f30[m3] / 3.0
-                      + f31[m3] * f13[m3] * f21[m3] * inv_gw_delta[m3])
-            contrib[b2] = v_w[b2] * Iw * gw
+            Iw_gw[m0] = ((f03[m0] / 3.0) * gw[m0]
+                         + f02[m0] * f20[m0] * f12[m0] * i30_b2[m0])
+            Iw_gw[m1] = ((f12[m1] / 3.0) * gw[m1]
+                         + f13[m1] * f13[m1] * f21[m1] * i30_b2[m1])
+            Iw_gw[m2] = ((f21[m2] / 3.0) * gw[m2]
+                         + f20[m2] * f20[m2] * f12[m2] * i30_b2[m2])
+            Iw_gw[m3] = ((f30[m3] / 3.0) * gw[m3]
+                         + f31[m3] * f13[m3] * f21[m3] * i30_b2[m3])
+            contrib[b2] = v_w[b2] * Iw_gw
 
         if np.any(b3):
             f30 = (omega - e0[b3]) * i30[b3]
             f31 = (omega - e1[b3]) * i31[b3]
             f32 = (omega - e2[b3]) * i32[b3]
-            f03 = 1.0 - f30
-            f13 = 1.0 - f31
-            f23 = 1.0 - f32
+            f03 = (e3[b3] - omega) * i30[b3]
+            f13 = (e3[b3] - omega) * i31[b3]
+            f23 = (e3[b3] - omega) * i32[b3]
             gw = 3.0 * f03 * f13 * i32[b3]
             r = rk_w[b3]
             Iw = np.empty_like(gw)
@@ -860,6 +862,8 @@ class TetrahedronIntegrator(Integrator):
         for _, point in pb.enumerate(mydomain):
             deps_Mk = deps_tMk[spin_to_idx[point.spin]]
             neigh = tesselation.neighbours_k[point.K]
+            if len(neigh) == 0:
+                continue
             teteps_MN = deps_Mk[:, neigh]
             n_MG = integrand.matrix_element(point)
 

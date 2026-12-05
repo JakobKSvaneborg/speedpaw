@@ -373,8 +373,9 @@ class DFT:
         domain_comm = self.density.comm
 
         # Force from projector functions (and basis set, hybrids):
-        F_av = self.ibzwfs.forces(self.potential, self.scf_loop.hamiltonian,
-                                  self.density.D_asii)
+        F_av = as_np(self.ibzwfs.forces(
+            self.potential, self.scf_loop.hamiltonian,
+            self.density.D_asii)).copy()
         F_av *= 1.0 / domain_comm.size
 
         if xc.name == 'QNA':
@@ -388,27 +389,25 @@ class DFT:
                                          self.potential)
 
         # Force from compensation charges:
-        F_av += Fcc_av
+        F_av += as_np(Fcc_av)
 
         # Force from smooth core charge:
         for a, dF_v in Fnct_av.items():
-            F_av[a] += dF_v[:, 0]
+            F_av[a] += as_np(dF_v[:, 0])
 
         if Ftauct_av is not None:
             # Force from smooth core ked:
             for a, dF_v in Ftauct_av.items():
-                F_av[a] += dF_v[:, 0]
+                F_av[a] += as_np(dF_v[:, 0])
 
         # Force from zero potential:
         for a, dF_v in Fvbar_av.items():
-            F_av[a] += dF_v[:, 0]
-
-        F_av = as_np(F_av)
+            F_av[a] += as_np(dF_v[:, 0])
 
         domain_comm.sum(F_av)
 
         # Force from extensions (only from rank 0)
-        F_av += Fext_av
+        F_av += as_np(Fext_av)
 
         F_av = self.ibzwfs.ibz.symmetries.symmetrize_forces(F_av)
         self.comm.broadcast(F_av, 0)

@@ -151,9 +151,11 @@ def create_lcao_ibzwfs(basis,
         if coefficients is not None:
             C_nM = Matrix(*shape,
                           dtype=dtype,
-                          dist=(band_comm, band_comm.size, 1))
+                          dist=(band_comm, band_comm.size, 1),
+                          xp=xp)
             n1, n2 = C_nM.dist.my_row_range()
-            C_nM.data[:] = coefficients.proxy(spin, k)[n1:n2]
+            idx = (k,) if ncomponents == 4 else (spin, k)
+            C_nM.data[:] = xp.asarray(coefficients.proxy(*idx)[n1:n2])
         else:
             C_nM = MatrixWithNoData(*shape,
                                     dtype=dtype,
