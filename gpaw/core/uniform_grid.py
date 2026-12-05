@@ -539,11 +539,23 @@ class UGDesc(Domain['UGArray']):
         """
         from gpaw.transformers import Transformer
 
-        apply = Transformer(self._gd, other._gd, nn=stencil_range, xp=xp).apply
+        t = Transformer(self._gd, other._gd, nn=stencil_range, xp=xp)
+        apply = t.apply
 
         def transform(functions, out=None):
             if out is None:
                 out = other.empty(functions.dims, functions.comm, xp=xp)
+            if functions.dims:
+                in_4d = functions.data.reshape(
+                    (-1,) + functions.data.shape[-3:])
+                out_4d = out.data.reshape((-1,) + out.data.shape[-3:])
+                if (in_4d.shape[0] > 0
+                        and in_4d.flags.c_contiguous
+                        and out_4d.flags.c_contiguous
+                        and in_4d.dtype == t.dtype
+                        and out_4d.dtype == t.dtype):
+                    apply(in_4d, out_4d)
+                    return out
             for input, output in zips(functions._arrays(), out._arrays()):
                 apply(input, output)
             return out
@@ -949,11 +961,28 @@ class UGArray(XArray[UGDesc]):
         if not kind == 'normal' or skip_sum:
             raise NotImplementedError
 
-        norm_x = []
+        xp = self.xp
         arrays_xR = self._arrays()
-        for a_R in arrays_xR:
-            norm_x.append(self.xp.vdot(a_R, a_R).real * self.desc.dv)
-        result = self.xp.array(norm_x).reshape(self.mydims)
+        n = len(arrays_xR)
+        if n == 0:
+            result = xp.zeros(self.mydims, dtype=float)
+            self.desc.comm.sum(result)
+            return result
+        a_xR = arrays_xR.reshape((n, -1))
+        if np.issubdtype(a_xR.dtype, np.complexfloating):
+            if a_xR.flags.c_contiguous:
+                fdt = np.float32 if a_xR.dtype == np.complex64 else np.float64
+                a_f = a_xR.view(fdt)
+                norm_x = xp.einsum('nr, nr -> n', a_f, a_f)
+            else:
+                norm_x = ((a_xR.real * a_xR.real).sum(axis=1) +
+                          (a_xR.imag * a_xR.imag).sum(axis=1))
+        else:
+            if a_xR.flags.c_contiguous:
+                norm_x = xp.einsum('nr, nr -> n', a_xR, a_xR)
+            else:
+                norm_x = (a_xR * a_xR).sum(axis=1)
+        result = (norm_x * float(self.desc.dv)).reshape(self.mydims)
         self.desc.comm.sum(result)
         return result
 

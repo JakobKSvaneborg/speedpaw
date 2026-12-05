@@ -37,9 +37,9 @@ def fit_residue(
         X_wGG.reshape((nw, ntot)).T, dtype=np.complex128)
     R_flat = np.empty((ntot, npols), dtype=np.complex128)
 
-    # Bound A_sub (chunk, nw, npols) + XTX_sub (chunk, npols, npols) <= 64 MiB
+    # Bound A_sub (chunk, nw, npols) + XTX_sub (chunk, npols, npols) <= 16 MiB
     bytes_per_pair = max(1, (nw * npols + npols * npols) * 16)
-    chunk = max(1, min(ntot, (64 * 1024 * 1024) // bytes_per_pair))
+    chunk = max(1, min(ntot, (16 * 1024 * 1024) // bytes_per_pair))
     p_idx = np.arange(npols)
 
     for i0 in range(0, ntot, chunk):
@@ -208,30 +208,53 @@ def mpa_cond_vectorized(
 def pade_solve(X_wGG: Array3D, z_w: Array1D) -> tuple[Array3D, Array2D]:
     nw, nG1, nG2 = X_wGG.shape
     npols = nw // 2
+    if nG1 == 0 or nG2 == 0 or npols == 0:
+        return (np.empty((nG1, nG2, npols), dtype=np.complex128),
+                np.zeros((nG1, nG2), dtype=int))
     nm = npols + 1
-    b_GGm = np.zeros((nG1, nG2, nm), dtype=np.complex128)
-    b_GGm[..., 0] = 1.0
-    bm1_GGm = b_GGm
-    c_GGw = X_wGG.transpose((1, 2, 0)).copy()
+    ntot = nG1 * nG2
+    X_flat = np.ascontiguousarray(
+        X_wGG.reshape((nw, ntot)).T, dtype=np.complex128)
+    b_flat = np.empty((ntot, nm), dtype=np.complex128)
 
-    for i in range(1, 2 * npols):
-        cm1_GGw = np.copy(c_GGw)
-        bm2_GGm = np.copy(bm1_GGm)
-        bm1_GGm = np.copy(b_GGm)
+    bytes_per = max(1, (nw + 3 * nm) * 16)
+    chunk = max(1, min(ntot, (32 * 1024 * 1024) // bytes_per))
+    c_buf = np.empty((chunk, nw), dtype=np.complex128)
+    b0_buf = np.empty((chunk, nm), dtype=np.complex128)
+    b1_buf = np.empty((chunk, nm), dtype=np.complex128)
+    b2_buf = np.empty((chunk, nm), dtype=np.complex128)
 
-        current_z = z_w[i - 1]
+    for p0 in range(0, ntot, chunk):
+        p1 = min(p0 + chunk, ntot)
+        m = p1 - p0
+        c_cur = c_buf[:m]
+        c_cur[:] = X_flat[p0:p1]
+        b0 = b0_buf[:m]
+        b1 = b1_buf[:m]
+        b2 = b2_buf[:m]
+        b0.fill(0.0)
+        b0[:, 0] = 1.0
+        b1.fill(0.0)
+        b1[:, 0] = 1.0
+
+        for i in range(1, 2 * npols):
+            current_z = z_w[i - 1]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                c_cur[:, i:] = (
+                    (c_cur[:, i - 1:i] - c_cur[:, i:])
+                    / ((z_w[i:] - current_z) * c_cur[:, i:]))
+
+            c_i = c_cur[:, i:i + 1]
+            b2[:] = b0
+            b2 -= current_z * c_i * b1
+            b2[:, 1:] += c_i * b1[:, :-1]
+            b0, b1, b2 = b2, b0, b1
 
         with np.errstate(divide='ignore', invalid='ignore'):
-            c_GGw[..., i:] = (
-                (cm1_GGw[..., i - 1, np.newaxis] - cm1_GGw[..., i:]) /
-                ((z_w[i:] - current_z) * cm1_GGw[..., i:]))
+            b0 /= b0[:, -1:]
+        b_flat[p0:p1] = b0
 
-        b_GGm -= current_z * c_GGw[..., i, np.newaxis] * bm2_GGm
-        bm2_GGm[..., 1:] = c_GGw[..., i, np.newaxis] * bm2_GGm[..., :-1]
-        b_GGm[..., 1:] += bm2_GGm[..., 1:]
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        b_GGm /= b_GGm[:, :, -1][..., None]
+    b_GGm = b_flat.reshape((nG1, nG2, nm))
 
     def _companion_eigvals(b_sub):
         n_sub = len(b_sub)

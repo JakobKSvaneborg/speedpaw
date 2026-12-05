@@ -5,6 +5,7 @@ from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    block_diag_product)
 from gpaw.core.matrix import Matrix
 from gpaw.external import ExternalPotential
+from gpaw.gpu import as_np, cupy_is_fake
 from gpaw.lfc import BasisFunctions
 from gpaw.new.fd.pot_calc import FDPotentialCalculator
 from gpaw.new.hamiltonian import Hamiltonian
@@ -75,7 +76,35 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                     nz_idx_stream = nz_idx
                     result = (sdisp_rest[nz_idx], None)
         else:
-            result = (sdisp_rest, V_rest.reshape((len(sdisp_rest), -1)))
+            xp = V_rest
+            if cupy_is_fake:
+                nz = np.any(V_rest._data != 0.0, axis=(1, 2))
+            else:
+                import cupy as _cp
+                nz = as_np(_cp.any(V_rest != 0.0, axis=(1, 2)))
+            n_nz = int(nz.sum())
+            if n_nz == 0:
+                result = (sdisp_rest[:0], V_rest[:0].reshape((0, 0)))
+            elif n_nz == len(sdisp_rest):
+                result = (sdisp_rest, V_rest.reshape((n_nz, -1)))
+            else:
+                nz_idx = np.flatnonzero(nz)
+                copy_bytes = (n_nz * V_rest.shape[1] * V_rest.shape[2]
+                              * V_rest.itemsize)
+                if copy_bytes <= _MAX_V_REST_CACHE_BYTES:
+                    if cupy_is_fake:
+                        V_nz = type(xp)(
+                            np.ascontiguousarray(
+                                V_rest._data[nz_idx]).reshape(n_nz, -1))
+                    else:
+                        import cupy as _cp
+                        V_nz = _cp.ascontiguousarray(
+                            V_rest[_cp.asarray(nz_idx)]).reshape((n_nz, -1))
+                    cached_bytes = int(V_nz.nbytes)
+                    result = (sdisp_rest[nz_idx], V_nz)
+                else:
+                    nz_idx_stream = nz_idx
+                    result = (sdisp_rest[nz_idx], None)
 
         while self._V_rest_cache and (
                 self._V_rest_cache_bytes + cached_bytes
@@ -164,8 +193,12 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                     xp = V_MM.xp
                     V_MM.data[:] = xp.asarray(data)
                     if V_xN is not None:
-                        res_N = xp.asarray(2.0 * phase_x) @ xp.asarray(V_xN)
-                        V_MM.data += res_N.reshape((myM, M))
+                        P_2x = np.empty((2, len(phase_x)), dtype=float)
+                        P_2x[0] = 2.0 * phase_x.real
+                        P_2x[1] = 2.0 * phase_x.imag
+                        res_2N = (xp.asarray(P_2x) @ xp.asarray(V_xN)).reshape(
+                            (2, myM, M))
+                        V_MM.data += res_2N[0] + 1j * res_2N[1]
                     else:
                         V_rest = V_xMM[1:]
                         for idx_c, ph in zip(nz_idx, phase_x):
@@ -220,7 +253,7 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                 wfs, V_xMM, self.matcalc.dH_asii[:, s])
             for s, V_xMM in enumerate(self.matcalc.V_sxMM)]
 
-        V_sMM[0] += wfs.T_MM
+        V_sMM[0].data += wfs.T_MM.data
 
         for V_MM in V_sMM:
             wfs.domain_comm.sum(V_MM.data, 0)

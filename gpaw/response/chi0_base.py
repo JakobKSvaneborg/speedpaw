@@ -244,6 +244,12 @@ class Chi0Integrand(Integrand):
                         kpt1 = self.kptpair_factory.get_k_point(
                             point.spin, K1, n0, n1)
 
+                df_nm = (kpt1.f_n[n0 - kpt1.n1:n1 - kpt1.n1, np.newaxis]
+                         - kpt2.f_n[np.newaxis, :])
+                df_nm[df_nm <= 1e-20] = 0.0
+                if not np.any(df_nm):
+                    continue
+
                 kptpair = KPointPair(kpt1, kpt2, Q_G)
                 n_n = np.arange(n0, n1)
                 with self.context.timer('Get matrix element'):
@@ -254,9 +260,6 @@ class Chi0Integrand(Integrand):
                     if self.integrationmode == 'point integration':
                         n_nmG *= weight
 
-                    df_nm = (kpt1.f_n[n0 - kpt1.n1:n1 - kpt1.n1, np.newaxis]
-                             - kpt2.f_n[np.newaxis, :])
-                    df_nm[df_nm <= 1e-20] = 0.0
                     n_nmG *= df_nm[..., np.newaxis]**0.5
 
                 with self.context.timer('Get eigenvalues'):

@@ -371,9 +371,14 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         xf_buf = (np.empty(nZ * ng * min(xf_tchunk, tc_max * nblocks),
                            dtype=complex)
                   if ng > 0 else None)
+        gcc_buf = (np.empty((min(xf_tchunk, tc_max * nblocks), nG),
+                            dtype=complex)
+                   if chiks.distribution == 'ZgG' and ng > 0 else None)
 
         ut1_cache_key = None
         ut1_cache_val = None
+        ut2_cache_key = None
+        ut2_cache_val = None
 
         for t0 in range(0, max_active, T_loc):
             t1 = min(t0 + T_loc, max_active)
@@ -418,9 +423,15 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                         for i2_0 in range(0, len(u2), B_h):
                             i2_1 = min(i2_0 + B_h, len(u2))
                             h2_chunk = u2[i2_0:i2_1]
-                            ut2_chunk = ibz2bz2.map_pseudo_waves(
-                                global_pd.ifft_many(
-                                    ikpt2.psit_hG[h2_chunk], ikpt2.ik))
+                            key2 = tuple(h2_chunk.tolist())
+                            if key2 == ut2_cache_key:
+                                ut2_chunk = ut2_cache_val
+                            else:
+                                ut2_chunk = ibz2bz2.map_pseudo_waves(
+                                    global_pd.ifft_many(
+                                        ikpt2.psit_hG[h2_chunk], ikpt2.ik))
+                                ut2_cache_key = key2
+                                ut2_cache_val = ut2_chunk
                             idx2 = np.flatnonzero(
                                 (inv2 >= i2_0) & (inv2 < i2_1))
                             t_dst = p0 + idx2
@@ -511,7 +522,8 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                     s1 = min(s0 + xf_tchunk, nt_tile)
                     sc = s1 - s0
                     with self.context.timer('Set up gcc and xf'):
-                        gcc_chunk = np.ascontiguousarray(g_tile[s0:s1].conj())
+                        gcc_chunk = gcc_buf[:sc]
+                        np.conjugate(g_tile[s0:s1], out=gcc_chunk)
                         xf_Zgt = xf_buf[:nZ * ng * sc].reshape((nZ, ng, sc))
                         np.multiply(x_Zt[:, np.newaxis, s0:s1],
                                     f_gt[np.newaxis, :, s0:s1], out=xf_Zgt)
