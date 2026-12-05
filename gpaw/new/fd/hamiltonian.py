@@ -135,6 +135,31 @@ class FDHamiltonian(Hamiltonian):
                 self.kin.operator.apply(
                     p_np, o_np, psit_nR.desc.phase_factor_cd, v_np)
                 return
+        can_gpu_op = (
+            hasattr(self.kin, 'operator')
+            and xp is not np
+            and not cupy_is_fake
+            and psit_data.ndim in (3, 4)
+            and psit_data.dtype == self.kin.dtype
+            and psit_data.dtype in (np.float64, np.complex128)
+            and out_data.dtype == psit_data.dtype
+            and psit_data.shape == out_data.shape
+            and vt_data.shape == tuple(self._gd.n_c)
+            and psit_data.shape[-3:] == vt_data.shape
+            and vt_data.dtype == np.float64
+            and psit_data.flags.c_contiguous
+            and out_data.flags.c_contiguous
+            and vt_data.flags.c_contiguous)
+        if can_gpu_op:
+            self.kin.operator.apply_gpu(
+                psit_data.data.ptr, out_data.data.ptr,
+                psit_data.shape, psit_data.dtype,
+                psit_nR.desc.phase_factor_cd, vt_data.data.ptr)
+            return
+        if out_data.dtype != psit_data.dtype:
+            raise TypeError(
+                f'Destination dtype {out_data.dtype} must match '
+                f'psit dtype {psit_data.dtype}')
         self.kin(psit_nR, out)
         if (xp is not np and not cupy_is_fake
                 and hasattr(xp, 'RawKernel')

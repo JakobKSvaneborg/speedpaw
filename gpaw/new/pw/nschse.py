@@ -24,9 +24,9 @@ from gpaw.new.c import GPU_AWARE_MPI
 from gpaw.new.density import Density
 from gpaw.new.logger import Logger
 from gpaw.new.pw.hybrids import (Psit, _apply_pw_sym_array,
-                                 _compute_pw_sym_map, _ghat_forward,
-                                 build_little_group_data, ibz2bz,
-                                 truncated_coulomb)
+                                 _compute_pw_sym_map, _get_species_q1_fwd_4d,
+                                 _ghat_forward, build_little_group_data,
+                                 ibz2bz, truncated_coulomb)
 from gpaw.new.pw.pot_calc import PlaneWavePotentialCalculator
 from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 from gpaw.new.xc import create_functional
@@ -112,23 +112,14 @@ class NonSelfConsistentHybridXCCalculator:
         self.nbzk = len(ibzwfs.ibz.bz)
         xp = getattr(ibzwfs, 'xp', np)
         if xp is not np and not cupy_is_fake:
-            nocc_s = ibzwfs.highest_occupied_bands()
-            nocc_est = max(1, int(np.max(nocc_s)) * ibzwfs.nspins)
-            est_bytes = (
-                int(self.nbzk) * nocc_est *
-                int(np.prod(self.grid.size_c)) *
-                np.dtype(ibzwfs.dtype).itemsize)
-            free_vram: int | None
-            try:
-                free_vram = int(xp.cuda.Device().mem_info[0])
-            except Exception:
-                free_vram = None
+            est_bytes = self._estimate_local_vram_bytes(ibzwfs, setups)
+            free_vram = self._query_free_vram(xp)
             local_fallback = int(
                 free_vram is not None and
                 est_bytes > max(64 * 1024**2, free_vram // 2))
             if int(self.comm.max_scalar(local_fallback)) > 0:
                 self.log(
-                    'Note: estimated BZ ut_nR footprint '
+                    'Note: estimated rank-local hybrid GPU footprint '
                     f'({est_bytes / 1024**2:.1f} MiB) exceeds safe GPU '
                     'VRAM budget; falling back to host (xp=np) for '
                     'non-self-consistent hybrid calculation.')
@@ -555,6 +546,51 @@ class NonSelfConsistentHybridXCCalculator:
                     return False
         return True
 
+    @staticmethod
+    def _query_free_vram(xp) -> int | None:
+        try:
+            return int(xp.cuda.Device().mem_info[0])
+        except Exception:
+            return None
+
+    def _estimate_local_vram_bytes(self, ibzwfs, setups) -> int:
+        """Estimate this rank's distributed GPU memory footprint in bytes."""
+        nocc_s = ibzwfs.highest_occupied_bands()
+        nocc_est = max(1, int(np.max(nocc_s)))
+        nocc_total = nocc_est * int(self.nbzk)
+        blocksize = (nocc_total + self.comm.size - 1) // self.comm.size
+        b0 = self.comm.rank * blocksize
+        b1 = min((self.comm.rank + 1) * blocksize, nocc_total)
+        my_src_bands = ibzwfs.nspins * max(0, b1 - b0)
+
+        ngrid = int(np.prod(self.grid.size_c))
+        itemsize = np.dtype(ibzwfs.dtype).itemsize
+        sum_ni = sum(int(setup.ni) for setup in setups)
+        sum_nL = sum(int(setup.Delta_iiL.shape[2]) for setup in setups)
+        sum_ni_nL = sum(
+            int(setup.Delta_iiL.shape[0] * setup.Delta_iiL.shape[2])
+            for setup in setups)
+
+        src_bytes = my_src_bands * (
+            ngrid * itemsize + (sum_ni + sum_ni_nL) * itemsize)
+
+        ndst_est = max(nocc_est, int(getattr(ibzwfs, 'nbands', nocc_est)))
+        wfs_u = getattr(ibzwfs, '_wfs_u', None)
+        if wfs_u:
+            pw_ng = int(wfs_u[0].psit_nX.desc.new(comm=None).myshape[0])
+        else:
+            pw_ng = ngrid // 2
+        dst_bytes = ndst_est * (
+            ngrid * itemsize + (sum_ni + sum_nL) * itemsize + pw_ng * 16)
+
+        bytes_per_grid = max(1, ngrid * itemsize)
+        batch_b = max(1, min(16, (32 * 1024**2) // bytes_per_grid))
+        fft_and_xc_bytes = (
+            2 * batch_b * ngrid * itemsize
+            + 4 * ibzwfs.nspins * ngrid * 8
+            + sum_ni * sum_ni * ibzwfs.nspins * 8)
+        return int(src_bytes + dst_bytes + fft_and_xc_bytes)
+
     def _get_ghat(self, pw: PWDesc):
         xp = getattr(self, 'xp', np)
         is_real = np.issubdtype(pw.dtype, np.floating)
@@ -761,27 +797,9 @@ class NonSelfConsistentHybridXCCalculator:
                           else xp.asarray(sub_np))
                 for (atoms_g, S, ni, nL, q_contig, q_slice, q_cols,
                      P2_g, eikR_conj) in prepared_species:
-                    if xp is not np and all(
-                            isinstance(Q1_aniL[a], np.ndarray)
-                            for a in atoms_g):
-                        q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
-                        for s_i, a in enumerate(atoms_g):
-                            q1_host[s_i] = np.moveaxis(
-                                Q1_aniL[a][sub_np], 0, 1)
-                        Q1_fwd_4d = xp.asarray(q1_host)
-                    else:
-                        Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
-                        for s_i, a in enumerate(atoms_g):
-                            q1_arr = Q1_aniL[a]
-                            if isinstance(q1_arr, np.ndarray):
-                                q1_c = xp.asarray(
-                                    q1_arr[sub_np], dtype=q_dtype)
-                            else:
-                                q1_c = q1_arr[sub_xp]
-                                if q1_c.dtype != q_dtype:
-                                    q1_c = q1_c.astype(q_dtype)
-                            Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
-                    Q1_fwd_4d *= eikR_conj[:, None, None, None]
+                    Q1_fwd_4d = _get_species_q1_fwd_4d(
+                        psit1, atoms_g, S, ni, nL,
+                        sub_n1, sub_np, sub_xp, eikR_conj, xp, q_dtype)
                     Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
                     Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
                     Q_fwd_flat = xp.ascontiguousarray(
@@ -818,9 +836,8 @@ class NonSelfConsistentHybridXCCalculator:
                         tmp_yQ.reshape((ny, -1))[:, Q_G] * (1.0 / NR))
                 _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot_nG.data,
                               pw.dv, is_real, xp, beta=1.0)
-                rhot_xGz = rhot_nG.data.view(float).reshape((N2, NG, 2))
-                e_cur = xp.einsum('xGz, xGz, G -> x',
-                                  rhot_xGz, rhot_xGz, v_G_xp)
+                rhot_sq = (rhot_nG.data.real**2 + rhot_nG.data.imag**2)
+                e_cur = rhot_sq @ v_G_xp
                 if is_real and NG > 0:
                     e_cur = (2.0 * e_cur -
                              rhot_nG.data[:, 0].real**2 * v_G_xp[0])

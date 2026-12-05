@@ -556,7 +556,28 @@ class Preconditioner:
                        for c in range(3))
         max_p2 = tuple(max(plan_k2[0][c], plan_i2[0][c]) for c in range(3))
 
+        max_halo_recv = 0
+        max_halo_send = 0
+        for plan in (plan_r0, plan_k1, plan_r1, plan_k2, plan_i2, plan_i1):
+            for ops in plan[2]:
+                for (_d, p, _r, _ss, _rs, _cs, ds, dr, ssz, rsz) in ops:
+                    if p >= 0 and p != _r:
+                        if dr > 0:
+                            max_halo_recv = max(max_halo_recv,
+                                                int(np.prod(rsz)))
+                        if ds > 0:
+                            max_halo_send = max(max_halo_send,
+                                                int(np.prod(ssz)))
+
         is_real = bool(np.issubdtype(self._dtype, np.floating))
+        halo_recv_bufs = (
+            tuple(xp.empty(self._block * max_halo_recv, dtype=fp32_dtype)
+                  for _ in range(2))
+            if max_halo_recv > 0 else ())
+        halo_send_bufs = (
+            tuple(xp.empty(self._block * max_halo_send, dtype=fp32_dtype)
+                  for _ in range(2))
+            if max_halo_send > 0 else ())
         state = {
             'is_real': is_real,
             'comm0': _comm_for(gd0),
@@ -571,6 +592,10 @@ class Preconditioner:
             'pad0_buf': xp.empty((self._block,) + max_p0, dtype=fp32_dtype),
             'pad1_buf': xp.empty((self._block,) + max_p1, dtype=fp32_dtype),
             'pad2_buf': xp.empty((self._block,) + max_p2, dtype=fp32_dtype),
+            'halo_recv_bufs': halo_recv_bufs,
+            'halo_send_bufs': halo_send_bufs,
+            'bmax_comm_buf': np.empty(2 * self._block, dtype=np.float64),
+            'phase_cache': (None, None),
             'skip0_i2': tuple(int(x) for x in intp2.skip_cd[:, 0]),
             'skip0_i1': tuple(int(x) for x in intp1.skip_cd[:, 0]),
             'skip_cd_i2': intp2.skip_cd,
@@ -648,8 +673,12 @@ class Preconditioner:
     def _halo_exchange_fp32(self, pad_arr, plan, comm, phases, is_real: bool,
                             phases_f32=None):
         xp = self.xp
+        st = self._gpu_fp32_state
+        recv_pool = st['halo_recv_bufs']
+        send_pool = st['halo_send_bufs']
         _, _, axes = plan
         rank = comm.rank
+        nb = pad_arr.shape[0]
         for i, ops in enumerate(axes):
             reqs = []
             recvs = []
@@ -660,8 +689,11 @@ class Preconditioner:
                     if dr > 0:
                         pad_arr[recv_sl] = 0.0
                 elif p >= 0 and p != rank and dr > 0:
-                    rbuf = xp.empty((pad_arr.shape[0],) + recv_sz,
-                                    dtype=pad_arr.dtype)
+                    nelems = nb * int(np.prod(recv_sz))
+                    if recv_pool:
+                        rbuf = recv_pool[d][:nelems].reshape((nb,) + recv_sz)
+                    else:
+                        rbuf = xp.empty((nb,) + recv_sz, dtype=pad_arr.dtype)
                     reqs.append(comm.receive(
                         rbuf, p, tag=d + 1000 * i, block=False))
                     recvs.append((recv_sl, rbuf))
@@ -678,14 +710,26 @@ class Preconditioner:
                                                   dtype=pad_arr.dtype))
                             pad_arr[copy_dst_sl] = pad_arr[send_sl] * ph
                 elif p >= 0 and ds > 0:
-                    if is_real:
-                        sbuf = xp.ascontiguousarray(pad_arr[send_sl])
+                    nelems = nb * int(np.prod(send_sz))
+                    if send_pool:
+                        sbuf = send_pool[d][:nelems].reshape((nb,) + send_sz)
+                        if is_real:
+                            sbuf[...] = pad_arr[send_sl]
+                        else:
+                            ph = (phases_f32[i][d]
+                                  if phases_f32 is not None
+                                  else xp.asarray(complex(phases[i, d]),
+                                                  dtype=pad_arr.dtype))
+                            xp.multiply(pad_arr[send_sl], ph, sbuf)
                     else:
-                        ph = (phases_f32[i][d]
-                              if phases_f32 is not None
-                              else xp.asarray(complex(phases[i, d]),
-                                              dtype=pad_arr.dtype))
-                        sbuf = xp.ascontiguousarray(pad_arr[send_sl] * ph)
+                        if is_real:
+                            sbuf = xp.ascontiguousarray(pad_arr[send_sl])
+                        else:
+                            ph = (phases_f32[i][d]
+                                  if phases_f32 is not None
+                                  else xp.asarray(complex(phases[i, d]),
+                                                  dtype=pad_arr.dtype))
+                            sbuf = xp.ascontiguousarray(pad_arr[send_sl] * ph)
                     sbufs.append(sbuf)
                     reqs.append(comm.send(
                         sbuf, p, tag=(1 - d) + 1000 * i, block=False))
@@ -858,9 +902,14 @@ class Preconditioner:
         if is_real:
             phases_f32 = None
         else:
-            phases_dev = xp.asarray(phases, dtype=self._fp32_dtype)
-            phases_f32 = tuple(
-                (phases_dev[i, 0], phases_dev[i, 1]) for i in range(3))
+            ph_key = np.asarray(phases, dtype=np.complex128).tobytes()
+            cached_key, cached_ph = st['phase_cache']
+            if cached_key != ph_key:
+                phases_dev = xp.asarray(phases, dtype=self._fp32_dtype)
+                cached_ph = tuple(
+                    (phases_dev[i, 0], phases_dev[i, 1]) for i in range(3))
+                st['phase_cache'] = (ph_key, cached_ph)
+            phases_f32 = cached_ph
 
         # Per-band max(|residuals|) with NaN & subnormal preservation
         if residuals.size == 0:
@@ -870,15 +919,16 @@ class Preconditioner:
                 xp.abs(residuals.view(np.float64)).reshape((nb, -1)), axis=1)
         comm0 = st['comm0']
         if comm0.size > 1:
-            bmax_np = as_np(band_max).copy()
+            comm_buf = st['bmax_comm_buf'][:2 * nb]
+            bmax_np = as_np(band_max)
             nan_mask = np.isnan(bmax_np)
-            nan_i = nan_mask.astype(np.int32)
-            bmax_np[nan_mask] = 0.0
-            comm0.max(bmax_np)
-            comm0.max(nan_i)
-            if nan_i.any():
-                bmax_np[nan_i > 0] = np.nan
-            band_max = xp.asarray(bmax_np, dtype=np.float64)
+            comm_buf[:nb] = np.where(nan_mask, 0.0, bmax_np)
+            comm_buf[nb:] = nan_mask.astype(np.float64)
+            comm0.max(comm_buf)
+            has_nan = comm_buf[nb:] > 0.0
+            if has_nan.any():
+                comm_buf[:nb][has_nan] = np.nan
+            band_max = xp.asarray(comm_buf[:nb], dtype=np.float64)
 
         # 1. Scale, negate, cast residuals -> pad0_buf & restrict -> r1 (fp32)
         plan_r0 = st['plan_r0']
