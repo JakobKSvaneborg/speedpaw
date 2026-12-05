@@ -158,7 +158,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                     V_MM.data[:] = xp.asarray(data)
                     if V_xN is not None:
                         res_N = xp.asarray(2.0 * phase_x) @ xp.asarray(V_xN)
-                        V_MM.data += res_N.reshape(myM, M)
+                        V_MM.data += res_N.reshape((myM, M))
                     else:
                         V_rest = V_xMM[1:]
                         for idx_c, ph in zip(nz_idx, phase_x):

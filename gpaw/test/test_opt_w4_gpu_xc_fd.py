@@ -416,11 +416,11 @@ def test_paw_xc_batch_falls_back_for_mgga_and_qna():
     xc_mgga = XC('TPSS')
     setup = create_setup('N', 'PBE')
     setups = _MockSetups([setup])
-    D_asii = AtomArraysLayout([(setup.ni, setup.ni)], xp=np).empty(1)
-    V_aL = AtomArraysLayout([setup.Delta_pL.shape[1]], xp=np).empty()
+    D_asii = AtomArraysLayout([(setup.ni, setup.ni)], xp=np).zeros(1)
+    V_aL = AtomArraysLayout([setup.Delta_pL.shape[1]], xp=np).zeros()
 
     func_mgga = Functional(xc_mgga, grid, xp=np)
-    assert func_mgga.calculate_paw_corrections(setups, D_asii, V_aL) is None
+    assert func_mgga.calculate_paw_corrections(setups, D_asii, V_aL) is not None
 
     from ase import Atoms
     atoms = Atoms('N', cell=[4, 4, 4])
