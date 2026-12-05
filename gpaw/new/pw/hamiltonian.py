@@ -82,6 +82,9 @@ def _get_gpu_spinor_pot_kernel():
     return _GPU_SPINOR_POT_KERNEL
 
 
+_ORIG_GPU_SPINOR_POT_KERNEL = _get_gpu_spinor_pot_kernel
+
+
 def _get_gpu_spinor_pot_inplace_kernel():
     global _GPU_SPINOR_POT_INPLACE_KERNEL
     if _GPU_SPINOR_POT_INPLACE_KERNEL is None:
@@ -457,12 +460,37 @@ def gpu_prec(ekin, ekin_G, residual):
 
 
 def spinor_precondition(psit_nsG, residual_nsG, out):
-    G2_G = psit_nsG.desc.ekin_G * 2
-    for r_sG, o_sG, ekin in zips(residual_nsG.data,
-                                 out.data,
-                                 psit_nsG.norm2('kinetic').sum(1)):
-        for r_G, o_G in zips(r_sG, o_sG):
-            pw_precond(G2_G, r_G, ekin, o_G)
+    xp = psit_nsG.xp
+    ekin_n = psit_nsG.norm2('kinetic').sum(1)
+    if xp is np:
+        G2_G = psit_nsG.desc.ekin_G_xp(np, np.float64, scale=1.0) * 2.0
+        for r_sG, o_sG, ekin in zips(residual_nsG.data,
+                                     out.data,
+                                     ekin_n):
+            for r_G, o_G in zips(r_sG, o_sG):
+                pw_precond(G2_G, r_G, ekin, o_G)
+        return
+    rdtype = as_real_dtype(residual_nsG.data.dtype)
+    ekin_G = psit_nsG.desc.ekin_G_xp(xp, rdtype, scale=1.0)
+    if (xp is not cpupy and not cupy_is_fake
+            and hasattr(cp, 'ElementwiseKernel')
+            and residual_nsG.data.ndim == 3
+            and residual_nsG.data.flags.c_contiguous
+            and out.data.flags.c_contiguous
+            and residual_nsG.data.dtype in (np.complex64, np.complex128)
+            and residual_nsG.data.size > 0):
+        nb, ns, nG = residual_nsG.data.shape
+        ekin_ns = xp.repeat(ekin_n.astype(rdtype, copy=False), ns)
+        _get_gpu_pw_precond_kernel()(
+            ekin_ns, ekin_G,
+            residual_nsG.data.reshape((nb * ns, nG)),
+            nG,
+            out.data.reshape((nb * ns, nG)))
+        return
+    out.data[:] = gpu_prec(
+        ekin_n[:, np.newaxis, np.newaxis],
+        ekin_G[np.newaxis, np.newaxis],
+        residual_nsG.data)
 
 
 class SpinorPWHamiltonian(Hamiltonian):
@@ -590,6 +618,8 @@ class SpinorPWHamiltonian(Hamiltonian):
 
                 tmp_yR = tmp_R[:nb2]
                 if (use_gpu_spinor and hasattr(cp, 'ElementwiseKernel')
+                        and (_get_gpu_spinor_pot_kernel is
+                             _ORIG_GPU_SPINOR_POT_KERNEL)
                         and tmp_yR.flags.c_contiguous):
                     _get_gpu_spinor_pot_inplace_kernel()(
                         tmp_yR[0::2], tmp_yR[1::2], v, x, y, z, nR,

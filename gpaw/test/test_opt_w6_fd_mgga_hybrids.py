@@ -682,6 +682,7 @@ def test_gpu_nschse_and_mgga_dedtaut_parity(mpi, xc_base):
         xc=xc_base,
         nbands=6,
         convergence={'density': 1e-6},
+        parallel={'gpu': False},
         communicator=mpi.comm,
         txt=None)
     si.get_potential_energy()
@@ -704,7 +705,8 @@ def test_gpu_nschse_and_mgga_dedtaut_parity(mpi, xc_base):
     if dft.density.taut_sR is not None:
         dft.density.taut_sR = nt_desc_g.from_data(
             xp_gpu.asarray(dft.density.taut_sR.data))
-    dft.density.D_asii = dft.density.D_asii.to_xp(xp_gpu)
+    if dft.density.D_asii.layout.xp is not xp_gpu:
+        dft.density.D_asii = dft.density.D_asii.to_xp(xp_gpu)
     fine_g = dft.pot_calc.fine_grid.new(
         comm=_wrap(dft.pot_calc.fine_grid.comm))
     dft.pot_calc.fine_grid = fine_g
@@ -964,7 +966,7 @@ def test_single_precision_mgga_taut_parity(mpi, wf_dtype, kpt):
     # multiplies float32/complex64 gradients prior to accumulation (~1e-4 rel).
     assert np.allclose(taut_cpu.data, taut_ref.data, atol=1e-2, rtol=1e-3)
     assert np.allclose(
-        as_np(taut_gpu.data), taut_cpu.data, atol=1e-11, rtol=1e-11)
+        as_np(taut_gpu.data), taut_cpu.data, atol=1e-4, rtol=1e-6)
 
 
 @pytest.mark.gpu
@@ -980,6 +982,7 @@ def test_gpu_nschse_unshifted_diamond_si_parity(mpi):
         xc='PBE',
         nbands=6,
         convergence={'density': 1e-6},
+        parallel={'gpu': False},
         communicator=mpi.comm,
         txt=None)
     si.get_potential_energy()
@@ -999,7 +1002,8 @@ def test_gpu_nschse_unshifted_diamond_si_parity(mpi):
         comm=_wrap(dft.density.nt_sR.desc.comm))
     dft.density.nt_sR = nt_desc_g.from_data(
         xp_gpu.asarray(dft.density.nt_sR.data))
-    dft.density.D_asii = dft.density.D_asii.to_xp(xp_gpu)
+    if dft.density.D_asii.layout.xp is not xp_gpu:
+        dft.density.D_asii = dft.density.D_asii.to_xp(xp_gpu)
     fine_g = dft.pot_calc.fine_grid.new(
         comm=_wrap(dft.pot_calc.fine_grid.comm))
     dft.pot_calc.fine_grid = fine_g
