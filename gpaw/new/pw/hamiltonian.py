@@ -9,7 +9,7 @@ from gpaw.fftw import FFTWPlans, MEASURE
 from gpaw.core.arrays import XArray
 from gpaw.core.plane_waves import PWArray, PWDesc
 from gpaw.core.uniform_grid import UGArray
-from gpaw.gpu import cupy as cp, cupy_is_fake
+from gpaw.gpu import cpupy, cupy as cp, cupy_is_fake
 from gpaw.new import trace, zips
 from gpaw.new.c import pw_precond
 from gpaw.new.hamiltonian import Hamiltonian
@@ -172,7 +172,7 @@ class PWHamiltonian(Hamiltonian):
             return
 
         # Apply the potential
-        use_gpu_fused = (xp is not np and not cupy_is_fake
+        use_gpu_fused = (xp is not np and xp is not cpupy and not cupy_is_fake
                          and Q_G.dtype == xp.int32
                          and Q_G.flags.c_contiguous
                          and e_kin_G.flags.c_contiguous)
@@ -440,7 +440,7 @@ class SpinorPWHamiltonian(Hamiltonian):
         vt_data = (vt_xR.data.astype(real_dtype, copy=False)
                    if vt_xR.data.dtype != real_dtype else vt_xR.data)
         v, x, y, z = vt_data
-        use_gpu_spinor = (xp is not np and not cupy_is_fake
+        use_gpu_spinor = (xp is not np and xp is not cpupy and not cupy_is_fake
                           and vt_data.flags.c_contiguous
                           and pw.comm.size == 1)
         if not use_gpu_spinor:

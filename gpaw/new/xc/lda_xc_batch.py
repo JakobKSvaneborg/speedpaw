@@ -22,7 +22,7 @@ from functools import partial
 
 import numpy as np
 
-from gpaw.gpu import cupy_is_fake
+from gpaw.gpu import cpupy, cupy_is_fake
 from gpaw.new.c import evaluate_lda_gpu
 from gpaw.new.xc.paw_xc_batch import PAWXCBatch
 
@@ -50,8 +50,10 @@ class LDAXCCorrection(PAWXCBatch):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         xp = self.xp
-        self.evaluate_xc = (partial(_evaluate_lda_cpu, self.functional)
-                            if xp is np or cupy_is_fake else evaluate_lda_gpu)
+        self.evaluate_xc = (
+            partial(_evaluate_lda_cpu, self.functional)
+            if xp is np or xp is cpupy or cupy_is_fake
+            else evaluate_lda_gpu)
         if self.setup.xc_correction is not None:
             prepare_xc_batch_matrices(self)
 

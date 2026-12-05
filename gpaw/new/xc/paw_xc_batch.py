@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from gpaw.gpu import as_np, cupy_is_fake
+from gpaw.gpu import as_np, cpupy, cupy_is_fake
 from gpaw.sphere.lebedev import weight_n
 from gpaw.utilities import pack_hermitian, unpack_hermitian
 
@@ -149,8 +149,9 @@ def pack_xc_batches(D_asii, V_aL, setups, *, functional,
             f'{functional.name} (type={xc_type})')
 
     xp = D_asii.layout.xp
-    custom_lda_gpu = (xc_type == 'LDA' and xp is not np and not cupy_is_fake
-                      and functional.name != 'LDA' and xc_base is not None)
+    custom_lda_gpu = (xc_type == 'LDA' and xp is not np and xp is not cpupy
+                      and not cupy_is_fake and functional.name != 'LDA'
+                      and xc_base is not None)
 
     batches = []
     for a_a in atoms_batch.values():

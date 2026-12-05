@@ -364,6 +364,53 @@ def test_universal_paw_xc_batch_all_functionals(name, nspins, xp):
         assert grad_sp == pytest.approx(g_sp, abs=1e-8)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize('name', [
+    'LDA',
+    'LDA_X+LDA_C_VWN',
+    'PBE',
+    'RPBE',
+    'BLYP',
+    'vdW-DF',
+])
+@pytest.mark.parametrize('nspins', [1, 2])
+def test_universal_paw_xc_batch_real_gpu(name, nspins):
+    rng = np.random.default_rng(129 + nspins)
+    xc = XC(name)
+    setup_xc = 'LDA' if xc.type == 'LDA' else 'PBE'
+    setup = create_setup('N', setup_xc)
+    setups = _MockSetups([setup, setup])
+
+    D_asii = AtomArraysLayout(
+        [(setup.ni, setup.ni), (setup.ni, setup.ni)], xp=cp).empty(nspins)
+    for s in range(nspins):
+        for a in range(2):
+            m = rng.uniform(0.0, 0.15, (setup.ni, setup.ni))
+            D_asii[a][s] = cp.asarray(m @ m.T)
+
+    V_aL = AtomArraysLayout(
+        [setup.Delta_pL.shape[1], setup.Delta_pL.shape[1]], xp=cp).empty()
+    V_aL.data[:] = cp.asarray(rng.uniform(-0.5, 0.5, V_aL.data.shape))
+
+    grid = UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8], comm=serial_comm)
+    functional = Functional(xc, grid, xp=cp)
+    corr = functional.calculate_paw_corrections(setups, D_asii, V_aL)
+    assert corr is not None
+
+    for a in range(2):
+        D_np = as_np(D_asii[a])
+        V_np = as_np(V_aL[a])
+        D_sp = pack_density(D_np)
+        g_sp = np.zeros_like(D_sp)
+        e_ref = xc.calculate_paw_correction(setup, D_sp, g_sp, a=a)
+        D_p = D_sp.sum(0)
+        g_sp += (setup.K_p + setup.M_p + setup.MB_p +
+                 2.0 * D_p @ setup.M_pp.T + V_np @ setup.Delta_pL.T)
+        assert corr[a]['e_xc'] == pytest.approx(e_ref, abs=1e-12)
+        grad_sp = as_np(corr[a]['gradient_sp'])
+        assert grad_sp == pytest.approx(g_sp, abs=1e-8)
+
+
 def test_paw_xc_batch_falls_back_for_mgga_and_qna():
     grid = UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8], comm=serial_comm)
     xc_mgga = XC('TPSS')
@@ -629,6 +676,8 @@ def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
             return _k
 
         sham = SpinorPWHamiltonian(None)
+        if cupy_is_fake:
+            monkeypatch.setattr(pw_ham_mod, 'cpupy', object())
         monkeypatch.setattr(pw_ham_mod, 'cupy_is_fake', False)
         monkeypatch.setattr(pw_ham_mod, '_get_gpu_spinor_pot_kernel',
                             _fake_spinor_kernel)

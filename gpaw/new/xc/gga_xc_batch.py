@@ -10,7 +10,7 @@ from functools import partial
 
 import numpy as np
 
-from gpaw.gpu import as_np, cupy_is_fake
+from gpaw.gpu import as_np, cpupy, cupy_is_fake
 from gpaw.new.c import evaluate_pbe_gpu
 from gpaw.new.xc.lda_xc_batch import prepare_xc_batch_matrices
 from gpaw.new.xc.paw_xc_batch import PAWXCBatch
@@ -72,7 +72,7 @@ class GGAXCCorrection(PAWXCBatch):
         if isinstance(xc, VDWXC):
             xc = xc.semilocal_xc
         kernel = xc.kernel
-        if self.xp is np or cupy_is_fake:
+        if self.xp is np or self.xp is cpupy or cupy_is_fake:
             return partial(_evaluate_gga_cpu, kernel)
         if self.functional.name == 'PBE':
             return evaluate_pbe_gpu

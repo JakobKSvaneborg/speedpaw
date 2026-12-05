@@ -14,7 +14,7 @@ import weakref
 
 import gpaw.cgpaw as cgpaw
 import numpy as np
-from gpaw.gpu import cupy_is_fake, is_hip
+from gpaw.gpu import cpupy, cupy_is_fake, is_hip
 from gpaw.typing import DTypeLike, IntVector
 from gpaw.utilities import as_complex_dtype, as_real_dtype, get_dtype_precision
 from scipy.fft import fftn, ifftn, irfftn, rfftn
@@ -122,7 +122,7 @@ def create_plans(size_c: IntVector,
 
     tid = threading.get_ident()
     dev = (int(xp.cuda.runtime.getDevice())
-           if (xp is not np and not cupy_is_fake) else 0)
+           if (xp is not np and xp is not cpupy and not cupy_is_fake) else 0)
     key = (norm_size, norm_dtype, effective_flags, xp, dev, tid, blocksize)
 
     with _plan_cache_lock:
