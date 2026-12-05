@@ -70,31 +70,152 @@ class _StreamingPsiTHG:
                     out[pos_sorted[r0:r1]] = block[myn_sorted[r0:r1] - b0]
         return out
 
-    def __getitem__(self, item):
-        if isinstance(item, tuple):
-            row_item = item[0]
-            col_item = item[1:]
-            rows = self[row_item]
-            if isinstance(row_item, numbers.Integral):
-                return rows[col_item] if len(col_item) > 1 else rows[
-                    col_item[0]]
-            return rows[(slice(None), *col_item)]
-        if isinstance(item, np.ndarray) and item.dtype == bool:
-            if item.ndim != 1 or len(item) != self._nh:
-                raise IndexError(
-                    'boolean index did not match indexed array along '
-                    f'axis 0; size of axis is {self._nh} but size of '
-                    f'corresponding boolean axis is {item.shape}')
-            item = np.flatnonzero(item)
-        elif isinstance(item, (list, np.bool_)):
-            cand = np.asarray(item)
-            if cand.dtype == bool:
-                if cand.ndim != 1 or len(cand) != self._nh:
+    def _parse_axis_index(self, idx, axis_len: int):
+        """Parse an array/bool/list selector for a single axis."""
+        if isinstance(idx, (bool, np.bool_)):
+            return 'bool0d', bool(idx)
+        arr = np.asarray(idx)
+        if arr.dtype == bool:
+            if arr.ndim == 0:
+                return 'bool0d', bool(arr)
+            if arr.ndim == 1:
+                if len(arr) != axis_len:
                     raise IndexError(
                         'boolean index did not match indexed array along '
-                        f'axis 0; size of axis is {self._nh} but size of '
-                        f'corresponding boolean axis is {cand.shape}')
-                item = np.flatnonzero(cand)
+                        f'axis 0; size of axis is {axis_len} but size of '
+                        f'corresponding boolean axis is {arr.shape}')
+                return 'fancy', (np.flatnonzero(arr), None, True)
+            return 'bool_nd', arr
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise IndexError(
+                'arrays used as indices must be of integer (or boolean) type')
+        if arr.ndim == 0:
+            return 'scalar', int(arr)
+        orig_shape = arr.shape
+        flat = arr.astype(int, copy=False).ravel()
+        flat = np.where(flat < 0, flat + axis_len, flat)
+        if np.any((flat < 0) | (flat >= axis_len)):
+            raise IndexError(
+                f'index out of bounds for axis with size {axis_len}')
+        return 'fancy', (flat, orig_shape, False)
+
+    def __getitem__(self, item):
+        if isinstance(item, tuple):
+            if len(item) == 0:
+                return np.asarray(self)
+            # Expand Ellipsis at most once
+            n_ell = sum(1 for x in item if x is Ellipsis)
+            if n_ell > 1:
+                raise IndexError(
+                    "an index can only have a single ellipsis ('...')")
+            n_axes = sum(
+                1 for x in item if x is not None and x is not Ellipsis)
+            if n_axes > 2:
+                raise IndexError(
+                    'too many indices for array: array is 2-dimensional, '
+                    f'but {n_axes} were indexed')
+            expanded = []
+            for x in item:
+                if x is Ellipsis:
+                    expanded.extend([slice(None)] * (2 - n_axes))
+                else:
+                    expanded.append(x)
+            while sum(1 for x in expanded if x is not None) < 2:
+                expanded.append(slice(None))
+
+            axis_pos = [i for i, x in enumerate(expanded) if x is not None]
+            row_item = expanded[axis_pos[0]]
+            col_item = expanded[axis_pos[1]]
+
+            has_none = len(expanded) > 2
+            row_is_scalar = (
+                isinstance(row_item, numbers.Integral)
+                and not isinstance(row_item, (bool, np.bool_)))
+            if row_is_scalar or isinstance(row_item, slice):
+                rows = self[row_item]
+                if not has_none:
+                    if row_is_scalar:
+                        return rows[col_item]
+                    return rows[(slice(None), col_item)]
+                if row_is_scalar:
+                    sub_idx = tuple(
+                        x for i, x in enumerate(expanded) if i != axis_pos[0])
+                else:
+                    sub_idx = tuple(
+                        slice(None) if i == axis_pos[0] else x
+                        for i, x in enumerate(expanded))
+                return rows[sub_idx]
+
+            kind_r, parsed_r = self._parse_axis_index(row_item, self._nh)
+            if kind_r == 'scalar':
+                rows = self[parsed_r]
+                if not has_none:
+                    return rows[col_item]
+                sub_idx = tuple(
+                    x for i, x in enumerate(expanded) if i != axis_pos[0])
+                return rows[sub_idx]
+            if kind_r in ('bool0d', 'bool_nd'):
+                return np.asarray(self)[tuple(expanded)]
+
+            flat_r, r_shape, r_was_bool = parsed_r
+            col_is_simple = (
+                isinstance(col_item, slice)
+                or (isinstance(col_item, numbers.Integral)
+                    and not isinstance(col_item, (bool, np.bool_))))
+            if col_is_simple:
+                rows_2d = self._read_rows(flat_r)
+                if r_shape is not None:
+                    rows = rows_2d.reshape((*r_shape, self._nG))
+                else:
+                    rows = rows_2d
+                if not has_none and r_shape is None:
+                    return rows[(slice(None), col_item)]
+                if not has_none:
+                    return rows[(..., col_item)]
+                if r_shape is not None and len(r_shape) > 1:
+                    # Preserve multi-dim fancy row dims in expanded tuple
+                    sub_list = []
+                    for i, x in enumerate(expanded):
+                        if i == axis_pos[0]:
+                            sub_list.extend([slice(None)] * len(r_shape))
+                        else:
+                            sub_list.append(x)
+                    return rows[tuple(sub_list)]
+                sub_idx = tuple(
+                    slice(None) if i == axis_pos[0] else x
+                    for i, x in enumerate(expanded))
+                return rows[sub_idx]
+
+            # Both row and col are array/bool selectors
+            kind_c, parsed_c = self._parse_axis_index(col_item, self._nG)
+            if kind_c == 'scalar':
+                rows_2d = self._read_rows(flat_r)
+                rows = (rows_2d if r_shape is None
+                        else rows_2d.reshape((*r_shape, self._nG)))
+                if not has_none:
+                    return rows[..., parsed_c]
+                return np.asarray(self)[tuple(expanded)]
+            if kind_c in ('bool0d', 'bool_nd'):
+                return np.asarray(self)[tuple(expanded)]
+            if has_none:
+                return np.asarray(self)[tuple(expanded)]
+            flat_c, c_shape, _ = parsed_c
+            rows_2d = self._read_rows(flat_r)
+            r_eff_shape = (len(flat_r),) if r_shape is None else r_shape
+            c_eff_shape = (len(flat_c),) if c_shape is None else c_shape
+            r_grid = np.arange(len(flat_r)).reshape(r_eff_shape)
+            c_grid = flat_c.reshape(c_eff_shape)
+            r_bcast, c_bcast = np.broadcast_arrays(r_grid, c_grid)
+            return rows_2d[r_bcast, c_bcast]
+
+        if item is Ellipsis:
+            return np.asarray(self)
+        if item is None:
+            return np.asarray(self)[None]
+        if isinstance(item, (bool, np.bool_)):
+            if not item:
+                return np.empty((0, self._nh, self._nG), dtype=self.dtype)
+            return np.asarray(self)[None]
         if isinstance(item, numbers.Integral):
             h = int(item)
             if h < 0:
@@ -114,14 +235,26 @@ class _StreamingPsiTHG:
             start, stop, step = item.indices(self._nh)
             h_idx = np.arange(start, stop, step, dtype=int)
             return self._read_rows(h_idx)
-        h_idx = np.asarray(item, dtype=int)
-        if h_idx.ndim == 0:
-            return self[int(h_idx)]
-        h_idx = np.where(h_idx < 0, h_idx + self._nh, h_idx)
-        if np.any((h_idx < 0) | (h_idx >= self._nh)):
-            raise IndexError(
-                f'index out of bounds for axis 0 with size {self._nh}')
-        return self._read_rows(h_idx)
+
+        kind, parsed = self._parse_axis_index(item, self._nh)
+        if kind == 'bool0d':
+            if not parsed:
+                return np.empty((0, self._nh, self._nG), dtype=self.dtype)
+            return np.asarray(self)[None]
+        if kind == 'bool_nd':
+            if parsed.shape != self.shape:
+                raise IndexError(
+                    'boolean index did not match indexed array along '
+                    f'axis 0; size of axis is {self._nh} but size of '
+                    f'corresponding boolean axis is {parsed.shape}')
+            return np.asarray(self)[parsed]
+        if kind == 'scalar':
+            return self[parsed]
+        flat_idx, orig_shape, _ = parsed
+        rows = self._read_rows(flat_idx)
+        if orig_shape is not None:
+            return rows.reshape((*orig_shape, self._nG))
+        return rows
 
     def __array__(self, dtype=None, copy=None):
         arr = self._read_rows(np.arange(self._nh, dtype=int))
@@ -710,8 +843,9 @@ class KohnShamKPointPairExtractor:
         f_h = np.empty(nh)
         Ph = self.new_projections(nh)
         assert self.gs.dtype == self.gs.kpt_u[0].psit.array.dtype
+        itemsize = np.dtype(self.gs.dtype).itemsize
         nG = self.gs.pd.ng_q[ik]
-        stream_wfs = (nh * nG * 16 > _STREAM_PSIT_THRESHOLD_BYTES)
+        stream_wfs = (nh * nG * itemsize > _STREAM_PSIT_THRESHOLD_BYTES)
         if stream_wfs:
             psit_hG = _StreamingPsiTHG(
                 self.gs, myu_eu, myn_eurn, h_eurn, nh, nG, self.gs.dtype)
