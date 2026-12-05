@@ -258,6 +258,8 @@ class WCalculator(WBaseCalculator):
         W_wGG = self.calculate_W_wGG(chi0, fxc_mode,
                                      only_correlation=only_correlation)
 
+        if chi0.qpd.ngmax == 0:
+            return np.empty((chi0.body.nw, 0, 0), dtype=complex)
         W_WgG = chi0.body.blockdist.distribute_as(W_wGG, chi0.body.nw, 'WgG')
         return W_WgG
 
@@ -275,6 +277,9 @@ class WCalculator(WBaseCalculator):
             sqrtV_G = dfc.sqrtV_G
             V0, sqrtV0 = self.get_V0sqrtV0(chi0)
 
+        # Ensure collective XC-kernel evaluation runs on all ranks even when
+        # nblocks > chi0.nw leaves some ranks with 0 local frequencies.
+        _ = dfc.fxc_GG
         einv_wGG = dfc.get_epsinv_wGG(only_correlation=False)
         V_GG = sqrtV_G * sqrtV_G[:, np.newaxis]
         if only_correlation and self.q0_corrector is None:
@@ -669,8 +674,15 @@ class MPACalculator(WBaseCalculator):
                                            fxc_mode)
 
         self.context.timer.start('Dyson eq.')
+        # Ensure collective XC-kernel evaluation runs on all ranks even when
+        # nblocks > chi0.nw leaves some ranks with 0 local frequencies.
+        _ = dfc.fxc_GG
         einv_wGG = dfc.get_epsinv_wGG(only_correlation=True)
-        einv_WgG = chi0.body.blockdist.distribute_as(einv_wGG, chi0.nw, 'WgG')
+        if chi0.qpd.ngmax == 0:
+            einv_WgG = np.empty((chi0.nw, 0, 0), dtype=complex)
+        else:
+            einv_WgG = chi0.body.blockdist.distribute_as(
+                einv_wGG, chi0.nw, 'WgG')
 
         solver = RESolver(chi0.wd.omega_w)
         E_pgG, R_pgG = solver.solve(einv_WgG)

@@ -148,10 +148,13 @@ _ATOM_GPU_BLOCK_NI_THRESHOLD = 2048
 _ATOM_GPU_TILE_MAX_NI = 2048
 _ATOM_GPU_WINDOW_MAX_BYTES = 256 * 1024 * 1024
 _SEP_PHASE_SUBBLOCK = 1024
+_SEP_SCRATCH_MAX_BYTES = 32 * 1024 * 1024
+_SEP_SCRATCH_MAX_ENTRIES = 4
+_DEFAULT_BLOCKSIZE = -1
 
 
 def _pwlfc_global_cap_bytes(xp) -> int:
-    if xp is np:
+    if xp is np or cupy_is_fake:
         return _F_GI_GLOBAL_MAX_BYTES
     try:
         free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
@@ -174,17 +177,18 @@ _scratch_lru, _, _ = _init_f_gi_registry()
 _scratch_global_bytes = 0
 _emigr_lru, _, _ = _init_f_gi_registry()
 _emigr_global_bytes = 0
+_sep_scratch_cache, _, _ = _init_f_gi_registry()
 
 
 def _pwlfc_scratch_cap_bytes(xp) -> int:
-    if xp is np:
+    if xp is np or cupy_is_fake:
         return _SCRATCH_MAX_BYTES
     try:
         free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
-        return min(_SCRATCH_GPU_MAX_BYTES,
-                   max(_SCRATCH_MAX_BYTES, int(free_bytes) // 8))
+        return max(32 * 1024**2,
+                   min(_SCRATCH_GPU_MAX_BYTES, int(free_bytes) // 16))
     except Exception:
-        return _SCRATCH_MAX_BYTES
+        return _ATOM_GPU_WINDOW_MAX_BYTES
 
 
 def _evict_pwlfc_cache(cache_id: int) -> None:
@@ -319,7 +323,7 @@ class PWLFC:  # (BaseLFC)
                  xp,
                  integrals: ArrayLike1D | float | None = None,
                  save_memory: bool = True,
-                 blocksize: int | None = 5000):
+                 blocksize: int | None = _DEFAULT_BLOCKSIZE):
         """Reciprocal-space plane-wave localized function collection.
 
         spline_aj: list of list of spline objects
@@ -349,17 +353,22 @@ class PWLFC:  # (BaseLFC)
         self.I_J: np.ndarray | None = None
         self.lmax = -1
 
-        if xp is not np and not cupy_is_fake and blocksize == 5000:
-            nI_est = max(
-                1,
-                sum(2 * spline.get_angular_momentum_number() + 1
-                    for spline_j in functions for spline in spline_j))
-            fdtype = (as_real_dtype(self.dtype) if self.real
-                      else as_complex_dtype(self.dtype))
-            row_bytes = (nI_est * np.dtype(fdtype).itemsize *
-                         (2 if self.real else 1))
-            blocksize = max(
-                5000, min(32768, (128 * 1024 * 1024) // max(1, row_bytes)))
+        if blocksize == _DEFAULT_BLOCKSIZE:
+            if xp is not np and not cupy_is_fake:
+                nI_est = max(
+                    1,
+                    sum(2 * spline.get_angular_momentum_number() + 1
+                        for spline_j in functions for spline in spline_j))
+                fdtype = (as_real_dtype(self.dtype) if self.real
+                          else as_complex_dtype(self.dtype))
+                row_bytes = (nI_est * np.dtype(fdtype).itemsize *
+                             (2 if self.real else 1))
+                blk_budget = min(128 * 1024 * 1024,
+                                 _pwlfc_scratch_cap_bytes(xp))
+                blocksize = max(
+                    5000, min(32768, blk_budget // max(1, row_bytes)))
+            else:
+                blocksize = 5000
 
         if blocksize is not None:
             if pw.maxmysize <= blocksize:
@@ -397,8 +406,6 @@ class PWLFC:  # (BaseLFC)
         self._my_I_range: tuple[int, int] | None = None
         self._my_eikR_I = None
         self._my_eikR_I_conj = None
-        self._sep_emi_buf = None
-        self._sep_tmp_buf = None
         self._spos_ac: np.ndarray | None = None
         self._atomdist_rank_a: np.ndarray | None = None
         self._sep_phase_c: tuple | None = None
@@ -505,8 +512,6 @@ class PWLFC:  # (BaseLFC)
         self._my_I_range = None
         self._my_eikR_I = None
         self._my_eikR_I_conj = None
-        self._sep_emi_buf = None
-        self._sep_tmp_buf = None
         self.emiGR_Ga = None
         self._sep_phase_c = None
         self._sep_idx_c = None
@@ -613,6 +618,9 @@ class PWLFC:  # (BaseLFC)
         xp = self.xp
         m_cG = self.pw.indices_cG[:, self.pw.ng1:self.pw.ng2]
         cdtype = as_complex_dtype(self.dtype)
+        spans = [int(m_cG[c].max()) - int(m_cG[c].min()) + 1
+                 for c in range(3)]
+        idx_dtype = np.int16 if max(spans) <= 32767 else np.int32
         phases = []
         indices = []
         for c in range(3):
@@ -623,7 +631,8 @@ class PWLFC:  # (BaseLFC)
                 (-2j * pi) * m_vals * self._spos_ac[:, c][None, :]
             ).astype(cdtype, copy=False)
             phases.append(xp.asarray(p_np))
-            indices.append(xp.asarray(m_cG[c] - m_min))
+            indices.append(
+                xp.asarray(np.asarray(m_cG[c] - m_min, dtype=idx_dtype)))
         self._sep_phase_c = tuple(phases)
         self._sep_idx_c = tuple(indices)
 
@@ -631,8 +640,16 @@ class PWLFC:  # (BaseLFC)
         return self.xp is not np and not cupy_is_fake
 
     def _atom_window_max_bytes(self) -> int:
-        return (_ATOM_GPU_WINDOW_MAX_BYTES if self._is_real_gpu()
-                else _ATOM_WINDOW_MAX_BYTES)
+        if self._is_real_gpu():
+            return min(_ATOM_GPU_WINDOW_MAX_BYTES,
+                       _pwlfc_scratch_cap_bytes(self.xp))
+        return _ATOM_WINDOW_MAX_BYTES
+
+    def _synced_window_max_bytes(self) -> int:
+        win_max = self._atom_window_max_bytes()
+        if self.comm.size > 1 and self._is_real_gpu():
+            return int(self.comm.min_scalar(win_max))
+        return win_max
 
     def _atom_block_ni_threshold(self) -> int:
         return (_ATOM_GPU_BLOCK_NI_THRESHOLD if self._is_real_gpu()
@@ -644,15 +661,23 @@ class PWLFC:  # (BaseLFC)
 
     def _get_sep_scratch(self, nG_sub: int, natoms: int):
         needed = nG_sub * natoms
-        cdtype = as_complex_dtype(self.dtype)
-        if (self._sep_emi_buf is None or
-                self._sep_emi_buf.size < needed or
-                self._sep_emi_buf.dtype != cdtype):
+        cdtype = np.dtype(as_complex_dtype(self.dtype))
+        key = (id(self.xp), cdtype)
+        entry = _sep_scratch_cache.get(key)
+        if entry is not None and entry[0].size >= needed:
+            _sep_scratch_cache.move_to_end(key)
+            buf_emi, buf_tmp = entry
+        else:
             alloc = max(needed, _SEP_PHASE_SUBBLOCK * natoms)
-            self._sep_emi_buf = np.empty(alloc, dtype=cdtype)
-            self._sep_tmp_buf = np.empty(alloc, dtype=cdtype)
-        return (self._sep_emi_buf[:needed].reshape((nG_sub, natoms)),
-                self._sep_tmp_buf[:needed].reshape((nG_sub, natoms)))
+            buf_emi = self.xp.empty(alloc, dtype=cdtype)
+            buf_tmp = self.xp.empty(alloc, dtype=cdtype)
+            if 2 * alloc * cdtype.itemsize <= _SEP_SCRATCH_MAX_BYTES:
+                _sep_scratch_cache[key] = (buf_emi, buf_tmp)
+                _sep_scratch_cache.move_to_end(key)
+                while len(_sep_scratch_cache) > _SEP_SCRATCH_MAX_ENTRIES:
+                    _sep_scratch_cache.popitem(last=False)
+        return (buf_emi.ravel()[:needed].reshape((nG_sub, natoms)),
+                buf_tmp.ravel()[:needed].reshape((nG_sub, natoms)))
 
     def _get_c_xI_buf(self, nrows: int):
         needed = nrows * self.nI
@@ -820,12 +845,14 @@ class PWLFC:  # (BaseLFC)
         self._tiles_cache[max_nI] = tiles
         return tiles
 
-    def _use_atom_blocking(self, nx: int, *, stress: bool = False) -> bool:
+    def _use_atom_blocking(self, nx: int, *, stress: bool = False,
+                           win_max: int | None = None) -> bool:
         if self.nI == 0 or nx == 0:
             return False
         if self.nI > self._atom_block_ni_threshold():
             return True
-        win_max = self._atom_window_max_bytes()
+        if win_max is None:
+            win_max = self._atom_window_max_bytes()
         itemsize = np.dtype(self.dtype).itemsize
         if nx * self.nI * itemsize > win_max:
             return True
@@ -841,6 +868,8 @@ class PWLFC:  # (BaseLFC)
             if 3 * self.nI * max_nG * csize > win_max:
                 return True
             if 15 * nx * self.nI * itemsize > win_max:
+                return True
+            if 6 * nx * max_nG * csize > win_max:
                 return True
         return False
 
@@ -1129,12 +1158,14 @@ class PWLFC:  # (BaseLFC)
             a_vxG[:] = a_xG[:, G1:G2][None, :, :] * G_Gv.T[:, None, :]
             return a_vxG.reshape((3 * nx, nG_blk))
 
-    def _tile_cap_nI(self, *, stress: bool = False) -> int:
+    def _tile_cap_nI(self, *, stress: bool = False,
+                     win_max: int | None = None) -> int:
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
         max_nG = max(1, self.blocksize or self.pw.maxmysize)
         nrows_blk = max_nG * (2 if self.real else 1)
-        win_max = self._atom_window_max_bytes()
+        if win_max is None:
+            win_max = self._atom_window_max_bytes()
         cap = min(
             self._atom_tile_max_ni(),
             max(1, win_max // max(1, nrows_blk * np.dtype(fdtype).itemsize)))
@@ -1152,8 +1183,9 @@ class PWLFC:  # (BaseLFC)
         nx = prod(xshape)
         if nx == 0:
             return
-        if self._use_atom_blocking(nx):
-            self._add_atom_blocked(a_xG, c_axi, nx)
+        win_max = self._synced_window_max_bytes()
+        if self._use_atom_blocking(nx, win_max=win_max):
+            self._add_atom_blocked(a_xG, c_axi, nx, win_max=win_max)
             return
 
         if isinstance(c_axi, float):
@@ -1210,16 +1242,19 @@ class PWLFC:  # (BaseLFC)
                              c_xI, f_GI, a_xG[:, G1:G2],
                              1.0 / self.pw.dv, 1.0)
 
-    def _add_atom_blocked(self, a_xG, c_axi, nx: int) -> None:
+    def _add_atom_blocked(self, a_xG, c_axi, nx: int,
+                          win_max: int | None = None) -> None:
         xp = self.xp
         if isinstance(c_axi, float):
             assert a_xG.ndim == 1
-        tiles = self._get_atom_tiles(self._tile_cap_nI())
+        if win_max is None:
+            win_max = self._atom_window_max_bytes()
+        tiles = self._get_atom_tiles(self._tile_cap_nI(win_max=win_max))
         if not tiles:
             return
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.dtype).itemsize
-        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
+        win_nx = max(1, min(nx, win_max // max(
             1, max_tile_nI * itemsize)))
         c_buf = xp.empty(win_nx * max_tile_nI, dtype=self.dtype)
 
@@ -1280,9 +1315,10 @@ class PWLFC:  # (BaseLFC)
             c_axi = self.dict(xshape)
         if nx == 0:
             return c_axi
-        if self._use_atom_blocking(nx):
+        win_max = self._synced_window_max_bytes()
+        if self._use_atom_blocking(nx, win_max=win_max):
             return self._integrate_atom_blocked(
-                a_xG, c_axi, add_to, xshape, nx)
+                a_xG, c_axi, add_to, xshape, nx, win_max=win_max)
 
         matching = self._is_matching_atom_arrays(c_axi, xshape)
         direct_real = matching and self.comm.size == 1 and self.real
@@ -1364,14 +1400,17 @@ class PWLFC:  # (BaseLFC)
         return c_axi
 
     def _integrate_atom_blocked(self, a_xG, c_axi, add_to: bool,
-                                xshape: tuple[int, ...], nx: int):
+                                xshape: tuple[int, ...], nx: int,
+                                win_max: int | None = None):
         xp = self.xp
-        tiles = self._get_atom_tiles(self._tile_cap_nI())
+        if win_max is None:
+            win_max = self._atom_window_max_bytes()
+        tiles = self._get_atom_tiles(self._tile_cap_nI(win_max=win_max))
         if not tiles:
             return c_axi
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.dtype).itemsize
-        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
+        win_nx = max(1, min(nx, win_max // max(
             1, max_tile_nI * itemsize)))
         b_buf = xp.empty(win_nx * max_tile_nI, dtype=self.dtype)
 
@@ -1452,9 +1491,10 @@ class PWLFC:  # (BaseLFC)
             return c_axiv
         if self.nI == 0:
             return c_axiv
-        if self._use_atom_blocking(nx):
+        win_max = self._synced_window_max_bytes()
+        if self._use_atom_blocking(nx, win_max=win_max):
             return self._derivative_atom_blocked(
-                a_xG, c_axiv, xshape, nx)
+                a_xG, c_axiv, xshape, nx, win_max=win_max)
 
         b_vxI = self._get_c_xI_buf(3 * nx)
         if self.Y_GL.shape[0] == 0:
@@ -1491,14 +1531,17 @@ class PWLFC:  # (BaseLFC)
         return c_axiv
 
     def _derivative_atom_blocked(self, a_xG, c_axiv,
-                                 xshape: tuple[int, ...], nx: int):
+                                 xshape: tuple[int, ...], nx: int,
+                                 win_max: int | None = None):
         xp = self.xp
-        tiles = self._get_atom_tiles(self._tile_cap_nI())
+        if win_max is None:
+            win_max = self._atom_window_max_bytes()
+        tiles = self._get_atom_tiles(self._tile_cap_nI(win_max=win_max))
         if not tiles:
             return c_axiv
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.dtype).itemsize
-        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
+        win_nx = max(1, min(nx, win_max // max(
             1, 3 * max_tile_nI * itemsize)))
         b_buf = xp.empty(3 * win_nx * max_tile_nI, dtype=self.dtype)
 
@@ -1618,9 +1661,11 @@ class PWLFC:  # (BaseLFC)
         if isinstance(c_axi, float):
             c_axi = {a: c_axi for a in range(len(self.pos_av))}
 
-        if self._use_atom_blocking(nx, stress=True):
+        win_max = self._synced_window_max_bytes()
+        if self._use_atom_blocking(nx, stress=True, win_max=win_max):
             return self._stress_atom_blocked(
-                a_xG, c_axi, things_by_atom, lmax, orig_shape, nx)
+                a_xG, c_axi, things_by_atom, lmax, orig_shape, nx,
+                win_max=win_max)
 
         G0_Gv = self.pw.G_plus_k_Gv
         real_dtype = as_real_dtype(self.dtype)
@@ -1743,16 +1788,26 @@ class PWLFC:  # (BaseLFC)
         return stress_vv
 
     def _stress_atom_blocked(self, a_xG, c_axi, things_by_atom, lmax: int,
-                             orig_shape: tuple[int, ...], nx: int):
+                             orig_shape: tuple[int, ...], nx: int,
+                             win_max: int | None = None):
         xp = self.xp
-        tiles = self._get_atom_tiles(self._tile_cap_nI(stress=True))
+        if win_max is None:
+            win_max = self._atom_window_max_bytes()
+        tiles = self._get_atom_tiles(
+            self._tile_cap_nI(stress=True, win_max=win_max))
         if not tiles:
             return xp.zeros((3, 3))
 
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.pw.dtype).itemsize
-        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
+        max_nG = max(1, self.blocksize or self.pw.maxmysize)
+        win_nx = max(1, min(nx, win_max // max(
             1, 15 * max_tile_nI * itemsize)))
+        win_nx = min(
+            win_nx,
+            max(1, win_max // max(
+                1, 6 * max_nG * np.dtype(
+                    as_complex_dtype(self.dtype)).itemsize)))
 
         G0_Gv = self.pw.G_plus_k_Gv
         real_dtype = as_real_dtype(self.dtype)
@@ -1760,7 +1815,6 @@ class PWLFC:  # (BaseLFC)
         Y_LG = self.Y_GL.T
 
         b_reduce_buf = xp.empty(15 * win_nx * max_tile_nI, dtype=self.pw.dtype)
-        max_nG = max(1, self.blocksize or self.pw.maxmysize)
         f1_buf = xp.empty(max_tile_nI * max_nG, dtype=complex_dtype)
         f2_buf = xp.empty(3 * max_tile_nI * max_nG, dtype=complex_dtype)
         a_buf_dtype = real_dtype if self.real else complex_dtype
@@ -1779,7 +1833,7 @@ class PWLFC:  # (BaseLFC)
             if nG_blk == 0:
                 continue
             need_z = 3 * (lmax + 1)**2 * nG_blk * 8
-            if z_bytes + need_z <= self._atom_window_max_bytes():
+            if z_bytes + need_z <= win_max:
                 G_Gv_np = G0_Gv[G1:G2]
                 z_cache[(G1, G2)] = xp.array(
                     np.array([nablarlYL(L, G_Gv_np.T)

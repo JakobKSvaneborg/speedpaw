@@ -1396,9 +1396,6 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         # Species-batched PAW preparation
         N1_act = len(active_n1)
-        is_contig_n1 = (active_n1[-1] - active_n1[0] + 1 == N1_act)
-        act_sel = (slice(active_n1[0], active_n1[-1] + 1)
-                   if is_contig_n1 else np.asarray(active_n1, dtype=int))
         q_dtype = Q_anL.data.dtype
         q_is_real = bool(np.issubdtype(q_dtype, np.floating))
         eikR_np_all = as_np(eikR_a)
@@ -1408,10 +1405,12 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         prepared_species = []
         total_q_cols = 0
+        total_q1_elems = 0
         for (atoms_g, atoms_np, S, ni, nL,
              p_contig, p_slice, p_cols,
              q_contig, q_slice, q_cols) in species_groups:
             total_q_cols += S * nL
+            total_q1_elems += S * ni * nL
             p_mat = (P2_ani.data[:, p_slice]
                      if p_contig else P2_ani.data[:, p_cols])
             P2_g = xp.ascontiguousarray(
@@ -1425,36 +1424,18 @@ class PWHybridHamiltonian(PWHamiltonian):
             else:
                 eikR_conj = xp.asarray(eikR_g_np.conj(), dtype=q_dtype)
 
-            if S == 1:
-                q1_arr = Q1_aniL[atoms_g[0]]
-                if xp is not np and isinstance(q1_arr, np.ndarray):
-                    q1_arr = xp.asarray(q1_arr)
-                q1_sel = (q1_arr[act_sel] if is_contig_n1
-                          else q1_arr[xp.asarray(act_sel)
-                                      if xp is not np else act_sel])
-                Q1_g = xp.asarray(q1_sel, dtype=q_dtype)[None, ...]
-            else:
-                Q1_g = xp.empty((S, N1_act, ni, nL), dtype=q_dtype)
-                act_xp = (act_sel if is_contig_n1
-                          else (xp.asarray(act_sel)
-                                if xp is not np else act_sel))
-                for s_i, a in enumerate(atoms_g):
-                    q1_arr = Q1_aniL[a]
-                    if xp is not np and isinstance(q1_arr, np.ndarray):
-                        q1_arr = xp.asarray(q1_arr)
-                    Q1_g[s_i] = q1_arr[act_xp]
-            Q1_eff_g = Q1_g * eikR_conj[:, None, None, None]
             V2_g = (xp.zeros((S, N2, ni), dtype=V2_ani.data.dtype)
                     if bwd_paw else None)
             prepared_species.append((
-                S, ni, nL,
+                atoms_g, S, ni, nL,
                 p_contig, p_slice, p_cols,
                 q_contig, q_slice, q_cols,
-                P2_g, Q1_eff_g, V2_g))
+                P2_g, eikR_conj, V2_g))
 
         # Chunk active occupied bands to bound PAW workspace (<= 32 MiB)
         itemsize = np.dtype(q_dtype).itemsize
-        bytes_per_n1 = max(1, N2 * max(1, total_q_cols) * itemsize)
+        bytes_per_n1 = max(
+            1, max(N2 * total_q_cols, total_q1_elems) * itemsize)
         B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
         has_bs = batch_plan.blocksize is not None
 
@@ -1462,15 +1443,30 @@ class PWHybridHamiltonian(PWHamiltonian):
         for c0 in range(0, N1_act, B1):
             c1 = min(c0 + B1, N1_act)
             nc = c1 - c0
+            sub_n1 = active_n1[c0:c1]
+            sub_contig = (sub_n1[-1] - sub_n1[0] + 1 == nc)
+            sub_np = (slice(sub_n1[0], sub_n1[-1] + 1)
+                      if sub_contig else np.asarray(sub_n1, dtype=int))
+            sub_xp = (sub_np if (sub_contig or xp is np)
+                      else xp.asarray(sub_np))
             fwd_chunks = []
             bwd_chunks = []
-            for (S, ni, nL,
+            for (atoms_g, S, ni, nL,
                  p_contig, p_slice, p_cols,
                  q_contig, q_slice, q_cols,
-                 P2_g, Q1_eff_g, V2_g) in prepared_species:
-                Q1_fwd = xp.ascontiguousarray(
-                    xp.moveaxis(Q1_eff_g[:, c0:c1, :, :], 1, 2)
-                ).reshape((S, ni, nc * nL))
+                 P2_g, eikR_conj, V2_g) in prepared_species:
+                Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
+                for s_i, a in enumerate(atoms_g):
+                    q1_arr = Q1_aniL[a]
+                    if isinstance(q1_arr, np.ndarray):
+                        q1_c = xp.asarray(q1_arr[sub_np], dtype=q_dtype)
+                    else:
+                        q1_c = q1_arr[sub_xp]
+                        if q1_c.dtype != q_dtype:
+                            q1_c = q1_c.astype(q_dtype)
+                    Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
+                Q1_fwd_4d *= eikR_conj[:, None, None, None]
+                Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
                 Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
                 Q_fwd_flat = xp.ascontiguousarray(
                     xp.moveaxis(Q_fwd, (0, 2), (2, 0))
@@ -1479,7 +1475,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                 if bwd_paw:
                     bwd_chunks.append((
                         S, ni, nL, q_contig, q_slice, q_cols,
-                        Q1_eff_g, V2_g,
+                        Q1_fwd_4d, V2_g,
                         xp.empty((nc, N2, S * nL), dtype=q_dtype)))
 
             for slot, act_pos in enumerate(range(c0, c1)):
@@ -1553,22 +1549,22 @@ class PWHybridHamiltonian(PWHamiltonian):
 
             if bwd_paw:
                 for (S, ni, nL, _qc, _qs, _qcols,
-                     Q1_eff_g, V2_g, Q_bwd_chunk_g) in bwd_chunks:
+                     Q1_fwd_4d, V2_g, Q_bwd_chunk_g) in bwd_chunks:
                     Q_bwd_mat = xp.ascontiguousarray(
                         xp.moveaxis(
                             Q_bwd_chunk_g.reshape((nc, N2, S, nL)),
                             (0, 2), (2, 0))
                     ).reshape((S, N2, nc * nL))
                     Q1_bwd_mat = xp.ascontiguousarray(
-                        xp.moveaxis(Q1_eff_g[:, c0:c1, :, :], 2, 3)
+                        xp.moveaxis(Q1_fwd_4d, 1, 3)
                     ).conj().reshape((S, nc * nL, ni))
                     V2_g -= Q_bwd_mat @ Q1_bwd_mat
 
         if bwd_paw:
-            for (S, ni, _nL,
+            for (_atoms_g, S, ni, _nL,
                  p_contig, p_slice, p_cols,
                  _qc, _qs, _qcols,
-                 _P2_g, _Q1_eff_g, V2_g) in prepared_species:
+                 _P2_g, _eikR_conj, V2_g) in prepared_species:
                 v_add = xp.ascontiguousarray(
                     xp.moveaxis(V2_g, 0, 1)).reshape((N2, S * ni))
                 if p_contig:

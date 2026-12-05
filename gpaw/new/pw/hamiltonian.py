@@ -55,12 +55,12 @@ def _get_gpu_pw_precond_kernel():
     global _GPU_PW_PRECOND_KERNEL
     if _GPU_PW_PRECOND_KERNEL is None:
         _GPU_PW_PRECOND_KERNEL = cp.ElementwiseKernel(
-            'raw R ekin, raw R g2, C residual, int64 ng',
+            'raw R ekin, raw R ekin_g, C residual, int64 ng',
             'C out',
             'const long long b = i / ng;'
             'const long long g = i - b * ng;'
             'const R ek = ekin[b];'
-            'const R x = g2[g] / (R(3) * ek);'
+            'const R x = (R(2) / R(3)) * ekin_g[g] / ek;'
             'const R a = R(27) + x * (R(18) + x * (R(12) + x * R(8)));'
             'const R xx = x * x;'
             'out = (R(-4) / (R(3) * ek) * a / (a + R(16) * xx * xx)) * '
@@ -173,8 +173,8 @@ class PWHamiltonian(Hamiltonian):
         cached = self.pw_cache.get(key)
         if cached is None:
             pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
-            e_kin_G = xp.asarray(
-                pw_local.ekin_G, dtype=as_real_dtype(pw_local.dtype))
+            e_kin_G = pw_local.ekin_G_xp(
+                xp, as_real_dtype(pw_local.dtype), scale=1.0)
             Q_G = pw_local.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
             cached = (pw_local, e_kin_G, Q_G)
             self.pw_cache[key] = cached
@@ -419,7 +419,7 @@ def precondition(psit_nG: PWArray,
         ekin_n = psit_nG.norm2('kinetic')
 
     if xp is np:
-        G2_G = psit_nG.desc.ekin_G_xp(np, np.float64, scale=2.0)
+        G2_G = psit_nG.desc.ekin_G_xp(np, np.float64, scale=1.0) * 2.0
         for r_G, o_G, ekin in zips(residual_nG.data,
                                    out.data,
                                    ekin_n):
@@ -430,24 +430,25 @@ def precondition(psit_nG: PWArray,
           out.data.flags.c_contiguous and
           residual_nG.data.dtype in (np.complex64, np.complex128)):
         rdtype = as_real_dtype(residual_nG.data.dtype)
-        G2_G = psit_nG.desc.ekin_G_xp(xp, rdtype, scale=2.0)
+        ekin_G = psit_nG.desc.ekin_G_xp(xp, rdtype, scale=1.0)
         ekin_dev = ekin_n.astype(rdtype, copy=False)
         if residual_nG.data.size > 0:
             _get_gpu_pw_precond_kernel()(
-                ekin_dev, G2_G, residual_nG.data,
+                ekin_dev, ekin_G, residual_nG.data,
                 residual_nG.data.shape[-1], out.data)
     else:
-        G2_G = psit_nG.desc.ekin_G_xp(xp, np.float64, scale=2.0)
+        rdtype = as_real_dtype(residual_nG.data.dtype)
+        ekin_G = psit_nG.desc.ekin_G_xp(xp, rdtype, scale=1.0)
         out.data[:] = gpu_prec(ekin_n[:, np.newaxis],
-                               G2_G[np.newaxis],
+                               ekin_G[np.newaxis],
                                residual_nG.data)
     return ekin_n
 
 
 @trace(gpu=True)
 @cp.fuse()
-def gpu_prec(ekin, G2, residual):
-    x = 1 / ekin / 3 * G2
+def gpu_prec(ekin, ekin_G, residual):
+    x = (2.0 / 3.0) * ekin_G / ekin
     a = 27.0 + x * (18.0 + x * (12.0 + x * 8.0))
     xx = x * x
     return -4.0 / 3 / ekin * a / (a + 16.0 * xx * xx) * residual

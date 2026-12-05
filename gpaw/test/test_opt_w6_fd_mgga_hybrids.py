@@ -16,13 +16,14 @@ from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm
 from gpaw.new.brillouin import MonkhorstPackKPoints
 from gpaw.new.c import GPU_AWARE_MPI, GPU_ENABLED
-from gpaw.new.fd.hamiltonian import FDHamiltonian
+from gpaw.new.fd.hamiltonian import FDHamiltonian, _get_gpu_fd_vt_kernel
 from gpaw.new.pw.hybrids import Psit, PWHybridHamiltonian
 from gpaw.new.pw.nschse import NonSelfConsistentHybridXCCalculator
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
-from gpaw.new.xc import _taut, create_functional
+from gpaw.new.xc import _get_gpu_taut_accum_kernel, _taut, create_functional
 from gpaw.old.grid_descriptor import GridDescriptor
-from gpaw.preconditioner import Preconditioner
+import gpaw.preconditioner as precond_mod
+from gpaw.preconditioner import Preconditioner, _get_gpu_precond_kernels
 from gpaw.setup import Setups
 
 
@@ -735,3 +736,297 @@ def test_gpu_nschse_and_mgga_dedtaut_parity(mpi, xc_base):
             assert nsc_gpu.dedtaut_xc_sR.xp is xp_gpu
     assert np.allclose(eig_gpu, eig_cpu, atol=1e-10)
     assert np.allclose(hse_gpu, hse_cpu, atol=1e-10)
+
+
+class _MockKernelXP:
+    def __init__(self):
+        self.raw_kernels = {}
+        self.elem_kernels = {}
+
+    def RawKernel(self, code, name):
+        self.raw_kernels[name] = code
+        return SimpleNamespace(code=code, name=name)
+
+    def ElementwiseKernel(self, in_p, out_p, op, name):
+        self.elem_kernels[name] = (in_p, out_p, op)
+        return SimpleNamespace(name=name, op=op)
+
+
+@pytest.mark.gpu
+def test_precond_kernel_sources_offsets_and_negation_parity(mpi, monkeypatch):
+    """Verify Preconditioner RawKernel sources, list offset_pc & negation."""
+    raw_keys = (
+        'scale_neg_cast_pad',
+        'pad_copy_f32',
+        'restrict_f32',
+        'laplace_f32',
+        'interpolate_f32',
+        'interpolate_f32_to_f64',
+    )
+    for is_real in (True, False):
+        mock_xp = _MockKernelXP()
+        kernels = _get_gpu_precond_kernels(mock_xp, is_real)
+        for key in raw_keys:
+            code = kernels[key].code
+            assert 'long long tid =' in code
+            assert 'long long total =' in code
+            assert 'int tid =' not in code
+            assert 'int total =' not in code
+            assert 'int pidx =' not in code
+            assert 'int base =' not in code
+            assert 'int idx =' not in code
+            assert 'isfinite(' not in code
+        s_code = kernels['scale_neg_cast_pad'].code
+        assert 'double inv_s =' in s_code
+        assert '(float)(1.0 / mx)' not in s_code
+        if is_real:
+            assert '-res[idx] * inv_s' in s_code
+        else:
+            assert '-rv.x * inv_s' in s_code
+            assert '-rv.y * inv_s' in s_code
+
+    # Verify FDHamiltonian add_vt scalar precision matches p_dtype
+    mock_vt = _MockKernelXP()
+    assert 'float v = (float)vt[r];' in _get_gpu_fd_vt_kernel(
+        mock_vt, np.float32, np.float64).code
+    assert 'float v = (float)vt[r];' in _get_gpu_fd_vt_kernel(
+        mock_vt, np.complex64, np.float32).code
+    assert 'double v = (double)vt[r];' in _get_gpu_fd_vt_kernel(
+        mock_vt, np.float64, np.float32).code
+    assert 'double v = (double)vt[r];' in _get_gpu_fd_vt_kernel(
+        mock_vt, np.complex128, np.float64).code
+
+    if not _HAS_GPU_XP:
+        pytest.skip('GPU/cpupy runtime not available')
+    xp_gpu = _GPU_XP
+    from gpaw.fd_operators import Laplace
+
+    gd = GridDescriptor((12, 12, 12), (6.0, 6.0, 6.0),
+                        pbc_c=(True, True, True), comm=mpi.comm)
+    kin_gpu = Laplace(gd, -0.5, 3, complex, xp=xp_gpu)
+    kin_cpu = Laplace(gd, -0.5, 3, complex, xp=np)
+    assert isinstance(kin_gpu.offset_pc, list)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(precond_mod, 'cupy_is_fake', False)
+        pc_probe = Preconditioner(gd, kin_gpu, dtype=complex, block=2,
+                                  xp=xp_gpu, fp32=True)
+        assert isinstance(pc_probe.kin1.offset_pc, list)
+        assert isinstance(pc_probe.kin2.offset_pc, list)
+        st = pc_probe._gpu_fp32_state
+        for lvl, kin_obj in ((1, pc_probe.kin1), (2, pc_probe.kin2)):
+            offs = st[f'kin{lvl}_offsets_gpu']
+            assert offs.dtype == np.int32
+            assert offs.ndim == 1
+            assert np.array_equal(
+                as_np(offs),
+                np.asarray(kin_obj.offset_pc, dtype=np.int32).ravel())
+
+    pc_gpu = Preconditioner(gd, kin_gpu, dtype=complex, block=3,
+                            xp=xp_gpu, fp32=True)
+    pc_py = Preconditioner(gd, kin_cpu, dtype=complex, block=3,
+                           xp=np, fp32=False)
+    pc_py.use_c_precond = False
+
+    rng = np.random.default_rng(808 + gd.comm.rank)
+    phases = np.exp(2j * np.pi * np.array(
+        [[0.15, -0.15], [0.25, -0.25], [0.05, -0.05]]))
+    shape = (3,) + tuple(gd.n_c)
+    res = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    out_gpu = xp_gpu.empty_like(xp_gpu.asarray(res))
+    out_py = np.empty_like(res)
+    pc_gpu(xp_gpu.asarray(res), out=out_gpu, phases=phases)
+    pc_py(res, out=out_py, phases=phases)
+    out_gpu_np = as_np(out_gpu)
+
+    dot_gpu = gd.comm.sum_scalar(float(np.vdot(res, out_gpu_np).real))
+    dot_py = gd.comm.sum_scalar(float(np.vdot(res, out_py).real))
+    assert dot_gpu < 0.0 and dot_py < 0.0
+    norm_diff = np.sqrt(gd.comm.sum_scalar(
+        float(np.linalg.norm(out_gpu_np - out_py)**2)))
+    norm_ref = np.sqrt(gd.comm.sum_scalar(
+        float(np.linalg.norm(out_py)**2)))
+    assert norm_diff / max(norm_ref, 1e-12) < 1e-5
+
+    # Verify band_max == inf scales finite entries cleanly without poisoning
+    # finite bands (cpupy's dense restrict_1d multiplies 0.0 * inf -> NaN on
+    # band 0, while band 1 remains bit-exact).
+    res_inf = res.copy()
+    res_inf[0] = 0.0
+    if gd.comm.rank == 0 and res_inf[0].size > 0:
+        res_inf[0].ravel()[0] = np.inf
+    out_inf = xp_gpu.empty_like(xp_gpu.asarray(res_inf))
+    pc_gpu(xp_gpu.asarray(res_inf), out=out_inf, phases=phases)
+    out_inf_np = as_np(out_inf)
+    assert np.allclose(out_inf_np[1], out_gpu_np[1], atol=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('wf_dtype,kpt', [
+    (np.float32, [0.0, 0.0, 0.0]),
+    (np.complex64, [0.2, 0.1, 0.0]),
+])
+def test_single_precision_mgga_taut_parity(mpi, wf_dtype, kpt):
+    """Single-precision float32/complex64 _taut matches CPU & unbatched ref."""
+    mock_xp = _MockKernelXP()
+    assert 'const float* __restrict__ g' in _get_gpu_taut_accum_kernel(
+        mock_xp, np.float32).code
+    assert 'const double* __restrict__ g' in _get_gpu_taut_accum_kernel(
+        mock_xp, np.float64).code
+    assert 'const float2* __restrict__ g' in _get_gpu_taut_accum_kernel(
+        mock_xp, np.complex64).code
+    assert 'const double2* __restrict__ g' in _get_gpu_taut_accum_kernel(
+        mock_xp, np.complex128).code
+
+    if not _HAS_GPU_XP:
+        pytest.skip('GPU/cpupy runtime not available')
+    xp_gpu = _GPU_XP
+    comm = mpi.comm
+    gpu_comm = (CuPyMPI(comm)
+                if (comm.size > 1 and not GPU_AWARE_MPI) else comm)
+    from gpaw.new.symmetry import Symmetries
+
+    cell = np.diag([5.0, 5.2, 5.4])
+    grid = UGDesc(cell=cell, size=(10, 10, 10), comm=comm)
+    grid_gpu = UGDesc(cell=cell, size=(10, 10, 10), comm=gpu_comm)
+    rng = np.random.default_rng(909)
+
+    sym = Symmetries.from_cell(cell, pbc=(True, True, True))
+    bz = MonkhorstPackKPoints([1, 1, 1])
+    ibz = bz.reduce(sym)
+
+    pw = PWDesc(ecut=12.0, cell=cell, kpt=kpt, dtype=wf_dtype, comm=comm)
+    pw_gpu = PWDesc(ecut=12.0, cell=cell, kpt=kpt,
+                    dtype=wf_dtype, comm=gpu_comm)
+    pw_ser = pw.new(comm=serial_comm)
+    nbands = 6
+    occ_sn = [
+        np.array([1.0, 0.8, 0.0, -0.04, 0.5, 0.0]),
+        np.array([1.0, 0.0, 0.6, -0.02, 0.0, 0.3]),
+    ]
+    wfs_cpu = []
+    wfs_gpu = []
+    for s in range(2):
+        psit_ser = pw_ser.empty(nbands, xp=np)
+        raw = (rng.normal(size=psit_ser.data.shape) +
+               1j * rng.normal(size=psit_ser.data.shape))
+        psit_ser.data[:] = raw.astype(np.complex64)
+        if wf_dtype == np.float32 and psit_ser.data.shape[1] > 0:
+            psit_ser.data[:, 0].imag = 0.0
+        comm.broadcast(psit_ser.data, 0)
+        psit_dist = pw.empty(nbands, xp=np)
+        psit_dist.scatter_from(psit_ser if comm.rank == 0 else None)
+
+        w_c = object.__new__(PWFDWaveFunctions)
+        w_c.psit_nX = psit_dist
+        w_c.weight = 1.0
+        w_c.spin_degeneracy = 1.0
+        w_c._occ_n = occ_sn[s]
+        w_c.n1 = 0
+        w_c.n2 = nbands
+        w_c.spin = s
+        wfs_cpu.append(w_c)
+
+        psit_g = pw_gpu.from_data(xp_gpu.asarray(psit_dist.data))
+        w_g = object.__new__(PWFDWaveFunctions)
+        w_g.psit_nX = psit_g
+        w_g.weight = 1.0
+        w_g.spin_degeneracy = 1.0
+        w_g._occ_n = occ_sn[s]
+        w_g.n1 = 0
+        w_g.n2 = nbands
+        w_g.spin = s
+        wfs_gpu.append(w_g)
+
+    class _FakeSP:
+        def __init__(self, lst, xp_val, c):
+            self._lst = lst
+            self.dtype = wf_dtype
+            self.nspins = 2
+            self.comm = c
+            self.domain_comm = c
+            self.kpt_band_comm = serial_comm
+            self.ibz = ibz
+            self.xp = xp_val
+
+        def __iter__(self):
+            return iter(self._lst)
+
+    ibz_cpu = _FakeSP(wfs_cpu, np, comm)
+    ibz_gpu = _FakeSP(wfs_gpu, xp_gpu, gpu_comm)
+
+    taut_ref = _unbatched_taut_ref(ibz_cpu, grid)
+    taut_cpu = _taut(ibz_cpu, grid, xp=np)
+    taut_gpu = _taut(ibz_gpu, grid_gpu, xp=xp_gpu)
+    assert taut_cpu.data.dtype == np.float64
+    assert taut_gpu.data.dtype == np.float64
+    # _taut promotes to float64 before outer product, while _unbatched_taut_ref
+    # multiplies float32/complex64 gradients prior to accumulation (~1e-4 rel).
+    assert np.allclose(taut_cpu.data, taut_ref.data, atol=1e-2, rtol=1e-3)
+    assert np.allclose(
+        as_np(taut_gpu.data), taut_cpu.data, atol=1e-11, rtol=1e-11)
+
+
+@pytest.mark.gpu
+def test_gpu_nschse_unshifted_diamond_si_parity(mpi):
+    """GPU/cpupy nschse matches CPU on unshifted diamond Si (<1e-4 eV)."""
+    if not _HAS_GPU_XP:
+        pytest.skip('GPU/cpupy runtime not available')
+    xp_gpu = _GPU_XP
+    si = bulk('Si', 'diamond', a=5.43)
+    si.calc = GPAW(
+        mode=PW(220),
+        kpts=(2, 2, 1),
+        xc='PBE',
+        nbands=6,
+        convergence={'density': 1e-6},
+        communicator=mpi.comm,
+        txt=None)
+    si.get_potential_energy()
+    dft = si.calc.dft
+
+    nsc_cpu = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        dft, 'HSE06', log=None)
+    eig_cpu, dxc_cpu, dhyb_cpu = nsc_cpu._calculate(dft.ibzwfs)
+    hse_cpu = eig_cpu - dxc_cpu + dhyb_cpu
+
+    def _wrap(c):
+        if c.size > 1 and not GPU_AWARE_MPI and not isinstance(c, CuPyMPI):
+            return CuPyMPI(c)
+        return c
+
+    nt_desc_g = dft.density.nt_sR.desc.new(
+        comm=_wrap(dft.density.nt_sR.desc.comm))
+    dft.density.nt_sR = nt_desc_g.from_data(
+        xp_gpu.asarray(dft.density.nt_sR.data))
+    dft.density.D_asii = dft.density.D_asii.to_xp(xp_gpu)
+    fine_g = dft.pot_calc.fine_grid.new(
+        comm=_wrap(dft.pot_calc.fine_grid.comm))
+    dft.pot_calc.fine_grid = fine_g
+    dft.pot_calc.xc = create_functional('PBE', fine_g, xp=xp_gpu)
+    dft.ibzwfs.comm = _wrap(dft.ibzwfs.comm)
+    dft.ibzwfs.domain_comm = _wrap(dft.ibzwfs.domain_comm)
+    dft.ibzwfs.band_comm = _wrap(dft.ibzwfs.band_comm)
+    dft.ibzwfs.kpt_comm = _wrap(dft.ibzwfs.kpt_comm)
+    dft.ibzwfs.xp = xp_gpu
+    for wfs in dft.ibzwfs:
+        pw_g = wfs.psit_nX.desc.new(comm=_wrap(wfs.psit_nX.desc.comm))
+        psit_g = pw_g.empty(
+            wfs.psit_nX.dims, comm=_wrap(wfs.psit_nX.comm), xp=xp_gpu)
+        psit_g.data[:] = xp_gpu.asarray(wfs.psit_nX.data)
+        wfs.psit_nX = psit_g
+        if wfs.P_ani.layout.xp is not xp_gpu:
+            wfs._P_ani = wfs.P_ani.to_xp(xp_gpu)
+
+    nsc_gpu = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        dft, 'HSE06', log=None)
+    eig_gpu, dxc_gpu, dhyb_gpu = nsc_gpu._calculate(dft.ibzwfs)
+    hse_gpu = eig_gpu - dxc_gpu + dhyb_gpu
+    eig_calc, hse_calc = nsc_gpu.calculate(dft.ibzwfs)
+
+    assert nsc_gpu.xp is xp_gpu
+    assert np.allclose(eig_calc, eig_gpu, atol=1e-12)
+    assert np.allclose(hse_calc, hse_gpu, atol=1e-12)
+    assert np.max(np.abs(eig_gpu - eig_cpu)) < 1e-10
+    assert np.max(np.abs(dhyb_gpu - dhyb_cpu)) < 1e-4
+    assert np.max(np.abs(hse_gpu - hse_cpu)) < 1e-4

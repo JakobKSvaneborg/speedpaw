@@ -1,4 +1,5 @@
 import os
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timedelta
@@ -350,6 +351,7 @@ class BSEBackend:
         self.solver = solver
         self.haydock_max_iter = int(haydock_max_iter)
         self.haydock_tol = float(haydock_tol)
+        self._max_w_bytes = None
 
         self.gs = gs
         self.q_c = list(q_c)
@@ -862,8 +864,9 @@ class BSEBackend:
             W_GG_conj = None
             nv2 = nv_out * nv_out
             nc2 = nc_out * nc_out
-            B_k = max(1, min(self.myKsize,
-                             (8 * 1024 * 1024) // max(1, nv2 * nG * 16)))
+            B_k = max(1, min(
+                max(1, self.myKsize),
+                (8 * 1024 * 1024) // max(1, max(nv2, nc2) * nG * 16)))
             if nv_out <= nc_out:
                 X_batch_buf = np.empty((B_k, nv2, nG), dtype=complex)
                 Y_batch_buf = None
@@ -1389,14 +1392,14 @@ class BSEBackend:
     @timer('get_vchi')
     def get_vchi(self, w_w=None, eta=0.1, optical=True, write_eig=None,
                  mode_c=None, irreducible=False,
-                 solver=None, max_iter=None, tol=None):
+                 solver=None, max_iter=None, tol=None, max_w_bytes=None):
         """Returns v * chi where v is the bare Coulomb interaction."""
         active_solver = self.solver if solver is None else solver
         if active_solver in ('haydock', 'lanczos'):
             return self.get_vchi_haydock(
                 w_w=w_w, eta=eta, optical=optical, write_eig=write_eig,
                 mode_c=mode_c, irreducible=irreducible,
-                max_iter=max_iter, tol=tol)
+                max_iter=max_iter, tol=tol, max_w_bytes=max_w_bytes)
         if active_solver != 'dense':
             raise ValueError(
                 f"Invalid BSE solver {active_solver!r}; expected 'dense', "
@@ -1422,7 +1425,7 @@ class BSEBackend:
     @timer('get_vchi_haydock')
     def get_vchi_haydock(self, w_w=None, eta=0.1, optical=True,
                          write_eig=None, mode_c=None, irreducible=False,
-                         max_iter=None, tol=None):
+                         max_iter=None, tol=None, max_w_bytes=None):
         """Matrix-free Haydock-Lanczos solver for TDA BSE optical spectra.
 
         Avoids allocating or diagonalizing the O(N_S^2) BSE Hamiltonian,
@@ -1436,7 +1439,11 @@ class BSEBackend:
                 'approximation and mode_c=None.')
 
         max_iter = self.haydock_max_iter if max_iter is None else int(max_iter)
+        if max_iter < 1:
+            raise ValueError('haydock_max_iter must be >= 1')
         tol = self.haydock_tol if tol is None else float(tol)
+        if max_w_bytes is None:
+            max_w_bytes = self._max_w_bytes
 
         kptpair_factory, pair_calc, _, _ = self._prepare_pair_densities(
             optical=optical, irreducible=irreducible)
@@ -1451,6 +1458,11 @@ class BSEBackend:
         keep_mask[exclude_S] = False
         keep_idx = np.flatnonzero(keep_mask)
         nR = len(keep_idx)
+        if nR == 0:
+            vchi_w = np.zeros(len(w_w), dtype=complex)
+            self._finalize_vchi(
+                w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
+            return vchi_w
 
         df_R = self.df_S[keep_idx]
         if np.any(df_R < -1e-12):
@@ -1459,18 +1471,31 @@ class BSEBackend:
                 'occupation differences.')
         df_sqrt_S = np.zeros(self.nS, dtype=float)
         df_sqrt_S[keep_idx] = np.sqrt(np.maximum(df_R, 0.0))
-        deps_R = self.deps_S[keep_idx]
 
+        comm = self.context.comm
+        rblocks = Blocks1D(comm, nR)
+        keep_loc = keep_idx[rblocks.myslice]
+        deps_loc = self.deps_S[keep_loc]
         rho_S = self.rho_SG[:, 0] if self.rho_SG is not None else self._rho_S0
-        r0_R = df_sqrt_S[keep_idx] * rho_S[keep_idx].conj()
-        beta0 = float(np.linalg.norm(r0_R))
-        if nR == 0 or beta0 == 0.0:
+        r0_loc = df_sqrt_S[keep_loc] * rho_S[keep_loc].conj()
+        beta0_sq = np.array(
+            [float(np.vdot(r0_loc, r0_loc).real)
+             if rblocks.nlocal > 0 else 0.0],
+            dtype=np.float64)
+        if comm.size > 1:
+            comm.sum(beta0_sq)
+            if comm.rank == 0:
+                beta0_sq[0] = np.sqrt(max(beta0_sq[0], 0.0))
+            comm.broadcast(beta0_sq, 0)
+        else:
+            beta0_sq[0] = np.sqrt(max(beta0_sq[0], 0.0))
+        beta0 = float(beta0_sq[0])
+        if beta0 == 0.0:
             vchi_w = np.zeros(len(w_w), dtype=complex)
             self._finalize_vchi(
                 w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
             return vchi_w
 
-        comm = self.context.comm
         mySsize = self.myKsize * self.nv * self.nc
         iS0 = self.myKrange[0] * self.nv * self.nc if self.myKsize > 0 else 0
         df_sqrt_loc = df_sqrt_S[iS0:iS0 + mySsize]
@@ -1478,41 +1503,52 @@ class BSEBackend:
         vol = self.gs.volume
         kblocks = Blocks1D(comm, self.nK) if comm.size > 1 else None
 
+        w_spill_dir = None
         if self.mode != 'RPA':
             get_kpt_cached = self._create_bse_kpt_caches()
             bz2ibz = self.qd.bz2ibz_k
             iq_to_bz_indices = [np.where(bz2ibz == iq)[0]
                                 for iq in range(self.qd.nibzkpts)]
             local_ranks = _get_local_ranks(comm)
-            max_w_bytes = min(256 * 1024**2,
-                              (2 * 1024**3) // max(1, local_ranks))
-            W_cache: OrderedDict[int, tuple] = OrderedDict()
+            local_budget = (
+                min(256 * 1024**2, (2 * 1024**3) // max(1, local_ranks))
+                if max_w_bytes is None else int(max_w_bytes))
+            max_w_bytes = int(comm.min_scalar(int(local_budget)))
+            W_cache: dict[int, tuple] = {}
+            W_spill: dict[int, tuple] = {}
             W_cache_bytes = 0
 
             def get_W_for_q(iq_idx):
-                nonlocal W_cache_bytes
+                nonlocal W_cache_bytes, w_spill_dir
                 entry = W_cache.get(iq_idx)
                 if entry is not None:
-                    W_cache.move_to_end(iq_idx)
-                    return entry[:-1]
+                    return entry
+                spilled = W_spill.get(iq_idx)
+                if spilled is not None:
+                    spill_path, pawcorr_q, qpd_q = spilled
+                    W_GG_c = np.load(spill_path, allow_pickle=False)
+                    return W_GG_c, pawcorr_q, qpd_q
                 q_c = self.qd.ibzk_kc[iq_idx]
                 W_GG, pawcorr_q, qpd_q = (
                     self._compute_screened_potential_for_q(q_c))
                 W_GG_c = np.ascontiguousarray(W_GG)
                 nbytes = int(W_GG_c.nbytes)
-                while W_cache and W_cache_bytes + nbytes > max_w_bytes:
-                    _, evicted = W_cache.popitem(last=False)
-                    W_cache_bytes -= evicted[-1]
-                if nbytes <= max_w_bytes:
-                    W_cache[iq_idx] = (W_GG_c, pawcorr_q, qpd_q, nbytes)
+                if W_cache_bytes + nbytes <= max_w_bytes:
+                    W_cache[iq_idx] = (W_GG_c, pawcorr_q, qpd_q)
                     W_cache_bytes += nbytes
+                else:
+                    if w_spill_dir is None:
+                        w_spill_dir = tempfile.TemporaryDirectory(
+                            prefix=f'gpaw_bse_w_r{comm.rank}_')
+                    spill_path = os.path.join(
+                        w_spill_dir.name, f'w_{iq_idx}.npy')
+                    np.save(spill_path, W_GG_c, allow_pickle=False)
+                    W_spill[iq_idx] = (spill_path, pawcorr_q, qpd_q)
                 return W_GG_c, pawcorr_q, qpd_q
 
-            for iq_idx in range(self.qd.nibzkpts):
-                get_W_for_q(iq_idx)
-
-        def matvec(x_R: np.ndarray) -> np.ndarray:
-            y_R = deps_R * x_R
+        def matvec(x_loc: np.ndarray) -> np.ndarray:
+            y_loc_R = deps_loc * x_loc
+            x_R = x_loc if comm.size == 1 else rblocks.all_gather(x_loc)
             x_S = np.zeros(self.nS, dtype=complex)
             x_S[keep_idx] = x_R
             sx_S = df_sqrt_S * x_S
@@ -1551,10 +1587,12 @@ class BSEBackend:
                     N_c = qpd_q.gd.N_c
                     i_cG_q = np.unravel_index(qpd_q.Q_qG[0], N_c)
                     W_GG_conj = None
+                    nv2 = nv_out * nv_out
+                    nc2 = nc_out * nc_out
                     B_k = max(1, min(
                         max(1, self.myKsize),
                         (8 * 1024 * 1024) // max(
-                            1, nv_out * nc_out * nG * 16)))
+                            1, max(nv2, nc2) * nG * 16)))
                     T_batch_buf = np.empty(
                         (B_k, nv_out * nc_out, nG), dtype=complex)
                     U_batch_buf = np.empty(
@@ -1741,23 +1779,26 @@ class BSEBackend:
             else:
                 y_kmm = y_loc.reshape((self.myKsize, self.nv, self.nc))
                 y_S = kblocks.all_gather(y_kmm).reshape(self.nS)
-            y_R += y_S[keep_idx]
-            return y_R
+            y_loc_R += y_S[keep_loc]
+            return y_loc_R
 
         n_basis = min(max_iter, nR)
-        Q_basis = np.empty((n_basis, nR), dtype=complex)
+        Q_basis_loc = np.empty((n_basis, rblocks.nlocal), dtype=complex)
         alphas = []
         betas = []
-        q_curr = r0_R / beta0
+        q_curr = r0_loc / beta0
         q_prev = None
         beta_prev = 0.0
         z_w = (w_w + 1j * eta) / Hartree
         pref = self._vchi_prefactor()
         vchi_prev = None
         conv_hits = 0
+        last_rel = None
+        converged = False
         evals = np.empty(0)
         C_T = np.empty(0)
         vchi_w = np.zeros(len(w_w), dtype=complex)
+        ctrl = np.zeros(3, dtype=np.float64)
 
         def _eval_tridiag():
             m = len(alphas)
@@ -1773,47 +1814,106 @@ class BSEBackend:
                 z_w, ev, ct, add_antiresonant=True) * pref
             return ev, ct, vc
 
-        for it in range(n_basis):
-            Q_basis[it] = q_curr
-            w = matvec(q_curr)
-            if q_prev is not None:
-                w -= beta_prev * q_prev
-            alpha = float(np.vdot(q_curr, w).real)
-            alphas.append(alpha)
-            w -= alpha * q_curr
+        it = 0
+        try:
+            for it in range(n_basis):
+                Q_basis_loc[it] = q_curr
+                w = matvec(q_curr)
+                if q_prev is not None:
+                    w -= beta_prev * q_prev
+                alpha_buf = np.array(
+                    [float(np.vdot(q_curr, w).real)
+                     if rblocks.nlocal > 0 else 0.0],
+                    dtype=np.float64)
+                if comm.size > 1:
+                    comm.sum(alpha_buf)
+                alpha = float(alpha_buf[0])
+                w -= alpha * q_curr
 
-            # Two-pass modified Gram-Schmidt reorthogonalization
-            Q_sub = Q_basis[:it + 1]
-            coeffs = Q_sub.conj() @ w
-            w -= coeffs @ Q_sub
-            coeffs2 = Q_sub.conj() @ w
-            w -= coeffs2 @ Q_sub
+                # Two-pass distributed modified Gram-Schmidt
+                Q_sub = Q_basis_loc[:it + 1]
+                coeffs = (Q_sub.conj() @ w if rblocks.nlocal > 0
+                          else np.zeros(it + 1, dtype=complex))
+                if comm.size > 1:
+                    comm.sum(coeffs)
+                if rblocks.nlocal > 0:
+                    w -= coeffs @ Q_sub
+                coeffs2 = (Q_sub.conj() @ w if rblocks.nlocal > 0
+                           else np.zeros(it + 1, dtype=complex))
+                if comm.size > 1:
+                    comm.sum(coeffs2)
+                if rblocks.nlocal > 0:
+                    w -= coeffs2 @ Q_sub
 
-            beta = float(np.linalg.norm(w))
-            check_now = (
-                it + 1 == n_basis
-                or beta < 1e-12
-                or (it + 1 >= 10 and (it + 1) % 5 == 0))
-            if check_now:
-                evals, C_T, vchi_w = _eval_tridiag()
-                if beta < 1e-12:
+                beta_sq_buf = np.array(
+                    [float(np.vdot(w, w).real)
+                     if rblocks.nlocal > 0 else 0.0],
+                    dtype=np.float64)
+                if comm.size > 1:
+                    comm.sum(beta_sq_buf)
+                beta = float(np.sqrt(max(beta_sq_buf[0], 0.0)))
+
+                stop_flag = 0.0
+                if comm.rank == 0:
+                    alphas.append(alpha)
+                    check_now = (
+                        it + 1 == n_basis
+                        or beta < 1e-12
+                        or (it + 1 >= 10 and (it + 1) % 5 == 0))
+                    if check_now:
+                        evals, C_T, vchi_w = _eval_tridiag()
+                        if beta < 1e-12:
+                            stop_flag = 1.0
+                        else:
+                            if vchi_prev is not None:
+                                denom = max(
+                                    float(np.max(np.abs(vchi_w))), 1e-12)
+                                last_rel = (
+                                    float(np.max(np.abs(vchi_w - vchi_prev)))
+                                    / denom)
+                                if last_rel < tol:
+                                    conv_hits += 1
+                                else:
+                                    conv_hits = 0
+                                if conv_hits >= 2:
+                                    stop_flag = 1.0
+                            vchi_prev = vchi_w
+                    ctrl[:] = (alpha, beta, stop_flag)
+                if comm.size > 1:
+                    comm.broadcast(ctrl, 0)
+                    if comm.rank != 0:
+                        alphas.append(float(ctrl[0]))
+                beta = float(ctrl[1])
+                stop_flag = float(ctrl[2])
+                if stop_flag != 0.0:
+                    converged = True
                     break
-                if vchi_prev is not None:
-                    denom = max(float(np.max(np.abs(vchi_w))), 1e-12)
-                    rel = float(np.max(np.abs(vchi_w - vchi_prev))) / denom
-                    if rel < tol:
-                        conv_hits += 1
-                    else:
-                        conv_hits = 0
-                    if conv_hits >= 2:
-                        break
-                vchi_prev = vchi_w
 
-            if it + 1 < n_basis:
-                betas.append(beta)
-                q_prev = q_curr
-                q_curr = w / beta
-                beta_prev = beta
+                if it + 1 < n_basis:
+                    if comm.rank == 0:
+                        betas.append(beta)
+                    q_prev = q_curr
+                    q_curr = w / beta
+                    beta_prev = beta
+        finally:
+            if w_spill_dir is not None:
+                w_spill_dir.cleanup()
+
+        if comm.size > 1:
+            m_final = len(alphas)
+            if comm.rank != 0:
+                evals = np.empty(m_final, dtype=float)
+                C_T = np.empty(m_final, dtype=float)
+            comm.broadcast(vchi_w, 0)
+            comm.broadcast(evals, 0)
+            comm.broadcast(C_T, 0)
+
+        if not converged and it + 1 < nR:
+            rel_str = (f', last rel_diff={last_rel:.3e}'
+                       if last_rel is not None else '')
+            self.context.print(
+                f'WARNING: Haydock BSE did not converge within '
+                f'{max_iter} iterations (tol={tol:.2e}{rel_str}).')
 
         self._finalize_vchi(w_w, vchi_w, evals, C_T, True, write_eig)
         return vchi_w
@@ -2299,6 +2399,13 @@ class BSE(BSEBackend):
             txt output
         mode: str
             Theory level used. can be RPA TDHF or BSE. Only BSE is screened.
+        solver: str
+            Solver for optical/EELS spectra ('dense', 'haydock', or 'lanczos').
+            Default is 'dense'.
+        haydock_max_iter: int
+            Maximum number of Haydock-Lanczos iterations when solver='haydock'.
+        haydock_tol: float
+            Relative spectrum convergence tolerance for Haydock-Lanczos solver.
         """
         comm = normalize_communicator(comm)
         gs, context = get_gs_and_context(

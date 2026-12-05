@@ -555,7 +555,8 @@ static void walk_lfc_batches(
       }
       if (batch_G > 0 &&
           (batch_G >= B_G ||
-           (batch_G >= 8 && new_NW > 0 && batch_NW + new_NW > MAX_NW))) {
+           (batch_G >= 8 && new_NW > 0 && batch_NW + new_NW > MAX_NW) ||
+           (batch_G >= 64 && new_NW > (batch_NW >> 1)))) {
         emit_batch(seg_beg, (int)segs.size(), batch_G);
         seg_beg = (int)segs.size();
         batch_G = 0;
@@ -679,7 +680,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
 #endif
     const bool large_grid = (lfc->nB >= 64 * max_threads);
     const int B_G = large_grid ? 256 : 64;
-    const int MAX_NW = large_grid ? 960 : 512;
+    const int MAX_NW = (large_grid && nM <= 512) ? 960 : 512;
 
     std::vector<LFCSegRef> segs;
     std::vector<LFCSegItem> items;
@@ -1334,7 +1335,7 @@ static PyObject* calculate_potential_matrices_impl(
 #endif
     const bool large_grid = (lfc->nB >= 64 * max_threads);
     const int B_G = large_grid ? 256 : 64;
-    const int MAX_NW = large_grid ? 960 : 720;
+    const int MAX_NW = (nM > 512) ? 512 : (large_grid ? 960 : 720);
     struct XGroup {
         int x_val;
         size_t w_beg;
@@ -2436,7 +2437,7 @@ PyObject* construct_density(LFCObject *lfc, PyObject *args)
 #endif
     const bool large_grid = (lfc->nB >= 64 * max_threads);
     const int B_G = large_grid ? 256 : 64;
-    const int MAX_NW = large_grid ? 960 : 512;
+    const int MAX_NW = (large_grid && nM <= 512) ? 960 : 512;
 
     std::vector<LFCSegRef> segs;
     std::vector<LFCSegItem> items;
@@ -4302,7 +4303,7 @@ PyObject* calculate_potential_matrix_force_contribution(LFCObject *lfc, PyObject
 #ifndef GPAW_WITHOUT_BLAS
   if (nM <= INT32_MAX) {
     const int B_G = 128;
-    const int MAX_NW = 1024;
+    const int MAX_NW = (nM > 512) ? 512 : 1024;
     const LFVolume* vol_W = lfc->volume_W;
     int nM_i = (int)nM;
 

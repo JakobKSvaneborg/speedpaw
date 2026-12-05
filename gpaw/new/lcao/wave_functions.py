@@ -14,7 +14,7 @@ from gpaw.new.wave_functions import WaveFunctions
 from gpaw.setup import Setups
 from gpaw.typing import Array2D
 from gpaw.utilities.blas import mmm, rk
-from gpaw.utilities import compiled_with_sl
+from gpaw.utilities import as_real_dtype, compiled_with_sl
 
 
 def _accumulate_rho_tril(C_occ: np.ndarray,
@@ -114,6 +114,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             M1 = M2
 
     def _compute_L_MM(self):
+        if self.S_MM is None:
+            raise RuntimeError(
+                'S_MM is unavailable on collected LCAO wave functions')
         S_MM = self.S_MM.copy()
         M = S_MM.shape[0]
         if self.ncomponents < 4:
@@ -182,7 +185,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             return self._L_MM
         if hasattr(self.S_MM, 'store'):
             return self.S_MM.store.get_L_MM(
-                self.q, self.ncomponents >= 4, self._compute_L_MM)
+                self.q, self.ncomponents >= 4, self._compute_L_MM,
+                self.domain_band_comm.size)
         self._L_MM = self._compute_L_MM()
         return self._L_MM
 
@@ -252,7 +256,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             self.basis.construct_density(
                 rho_MM, nt_sR.data[self.spin], q=self.q)
         else:
-            M = self.T_MM.shape[0]
+            M = self.C_nM.shape[1] // 2
             mask = f_n != 0.0
             n_occ_global = self.band_comm.sum_scalar(int(mask.sum()))
             if ((self.xp is np or self.band_comm.size > 1) and
@@ -291,10 +295,10 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                         nt0 = fb @ p0_sq
                         nt1 = fb @ p1_sq
                         nt01 = (2.0 * fb) @ p01
-                        nt_target[0].ravel()[:] += nt0 + nt1
-                        nt_target[3].ravel()[:] += nt0 - nt1
-                        nt_target[1].ravel()[:] += nt01.real
-                        nt_target[2].ravel()[:] += nt01.imag
+                        nt_target[0] += (nt0 + nt1).reshape(nt_target[0].shape)
+                        nt_target[3] += (nt0 - nt1).reshape(nt_target[3].shape)
+                        nt_target[1] += nt01.real.reshape(nt_target[1].shape)
+                        nt_target[2] += nt01.imag.reshape(nt_target[2].shape)
                     if self.xp is not np:
                         nt_sR.data += self.xp.asarray(nt_target)
             else:
@@ -517,7 +521,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     C_occ = self.C_nM.data[occ_idx[0]:occ_idx[-1] + 1]
                 else:
                     C_occ = self.C_nM.data[self.xp.asarray(occ_idx)]
-                f_occ = self.xp.asarray(f_n[occ_idx])
+                f_occ = self.xp.asarray(
+                    f_n[occ_idx], dtype=as_real_dtype(self.dtype))
                 Cf_occ = C_occ * f_occ[:, None]
                 if transposed:
                     rho_MM_data = Cf_occ.T @ C_occ.conj()
@@ -529,7 +534,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             return rho_MM_data
 
         if self.domain_comm.rank == 0:
-            f_n_xp = self.xp.asarray(f_n)
+            f_n_xp = self.xp.asarray(f_n, dtype=as_real_dtype(self.dtype))
             TempC_nM = self.C_nM.copy()
             TempC_nM.data *= f_n_xp[:, None]
             if self.xp is not np and self.band_comm.size > 1:
@@ -576,9 +581,13 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             C_data = (C_sub.copy() if self.xp is np
                       else self.xp.asarray(C_sub))
             db_comm = self.domain_comm
+            S_MM = None
+            T_MM = None
         else:
             C_data = self.C_nM.data[n1:n2].copy()
             db_comm = self.domain_band_comm
+            S_MM = self.S_MM
+            T_MM = self.T_MM
         wfs = LCAOWaveFunctions(
             setups=self.setups,
             tci_derivatives=self.tci_derivatives,
@@ -587,8 +596,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                         self.C_nM.shape[1],
                         data=C_data,
                         xp=self.xp),
-            S_MM=self.S_MM,
-            T_MM=self.T_MM,
+            S_MM=S_MM,
+            T_MM=T_MM,
             P_aMi=self.P_aMi,
             relpos_ac=self.relpos_ac,
             atomdist=self.atomdist,
@@ -618,8 +627,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 tci_derivatives=wfs.tci_derivatives,
                 basis=wfs.basis,
                 C_nM=wfs.C_nM,
-                S_MM=wfs.S_MM,
-                T_MM=wfs.T_MM,
+                S_MM=None,
+                T_MM=None,
                 P_aMi=wfs.P_aMi,
                 relpos_ac=wfs.relpos_ac,
                 atomdist=atomdist,

@@ -496,88 +496,105 @@ class MGGAFunctional(GGAFunctional):
         return stress_vv
 
 
-_GPU_TAUT_ACCUM_KERNELS: dict[tuple[int, bool], object] = {}
+_GPU_TAUT_ACCUM_KERNELS: dict[tuple[int, np.dtype], object] = {}
 
 
-def _get_gpu_taut_accum_kernel(xp, is_real: bool):
-    key = (id(xp), is_real)
+def _get_gpu_taut_accum_kernel(xp, dtype_or_real):
+    if isinstance(dtype_or_real, bool):
+        dt = np.dtype(np.float64 if dtype_or_real else np.complex128)
+    else:
+        dt = np.dtype(dtype_or_real)
+    key = (id(xp), dt)
     kern = _GPU_TAUT_ACCUM_KERNELS.get(key)
     if kern is None:
+        if dt == np.float64:
+            gtype, kname, is_real = 'double', 'gpaw_taut_accum_r64', True
+        elif dt == np.float32:
+            gtype, kname, is_real = 'float', 'gpaw_taut_accum_r32', True
+        elif dt == np.complex128:
+            gtype, kname, is_real = 'double2', 'gpaw_taut_accum_c64', False
+        elif dt == np.complex64:
+            gtype, kname, is_real = 'float2', 'gpaw_taut_accum_c32', False
+        else:
+            raise TypeError(f'Unsupported taut kernel dtype: {dt}')
         if is_real:
             kern = xp.RawKernel(
-                """
+                f"""
                 extern "C" __global__
-                void gpaw_taut_accum_r(
-                        const double* __restrict__ g,
+                void {kname}(
+                        const {gtype}* __restrict__ g,
                         const double* __restrict__ f_y,
                         double* __restrict__ taut6,
-                        int ny, long long nR) {
+                        int ny, long long nR) {{
                     long long r = (long long)blockIdx.x * blockDim.x +
                                   threadIdx.x;
                     if (r >= nR) return;
                     double s0 = 0.0, s1 = 0.0, s2 = 0.0;
                     double s3 = 0.0, s4 = 0.0, s5 = 0.0;
                     long long plane = (long long)ny * nR;
-                    for (int y = 0; y < ny; ++y) {
+                    for (int y = 0; y < ny; ++y) {{
                         double f = f_y[y];
                         long long off = (long long)y * nR + r;
-                        double g0 = g[off];
-                        double g1 = g[plane + off];
-                        double g2 = g[2 * plane + off];
+                        double g0 = (double)g[off];
+                        double g1 = (double)g[plane + off];
+                        double g2 = (double)g[2 * plane + off];
                         s0 += f * g0 * g0;
                         s1 += f * g0 * g1;
                         s2 += f * g0 * g2;
                         s3 += f * g1 * g1;
                         s4 += f * g1 * g2;
                         s5 += f * g2 * g2;
-                    }
+                    }}
                     taut6[0 * nR + r] += s0;
                     taut6[1 * nR + r] += s1;
                     taut6[2 * nR + r] += s2;
                     taut6[3 * nR + r] += s3;
                     taut6[4 * nR + r] += s4;
                     taut6[5 * nR + r] += s5;
-                }
+                }}
                 """,
-                'gpaw_taut_accum_r',
+                kname,
             )
         else:
             kern = xp.RawKernel(
-                """
+                f"""
                 extern "C" __global__
-                void gpaw_taut_accum_c(
-                        const double2* __restrict__ g,
+                void {kname}(
+                        const {gtype}* __restrict__ g,
                         const double* __restrict__ f_y,
                         double* __restrict__ taut6,
-                        int ny, long long nR) {
+                        int ny, long long nR) {{
                     long long r = (long long)blockIdx.x * blockDim.x +
                                   threadIdx.x;
                     if (r >= nR) return;
                     double s0 = 0.0, s1 = 0.0, s2 = 0.0;
                     double s3 = 0.0, s4 = 0.0, s5 = 0.0;
                     long long plane = (long long)ny * nR;
-                    for (int y = 0; y < ny; ++y) {
+                    for (int y = 0; y < ny; ++y) {{
                         double f = f_y[y];
                         long long off = (long long)y * nR + r;
-                        double2 g0 = g[off];
-                        double2 g1 = g[plane + off];
-                        double2 g2 = g[2 * plane + off];
-                        s0 += f * (g0.x * g0.x + g0.y * g0.y);
-                        s1 += f * (g0.x * g1.x + g0.y * g1.y);
-                        s2 += f * (g0.x * g2.x + g0.y * g2.y);
-                        s3 += f * (g1.x * g1.x + g1.y * g1.y);
-                        s4 += f * (g1.x * g2.x + g1.y * g2.y);
-                        s5 += f * (g2.x * g2.x + g2.y * g2.y);
-                    }
+                        {gtype} g0 = g[off];
+                        {gtype} g1 = g[plane + off];
+                        {gtype} g2 = g[2 * plane + off];
+                        double g0x = (double)g0.x, g0y = (double)g0.y;
+                        double g1x = (double)g1.x, g1y = (double)g1.y;
+                        double g2x = (double)g2.x, g2y = (double)g2.y;
+                        s0 += f * (g0x * g0x + g0y * g0y);
+                        s1 += f * (g0x * g1x + g0y * g1y);
+                        s2 += f * (g0x * g2x + g0y * g2y);
+                        s3 += f * (g1x * g1x + g1y * g1y);
+                        s4 += f * (g1x * g2x + g1y * g2y);
+                        s5 += f * (g2x * g2x + g2y * g2y);
+                    }}
                     taut6[0 * nR + r] += s0;
                     taut6[1 * nR + r] += s1;
                     taut6[2 * nR + r] += s2;
                     taut6[3 * nR + r] += s3;
                     taut6[4 * nR + r] += s4;
                     taut6[5 * nR + r] += s5;
-                }
+                }}
                 """,
-                'gpaw_taut_accum_c',
+                kname,
             )
         _GPU_TAUT_ACCUM_KERNELS[key] = kern
     return kern
@@ -600,7 +617,11 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
     taut1_swR = grid.new(comm=None).zeros((ibzwfs.nspins, 6), xp=xp)
     assert isinstance(taut1_swR, UGArray)  # Argggghhh!
 
-    batch_max = 16 if xp is not np else 4
+    bytes_per_grid = max(
+        1, int(np.prod(desc0.size_c)) * np.dtype(ibzwfs.dtype).itemsize)
+    batch_max = max(
+        1, min(16 if xp is not np else 4,
+               (256 * 1024**2) // (3 * bytes_per_grid)))
     plan = None
     plan_B = 0
     is_real = bool(np.issubdtype(ibzwfs.dtype, np.floating))
@@ -631,8 +652,8 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
             plan = desc0.fft_plans(blocksize=3 * plan_B, xp=xp)
 
         pw1 = pw.new(comm=None)
-        Gplusk1_Gv = pw1.reciprocal_vectors(xp)
-        iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
+        iG_vG = xp.asarray(
+            1j * pw1.reciprocal_vectors().T, dtype=psit_nG.data.dtype)
         nG = pw1.myshape[0]
         iG_buf = xp.empty((3, B, nG), dtype=psit_nG.data.dtype)
         taut_6R = taut1_swR[wfs.spin].data.reshape((6, -1))
@@ -645,17 +666,20 @@ def _taut(ibzwfs: IBZWaveFunctions, grid: UGDesc, xp=np) -> UGArray | None:
             xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
             plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw1)
             g_3yR = plan.tmp_R[:ny3].reshape((3, ny, nR))
-            if real_gpu:
+            if (real_gpu
+                    and g_3yR.dtype in (
+                        np.float32, np.float64, np.complex64, np.complex128)
+                    and taut_6R.dtype == np.float64):
                 g_3yR = xp.ascontiguousarray(g_3yR)
-                f_xp = xp.asarray(f_y, dtype=float)
-                kern = _get_gpu_taut_accum_kernel(xp, is_real)
+                f_xp = xp.asarray(f_y, dtype=np.float64)
+                kern = _get_gpu_taut_accum_kernel(xp, g_3yR.dtype)
                 threads = 256
                 blocks = (nR + threads - 1) // threads
                 if blocks > 0:
                     kern((blocks,), (threads,),
                          (g_3yR, f_xp, taut_6R, ny, nR))
                 return
-            f_xp = xp.asarray(f_y, dtype=float)[:, None]
+            f_xp = xp.asarray(f_y, dtype=taut_6R.dtype)[:, None]
             w = 0
             if is_real:
                 for v1 in range(3):

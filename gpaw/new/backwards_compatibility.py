@@ -171,6 +171,21 @@ class LazyPWDescriptor(PWDescriptor):
         self.myng_q = _LazyPWGridSeq(self, 'myng')
         self.maxmyng_q = _LazyPWGridSeq(self, 'maxmyng')
 
+        self._ensure_all_ng()
+        if self._ng_q:
+            ngmin = min(self._ng_q)
+            ngmax = max(self._ng_q)
+        else:
+            ngmin = int(prod(N_c))
+            ngmax = 0
+        if kd is not None:
+            ngmin = int(kd.comm.min_scalar(ngmin))
+            ngmax = int(kd.comm.max_scalar(ngmax))
+        self.ngmin = ngmin
+        self.ngmax = ngmax
+        S = self.gd.comm.size
+        self.maxmyng = (self.ngmax + S - 1) // S
+
     def _compute_ng_q(self, q: int) -> int:
         val = self._ng_q[q]
         if val is not None:
@@ -227,27 +242,6 @@ class LazyPWDescriptor(PWDescriptor):
         for q in range(len(self.K_qv)):
             if self._ng_q[q] is None:
                 self._compute_ng_q(q)
-
-    @cached_property
-    def ngmin(self):
-        self._ensure_all_ng()
-        val = min(self._ng_q)
-        if self.kd is not None:
-            val = self.kd.comm.min_scalar(val)
-        return val
-
-    @cached_property
-    def ngmax(self):
-        self._ensure_all_ng()
-        val = max(self._ng_q)
-        if self.kd is not None:
-            val = self.kd.comm.max_scalar(val)
-        return val
-
-    @cached_property
-    def maxmyng(self):
-        S = self.gd.comm.size
-        return (self.ngmax + S - 1) // S
 
     @cached_property
     def tmp_G(self):
@@ -581,16 +575,30 @@ class KPT:
         self.q = wfs.q
         self.weight = wfs.spin_degeneracy * wfs.weight
         self.weightk = wfs.weight
+        self._S_MM = None
+        self._S_MM_set = False
         if isinstance(wfs, PWFDWaveFunctions):
             self.psit_nX = wfs.psit_nX
         else:
             self.C_nM = wfs.C_nM.data
-            self.S_MM = wfs.S_MM.data.conj()
             self.P_aMi = wfs.P_aMi
         if mode == 'fd':
             self.phase_cd = wfs.psit_nX.desc.phase_factor_cd
         else:
             self.phase_cd = None
+
+    @property
+    def S_MM(self):
+        if self._S_MM_set:
+            return self._S_MM
+        if not hasattr(self.wfs, 'S_MM') or self.wfs.S_MM is None:
+            return None
+        return self.wfs.S_MM.data.conj()
+
+    @S_MM.setter
+    def S_MM(self, val):
+        self._S_MM = val
+        self._S_MM_set = True
 
     @property
     def P_ani(self):

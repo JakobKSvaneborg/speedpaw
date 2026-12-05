@@ -21,15 +21,19 @@ def _get_gpu_fd_vt_kernel(xp, p_dtype, vt_dtype):
     if kernel is None:
         if p_dtype == np.complex128:
             ptype = 'double2'
+            stype = 'double'
             is_cplx = True
         elif p_dtype == np.complex64:
             ptype = 'float2'
+            stype = 'float'
             is_cplx = True
         elif p_dtype == np.float32:
             ptype = 'float'
+            stype = 'float'
             is_cplx = False
         else:
             ptype = 'double'
+            stype = 'double'
             is_cplx = False
         vtype = 'float' if vt_dtype == np.float32 else 'double'
         if is_cplx:
@@ -60,7 +64,7 @@ def _get_gpu_fd_vt_kernel(xp, p_dtype, vt_dtype):
                     int nb, long long nxyz) {{
                 long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
                 if (r >= nxyz) return;
-                double v = (double)vt[r];
+                {stype} v = ({stype})vt[r];
                 {body}
             }}
             """,

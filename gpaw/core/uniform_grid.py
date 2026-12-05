@@ -541,23 +541,54 @@ class UGDesc(Domain['UGArray']):
 
         t = Transformer(self._gd, other._gd, nn=stencil_range, xp=xp)
         apply = t.apply
+        t_dtype = getattr(t, 'dtype', None)
 
         def transform(functions, out=None):
             if out is None:
                 out = other.empty(functions.dims, functions.comm, xp=xp)
-            if functions.dims:
+            if (functions.dims
+                    and functions.data.flags.c_contiguous
+                    and out.data.flags.c_contiguous):
                 in_4d = functions.data.reshape(
                     (-1,) + functions.data.shape[-3:])
                 out_4d = out.data.reshape((-1,) + out.data.shape[-3:])
                 if (in_4d.shape[0] > 0
-                        and in_4d.flags.c_contiguous
-                        and out_4d.flags.c_contiguous
-                        and in_4d.dtype == t.dtype
-                        and out_4d.dtype == t.dtype):
-                    apply(in_4d, out_4d)
+                        and (t_dtype is None
+                             or (in_4d.dtype == t_dtype
+                                 and out_4d.dtype == t_dtype))):
+                    if xp is not np and not cupy_is_fake:
+                        padded_points = int(
+                            np.prod(np.asarray(other._gd.n_c) + 6))
+                        B = max(
+                            1,
+                            min(in_4d.shape[0],
+                                (256 * 1024**2) // max(
+                                    1, 17 * padded_points *
+                                    in_4d.dtype.itemsize)))
+                        for b0 in range(0, in_4d.shape[0], B):
+                            b1 = min(b0 + B, in_4d.shape[0])
+                            apply(in_4d[b0:b1], out_4d[b0:b1])
+                    else:
+                        apply(in_4d, out_4d)
                     return out
-            for input, output in zips(functions._arrays(), out._arrays()):
-                apply(input, output)
+            if not functions.dims:
+                pairs = [(functions.data, out.data)]
+            else:
+                pairs = [(functions.data[idx], out.data[idx])
+                         for idx in np.ndindex(functions.mydims)]
+            for inp, outp in pairs:
+                if t_dtype is None or (inp.flags.c_contiguous
+                                       and outp.flags.c_contiguous):
+                    apply(inp, outp)
+                else:
+                    inp_c = (inp if inp.flags.c_contiguous
+                             else xp.ascontiguousarray(inp))
+                    if outp.flags.c_contiguous:
+                        apply(inp_c, outp)
+                    else:
+                        tmp_out = xp.empty(outp.shape, dtype=outp.dtype)
+                        apply(inp_c, tmp_out)
+                        outp[:] = tmp_out
             return out
 
         return transform

@@ -26,15 +26,16 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
         d0_expr = 'out_d0 = step * (q0 - res) - work_d0'
         s_scale_init = """
             double mx = band_max[b];
-            float inv_s = (mx == 0.0 || mx < 1e-300) ? 0.0f :
-                (isfinite(mx) ? (float)(1.0 / mx) : 1.0f);
-            float v = (float)(res[idx] * (double)inv_s);
+            double inv_s = (mx == 0.0 || mx < 1e-300) ? 0.0 :
+                ((mx == mx && mx <= 1.7976931348623157e308) ?
+                 (1.0 / mx) : 1.0);
+            float v = (float)(-res[idx] * inv_s);
             pad[pidx] = (fabsf(v) < 1e-30f) ? 0.0f : v;
         """
         s_intp_scale = """
             double mx = band_max[b];
             double s = (mx == 0.0 || mx < 1e-300) ? 0.0 :
-                (isfinite(mx) ? mx : 1.0);
+                ((mx == mx && mx <= 1.7976931348623157e308) ? mx : 1.0);
             out[idx] = (double)acc * s;
         """
         restrict_body = """
@@ -46,7 +47,8 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 for (int dy = 0; dy < 3; ++dy) {
                     float wxy = wx * w[dy];
                     int py = 2 * y + dy;
-                    int base = ((b * p0 + px) * p1 + py) * p2 + 2 * z;
+                    long long base = (
+                        (((long long)b * p0 + px) * p1 + py) * p2 + 2 * z);
                     acc += wxy * (0.25f * pad[base] + 0.5f * pad[base + 1] +
                                   0.25f * pad[base + 2]);
                 }
@@ -59,8 +61,8 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 int ox = offsets[3 * p];
                 int oy = offsets[3 * p + 1];
                 int oz = offsets[3 * p + 2];
-                int pidx = ((b * p0 + (x + 1 + ox)) * p1 +
-                            (y + 1 + oy)) * p2 + (z + 1 + oz);
+                long long pidx = (((long long)b * p0 + (x + 1 + ox)) * p1 +
+                                  (y + 1 + oy)) * p2 + (z + 1 + oz);
                 acc += coefs[p] * pad[pidx];
             }
             out[idx] = (fabsf(acc) < 1e-30f) ? 0.0f : acc;
@@ -78,11 +80,12 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
         d0_expr = 'out_d0 = step * (q0 - res) - work_d0'
         s_scale_init = """
             double mx = band_max[b];
-            float inv_s = (mx == 0.0 || mx < 1e-300) ? 0.0f :
-                (isfinite(mx) ? (float)(1.0 / mx) : 1.0f);
+            double inv_s = (mx == 0.0 || mx < 1e-300) ? 0.0 :
+                ((mx == mx && mx <= 1.7976931348623157e308) ?
+                 (1.0 / mx) : 1.0);
             double2 rv = res[idx];
-            float vx = (float)(rv.x * (double)inv_s);
-            float vy = (float)(rv.y * (double)inv_s);
+            float vx = (float)(-rv.x * inv_s);
+            float vy = (float)(-rv.y * inv_s);
             float2 outv;
             outv.x = (fabsf(vx) < 1e-30f) ? 0.0f : vx;
             outv.y = (fabsf(vy) < 1e-30f) ? 0.0f : vy;
@@ -91,7 +94,7 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
         s_intp_scale = """
             double mx = band_max[b];
             double s = (mx == 0.0 || mx < 1e-300) ? 0.0 :
-                (isfinite(mx) ? mx : 1.0);
+                ((mx == mx && mx <= 1.7976931348623157e308) ? mx : 1.0);
             double2 ov;
             ov.x = (double)accx * s;
             ov.y = (double)accy * s;
@@ -106,7 +109,8 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 for (int dy = 0; dy < 3; ++dy) {
                     float wxy = wx * w[dy];
                     int py = 2 * y + dy;
-                    int base = ((b * p0 + px) * p1 + py) * p2 + 2 * z;
+                    long long base = (
+                        (((long long)b * p0 + px) * p1 + py) * p2 + 2 * z);
                     float2 v0 = pad[base];
                     float2 v1 = pad[base + 1];
                     float2 v2 = pad[base + 2];
@@ -125,8 +129,8 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 int ox = offsets[3 * p];
                 int oy = offsets[3 * p + 1];
                 int oz = offsets[3 * p + 2];
-                int pidx = ((b * p0 + (x + 1 + ox)) * p1 +
-                            (y + 1 + oy)) * p2 + (z + 1 + oz);
+                long long pidx = (((long long)b * p0 + (x + 1 + ox)) * p1 +
+                                  (y + 1 + oy)) * p2 + (z + 1 + oz);
                 float c = coefs[p];
                 float2 v = pad[pidx];
                 accx += c * v.x;
@@ -161,19 +165,20 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 int nb, int n0, int n1, int n2,
                 int p0, int p1, int p2,
                 int off0, int off1, int off2) {{
-            int tid = blockIdx.x * blockDim.x + threadIdx.x;
-            int nxyz = n0 * n1 * n2;
-            int total = nb * nxyz;
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long nxyz = (long long)n0 * n1 * n2;
+            long long total = (long long)nb * nxyz;
             if (tid >= total) return;
-            int b = tid / nxyz;
-            int rem = tid - b * nxyz;
-            int x = rem / (n1 * n2);
-            int rem2 = rem - x * (n1 * n2);
-            int y = rem2 / n2;
-            int z = rem2 - y * n2;
-            int idx = tid;
-            int pidx = ((b * p0 + (x + off0)) * p1 + (y + off1)) * p2 +
-                       (z + off2);
+            int b = (int)(tid / nxyz);
+            long long rem = tid - (long long)b * nxyz;
+            long long n12 = (long long)n1 * n2;
+            int x = (int)(rem / n12);
+            long long rem2 = rem - (long long)x * n12;
+            int y = (int)(rem2 / n2);
+            int z = (int)(rem2 - (long long)y * n2);
+            long long idx = tid;
+            long long pidx = (((long long)b * p0 + (x + off0)) * p1 +
+                              (y + off1)) * p2 + (z + off2);
             {s_scale_init}
         }}
         """,
@@ -189,18 +194,19 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 int nb, int n0, int n1, int n2,
                 int p0, int p1, int p2,
                 int off0, int off1, int off2) {{
-            int tid = blockIdx.x * blockDim.x + threadIdx.x;
-            int nxyz = n0 * n1 * n2;
-            int total = nb * nxyz;
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long nxyz = (long long)n0 * n1 * n2;
+            long long total = (long long)nb * nxyz;
             if (tid >= total) return;
-            int b = tid / nxyz;
-            int rem = tid - b * nxyz;
-            int x = rem / (n1 * n2);
-            int rem2 = rem - x * (n1 * n2);
-            int y = rem2 / n2;
-            int z = rem2 - y * n2;
-            int pidx = ((b * p0 + (x + off0)) * p1 + (y + off1)) * p2 +
-                       (z + off2);
+            int b = (int)(tid / nxyz);
+            long long rem = tid - (long long)b * nxyz;
+            long long n12 = (long long)n1 * n2;
+            int x = (int)(rem / n12);
+            long long rem2 = rem - (long long)x * n12;
+            int y = (int)(rem2 / n2);
+            int z = (int)(rem2 - (long long)y * n2);
+            long long pidx = (((long long)b * p0 + (x + off0)) * p1 +
+                              (y + off1)) * p2 + (z + off2);
             pad[pidx] = src[tid];
         }}
         """,
@@ -215,17 +221,18 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 {t32}* __restrict__ out,
                 int nb, int m0, int m1, int m2,
                 int p0, int p1, int p2) {{
-            int tid = blockIdx.x * blockDim.x + threadIdx.x;
-            int mxyz = m0 * m1 * m2;
-            int total = nb * mxyz;
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long mxyz = (long long)m0 * m1 * m2;
+            long long total = (long long)nb * mxyz;
             if (tid >= total) return;
-            int b = tid / mxyz;
-            int rem = tid - b * mxyz;
-            int x = rem / (m1 * m2);
-            int rem2 = rem - x * (m1 * m2);
-            int y = rem2 / m2;
-            int z = rem2 - y * m2;
-            int idx = tid;
+            int b = (int)(tid / mxyz);
+            long long rem = tid - (long long)b * mxyz;
+            long long m12 = (long long)m1 * m2;
+            int x = (int)(rem / m12);
+            long long rem2 = rem - (long long)x * m12;
+            int y = (int)(rem2 / m2);
+            int z = (int)(rem2 - (long long)y * m2);
+            long long idx = tid;
             {restrict_body}
         }}
         """,
@@ -243,17 +250,18 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 int npts,
                 int nb, int n0, int n1, int n2,
                 int p0, int p1, int p2) {{
-            int tid = blockIdx.x * blockDim.x + threadIdx.x;
-            int nxyz = n0 * n1 * n2;
-            int total = nb * nxyz;
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long nxyz = (long long)n0 * n1 * n2;
+            long long total = (long long)nb * nxyz;
             if (tid >= total) return;
-            int b = tid / nxyz;
-            int rem = tid - b * nxyz;
-            int x = rem / (n1 * n2);
-            int rem2 = rem - x * (n1 * n2);
-            int y = rem2 / n2;
-            int z = rem2 - y * n2;
-            int idx = tid;
+            int b = (int)(tid / nxyz);
+            long long rem = tid - (long long)b * nxyz;
+            long long n12 = (long long)n1 * n2;
+            int x = (int)(rem / n12);
+            long long rem2 = rem - (long long)x * n12;
+            int y = (int)(rem2 / n2);
+            int z = (int)(rem2 - (long long)y * n2);
+            long long idx = tid;
             {laplace_body}
         }}
         """,
@@ -261,17 +269,18 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
     )
 
     intp_core = f"""
-        int tid = blockIdx.x * blockDim.x + threadIdx.x;
-        int mxyz = m0 * m1 * m2;
-        int total = nb * mxyz;
+        long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        long long mxyz = (long long)m0 * m1 * m2;
+        long long total = (long long)nb * mxyz;
         if (tid >= total) return;
-        int b = tid / mxyz;
-        int rem = tid - b * mxyz;
-        int x = rem / (m1 * m2);
-        int rem2 = rem - x * (m1 * m2);
-        int y = rem2 / m2;
-        int z = rem2 - y * m2;
-        int idx = tid;
+        int b = (int)(tid / mxyz);
+        long long rem = tid - (long long)b * mxyz;
+        long long m12 = (long long)m1 * m2;
+        int x = (int)(rem / m12);
+        long long rem2 = rem - (long long)x * m12;
+        int y = (int)(rem2 / m2);
+        int z = (int)(rem2 - (long long)y * m2);
+        long long idx = tid;
         int gx = x + sk0;
         int gy = y + sk1;
         int gz = z + sk2;
@@ -290,8 +299,8 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
                 float wxy = wx0 * wy0;
                 for (int dz = 0; dz <= rz; ++dz) {{
                     float w = wxy * wz0;
-                    int pidx = ((b * p0 + (ix + dx)) * p1 +
-                                (iy + dy)) * p2 + (iz + dz);
+                    long long pidx = (((long long)b * p0 + (ix + dx)) * p1 +
+                                      (iy + dy)) * p2 + (iz + dz);
                     {intp_acc_term}
                 }}
             }}
@@ -575,11 +584,13 @@ class Preconditioner:
             state['kin1_coefs_gpu'] = xp.asarray(self.kin1.coef_p,
                                                  dtype=np.float32)
             state['kin1_offsets_gpu'] = xp.asarray(
-                self.kin1.offset_pc.ravel(), dtype=np.int32)
+                np.asarray(self.kin1.offset_pc, dtype=np.int32).ravel(),
+                dtype=np.int32)
             state['kin2_coefs_gpu'] = xp.asarray(self.kin2.coef_p,
                                                  dtype=np.float32)
             state['kin2_offsets_gpu'] = xp.asarray(
-                self.kin2.offset_pc.ravel(), dtype=np.int32)
+                np.asarray(self.kin2.offset_pc, dtype=np.int32).ravel(),
+                dtype=np.int32)
         self._gpu_fp32_state = state
 
     @property
@@ -634,7 +645,8 @@ class Preconditioner:
             self._fp32_scratch_cache[nb] = views
         return views
 
-    def _halo_exchange_fp32(self, pad_arr, plan, comm, phases, is_real: bool):
+    def _halo_exchange_fp32(self, pad_arr, plan, comm, phases, is_real: bool,
+                            phases_f32=None):
         xp = self.xp
         _, _, axes = plan
         rank = comm.rank
@@ -660,15 +672,19 @@ class Preconditioner:
                         if is_real:
                             pad_arr[copy_dst_sl] = pad_arr[send_sl]
                         else:
-                            ph = xp.asarray(complex(phases[i, d]),
-                                            dtype=pad_arr.dtype)
+                            ph = (phases_f32[i][d]
+                                  if phases_f32 is not None
+                                  else xp.asarray(complex(phases[i, d]),
+                                                  dtype=pad_arr.dtype))
                             pad_arr[copy_dst_sl] = pad_arr[send_sl] * ph
                 elif p >= 0 and ds > 0:
                     if is_real:
                         sbuf = xp.ascontiguousarray(pad_arr[send_sl])
                     else:
-                        ph = xp.asarray(complex(phases[i, d]),
-                                        dtype=pad_arr.dtype)
+                        ph = (phases_f32[i][d]
+                              if phases_f32 is not None
+                              else xp.asarray(complex(phases[i, d]),
+                                              dtype=pad_arr.dtype))
                         sbuf = xp.ascontiguousarray(pad_arr[send_sl] * ph)
                     sbufs.append(sbuf)
                     reqs.append(comm.send(
@@ -705,7 +721,8 @@ class Preconditioner:
         out_arr[:] = (0.5 * wy[:, 1:-1:2, :, :] +
                       0.25 * (wy[:, 0:-2:2, :, :] + wy[:, 2::2, :, :]))
 
-    def _fp32_laplace(self, src_arr, out_arr, plan, comm, phases, level: int):
+    def _fp32_laplace(self, src_arr, out_arr, plan, comm, phases, level: int,
+                      phases_f32=None):
         xp = self.xp
         st = self._gpu_fp32_state
         is_real = st['is_real']
@@ -724,7 +741,8 @@ class Preconditioner:
                      pshape[0], pshape[1], pshape[2], 1, 1, 1))
         else:
             pad_arr[interior] = src_arr
-        self._halo_exchange_fp32(pad_arr, plan, comm, phases, is_real)
+        self._halo_exchange_fp32(
+            pad_arr, plan, comm, phases, is_real, phases_f32=phases_f32)
         if not cupy_is_fake:
             kernels = _get_gpu_precond_kernels(xp, is_real)
             coefs = st[f'kin{level}_coefs_gpu']
@@ -822,7 +840,7 @@ class Preconditioner:
         if to_f64:
             bmax_np = as_np(band_max)
             scale_np = np.where(
-                np.isnan(bmax_np), 1.0,
+                ~np.isfinite(bmax_np), 1.0,
                 np.where((bmax_np == 0.0) | (bmax_np < 1e-300), 0.0, bmax_np))
             out_arr[:] = (w.astype(out_arr.dtype) *
                           xp.asarray(scale_np, dtype=np.float64)[
@@ -837,6 +855,12 @@ class Preconditioner:
         nb = len(residuals)
         d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_fp32_scratch_views(nb)
         step = self.step
+        if is_real:
+            phases_f32 = None
+        else:
+            phases_dev = xp.asarray(phases, dtype=self._fp32_dtype)
+            phases_f32 = tuple(
+                (phases_dev[i, 0], phases_dev[i, 1]) for i in range(3))
 
         # Per-band max(|residuals|) with NaN & subnormal preservation
         if residuals.size == 0:
@@ -876,15 +900,16 @@ class Preconditioner:
         else:
             bmax_np = as_np(band_max)
             inv_np = np.ones_like(bmax_np)
-            zero_mask = (~np.isnan(bmax_np)) & (
+            zero_mask = np.isfinite(bmax_np) & (
                 (bmax_np == 0.0) | (bmax_np < 1e-300))
             inv_np[zero_mask] = 0.0
-            valid_mask = (~np.isnan(bmax_np)) & (~zero_mask)
+            valid_mask = np.isfinite(bmax_np) & (~zero_mask)
             np.divide(1.0, bmax_np, out=inv_np, where=valid_mask)
             inv_xp = xp.asarray(inv_np, dtype=np.float64)[:, None, None, None]
             pad0[interior0] = (-residuals * inv_xp).astype(self._fp32_dtype)
 
-        self._halo_exchange_fp32(pad0, plan_r0, comm0, phases, is_real)
+        self._halo_exchange_fp32(
+            pad0, plan_r0, comm0, phases, is_real, phases_f32=phases_f32)
         self._fp32_restrict(pad0, r1)
 
         # 2. Coarse level 1 -> 2 -> 1 in fp32
@@ -895,7 +920,9 @@ class Preconditioner:
         else:
             xp.multiply(r1, xp.asarray(s4, dtype=np.float32), d1)
 
-        self._fp32_laplace(d1, q1, st['plan_k1'], st['comm1'], phases, 1)
+        self._fp32_laplace(
+            d1, q1, st['plan_k1'], st['comm1'], phases, 1,
+            phases_f32=phases_f32)
         q1 -= r1
 
         plan_r1 = st['plan_r1']
@@ -916,7 +943,9 @@ class Preconditioner:
                      interior1[3].start))
         else:
             pad1[interior1] = q1
-        self._halo_exchange_fp32(pad1, plan_r1, st['comm1'], phases, is_real)
+        self._halo_exchange_fp32(
+            pad1, plan_r1, st['comm1'], phases, is_real,
+            phases_f32=phases_f32)
         self._fp32_restrict(pad1, r2)
 
         if not cupy_is_fake:
@@ -924,7 +953,9 @@ class Preconditioner:
         else:
             xp.multiply(r2, xp.asarray(s16, dtype=np.float32), d2)
 
-        self._fp32_laplace(d2, q2, st['plan_k2'], st['comm2'], phases, 2)
+        self._fp32_laplace(
+            d2, q2, st['plan_k2'], st['comm2'], phases, 2,
+            phases_f32=phases_f32)
         if not cupy_is_fake:
             kernels['k_d2_f32'](q2, r2, s16, d2)
         else:
@@ -949,11 +980,15 @@ class Preconditioner:
                      interior2[3].start))
         else:
             pad2[interior2] = d2
-        self._halo_exchange_fp32(pad2, plan_i2, st['comm2'], phases, is_real)
+        self._halo_exchange_fp32(
+            pad2, plan_i2, st['comm2'], phases, is_real,
+            phases_f32=phases_f32)
         self._fp32_interpolate(pad2, q1, st['skip0_i2'])
 
         d1 -= q1
-        self._fp32_laplace(d1, q1, st['plan_k1'], st['comm1'], phases, 1)
+        self._fp32_laplace(
+            d1, q1, st['plan_k1'], st['comm1'], phases, 1,
+            phases_f32=phases_f32)
         if not cupy_is_fake:
             kernels['k_d1_f32'](q1, r1, s4, d1)
         else:
@@ -981,7 +1016,8 @@ class Preconditioner:
         else:
             pad1_i[interior1_i] = d1
         self._halo_exchange_fp32(
-            pad1_i, plan_i1, st['comm1'], phases, is_real)
+            pad1_i, plan_i1, st['comm1'], phases, is_real,
+            phases_f32=phases_f32)
 
         shares_fn = getattr(xp, 'shares_memory', None)
         aliased = (d0 is residuals) or (

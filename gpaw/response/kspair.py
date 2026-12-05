@@ -9,6 +9,8 @@ from gpaw.old.projections import Projections, serial_comm
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.pw_parallelization import Blocks1D
 
+_STREAM_PSIT_THRESHOLD_BYTES = 64 * 1024**2
+
 
 class _StreamingPsiTHG:
     """Lazy 2D view over IrreducibleKPoint.psit_hG for serial GS extraction.
@@ -77,6 +79,22 @@ class _StreamingPsiTHG:
                 return rows[col_item] if len(col_item) > 1 else rows[
                     col_item[0]]
             return rows[(slice(None), *col_item)]
+        if isinstance(item, np.ndarray) and item.dtype == bool:
+            if item.ndim != 1 or len(item) != self._nh:
+                raise IndexError(
+                    'boolean index did not match indexed array along '
+                    f'axis 0; size of axis is {self._nh} but size of '
+                    f'corresponding boolean axis is {item.shape}')
+            item = np.flatnonzero(item)
+        elif isinstance(item, (list, np.bool_)):
+            cand = np.asarray(item)
+            if cand.dtype == bool:
+                if cand.ndim != 1 or len(cand) != self._nh:
+                    raise IndexError(
+                        'boolean index did not match indexed array along '
+                        f'axis 0; size of axis is {self._nh} but size of '
+                        f'corresponding boolean axis is {cand.shape}')
+                item = np.flatnonzero(cand)
         if isinstance(item, numbers.Integral):
             h = int(item)
             if h < 0:
@@ -692,9 +710,13 @@ class KohnShamKPointPairExtractor:
         f_h = np.empty(nh)
         Ph = self.new_projections(nh)
         assert self.gs.dtype == self.gs.kpt_u[0].psit.array.dtype
-        psit_hG = _StreamingPsiTHG(
-            self.gs, myu_eu, myn_eurn, h_eurn, nh,
-            self.gs.pd.ng_q[ik], self.gs.dtype)
+        nG = self.gs.pd.ng_q[ik]
+        stream_wfs = (nh * nG * 16 > _STREAM_PSIT_THRESHOLD_BYTES)
+        if stream_wfs:
+            psit_hG = _StreamingPsiTHG(
+                self.gs, myu_eu, myn_eurn, h_eurn, nh, nG, self.gs.dtype)
+        else:
+            psit_hG = self.new_wfs(nh, nG)
 
         # Extract data from the ground state
         for myu, myn_rn, h_rn in zip(myu_eu, myn_eurn, h_eurn):
@@ -712,6 +734,19 @@ class KohnShamKPointPairExtractor:
                     Ph.array[h_rn] = kpt.projections.array[band_slice]
                 else:
                     Ph.array[h_rn] = kpt.projections.array[myn_rn]
+            if not stream_wfs and len(myn_rn) > 0:
+                with self.context.timer('Extracting wave function from wfs'):
+                    psit_nG = kpt.psit_nG
+                    if band_slice is not None:
+                        psit_hG[h_rn] = psit_nG[band_slice]
+                    else:
+                        breaks = np.flatnonzero(np.diff(myn_rn) != 1) + 1
+                        starts = np.concatenate(([0], breaks))
+                        stops = np.concatenate((breaks, [len(myn_rn)]))
+                        for r0, r1 in zip(starts, stops):
+                            b0 = int(myn_rn[r0])
+                            b1 = int(myn_rn[r1 - 1]) + 1
+                            psit_hG[h_rn[r0:r1]] = psit_nG[b0:b1]
 
         return K, ik, eps_h, f_h, Ph, psit_hG, h_myt
 

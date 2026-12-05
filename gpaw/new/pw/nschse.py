@@ -15,7 +15,7 @@ from ase.units import Ha
 from gpaw.core import PWArray, PWDesc, UGArray
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution)
-from gpaw.gpu import as_np
+from gpaw.gpu import as_np, cupy_is_fake
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm
 from gpaw.new import zips as zip
@@ -109,6 +109,28 @@ class NonSelfConsistentHybridXCCalculator:
         self.delta_aiiL = [setup.Delta_iiL for setup in setups]
         self.nbzk = len(ibzwfs.ibz.bz)
         xp = getattr(ibzwfs, 'xp', np)
+        if xp is not np and not cupy_is_fake:
+            nocc_s = ibzwfs.highest_occupied_bands()
+            nocc_est = max(1, int(np.max(nocc_s)) * ibzwfs.nspins)
+            est_bytes = (
+                int(self.nbzk) * nocc_est *
+                int(np.prod(self.grid.size_c)) *
+                np.dtype(ibzwfs.dtype).itemsize)
+            free_vram: int | None
+            try:
+                free_vram = int(xp.cuda.Device().mem_info[0])
+            except Exception:
+                free_vram = None
+            local_fallback = int(
+                free_vram is not None and
+                est_bytes > max(64 * 1024**2, free_vram // 2))
+            if int(self.comm.max_scalar(local_fallback)) > 0:
+                self.log(
+                    'Note: estimated BZ ut_nR footprint '
+                    f'({est_bytes / 1024**2:.1f} MiB) exceeds safe GPU '
+                    'VRAM budget; falling back to host (xp=np) for '
+                    'non-self-consistent hybrid calculation.')
+                xp = np
         self.xp = xp
         if xp is not np and not GPU_AWARE_MPI and not isinstance(
                 self.comm, CuPyMPI):
@@ -255,7 +277,9 @@ class NonSelfConsistentHybridXCCalculator:
                                         else wfs.psit_nX.to_xp(xp))
                             P_src = (wfs.P_ani if wfs.P_ani.layout.xp is xp
                                      else wfs.P_ani.to_xp(xp))
-                            psit_nG = psit_src[:]
+                            psit_view = psit_src[:]
+                            psit_nG = psit_view.desc.from_data(
+                                xp.ascontiguousarray(psit_view.data))
                             P_ani = AtomArrays(
                                 P_src.layout,
                                 dims=(len(P_src.data),),
@@ -664,9 +688,6 @@ class NonSelfConsistentHybridXCCalculator:
 
         # Species-batched PAW contraction P2_ani @ Q1_aniL[n1]
         N1_act = len(active_n1)
-        is_contig_n1 = (active_n1[-1] - active_n1[0] + 1 == N1_act)
-        act_sel = (slice(active_n1[0], active_n1[-1] + 1)
-                   if is_contig_n1 else np.asarray(active_n1, dtype=int))
         q_dtype = Q_anL.data.dtype
         q_is_real = bool(np.issubdtype(q_dtype, np.floating))
         eikR_np_all = as_np(eikR_a)
@@ -674,10 +695,12 @@ class NonSelfConsistentHybridXCCalculator:
             P2_ani, Q_anL, Q1_aniL, xp)
         prepared_species = []
         total_q_cols = 0
+        total_q1_elems = 0
         for (atoms_g, atoms_np, S, ni, nL,
              p_contig, p_slice, p_cols,
              q_contig, q_slice, q_cols) in species_groups:
             total_q_cols += S * nL
+            total_q1_elems += S * ni * nL
             p_mat = (P2_ani.data[:, p_slice]
                      if p_contig else P2_ani.data[:, p_cols])
             P2_g = xp.ascontiguousarray(
@@ -688,30 +711,13 @@ class NonSelfConsistentHybridXCCalculator:
             eikR_conj = xp.asarray(
                 eikR_g_np.real if q_is_real else eikR_g_np.conj(),
                 dtype=q_dtype)
-            if S == 1:
-                q1_arr = Q1_aniL[atoms_g[0]]
-                if xp is not np and isinstance(q1_arr, np.ndarray):
-                    q1_arr = xp.asarray(q1_arr)
-                q1_sel = (q1_arr[act_sel] if is_contig_n1
-                          else q1_arr[xp.asarray(act_sel)
-                                      if xp is not np else act_sel])
-                Q1_g = xp.asarray(q1_sel, dtype=q_dtype)[None, ...]
-            else:
-                Q1_g = xp.empty((S, N1_act, ni, nL), dtype=q_dtype)
-                act_xp = (act_sel if is_contig_n1
-                          else (xp.asarray(act_sel)
-                                if xp is not np else act_sel))
-                for s_i, a in enumerate(atoms_g):
-                    q1_arr = Q1_aniL[a]
-                    if xp is not np and isinstance(q1_arr, np.ndarray):
-                        q1_arr = xp.asarray(q1_arr)
-                    Q1_g[s_i] = q1_arr[act_xp]
-            Q1_eff_g = Q1_g * eikR_conj[:, None, None, None]
             prepared_species.append((
-                S, ni, nL, q_contig, q_slice, q_cols, P2_g, Q1_eff_g))
+                atoms_g, S, ni, nL,
+                q_contig, q_slice, q_cols, P2_g, eikR_conj))
 
         itemsize = np.dtype(q_dtype).itemsize
-        bytes_per_n1 = max(1, N2 * max(1, total_q_cols) * itemsize)
+        bytes_per_n1 = max(
+            1, max(N2 * total_q_cols, total_q1_elems) * itemsize)
         B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
         grp_idx_list = (
             [grp if xp is np else xp.asarray(grp) for grp in deg_groups]
@@ -720,12 +726,27 @@ class NonSelfConsistentHybridXCCalculator:
         for c0 in range(0, N1_act, B1):
             c1 = min(c0 + B1, N1_act)
             nc = c1 - c0
+            sub_n1 = active_n1[c0:c1]
+            sub_contig = (sub_n1[-1] - sub_n1[0] + 1 == nc)
+            sub_np = (slice(sub_n1[0], sub_n1[-1] + 1)
+                      if sub_contig else np.asarray(sub_n1, dtype=int))
+            sub_xp = (sub_np if (sub_contig or xp is np)
+                      else xp.asarray(sub_np))
             fwd_chunks = []
-            for (S, ni, nL, q_contig, q_slice, q_cols,
-                 P2_g, Q1_eff_g) in prepared_species:
-                Q1_fwd = xp.ascontiguousarray(
-                    xp.moveaxis(Q1_eff_g[:, c0:c1, :, :], 1, 2)
-                ).reshape((S, ni, nc * nL))
+            for (atoms_g, S, ni, nL, q_contig, q_slice, q_cols,
+                 P2_g, eikR_conj) in prepared_species:
+                Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
+                for s_i, a in enumerate(atoms_g):
+                    q1_arr = Q1_aniL[a]
+                    if isinstance(q1_arr, np.ndarray):
+                        q1_c = xp.asarray(q1_arr[sub_np], dtype=q_dtype)
+                    else:
+                        q1_c = q1_arr[sub_xp]
+                        if q1_c.dtype != q_dtype:
+                            q1_c = q1_c.astype(q_dtype)
+                    Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
+                Q1_fwd_4d *= eikR_conj[:, None, None, None]
+                Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
                 Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
                 Q_fwd_flat = xp.ascontiguousarray(
                     xp.moveaxis(Q_fwd, (0, 2), (2, 0))

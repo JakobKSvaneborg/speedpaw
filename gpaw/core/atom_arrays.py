@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import numbers
+from collections import OrderedDict
 from collections.abc import Sequence, Iterable
 from typing import Literal, overload
 
@@ -635,6 +637,247 @@ def _get_sparse_block_diag_product_fn():
     return _SPARSE_BDP_FN
 
 
+_MAX_GPU_BDP_CHUNK_BYTES = 64 * 1024 * 1024
+_GPU_SPARSE_BDP_KERNELS: dict[tuple[int, np.dtype], object] = {}
+_SPARSE_TOPO_BY_ID: OrderedDict[tuple, tuple[dict, object]] = OrderedDict()
+_SPARSE_TOPO_BY_HASH: OrderedDict[tuple, object] = OrderedDict()
+_MAX_SPARSE_TOPO_CACHE = 16
+
+
+def _get_gpu_sparse_bdp_kernel(xp, dtype: np.dtype):
+    dt = np.dtype(dtype)
+    key = (id(xp), dt)
+    kern = _GPU_SPARSE_BDP_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    f64_atomic_helper = """
+    __device__ __forceinline__ void gpaw_atomic_add_f64(
+            double* addr, double val) {
+    #if __CUDA_ARCH__ >= 600
+        atomicAdd(addr, val);
+    #else
+        unsigned long long int* addr_ull = (unsigned long long int*)addr;
+        unsigned long long int old = *addr_ull, assumed;
+        do {
+            assumed = old;
+            old = atomicCAS(
+                addr_ull, assumed,
+                __double_as_longlong(val + __longlong_as_double(assumed)));
+        } while (assumed != old);
+    #endif
+    }
+    """
+
+    if dt == np.float64:
+        name = 'gpaw_sparse_bdp_scatter_f64'
+        code = f"""
+        {f64_atomic_helper}
+        extern "C" __global__
+        void {name}(
+                const double* __restrict__ c_sub,
+                const int* __restrict__ rows_r,
+                const int* __restrict__ cols_c,
+                double* __restrict__ out,
+                int kc, int B_r, int B_c,
+                int out_rows, int out_cols,
+                long long stride_r, long long stride_c) {{
+            long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long bc_tot = (long long)B_r * B_c;
+            long long total = (long long)kc * bc_tot;
+            if (idx >= total) return;
+            int k = (int)(idx / bc_tot);
+            long long rem = idx - (long long)k * bc_tot;
+            int ir = (int)(rem / B_c);
+            int ic = (int)(rem - (long long)ir * B_c);
+            int r = rows_r[(long long)k * B_r + ir];
+            if (r < 0 || r >= out_rows) return;
+            int c = cols_c[(long long)k * B_c + ic];
+            if (c < 0 || c >= out_cols) return;
+            double val = c_sub[idx];
+            if (val != 0.0) {{
+                long long off = (long long)r * stride_r
+                                + (long long)c * stride_c;
+                gpaw_atomic_add_f64(&out[off], val);
+            }}
+        }}
+        """
+    elif dt == np.float32:
+        name = 'gpaw_sparse_bdp_scatter_f32'
+        code = f"""
+        extern "C" __global__
+        void {name}(
+                const float* __restrict__ c_sub,
+                const int* __restrict__ rows_r,
+                const int* __restrict__ cols_c,
+                float* __restrict__ out,
+                int kc, int B_r, int B_c,
+                int out_rows, int out_cols,
+                long long stride_r, long long stride_c) {{
+            long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long bc_tot = (long long)B_r * B_c;
+            long long total = (long long)kc * bc_tot;
+            if (idx >= total) return;
+            int k = (int)(idx / bc_tot);
+            long long rem = idx - (long long)k * bc_tot;
+            int ir = (int)(rem / B_c);
+            int ic = (int)(rem - (long long)ir * B_c);
+            int r = rows_r[(long long)k * B_r + ir];
+            if (r < 0 || r >= out_rows) return;
+            int c = cols_c[(long long)k * B_c + ic];
+            if (c < 0 || c >= out_cols) return;
+            float val = c_sub[idx];
+            if (val != 0.0f) {{
+                long long off = (long long)r * stride_r
+                                + (long long)c * stride_c;
+                atomicAdd(&out[off], val);
+            }}
+        }}
+        """
+    elif dt == np.complex128:
+        name = 'gpaw_sparse_bdp_scatter_c128'
+        code = f"""
+        {f64_atomic_helper}
+        extern "C" __global__
+        void {name}(
+                const double* __restrict__ c_sub,
+                const int* __restrict__ rows_r,
+                const int* __restrict__ cols_c,
+                double* __restrict__ out,
+                int kc, int B_r, int B_c,
+                int out_rows, int out_cols,
+                long long stride_r, long long stride_c) {{
+            long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long bc_tot = (long long)B_r * B_c;
+            long long total = (long long)kc * bc_tot;
+            if (idx >= total) return;
+            int k = (int)(idx / bc_tot);
+            long long rem = idx - (long long)k * bc_tot;
+            int ir = (int)(rem / B_c);
+            int ic = (int)(rem - (long long)ir * B_c);
+            int r = rows_r[(long long)k * B_r + ir];
+            if (r < 0 || r >= out_rows) return;
+            int c = cols_c[(long long)k * B_c + ic];
+            if (c < 0 || c >= out_cols) return;
+            double re = c_sub[2 * idx];
+            double im = c_sub[2 * idx + 1];
+            long long off2 = 2 * ((long long)r * stride_r
+                                  + (long long)c * stride_c);
+            if (re != 0.0) gpaw_atomic_add_f64(&out[off2], re);
+            if (im != 0.0) gpaw_atomic_add_f64(&out[off2 + 1], im);
+        }}
+        """
+    elif dt == np.complex64:
+        name = 'gpaw_sparse_bdp_scatter_c64'
+        code = f"""
+        extern "C" __global__
+        void {name}(
+                const float* __restrict__ c_sub,
+                const int* __restrict__ rows_r,
+                const int* __restrict__ cols_c,
+                float* __restrict__ out,
+                int kc, int B_r, int B_c,
+                int out_rows, int out_cols,
+                long long stride_r, long long stride_c) {{
+            long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long bc_tot = (long long)B_r * B_c;
+            long long total = (long long)kc * bc_tot;
+            if (idx >= total) return;
+            int k = (int)(idx / bc_tot);
+            long long rem = idx - (long long)k * bc_tot;
+            int ir = (int)(rem / B_c);
+            int ic = (int)(rem - (long long)ir * B_c);
+            int r = rows_r[(long long)k * B_r + ir];
+            if (r < 0 || r >= out_rows) return;
+            int c = cols_c[(long long)k * B_c + ic];
+            if (c < 0 || c >= out_cols) return;
+            float re = c_sub[2 * idx];
+            float im = c_sub[2 * idx + 1];
+            long long off2 = 2 * ((long long)r * stride_r
+                                  + (long long)c * stride_c);
+            if (re != 0.0f) atomicAdd(&out[off2], re);
+            if (im != 0.0f) atomicAdd(&out[off2 + 1], im);
+        }}
+        """
+    else:
+        return None
+
+    kern = xp.RawKernel(code, name)
+    _GPU_SPARSE_BDP_KERNELS[key] = kern
+    return kern
+
+
+class _SparseProjectorTopo:
+    """Shared q-independent column-index topology for SparseAtomProjectors."""
+
+    def __init__(self,
+                 nao: int,
+                 indices: tuple[int, ...],
+                 ni_tuple: tuple[int, ...],
+                 col_idx_a: dict[int, np.ndarray]):
+        self.nao = nao
+        self.indices = indices
+        self.ni_tuple = ni_tuple
+        self.col_idx_a = {
+            a: np.ascontiguousarray(col_idx_a[a], dtype=np.int32)
+            for a in indices}
+        self.all_in_range = all(
+            len(c) == 0 or (int(c[0]) >= 0 and int(c[-1]) < nao)
+            for c in self.col_idx_a.values())
+        self.col_xp_cache: dict[int, dict[int, object]] = {}
+        self.proj_topo_cache: dict[int, list] = {}
+        self.bdp_topo_cache: dict[tuple[int, int, int], tuple] = {}
+        self.dh_gather_cache: dict[tuple, tuple] = {}
+
+    def get_col_idx_xp(self, xp, fallback_col_idx_a: dict[int, np.ndarray]):
+        if xp is np:
+            return fallback_col_idx_a
+        key = id(xp)
+        cached = self.col_xp_cache.get(key)
+        if cached is not None:
+            return cached
+        res = {a: xp.asarray(c) for a, c in fallback_col_idx_a.items()}
+        self.col_xp_cache[key] = res
+        return res
+
+
+def _get_sparse_topo(nao: int,
+                     layout: AtomArraysLayout,
+                     col_idx_a: dict[int, np.ndarray]) -> _SparseProjectorTopo:
+    indices = tuple(int(a) for a in layout.atomdist.indices)
+    ni_tuple = tuple(int(prod(layout.shape_a[a])) for a in indices)
+    id_key = (id(col_idx_a), nao, indices, ni_tuple)
+    id_entry = _SPARSE_TOPO_BY_ID.get(id_key)
+    if id_entry is not None and id_entry[0] is col_idx_a:
+        _SPARSE_TOPO_BY_ID.move_to_end(id_key)
+        return id_entry[1]
+
+    parts = [np.ascontiguousarray(col_idx_a[a], dtype=np.int32)
+             for a in indices]
+    lengths = tuple(len(p) for p in parts)
+    if parts and sum(lengths) > 0:
+        digest = hashlib.blake2b(
+            np.concatenate(parts).tobytes(), digest_size=16).digest()
+    else:
+        digest = b''
+    h_key = (nao, indices, ni_tuple, lengths, digest)
+    topo = _SPARSE_TOPO_BY_HASH.get(h_key)
+    if topo is not None and all(
+            np.array_equal(topo.col_idx_a[a], p)
+            for a, p in zip(indices, parts)):
+        _SPARSE_TOPO_BY_HASH.move_to_end(h_key)
+    else:
+        topo = _SparseProjectorTopo(nao, indices, ni_tuple, col_idx_a)
+        while len(_SPARSE_TOPO_BY_HASH) >= _MAX_SPARSE_TOPO_CACHE:
+            _SPARSE_TOPO_BY_HASH.popitem(last=False)
+        _SPARSE_TOPO_BY_HASH[h_key] = topo
+
+    while len(_SPARSE_TOPO_BY_ID) >= _MAX_SPARSE_TOPO_CACHE:
+        _SPARSE_TOPO_BY_ID.popitem(last=False)
+    _SPARSE_TOPO_BY_ID[id_key] = (col_idx_a, topo)
+    return topo
+
+
 class SparseAtomProjectors:
     """Neighbor-column-sparse representation of LCAO projector matrices P_aMi.
 
@@ -649,7 +892,8 @@ class SparseAtomProjectors:
                  nao: int,
                  col_idx_a: dict[int, np.ndarray],
                  blocks_a: dict[int, np.ndarray],
-                 col_idx_xp_a: dict[int, np.ndarray] | None = None):
+                 col_idx_xp_a: dict[int, np.ndarray] | None = None,
+                 _topo: _SparseProjectorTopo | None = None):
         self.layout = layout
         self.nao = nao
         self.col_idx_a = col_idx_a
@@ -660,17 +904,17 @@ class SparseAtomProjectors:
         self.mydims = (nao,)
         self.comm = serial_comm
         self.domain_comm = layout.atomdist.comm
+        self._topo = (
+            _topo if _topo is not None
+            else _get_sparse_topo(nao, layout, col_idx_a))
         if col_idx_xp_a is not None:
             self._col_idx_xp_a = col_idx_xp_a
-        elif self.xp is np:
-            self._col_idx_xp_a = col_idx_a
         else:
-            self._col_idx_xp_a = {
-                a: self.xp.asarray(cols) for a, cols in col_idx_a.items()}
+            self._col_idx_xp_a = self._topo.get_col_idx_xp(self.xp, col_idx_a)
         self._cpp_cache: dict[tuple[int, int], tuple] = {}
         self._gpu_cache: dict[tuple[int, int, int], tuple] = {}
         self._gpu_proj_cache: dict[int, tuple] = {}
-        self._gpu_dh_gather_cache: dict[tuple, tuple] = {}
+        self._gpu_dh_gather_cache = self._topo.dh_gather_cache
 
     def __len__(self) -> int:
         return len(self.layout)
@@ -733,9 +977,10 @@ class SparseAtomProjectors:
             col_xp = self.col_idx_a
         else:
             blocks = {a: xp.asarray(b) for a, b in self.blocks_a.items()}
-            col_xp = {a: xp.asarray(c) for a, c in self.col_idx_a.items()}
+            col_xp = self._topo.get_col_idx_xp(xp, self.col_idx_a)
         return SparseAtomProjectors(
-            layout, self.nao, self.col_idx_a, blocks, col_idx_xp_a=col_xp)
+            layout, self.nao, self.col_idx_a, blocks,
+            col_idx_xp_a=col_xp, _topo=self._topo)
 
     def to_cpu(self):
         return self.to_xp(np)
@@ -744,7 +989,7 @@ class SparseAtomProjectors:
         blocks = {a: b.copy() for a, b in self.blocks_a.items()}
         return SparseAtomProjectors(
             self.layout, self.nao, self.col_idx_a, blocks,
-            col_idx_xp_a=self._col_idx_xp_a)
+            col_idx_xp_a=self._col_idx_xp_a, _topo=self._topo)
 
     def _get_cpp_buffers(self, M1: int, M2: int):
         key = (M1, M2)
@@ -799,121 +1044,155 @@ class SparseAtomProjectors:
         step = max(8, 1 << max(0, n.bit_length() - 3))
         return ((n + step - 1) // step) * step
 
+    def _get_gpu_bdp_topo(self, M1: int, M2: int, xp):
+        tkey = (M1, M2, id(xp))
+        cached = self._topo.bdp_topo_cache.get(tkey)
+        if cached is not None:
+            return cached
+
+        is_full = (M1 == 0 and M2 == self.nao and self._topo.all_in_range)
+        buckets: dict[tuple[int, int, int], list[tuple]] = {}
+        for a, ni in zip(self._topo.indices, self._topo.ni_tuple):
+            if ni == 0:
+                continue
+            cols_np = self._topo.col_idx_a[a]
+            nM_col = len(cols_np)
+            if nM_col == 0:
+                continue
+            if is_full:
+                i1, i2 = 0, nM_col
+            else:
+                i1 = int(np.searchsorted(cols_np, M1, side='left'))
+                i2 = int(np.searchsorted(cols_np, M2, side='left'))
+                if i1 >= i2:
+                    continue
+            nM_row = i2 - i1
+            b_key = (ni, self._bucket_dim(nM_row), self._bucket_dim(nM_col))
+            buckets.setdefault(b_key, []).append(
+                (a, i1, i2, nM_row, nM_col, cols_np))
+
+        if not buckets:
+            res = ([], [], is_full)
+            self._topo.bdp_topo_cache[tkey] = res
+            return res
+
+        topo_groups = []
+        active_atoms: list[int] = []
+        for (ni, _, _), items in sorted(buckets.items()):
+            K = len(items)
+            B_r = max(it[3] for it in items)
+            B_c = max(it[4] for it in items)
+            atoms_g = [it[0] for it in items]
+            active_atoms.extend(atoms_g)
+
+            slices_np = np.empty((K, 4), dtype=np.int32)
+            cols_c_np = np.full((K, B_c), -1, dtype=np.int32)
+            if is_full:
+                rows_r_np = cols_c_np
+            else:
+                rows_r_np = np.full((K, B_r), -1, dtype=np.int32)
+
+            for k, (_, i1, i2, nM_r, nM_c, cols_np) in enumerate(items):
+                slices_np[k] = (i1, i2, nM_r, nM_c)
+                cols_c_np[k, :nM_c] = cols_np
+                if not is_full:
+                    rows_r_np[k, :nM_r] = cols_np[i1:i2] - M1
+
+            cols_c_xp = xp.asarray(cols_c_np)
+            rows_r_xp = cols_c_xp if is_full else xp.asarray(rows_r_np)
+            topo_groups.append(
+                (atoms_g, ni, B_r, B_c, slices_np,
+                 rows_r_np, cols_c_np, rows_r_xp, cols_c_xp))
+
+        res = (topo_groups, active_atoms, is_full)
+        self._topo.bdp_topo_cache[tkey] = res
+        return res
+
     def _get_gpu_batches(self, M1: int, M2: int, xp):
         key = (M1, M2, id(xp))
         cached = self._gpu_cache.get(key)
         if cached is not None:
             return cached
 
-        buckets: dict[tuple[int, int, int], list[tuple]] = {}
-        for a in self.layout.atomdist.indices:
-            cols_np = self.col_idx_a[a]
-            if len(cols_np) == 0:
-                continue
-            i1 = int(np.searchsorted(cols_np, M1, side='left'))
-            i2 = int(np.searchsorted(cols_np, M2, side='left'))
-            if i1 >= i2:
-                continue
-            nM_row = i2 - i1
-            nM_col = len(cols_np)
-            ni = self.blocks_a[a].shape[1]
-            if ni == 0:
-                continue
-            b_key = (ni, self._bucket_dim(nM_row), self._bucket_dim(nM_col))
-            buckets.setdefault(b_key, []).append(
-                (a, i1, i2, nM_row, nM_col, cols_np))
-
-        if not buckets:
-            res = ([], [], None, None)
+        topo_groups, active_atoms, is_full = self._get_gpu_bdp_topo(
+            M1, M2, xp)
+        if not topo_groups:
+            res = ([], [])
             self._gpu_cache[key] = res
             return res
 
         groups = []
-        active_atoms: list[int] = []
-        dst_r_parts: list[np.ndarray] = []
-        dst_c_parts: list[np.ndarray] = []
+        if is_full:
+            proj_groups = self._get_gpu_proj_batches(xp)
+            for (atoms_g, ni, B_r, B_c, slices_np,
+                 rows_r_np, cols_c_np, rows_r_xp, cols_c_xp), p_grp in zips(
+                     topo_groups, proj_groups):
+                P_batch = p_grp[4]
+                groups.append(
+                    (atoms_g, ni, B_r, B_c, slices_np,
+                     rows_r_np, cols_c_np, rows_r_xp, cols_c_xp,
+                     P_batch, P_batch))
+        else:
+            for (atoms_g, ni, B_r, B_c, slices_np,
+                 rows_r_np, cols_c_np, rows_r_xp, cols_c_xp) in topo_groups:
+                K = len(atoms_g)
+                if self.xp is xp:
+                    P1_batch = xp.zeros((K, B_r, ni), dtype=self.dtype)
+                    P_loc_batch = xp.zeros((K, B_c, ni), dtype=self.dtype)
+                    for k, a in enumerate(atoms_g):
+                        i1, i2, nM_r, nM_c = slices_np[k]
+                        blk = self.blocks_a[a]
+                        P1_batch[k, :int(nM_r)] = blk[int(i1):int(i2)]
+                        P_loc_batch[k, :int(nM_c)] = blk
+                else:
+                    P1_np = np.zeros((K, B_r, ni), dtype=self.dtype)
+                    P_loc_np = np.zeros((K, B_c, ni), dtype=self.dtype)
+                    for k, a in enumerate(atoms_g):
+                        i1, i2, nM_r, nM_c = slices_np[k]
+                        blk = np.asarray(self.blocks_a[a], dtype=self.dtype)
+                        P1_np[k, :int(nM_r)] = blk[int(i1):int(i2)]
+                        P_loc_np[k, :int(nM_c)] = blk
+                    P1_batch = xp.asarray(P1_np)
+                    P_loc_batch = xp.asarray(P_loc_np)
+                groups.append(
+                    (atoms_g, ni, B_r, B_c, slices_np,
+                     rows_r_np, cols_c_np, rows_r_xp, cols_c_xp,
+                     P1_batch, P_loc_batch))
 
-        for (ni, _, _), items in sorted(buckets.items()):
-            K = len(items)
-            B_r = max(it[3] for it in items)
-            B_c = max(it[4] for it in items)
-            exact = all(it[3] == B_r and it[4] == B_c for it in items)
-
-            if self.xp is xp:
-                P1_batch = xp.zeros((K, B_r, ni), dtype=self.dtype)
-                P_loc_T_batch = xp.zeros((K, ni, B_c), dtype=self.dtype)
-                for k, (a, i1, i2, nM_r, nM_c, _) in enumerate(items):
-                    blk = self.blocks_a[a]
-                    P1_batch[k, :nM_r] = blk[i1:i2]
-                    P_loc_T_batch[k, :, :nM_c] = blk.T
-            else:
-                P1_np = np.zeros((K, B_r, ni), dtype=self.dtype)
-                P_loc_T_np = np.zeros((K, ni, B_c), dtype=self.dtype)
-                for k, (a, i1, i2, nM_r, nM_c, _) in enumerate(items):
-                    blk = np.asarray(self.blocks_a[a], dtype=self.dtype)
-                    P1_np[k, :nM_r] = blk[i1:i2]
-                    P_loc_T_np[k, :, :nM_c] = blk.T
-                P1_batch = xp.asarray(P1_np)
-                P_loc_T_batch = xp.asarray(P_loc_T_np)
-
-            atoms_g = [it[0] for it in items]
-            active_atoms.extend(atoms_g)
-
-            if not exact:
-                mask = np.zeros((K, B_r, B_c), dtype=bool)
-                for k, (_, _, _, nM_r, nM_c, _) in enumerate(items):
-                    mask[k, :nM_r, :nM_c] = True
-                valid_src_idx = xp.asarray(
-                    np.flatnonzero(mask.ravel()), dtype=np.int64)
-            else:
-                valid_src_idx = None
-
-            for _, i1, i2, nM_r, nM_c, cols_np in items:
-                rows_np = (cols_np[i1:i2] - M1).astype(np.int64, copy=False)
-                dst_r_parts.append(
-                    np.broadcast_to(rows_np[:, None], (nM_r, nM_c)).ravel())
-                dst_c_parts.append(
-                    np.broadcast_to(
-                        cols_np[None, :].astype(np.int64, copy=False),
-                        (nM_r, nM_c)).ravel())
-
-            groups.append(
-                (atoms_g, ni, B_r, B_c, P1_batch, P_loc_T_batch,
-                 valid_src_idx))
-
-        all_dst_r = xp.asarray(np.concatenate(dst_r_parts), dtype=np.int64)
-        all_dst_c = xp.asarray(np.concatenate(dst_c_parts), dtype=np.int64)
-        res = (groups, active_atoms, all_dst_r, all_dst_c)
+        res = (groups, active_atoms)
         self._gpu_cache[key] = res
         return res
 
     def _get_gpu_dh_gather(self, block_layout: AtomArraysLayout,
-                           groups, xp):
-        key = (id(block_layout.atomdist), block_layout.mysize,
+                           M1: int, M2: int, groups, xp):
+        key = (M1, M2, id(block_layout.atomdist), block_layout.mysize,
                len(groups), id(xp))
         cached = self._gpu_dh_gather_cache.get(key)
         if cached is not None and cached[0] == block_layout.shape_a:
             return cached[1]
         offset_a = {a: I1 for a, I1, _ in block_layout.myindices}
+        idx_dtype = (np.int32 if block_layout.mysize <= np.iinfo(np.int32).max
+                     else np.int64)
         idx_per_group = []
-        for atoms_g, ni, _, _, _, _, _ in groups:
-            idx_np = np.empty((len(atoms_g), ni * ni), dtype=np.int64)
+        for grp in groups:
+            atoms_g, ni = grp[0], grp[1]
+            idx_np = np.empty((len(atoms_g), ni * ni), dtype=idx_dtype)
             for k, a in enumerate(atoms_g):
                 I1 = offset_a[a]
-                idx_np[k] = np.arange(I1, I1 + ni * ni, dtype=np.int64)
-            idx_per_group.append(xp.asarray(idx_np.ravel()))
+                idx_np[k] = np.arange(I1, I1 + ni * ni, dtype=idx_dtype)
+            idx_per_group.append(xp.asarray(idx_np))
         self._gpu_dh_gather_cache[key] = (block_layout.shape_a, idx_per_group)
         return idx_per_group
 
-    def _get_gpu_proj_batches(self, xp):
+    def _get_gpu_proj_topo(self, xp):
         key = id(xp)
-        cached = self._gpu_proj_cache.get(key)
+        cached = self._topo.proj_topo_cache.get(key)
         if cached is not None:
             return cached
 
         buckets: dict[tuple[int, int], list[tuple]] = {}
         for a, I1, I2 in self.layout.myindices:
-            cols_np = self.col_idx_a[a]
+            cols_np = self._topo.col_idx_a[a]
             nM_col = len(cols_np)
             ni = I2 - I1
             if nM_col == 0 or ni == 0:
@@ -921,34 +1200,51 @@ class SparseAtomProjectors:
             b_key = (ni, self._bucket_dim(nM_col))
             buckets.setdefault(b_key, []).append((a, I1, I2, nM_col, cols_np))
 
-        groups = []
+        topo_groups = []
         for (ni, _), items in sorted(buckets.items()):
             K = len(items)
             B_c = max(it[3] for it in items)
-            cols_pad = np.zeros((K, B_c), dtype=np.int64)
-            if self.xp is xp:
-                P_batch = xp.zeros((K, B_c, ni), dtype=self.dtype)
-                for k, (a, _, _, nM_c, cols_np) in enumerate(items):
-                    P_batch[k, :nM_c] = self.blocks_a[a]
-                    cols_pad[k, :nM_c] = cols_np
-            else:
-                P_np = np.zeros((K, B_c, ni), dtype=self.dtype)
-                for k, (a, _, _, nM_c, cols_np) in enumerate(items):
-                    P_np[k, :nM_c] = np.asarray(
-                        self.blocks_a[a], dtype=self.dtype)
-                    cols_pad[k, :nM_c] = cols_np
-                P_batch = xp.asarray(P_np)
+            cols_pad = np.zeros((K, B_c), dtype=np.int32)
+            atoms_meta = []
+            for k, (a, _, _, nM_c, cols_np) in enumerate(items):
+                cols_pad[k, :nM_c] = cols_np
+                atoms_meta.append((a, nM_c))
 
             out_cols_np = np.concatenate(
-                [np.arange(I1, I2, dtype=np.int64)
+                [np.arange(I1, I2, dtype=np.int32)
                  for _, I1, I2, _, _ in items])
             contiguous_out = (
-                len(out_cols_np) == out_cols_np[-1] - out_cols_np[0] + 1 and
-                bool(np.all(np.diff(out_cols_np) == 1)))
+                len(out_cols_np) == int(out_cols_np[-1]) - int(out_cols_np[0])
+                + 1 and bool(np.all(np.diff(out_cols_np) == 1)))
             out_slice = (slice(int(out_cols_np[0]), int(out_cols_np[-1]) + 1)
                          if contiguous_out else xp.asarray(out_cols_np))
-            groups.append(
-                (K, B_c, ni, xp.asarray(cols_pad.ravel()), P_batch, out_slice))
+            topo_groups.append(
+                (K, B_c, ni, atoms_meta, xp.asarray(cols_pad.ravel()),
+                 out_slice))
+
+        self._topo.proj_topo_cache[key] = topo_groups
+        return topo_groups
+
+    def _get_gpu_proj_batches(self, xp):
+        key = id(xp)
+        cached = self._gpu_proj_cache.get(key)
+        if cached is not None:
+            return cached
+
+        topo_groups = self._get_gpu_proj_topo(xp)
+        groups = []
+        for K, B_c, ni, atoms_meta, flat_cols_xp, out_slice in topo_groups:
+            if self.xp is xp:
+                P_batch = xp.zeros((K, B_c, ni), dtype=self.dtype)
+                for k, (a, nM_c) in enumerate(atoms_meta):
+                    P_batch[k, :nM_c] = self.blocks_a[a]
+            else:
+                P_np = np.zeros((K, B_c, ni), dtype=self.dtype)
+                for k, (a, nM_c) in enumerate(atoms_meta):
+                    P_np[k, :nM_c] = np.asarray(
+                        self.blocks_a[a], dtype=self.dtype)
+                P_batch = xp.asarray(P_np)
+            groups.append((K, B_c, ni, flat_cols_xp, P_batch, out_slice))
 
         self._gpu_proj_cache[key] = groups
         return groups
@@ -970,12 +1266,18 @@ class SparseAtomProjectors:
         n_rows = C_nM.shape[0]
         if n_rows == 0 or not groups:
             return
+        itemsize = self.dtype.itemsize
         for K, B_c, ni, flat_cols, P_batch, out_slice in groups:
-            C_sub = C_nM[:, flat_cols].reshape((n_rows, K, B_c))
-            C_kbc = xp.moveaxis(C_sub, 0, 1)
-            P_kni = C_kbc @ P_batch
-            P_nki = xp.moveaxis(P_kni, 1, 0).reshape((n_rows, K * ni))
-            out[:, out_slice] = P_nki
+            row_bytes = max(1, K * (B_c + ni) * itemsize)
+            chunk_n = max(1, _MAX_GPU_BDP_CHUNK_BYTES // row_bytes)
+            for r0 in range(0, n_rows, chunk_n):
+                r1 = min(r0 + chunk_n, n_rows)
+                nr = r1 - r0
+                C_sub = C_nM[r0:r1, flat_cols].reshape((nr, K, B_c))
+                C_kbc = xp.moveaxis(C_sub, 0, 1)
+                P_kni = C_kbc @ P_batch
+                P_nki = xp.moveaxis(P_kni, 1, 0).reshape((nr, K * ni))
+                out[r0:r1, out_slice] = P_nki
 
     def block_diag_product(self,
                            block_aii: AtomArrays,
@@ -1005,24 +1307,21 @@ class SparseAtomProjectors:
 
         xp = out_MM.xp
         if xp is not np and self.xp is xp:
-            groups, active_atoms, all_dst_r, all_dst_c = (
-                self._get_gpu_batches(M1, M2, xp))
+            groups, active_atoms = self._get_gpu_batches(M1, M2, xp)
             if not groups:
                 return
 
-            if (block_aii.layout.xp is xp and
-                    block_aii.dims == () and
-                    set(active_atoms).issubset(block_aii._arrays)):
+            use_gather = (block_aii.layout.xp is xp and
+                          block_aii.dims == () and
+                          set(active_atoms).issubset(block_aii._arrays))
+            if use_gather:
                 block_data = block_aii.data
                 if block_data.dtype != self.dtype:
                     block_data = block_data.astype(self.dtype)
                 flat_data = block_data.ravel()
                 gather_idxs = self._get_gpu_dh_gather(
-                    block_aii.layout, groups, xp)
-                dH_batches = [
-                    flat_data[idx].reshape((len(atoms_g), ni, ni))
-                    for (atoms_g, ni, _, _, _, _, _), idx
-                    in zips(groups, gather_idxs)]
+                    block_aii.layout, M1, M2, groups, xp)
+                dH_batches = None
             else:
                 dH_parts = [
                     np.asarray(
@@ -1033,38 +1332,74 @@ class SparseAtomProjectors:
                 dH_all_xp = xp.asarray(np.concatenate(dH_parts))
                 dH_batches = []
                 off = 0
-                for atoms_g, ni, _, _, _, _, _ in groups:
+                for grp in groups:
+                    atoms_g, ni = grp[0], grp[1]
                     K = len(atoms_g)
                     sz = K * ni * ni
                     dH_batches.append(
                         dH_all_xp[off:off + sz].reshape((K, ni, ni)))
                     off += sz
+                gather_idxs = None
 
-            val_parts = []
-            for (_, _, _, _, P1_batch, P_loc_T_batch, valid_src_idx), dH_b in (
-                    zips(groups, dH_batches)):
-                C_batch = (P1_batch @ dH_b).conj() @ P_loc_T_batch
-                flat_c = C_batch.ravel()
-                if valid_src_idx is not None:
-                    flat_c = flat_c[valid_src_idx]
-                val_parts.append(flat_c)
+            kern = (None if cupy_is_fake or not hasattr(xp, 'RawKernel')
+                    else _get_gpu_sparse_bdp_kernel(xp, self.dtype))
+            out_rows, out_cols = out_MM.data.shape
+            itemsize = self.dtype.itemsize
+            if kern is not None:
+                stride_r = out_MM.data.strides[0] // itemsize
+                stride_c = out_MM.data.strides[1] // itemsize
 
-            if len(val_parts) == 1:
-                all_vals = val_parts[0]
-            else:
-                if cupy_is_fake:
-                    all_vals = xp.asarray(
-                        np.concatenate([v._data for v in val_parts]))
-                else:
-                    all_vals = xp.concatenate(val_parts)
-
-            if cupy_is_fake:
-                np.add.at(out_MM.data._data,
-                          (all_dst_r._data, all_dst_c._data),
-                          all_vals._data)
-            else:
-                cupyx.scatter_add(
-                    out_MM.data, (all_dst_r, all_dst_c), all_vals)
+            for g_idx, (atoms_g, ni, B_r, B_c, slices_np,
+                        rows_r_np, cols_c_np, rows_r_xp, cols_c_xp,
+                        P1_batch, P_loc_batch) in enumerate(groups):
+                K = len(atoms_g)
+                per_k_bytes = max(
+                    1, (B_r * B_c + B_r * ni + B_c * ni + ni * ni) * itemsize)
+                chunk_k = max(1, _MAX_GPU_BDP_CHUNK_BYTES // per_k_bytes)
+                for k0 in range(0, K, chunk_k):
+                    k1 = min(k0 + chunk_k, K)
+                    kc = k1 - k0
+                    if use_gather:
+                        dH_sub = flat_data[
+                            gather_idxs[g_idx][k0:k1].ravel()
+                        ].reshape((kc, ni, ni))
+                    else:
+                        dH_sub = dH_batches[g_idx][k0:k1]
+                    P1_sub = P1_batch[k0:k1]
+                    P2_T_sub = xp.moveaxis(P_loc_batch[k0:k1], 1, 2)
+                    C_sub = (P1_sub @ dH_sub).conj() @ P2_T_sub
+                    if kern is not None:
+                        C_sub_c = xp.ascontiguousarray(C_sub)
+                        total = kc * B_r * B_c
+                        if total > 0:
+                            threads = 256
+                            blocks = (total + threads - 1) // threads
+                            kern((blocks,), (threads,),
+                                 (C_sub_c, rows_r_xp[k0:k1], cols_c_xp[k0:k1],
+                                  out_MM.data,
+                                  np.int32(kc), np.int32(B_r), np.int32(B_c),
+                                  np.int32(out_rows), np.int32(out_cols),
+                                  np.int64(stride_r), np.int64(stride_c)))
+                    elif cupy_is_fake:
+                        out_np = out_MM.data._data
+                        c_np = C_sub._data
+                        for k in range(kc):
+                            nr = int(slices_np[k0 + k, 2])
+                            nc = int(slices_np[k0 + k, 3])
+                            r_idx = rows_r_np[k0 + k, :nr]
+                            c_idx = cols_c_np[k0 + k, :nc]
+                            out_np[r_idx[:, None], c_idx[None, :]] += (
+                                c_np[k, :nr, :nc])
+                    else:
+                        for k in range(kc):
+                            nr = int(slices_np[k0 + k, 2])
+                            nc = int(slices_np[k0 + k, 3])
+                            r_idx = rows_r_xp[k0 + k, :nr]
+                            c_idx = cols_c_xp[k0 + k, :nc]
+                            cupyx.scatter_add(
+                                out_MM.data,
+                                (r_idx[:, None], c_idx[None, :]),
+                                C_sub[k, :nr, :nc])
             return
 
         for a in self.layout.atomdist.indices:
@@ -1104,4 +1439,8 @@ def block_diag_product(P_aMi: AtomArrays | SparseAtomProjectors,
     P1_aMi.block_diag_multiply(block_aii, PB_aMi)
     PB_MI = PB_aMi.matrix
     PB_MI.complex_conjugate()
+    if out_MM.xp is np and out_MM.dtype not in (np.float64, np.complex128):
+        if M2 > M1 and PB_MI.data.shape[1] > 0:
+            out_MM.data += PB_MI.data @ P_aMi.matrix.data.T
+        return
     PB_MI.multiply(P_aMi.matrix, opa='N', opb='T', beta=1.0, out=out_MM)

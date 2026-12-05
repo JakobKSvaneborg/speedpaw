@@ -3,7 +3,10 @@ import pytest
 from ase import Atoms
 
 import gpaw.cgpaw as cgpaw
+import gpaw.core.matrix as matrix_mod
 import gpaw.core.pwacf as pwacf_mod
+import gpaw.core.uniform_grid as ug_mod
+import gpaw.new.pwfd.wave_functions as wf_mod
 from gpaw import GPAW, PW, fftw
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomDistribution
@@ -400,3 +403,324 @@ def test_noncollinear_spinor_hamiltonian_and_forces_cpupy():
         wfs_gpu._non_collinear_force_contribution(
             dH_gpu, cp.asarray(wfs_gpu.myocc_n), F_gpu)
         np.testing.assert_allclose(as_np(F_gpu), F_cpu, rtol=1e-12, atol=1e-12)
+
+
+def test_ug_transformer_stencil9_noncontig_and_chunked(monkeypatch):
+    g_same = UGDesc(cell=[4.0, 4.0, 4.0], size=[8, 8, 8], comm=serial_comm)
+    g_coarse = UGDesc(
+        cell=[8.0, 16.0, 16.0], size=[16, 32, 32], comm=serial_comm)
+    g_fine = UGDesc(
+        cell=[8.0, 16.0, 16.0], size=[32, 64, 64], comm=serial_comm)
+    rng = np.random.default_rng(610)
+    src_same_np = rng.normal(size=(2, 2, 8, 8, 8))
+    src_coarse_np = rng.normal(size=(2, 3, 16, 32, 32))
+
+    for xp in [np, cp]:
+        # stencil_range=9 dummy transformer: contiguous & non-contiguous 2D out
+        tr9 = g_same.transformer(g_same, stencil_range=9, xp=xp)
+        src_s = g_same.from_data(xp.asarray(src_same_np.copy()))
+        out_c = tr9(src_s)
+        np.testing.assert_allclose(as_np(out_c.data), src_same_np)
+
+        raw9 = xp.zeros((4, 2, 8, 8, 8), dtype=float)
+        out_nc9 = g_same.from_data(raw9[::2])
+        assert not out_nc9.data.flags.c_contiguous
+        tr9(src_s, out=out_nc9)
+        np.testing.assert_allclose(as_np(out_nc9.data), src_same_np)
+        np.testing.assert_allclose(as_np(raw9[1::2]), 0.0)
+
+        # Real stencil_range=3 transformer: non-contiguous 2D out preservation
+        tr3 = g_coarse.transformer(g_fine, stencil_range=3, xp=xp)
+        src_c = g_coarse.from_data(xp.asarray(src_coarse_np.copy()))
+        ref3 = tr3(src_c)
+        raw3 = xp.zeros((4, 3, 32, 64, 64), dtype=float)
+        out_nc3 = g_fine.from_data(raw3[::2])
+        assert not out_nc3.data.flags.c_contiguous
+        tr3(src_c, out=out_nc3)
+        np.testing.assert_allclose(
+            as_np(out_nc3.data), as_np(ref3.data), rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(as_np(raw3[1::2]), 0.0)
+
+    # Chunked GPU transformer parity (13 bands > B=10 for 32x64x64 grid)
+    src13_np = rng.normal(size=(13, 16, 32, 32))
+    src13_cp = g_coarse.from_data(cp.asarray(src13_np))
+    ref13 = g_coarse.transformer(g_fine, stencil_range=3, xp=np)(
+        g_coarse.from_data(src13_np))
+    monkeypatch.setattr(ug_mod, 'cupy_is_fake', False)
+    tr_chunked = g_coarse.transformer(g_fine, stencil_range=3, xp=cp)
+    out13_cp = tr_chunked(src13_cp)
+    np.testing.assert_allclose(
+        as_np(out13_cp.data), ref13.data, rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize('dtype,kpt', [
+    (float, [0.0, 0.0, 0.0]),
+    (complex, [0.1, -0.2, 0.05]),
+])
+def test_pw_abs_square_1d_3d_noncontig_and_float32(dtype, kpt):
+    cell = [5.0, 5.0, 5.0]
+    for xp in ([np] if (world.size > 1 and not cupy_is_fake
+                        and not GPU_AWARE_MPI) else [np, cp]):
+        comm = (CuPyMPI(world) if (xp is not np and not GPU_AWARE_MPI)
+                else world)
+        pw = PWDesc(ecut=8.0, cell=cell, kpt=kpt, dtype=dtype, comm=comm)
+        grid = pw.minimal_uniform_grid(n=2)
+        rho_grid = grid.new(kpt=(0.0, 0.0, 0.0), dtype=float)
+
+        # 1) 1D PWArray with scalar weight
+        psi_1d = pw.empty(xp=xp)
+        psi_1d.randomize(seed=611)
+        psi_2d_ref = pw.from_data(
+            psi_1d.data.reshape((1,) + psi_1d.myshape).copy())
+        out_1d = rho_grid.zeros(xp=xp)
+        out_1d_ref = rho_grid.zeros(xp=xp)
+        psi_1d.abs_square(1.7, out_1d)
+        psi_2d_ref.abs_square(np.array([1.7]), out_1d_ref)
+        np.testing.assert_allclose(
+            as_np(out_1d.data), as_np(out_1d_ref.data), rtol=1e-12, atol=1e-12)
+
+        # 2) 3D PWArray (e.g. spinor-like dims=(3, 2))
+        psi_3d = pw.empty((3, 2), xp=xp)
+        psi_3d.randomize(seed=612)
+        w_band = np.array([1.2, 0.0, 0.6])
+        w_flat = np.repeat(w_band, 2)
+        psi_flat_ref = pw.from_data(
+            psi_3d.data.reshape((6,) + psi_3d.myshape).copy())
+        out_3d = rho_grid.zeros(xp=xp)
+        out_3d_ref = rho_grid.zeros(xp=xp)
+        psi_3d.abs_square(w_band, out_3d)
+        psi_flat_ref.abs_square(w_flat, out_3d_ref)
+        np.testing.assert_allclose(
+            as_np(out_3d.data), as_np(out_3d_ref.data), rtol=1e-12, atol=1e-12)
+
+        # 3) Non-contiguous PWArray and non-contiguous out
+        psi_nc = pw.from_data(psi_flat_ref.data[::2])
+        if psi_nc.data.size > 0:
+            assert not psi_nc.data.flags.c_contiguous
+        psi_c = psi_nc.copy()
+        sh = rho_grid.myshape
+        raw_strided = xp.zeros((sh[0], sh[1], sh[2], 2), dtype=float)
+        out_nc = rho_grid.from_data(raw_strided[..., 0])
+        if out_nc.data.size > 0:
+            assert not out_nc.data.flags.c_contiguous
+        out_c = rho_grid.zeros(xp=xp)
+        psi_nc.abs_square(w_band, out_nc)
+        psi_c.abs_square(w_band, out_c)
+        np.testing.assert_allclose(
+            as_np(out_nc.data), as_np(out_c.data), rtol=1e-12, atol=1e-12)
+
+        # 4) float32 out fallback parity
+        rho_f32_grid = rho_grid.new(dtype=np.float32)
+        out_f32 = rho_f32_grid.zeros(xp=xp)
+        out_f32.data.fill(0.25)
+        psi_c.abs_square(w_band, out_f32)
+        np.testing.assert_allclose(
+            as_np(out_f32.data), 0.25 + as_np(out_c.data),
+            rtol=1e-5, atol=1e-5)
+
+
+def test_matrix_tril2full_single_buffer_gpu(monkeypatch):
+    if world.size > 1:
+        return
+    rng = np.random.default_rng(613)
+    for dtype in (np.float64, np.complex128, np.float32, np.complex64):
+        M = 9
+        A = rng.normal(size=(M, M))
+        if np.issubdtype(dtype, np.complexfloating):
+            A = A + 1j * rng.normal(size=(M, M))
+        H_sym = (A + A.T.conj()).astype(dtype)
+
+        mat_cp = Matrix(M, M, dtype=dtype, xp=cp)
+        mat_cp.data[:] = cp.asarray(np.tril(H_sym))
+        mat_cp.tril2full()
+        tol = 1e-5 if dtype in (np.float32, np.complex64) else 1e-13
+        np.testing.assert_allclose(as_np(mat_cp.data), H_sym, atol=tol)
+
+    if cupy_is_fake:
+        calls = []
+
+        class _FakeElementwiseKernel:
+            def __init__(self, in_params, out_params, operation, name):
+                assert in_params == 'int64 M'
+                assert out_params in ('raw T a', 'raw C a')
+                assert 'if (r < c)' in operation
+                self.is_complex = (out_params == 'raw C a')
+                self.name = name
+
+            def __call__(self, M_val, a_raw, *, size):
+                assert size == M_val * M_val
+                assert a_raw.ndim == 1
+                buf = a_raw._data
+                writes = 0
+                for idx in range(size):
+                    r = idx // M_val
+                    c = idx - r * M_val
+                    if r < c:
+                        v = buf[c * M_val + r]
+                        buf[idx] = np.conj(v) if self.is_complex else v
+                        writes += 1
+                calls.append((self.name, writes))
+
+        monkeypatch.setattr(matrix_mod, '_GPU_TRIL2FULL_REAL', None)
+        monkeypatch.setattr(matrix_mod, '_GPU_TRIL2FULL_COMPLEX', None)
+        monkeypatch.setattr(
+            cp, 'ElementwiseKernel', _FakeElementwiseKernel, raising=False)
+        monkeypatch.setattr(matrix_mod, 'cupy_is_fake', False)
+
+        for dtype in (float, complex):
+            M = 6
+            A = rng.normal(size=(M, M))
+            if dtype is complex:
+                A = A + 1j * rng.normal(size=(M, M))
+            H_sym = A + A.T.conj()
+            mat = Matrix(M, M, dtype=dtype, xp=cp)
+            mat.data[:] = cp.asarray(np.tril(H_sym))
+            mat.tril2full()
+            np.testing.assert_allclose(as_np(mat.data), H_sym, atol=1e-13)
+        assert calls == [
+            ('gpaw_tril2full_real', 6 * 5 // 2),
+            ('gpaw_tril2full_complex', 6 * 5 // 2),
+        ]
+
+
+@pytest.mark.parametrize('dtype,kpt', [
+    (float, [0.0, 0.0, 0.0]),
+    (complex, [0.15, -0.1, 0.2]),
+])
+def test_pwlfc_stress_atom_blocked_win_nx_cap_parity(dtype, kpt, monkeypatch):
+    s0 = Spline.from_data(0, 1.3, np.linspace(1.0, 0.0, 21))
+    p0 = Spline.from_data(1, 1.2, np.linspace(0.8, 0.0, 21))
+    natoms = 9
+    splines = [[s0, p0] for _ in range(natoms)]
+    rng = np.random.default_rng(614)
+    relpos = rng.uniform(0.05, 0.95, size=(natoms, 3))
+
+    for xp in ([np] if (world.size > 1 and not cupy_is_fake
+                        and not GPU_AWARE_MPI) else [np, cp]):
+        comm = (CuPyMPI(world) if (xp is not np and not GPU_AWARE_MPI)
+                else world)
+        pw = PWDesc(
+            ecut=9.0, cell=[6.0, 6.2, 6.4], kpt=kpt, dtype=dtype, comm=comm)
+        atomdist = AtomDistribution(
+            [a % comm.size for a in range(natoms)], comm)
+        acf = pw.atom_centered_functions(
+            splines, relpos, atomdist=atomdist, save_memory=True, xp=xp)
+        psi = pw.empty(7, xp=xp)
+        psi.randomize(seed=615)
+        P_ani = acf.integrate(psi)
+
+        # Unblocked reference
+        st_ref = acf.stress_contribution(psi, P_ani)
+        lfc = acf._lfc
+        if xp is np and lfc._sep_idx_c is not None:
+            assert lfc._sep_idx_c[0].dtype == np.int16
+        assert not hasattr(lfc, '_sep_emi_buf')
+
+        # Force atom-blocked stress with tight window & win_nx cap
+        with monkeypatch.context() as mp:
+            mp.setattr(pwacf_mod, '_ATOM_WINDOW_MAX_BYTES', 2048)
+            mp.setattr(pwacf_mod, '_ATOM_GPU_WINDOW_MAX_BYTES', 2048)
+            lfc._tiles_cache.clear()
+            assert lfc._use_atom_blocking(7, stress=True) is True
+            st_blk = acf.stress_contribution(psi, P_ani)
+            np.testing.assert_allclose(
+                as_np(st_blk), as_np(st_ref), rtol=1e-12, atol=1e-12)
+
+
+def test_precondition_scale1_cache_and_noncollinear_force_parity():
+    if world.size > 1:
+        return
+    # 1) Precondition analytical parity & no scale=2.0 cache duplication
+    for dtype in (float, complex, np.complex64):
+        kpt = [0.0, 0.0, 0.0] if dtype is float else [0.12, -0.08, 0.05]
+        pw_cpu = PWDesc(ecut=9.0, cell=[5.5, 5.5, 5.5], kpt=kpt, dtype=dtype)
+        psi_cpu = pw_cpu.empty(4)
+        psi_cpu.randomize(seed=616)
+        res_cpu = pw_cpu.empty(4)
+        res_cpu.randomize(seed=617)
+        out_cpu = pw_cpu.empty(4)
+        ekin_n = precondition(psi_cpu, res_cpu, out_cpu)
+        assert len(pw_cpu._ekin_xp_cache) == 0
+
+        x = (2.0 / 3.0) * pw_cpu.ekin_G[None, :] / ekin_n[:, None]
+        a = 27.0 + x * (18.0 + x * (12.0 + x * 8.0))
+        expected = (-4.0 / 3.0 / ekin_n[:, None] * a / (a + 16.0 * x**4)
+                    * res_cpu.data)
+        tol = 1e-5 if dtype == np.complex64 else 1e-12
+        np.testing.assert_allclose(out_cpu.data, expected, rtol=tol, atol=tol)
+
+        pw_gpu = PWDesc(ecut=9.0, cell=[5.5, 5.5, 5.5], kpt=kpt, dtype=dtype)
+        psi_gpu = pw_gpu.from_data(cp.asarray(psi_cpu.data))
+        res_gpu = pw_gpu.from_data(cp.asarray(res_cpu.data))
+        out_gpu = pw_gpu.empty(4, xp=cp)
+        precondition(psi_gpu, res_gpu, out_gpu)
+        assert all(key[2] == 1.0 for key in pw_gpu._ekin_xp_cache)
+        np.testing.assert_allclose(
+            as_np(out_gpu.data), expected, rtol=tol, atol=tol)
+
+    # 2) Noncollinear force contribution parity + shared _P_work_cache
+    pw1 = PWDesc(ecut=8.0, cell=[5.0, 5.0, 5.0], kpt=[0.1, 0.2, -0.1],
+                 dtype=complex)
+    pw2 = PWDesc(ecut=8.0, cell=[5.0, 5.0, 5.0], kpt=[-0.15, 0.05, 0.2],
+                 dtype=complex)
+    setups = Setups([1], 'paw', {}, 'LDA')
+    atomdist = AtomDistribution([0], serial_comm)
+    relpos = np.array([[0.3, 0.2, 0.4]])
+    psi1 = pw1.empty((3, 2))
+    psi1.randomize(seed=618)
+    psi2 = pw2.empty((3, 2))
+    psi2.randomize(seed=619)
+
+    wfs1 = PWFDWaveFunctions(
+        psi1, spin=0, q=0, k=0, setups=setups, relpos_ac=relpos,
+        atomdist=atomdist, domain_band_comm=serial_comm, ncomponents=4)
+    wfs2 = PWFDWaveFunctions(
+        psi2, spin=0, q=1, k=1, setups=setups, relpos_ac=relpos,
+        atomdist=atomdist, domain_band_comm=serial_comm, ncomponents=4)
+    assert '_P_work_ani' not in wfs1.__dict__
+    work1 = wfs1._get_P_work_ani(wfs1.P_ani)
+    work2 = wfs2._get_P_work_ani(wfs2.P_ani)
+    assert work1 is work2
+    assert work1 is not wfs1.P_ani and work1.data is not wfs1.P_ani.data
+    assert len(wf_mod._P_work_cache) <= wf_mod._P_WORK_MAX_ENTRIES
+
+    rng = np.random.default_rng(620)
+    ni = setups[0].ni
+    dH_0 = rng.normal(size=(4, ni, ni)) * 0.15
+    dH_0 = 0.5 * (dH_0 + np.swapaxes(dH_0, 1, 2))
+    dH_asii = {0: dH_0}
+    wfs1.eig_n = np.array([-0.6, -0.25, 0.15])
+    wfs1._occ_n = np.array([1.0, 0.8, 0.2])
+    F_cpu = np.zeros((1, 3))
+    wfs1._non_collinear_force_contribution(dH_asii, wfs1.myocc_n, F_cpu)
+
+    # Explicit reference without einsum optimization shortcuts
+    F_nsvi = wfs1.pt_aiX.derivative(psi1)[0].conj()
+    P_nsi = wfs1.P_ani[0]
+    dH_ssii = np.empty((2, 2, ni, ni), dtype=complex)
+    dH_ssii[0, 0] = dH_0[0] + dH_0[3]
+    dH_ssii[0, 1] = dH_0[1] - 1j * dH_0[2]
+    dH_ssii[1, 0] = dH_0[1] + 1j * dH_0[2]
+    dH_ssii[1, 1] = dH_0[0] - dH_0[3]
+    F_ref = np.zeros(3)
+    for n in range(3):
+        for s in range(2):
+            for t in range(2):
+                F_ref += wfs1.myocc_n[n] * (
+                    F_nsvi[n, s] @ dH_ssii[s, t] @ P_nsi[n, t]).real
+        for s in range(2):
+            F_ref -= wfs1.myocc_n[n] * wfs1.eig_n[n] * (
+                F_nsvi[n, s] @ setups[0].dO_ii @ P_nsi[n, s]).real
+    F_ref *= 2.0
+    np.testing.assert_allclose(F_cpu[0], F_ref, rtol=1e-12, atol=1e-12)
+
+    psi1_gpu = pw1.from_data(cp.asarray(psi1.data))
+    wfs1_gpu = PWFDWaveFunctions(
+        psi1_gpu, spin=0, q=0, k=0, setups=setups, relpos_ac=relpos,
+        atomdist=atomdist, domain_band_comm=serial_comm, ncomponents=4)
+    wfs1_gpu.eig_n = wfs1.eig_n.copy()
+    wfs1_gpu._occ_n = wfs1._occ_n.copy()
+    F_gpu = cp.zeros((1, 3))
+    wfs1_gpu._non_collinear_force_contribution(
+        {0: cp.asarray(dH_0)}, cp.asarray(wfs1_gpu.myocc_n), F_gpu)
+    np.testing.assert_allclose(as_np(F_gpu)[0], F_ref, rtol=1e-12, atol=1e-12)

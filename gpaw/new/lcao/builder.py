@@ -195,6 +195,19 @@ def create_lcao_ibzwfs(basis,
 
 _MAX_DENSE_ST_BYTES = 256 * 1024 * 1024
 
+_MUTATING_MATRIX_METHODS = frozenset((
+    'scatter_from',
+    'scatter',
+    'inv',
+    'invcholesky',
+    'eigh',
+    'eighl',
+    'complex_conjugate',
+    'add_hermitian_conjugate',
+    'tril2full',
+    'add_to_diagonal',
+))
+
 
 class LazyTCIStore:
     """Memory-bounded on-demand S_MM / T_MM materializer from displaced TCI."""
@@ -223,12 +236,23 @@ class LazyTCIStore:
         self.nq = len(kpt_qc)
         self.dist = create_distribution(
             nao, nao, band_comm, band_comm.size, 1, xp=xp)
+        self._st_entry_bytes = (
+            -(-nao // max(1, band_comm.size)) * nao * self.dtype.itemsize)
         self._cache: OrderedDict[tuple[str, int], tuple[Matrix, int]] = (
             OrderedDict())
         self._cache_bytes = 0
-        self._L_cache: OrderedDict[tuple[int, bool], tuple[Matrix, int]] = (
-            OrderedDict())
+        self._L_cache: OrderedDict[
+            tuple[int, bool, int], tuple[Matrix, int]] = OrderedDict()
         self._L_cache_bytes = 0
+
+    def _evict_st_one(self) -> None:
+        for k in self._cache:
+            if k[0] == 'S':
+                _, old_bytes = self._cache.pop(k)
+                self._cache_bytes = max(0, self._cache_bytes - old_bytes)
+                return
+        _, (_, old_bytes) = self._cache.popitem(last=False)
+        self._cache_bytes = max(0, self._cache_bytes - old_bytes)
 
     def get_matrix(self, kind: str, q: int) -> Matrix:
         key = (kind, q)
@@ -254,36 +278,40 @@ class LazyTCIStore:
             mat.tril2full()
 
         mat = mat.to_xp(self.xp)
-        nbytes = int(mat.data.nbytes)
-        if nbytes <= self.budget_bytes:
-            while (self._cache and
-                   self._cache_bytes + nbytes > self.budget_bytes):
-                _, (_, old_bytes) = self._cache.popitem(last=False)
-                self._cache_bytes = max(0, self._cache_bytes - old_bytes)
+        nbytes = self._st_entry_bytes
+        avail_st = self.budget_bytes - self._L_cache_bytes
+        if nbytes <= avail_st:
+            while self._cache and self._cache_bytes + nbytes > avail_st:
+                self._evict_st_one()
             self._cache[key] = (mat, nbytes)
             self._cache_bytes += nbytes
         return mat
 
-    def get_L_MM(self, q: int, is_noncollinear: bool, compute_fn) -> Matrix:
-        key = (q, is_noncollinear)
+    def get_L_MM(self,
+                 q: int,
+                 is_noncollinear: bool,
+                 compute_fn,
+                 domain_band_comm_size: int = 1) -> Matrix:
+        db_size = max(1, int(domain_band_comm_size))
+        key = (q, is_noncollinear, db_size)
         entry = self._L_cache.get(key)
         if entry is not None:
-            self._L_cache.move_to_end(key)
             return entry[0]
 
         L_MM = compute_fn()
-        nbytes = int(L_MM.data.nbytes)
+        M_L = L_MM.shape[0]
+        nbytes = (-(-M_L // db_size)) * M_L * L_MM.dtype.itemsize
         keep = (nbytes <= self.budget_bytes or
                 (self.nq == 1 and self.budget_bytes >= 1024))
         if keep:
-            limit = max(self.budget_bytes, nbytes) if self.nq == 1 else (
-                self.budget_bytes)
-            while (self._L_cache and
-                   self._L_cache_bytes + nbytes > limit):
-                _, (_, old_bytes) = self._L_cache.popitem(last=False)
-                self._L_cache_bytes = max(0, self._L_cache_bytes - old_bytes)
-            self._L_cache[key] = (L_MM, nbytes)
-            self._L_cache_bytes += nbytes
+            limit = (max(self.budget_bytes, nbytes)
+                     if self.nq == 1 else self.budget_bytes)
+            while (self._cache and
+                   self._L_cache_bytes + self._cache_bytes + nbytes > limit):
+                self._evict_st_one()
+            if self._L_cache_bytes + nbytes <= limit:
+                self._L_cache[key] = (L_MM, nbytes)
+                self._L_cache_bytes += nbytes
         return L_MM
 
 
@@ -299,12 +327,23 @@ class LazyTCIMatrix:
         self.dist = store.dist
         self.xp = store.xp
 
+    def _ensure(self) -> Matrix:
+        return self.store.get_matrix(self.kind, self.q)
+
+    @property
+    def matrix(self) -> Matrix:
+        return self._ensure()
+
+    @property
+    def myshape(self) -> tuple[int, int]:
+        return self.dist.shape
+
     @property
     def data(self):
-        return self.store.get_matrix(self.kind, self.q).data
+        return self._ensure().data
 
     def copy(self) -> Matrix:
-        return self.store.get_matrix(self.kind, self.q).copy()
+        return self._ensure().copy()
 
     def new(self, dist='inherit', data=None) -> Matrix:
         return Matrix(*self.shape,
@@ -313,15 +352,23 @@ class LazyTCIMatrix:
                       data=data,
                       xp=self.xp)
 
-    def gather(self, root: int = 0, broadcast: bool = False) -> Matrix:
-        return self.store.get_matrix(self.kind, self.q).gather(
-            root=root, broadcast=broadcast)
+    def gather(self, broadcast: bool = False) -> Matrix | None:
+        return self._ensure().gather(broadcast=broadcast)
 
     def to_xp(self, xp) -> Matrix:
-        return self.store.get_matrix(self.kind, self.q).to_xp(xp)
+        return self._ensure().to_xp(xp)
 
     def to_cpu(self) -> Matrix:
         return self.to_xp(np)
+
+    def __getattr__(self, name: str):
+        if name.startswith('__') and name.endswith('__'):
+            raise AttributeError(name)
+        if name in _MUTATING_MATRIX_METHODS:
+            raise AttributeError(
+                f'Cannot call mutating method {name!r} on LazyTCIMatrix; '
+                'call .copy() first')
+        return getattr(self._ensure(), name)
 
 
 def tci_helper(basis,
@@ -338,32 +385,37 @@ def tci_helper(basis,
     here_k = (rank_ks == kpt_comm.rank).any(axis=1)
     kpt_qc = ibz.kpt_kc[here_k]
 
+    is_complex = np.issubdtype(dtype, np.complexfloating)
+    tci_dtype = complex if is_complex else float
     if tciexpansions is None:
         tciexpansions = TCIExpansions.new_from_setups(setups)
     manytci = tciexpansions.get_manytci_calculator(
         setups, grid._gd, relpos_ac,
-        kpt_qc, dtype, NullTimer())
+        kpt_qc, tci_dtype, NullTimer())
 
     my_atom_indices = basis.my_atom_indices
     M1 = basis.Mstart
     M2 = basis.Mstop
     nao = setups.nao
     nq = len(kpt_qc)
-    myM = M2 - M1
-    itemsize = 16 if np.issubdtype(dtype, np.complexfloating) else 8
-    est_st_bytes = 2 * nq * myM * nao * itemsize
+    myM_max = -(-nao // max(1, band_comm.size))
+    itemsize = np.dtype(dtype).itemsize
+    est_st_bytes = 2 * nq * myM_max * nao * itemsize
     budget_bytes = _MAX_DENSE_ST_BYTES
     use_lazy_st = est_st_bytes > budget_bytes
 
     if use_lazy_st:
         displaced_ot = manytci.displaced_O_T(
             domain_comm, M1, M2,
-            complex_phases=(dtype == complex and bool(kpt_qc.any())))
+            complex_phases=(is_complex and bool(kpt_qc.any())))
     else:
         S0_qMM, T0_qMM = manytci.O_qMM_T_qMM(domain_comm, M1, M2, True)
-        if dtype == complex:
+        if is_complex:
             np.negative(S0_qMM.imag, S0_qMM.imag)
             np.negative(T0_qMM.imag, T0_qMM.imag)
+        if S0_qMM.dtype != np.dtype(dtype):
+            S0_qMM = S0_qMM.astype(dtype)
+            T0_qMM = T0_qMM.astype(dtype)
 
     atomdist = AtomDistribution.from_atom_indices(
         my_atom_indices,

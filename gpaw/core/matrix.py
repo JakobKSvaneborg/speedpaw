@@ -49,25 +49,25 @@ def _get_gpu_tril2full_kernel(is_complex: bool):
     if is_complex:
         if _GPU_TRIL2FULL_COMPLEX is None:
             _GPU_TRIL2FULL_COMPLEX = cp.ElementwiseKernel(
-                'raw C a_in, int64 M',
-                'C a_out',
+                'int64 M',
+                'raw C a',
                 'const long long r = i / M;'
                 'const long long c = i - r * M;'
                 'if (r < c) {'
-                '  const C v = a_in[c * M + r];'
-                '  a_out = C(v.real(), -v.imag());'
-                '} else {'
-                '  a_out = a_in[i];'
+                '  const C v = a[c * M + r];'
+                '  a[i] = C(v.real(), -v.imag());'
                 '}',
                 'gpaw_tril2full_complex')
         return _GPU_TRIL2FULL_COMPLEX
     if _GPU_TRIL2FULL_REAL is None:
         _GPU_TRIL2FULL_REAL = cp.ElementwiseKernel(
-            'raw T a_in, int64 M',
-            'T a_out',
+            'int64 M',
+            'raw T a',
             'const long long r = i / M;'
             'const long long c = i - r * M;'
-            'a_out = (r < c) ? a_in[c * M + r] : a_in[i];',
+            'if (r < c) {'
+            '  a[i] = a[c * M + r];'
+            '}',
             'gpaw_tril2full_real')
     return _GPU_TRIL2FULL_REAL
 
@@ -883,7 +883,7 @@ class Matrix(XP):
                         self.data.flags.c_contiguous):
                     _get_gpu_tril2full_kernel(
                         np.issubdtype(self.dtype, np.complexfloating))(
-                        self.data, M, self.data)
+                        M, self.data.ravel(), size=M * M)
                     return
                 lower = (_tril_mask(self.xp, M) if M <= 1024
                          else self.xp.tri(M, k=-1, dtype=bool))

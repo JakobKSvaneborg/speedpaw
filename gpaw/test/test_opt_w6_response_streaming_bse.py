@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from ase.build import bulk
 from ase.io.ulm import Reader
 from ase.units import Hartree as Ha
 
+import gpaw.response.kspair as kspair_mod
 from gpaw import FermiDirac
 from gpaw.mpi import serial_comm
-from gpaw.new.backwards_compatibility import LazyPWDescriptor
+from gpaw.new.backwards_compatibility import KPT, LazyPWDescriptor
 from gpaw.old.pw.descriptor import PWDescriptor
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter
-from gpaw.response.bse import BSE
+from gpaw.response.bse import BSE, read_bse_eigenvalues
 from gpaw.response.chi0 import Chi0Calculator
 from gpaw.response.chiks import ChiKSCalculator
 from gpaw.response.dyson import (DysonEquation, DysonEquationsWithKernel,
@@ -29,6 +33,7 @@ from gpaw.response.pw_parallelization import (Blocks1D,
                                               block_partition)
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.screened_interaction import _transpose_WgG
+from gpaw.utilities.partition import AtomPartition
 
 
 @pytest.mark.response
@@ -41,6 +46,10 @@ def test_lazy_pwdescriptor_and_gpw_startup(in_tmp_dir, gpw_files):
     assert isinstance(gs.pd, LazyPWDescriptor)
     assert gs.global_pd is gs.pd
     assert isinstance(gs.pd, PWDescriptor)
+    assert 'ngmin' in gs.pd.__dict__
+    assert 'ngmax' in gs.pd.__dict__
+    assert 'maxmyng' in gs.pd.__dict__
+    assert len(gs.pd._q_cache) == 0
 
     # 2. Reading ng_q does not populate the Q_qG/G2_qG LRU cache
     ng_q = list(gs.pd.ng_q)
@@ -77,15 +86,52 @@ def test_lazy_pwdescriptor_and_gpw_startup(in_tmp_dir, gpw_files):
             assert np.allclose(
                 gs.kpt_ks[k][s].eps_n, eig_ref[s, k], atol=1e-13)
 
+    # 6. Verify KPT.S_MM is lazy (not materialized until accessed) + setter
+    s_mm_reads = 0
+    S_ref = np.array([[1.0 + 0.0j, 0.2 - 0.1j],
+                      [0.2 + 0.1j, 1.0 + 0.0j]])
+
+    class _LazySMM:
+        @property
+        def data(self):
+            nonlocal s_mm_reads
+            s_mm_reads += 1
+            return S_ref
+
+    mock_wfs = SimpleNamespace(
+        nbands=2,
+        P_ani=SimpleNamespace(
+            comm=serial_comm,
+            data=np.zeros((2, 1), dtype=complex),
+            layout=SimpleNamespace(shape_a=[(1,)])),
+        ncomponents=1,
+        spin=0,
+        k=0,
+        q=0,
+        spin_degeneracy=2,
+        weight=1.0,
+        C_nM=SimpleNamespace(data=np.eye(2, dtype=complex)),
+        S_MM=_LazySMM(),
+        P_aMi=None)
+    atom_part = AtomPartition(serial_comm, np.zeros(1, dtype=int))
+    kpt_lcao = KPT('lcao', mock_wfs, atom_part, 1.0, None, gs.gd)
+    assert s_mm_reads == 0
+    assert np.allclose(kpt_lcao.S_MM, S_ref.conj())
+    assert s_mm_reads == 1
+    custom_S = np.eye(2, dtype=complex) * 3.0
+    kpt_lcao.S_MM = custom_S
+    assert kpt_lcao.S_MM is custom_S
+    assert s_mm_reads == 1
+
 
 @pytest.mark.response
-def test_streaming_kspair_and_chiks(in_tmp_dir, gpw_files, mpi):
-    """Verify _StreamingPsiTHG slices lazily and matches ChiKS in MPI."""
+def test_streaming_kspair_and_chiks(in_tmp_dir, gpw_files, mpi, monkeypatch):
+    """Verify RAM fast path, _StreamingPsiTHG masks, and ChiKS in MPI."""
     gpw = gpw_files['si_pw']
     gs = ResponseGroundStateAdapter.from_gpw_file(gpw, lazy=True)
     context = ResponseContext(txt=None, comm=mpi.comm)
 
-    # 1. Verify serial_extract_kptdata returns _StreamingPsiTHG (not ndarray)
+    # 1. Default small-size fast path materializes ndarray in RAM directly
     nblocks = min(2, mpi.comm.size)
     blockcomm, kncomm = block_partition(mpi.comm, nblocks)
     extractor = KohnShamKPointPairExtractor(
@@ -100,14 +146,33 @@ def test_streaming_kspair_and_chiks(in_tmp_dir, gpw_files, mpi):
         n1_t=n1_t, n2_t=n2_t, s1_t=s_t, s2_t=s_t)
 
     k_pc = gs.kd.bzk_kc[:kncomm.size]
+    kptpair_ram = extractor.get_kpoint_pairs(k_pc, k_pc, transitions)
+    if kptpair_ram is not None:
+        assert isinstance(kptpair_ram.ikpt2.psit_hG, np.ndarray)
+
+    # 2. Above threshold: _StreamingPsiTHG slices + boolean masks lazily
+    monkeypatch.setattr(kspair_mod, '_STREAM_PSIT_THRESHOLD_BYTES', 0)
     kptpair = extractor.get_kpoint_pairs(k_pc, k_pc, transitions)
     if kptpair is not None:
         assert isinstance(kptpair.ikpt2.psit_hG, _StreamingPsiTHG)
-        sub = kptpair.ikpt2.psit_hG[np.array([1, 3, 4])]
         full = np.asarray(kptpair.ikpt2.psit_hG)
+        assert np.allclose(full, kptpair_ram.ikpt2.psit_hG, atol=1e-14)
+        sub = kptpair.ikpt2.psit_hG[np.array([1, 3, 4])]
         assert np.allclose(sub, full[[1, 3, 4]], atol=1e-13)
         assert np.allclose(kptpair.ikpt2.psit_hG[2:5], full[2:5], atol=1e-13)
         assert np.allclose(kptpair.ikpt2.psit_hG[0], full[0], atol=1e-13)
+
+        nh_cur = len(full)
+        bmask = np.zeros(nh_cur, dtype=bool)
+        bmask[[0, 2, nh_cur - 1]] = True
+        assert np.allclose(
+            kptpair.ikpt2.psit_hG[bmask], full[bmask], atol=1e-13)
+        assert np.allclose(
+            kptpair.ikpt2.psit_hG[bmask, 1:4], full[bmask, 1:4], atol=1e-13)
+        empty_mask = np.zeros(nh_cur, dtype=bool)
+        assert kptpair.ikpt2.psit_hG[empty_mask].shape == (0, full.shape[1])
+        with pytest.raises(IndexError):
+            _ = kptpair.ikpt2.psit_hG[np.array([True, False])]
 
     # 2. Verify ChiKSCalculator works identically in serial / MPI nblocks
     zd = ComplexFrequencyDescriptor.from_array(np.array([0.0 + 0.2j]) / Ha)
@@ -167,10 +232,11 @@ def test_streaming_g0w0_m_tiles(in_tmp_dir, gpw_files, mpi):
 @pytest.mark.response
 def test_mpa_uncapped_nblocks_and_pade(in_tmp_dir, gpw_files, mpi):
     """Verify _transpose_WgG, MPA nblocks > npoles, and pade_solve parity."""
-    # 1. _transpose_WgG unit test in serial & MPI
+    # 1. _transpose_WgG + distribute_as unit test for nblocks > nw (nw=2, 3)
     nG = 13
     npoles = 3
     blockcomm, intrablockcomm = block_partition(mpi.comm, mpi.comm.size)
+    bdist = PlaneWaveBlockDistributor(mpi.comm, blockcomm, intrablockcomm)
     gb = Blocks1D(blockcomm, nG)
     rng = np.random.default_rng(42)
     A_full = (rng.normal(size=(npoles, nG, nG))
@@ -179,6 +245,21 @@ def test_mpa_uncapped_nblocks_and_pade(in_tmp_dir, gpw_files, mpi):
     AT_loc = _transpose_WgG(blockcomm, A_loc, nG)
     assert np.allclose(
         AT_loc, A_full.transpose(0, 2, 1)[:, gb.myslice, :], atol=1e-14)
+
+    for nw_test in (2, 3):
+        wb = Blocks1D(blockcomm, nw_test)
+        W_ref = (rng.normal(size=(nw_test, nG, nG))
+                 + 1j * rng.normal(size=(nw_test, nG, nG)))
+        W_wGG = np.ascontiguousarray(W_ref[wb.myslice])
+        W_WgG = bdist.distribute_as(W_wGG, nw_test, 'WgG')
+        assert W_WgG.shape == (nw_test, gb.nlocal, nG)
+        assert np.allclose(W_WgG, W_ref[:, gb.myslice, :], atol=1e-14)
+        W_wGG_rt = bdist.distribute_as(W_WgG, nw_test, 'wGG')
+        assert W_wGG_rt.shape == (wb.nlocal, nG, nG)
+        assert np.allclose(W_wGG_rt, W_wGG, atol=1e-14)
+        WT_WgG = _transpose_WgG(blockcomm, W_WgG, nG)
+        assert np.allclose(
+            WT_WgG, W_ref.transpose(0, 2, 1)[:, gb.myslice, :], atol=1e-14)
 
     # 2. pade_solve accuracy check (chunked ping-pong vs direct reference)
     omega_w = np.array([0.05 + 0.1j, 0.2 + 0.1j, 0.5 + 0.5j, 1.2 + 0.5j])
@@ -214,6 +295,22 @@ def test_mpa_uncapped_nblocks_and_pade(in_tmp_dir, gpw_files, mpi):
         resN = gwN.calculate()
         assert np.allclose(resN['qp'], res1['qp'], atol=1e-7)
         assert np.allclose(resN['sigma'], res1['sigma'], atol=1e-7)
+
+        # PPA has nw=2; under MPI-4, nblocks=4 > nw=2 leaves ranks 2..3 with
+        # 0 local frequencies during dielectric inversion & distribute_as.
+        gw_ppa1 = G0W0(
+            gpw_files['bn_pw'], filename='gw_ppa1',
+            bands=(3, 5), nblocks=1, ecut=40, nbands=9,
+            world=mpi.comm, integrate_gamma='sphere', ppa=True)
+        res_ppa1 = gw_ppa1.calculate()
+
+        gw_ppaN = G0W0(
+            gpw_files['bn_pw'], filename='gw_ppaN',
+            bands=(3, 5), nblocks=mpi.comm.size, ecut=40, nbands=9,
+            world=mpi.comm, integrate_gamma='sphere', ppa=True)
+        res_ppaN = gw_ppaN.calculate()
+        assert np.allclose(res_ppaN['qp'], res_ppa1['qp'], atol=1e-7)
+        assert np.allclose(res_ppaN['sigma'], res_ppa1['sigma'], atol=1e-7)
 
 
 @pytest.mark.response
@@ -325,3 +422,46 @@ def test_bse_matrix_free_haydock_vs_dense_si(in_tmp_dir, mpi):
         filename=None, eta=0.2, w_w=w_w, write_eig=None,
         solver='haydock', max_iter=60, tol=1e-8)
     assert np.max(np.abs(eels_haydock - eels_dense)) < 1e-7
+
+    # Exercise Haydock disk spill (tiny max_w_bytes=64) + MPI-synchronized
+    # early termination: W_GG must be computed once per IBZ q (== nibzkpts),
+    # never re-evaluated across Lanczos steps.
+    bse_spill = BSE('Si_w6.gpw', solver='haydock',
+                    haydock_max_iter=60, haydock_tol=1e-3,
+                    comm=mpi.comm, **common)
+    w_calls = 0
+    orig_w_calc = bse_spill._compute_screened_potential_for_q
+
+    def _counting_w_calc(q_c):
+        nonlocal w_calls
+        w_calls += 1
+        return orig_w_calc(q_c)
+
+    bse_spill._compute_screened_potential_for_q = _counting_w_calc
+    vchi_spill = bse_spill.get_vchi(
+        w_w=w_w, eta=0.2, optical=True,
+        write_eig='haydock_spill_eig.dat', max_w_bytes=64)
+    eps_spill = -vchi_spill + 1.0
+    nq_ibz = bse_spill.qd.nibzkpts
+    assert w_calls == nq_ibz
+    assert mpi.comm.min_scalar(w_calls) == mpi.comm.max_scalar(w_calls)
+    mpi.comm.barrier()
+    if mpi.comm.rank == 0:
+        w_eig, _ = read_bse_eigenvalues('haydock_spill_eig.dat')
+        assert 10 <= len(w_eig) < 60
+    rel_spill = np.max(np.abs(eps_spill - eps_dense)) / np.max(
+        np.abs(eps_dense))
+    assert rel_spill < 2e-3
+
+    # Verify non-convergence warning when haydock_max_iter is exhausted
+    bse_warn = BSE(
+        'Si_w6.gpw', mode='RPA', solver='haydock',
+        haydock_max_iter=2, haydock_tol=1e-14, comm=mpi.comm,
+        ecut=40.0, valence_bands=range(4), conduction_bands=range(4, 8),
+        eshift=0.8, nbands=8, txt='bse_haydock_warn.txt')
+    bse_warn.get_vchi(w_w=w_w, eta=0.2, optical=True, write_eig=None)
+    bse_warn.context.close()
+    mpi.comm.barrier()
+    if mpi.comm.rank == 0:
+        warn_txt = Path('bse_haydock_warn.txt').read_text()
+        assert 'WARNING: Haydock BSE did not converge' in warn_txt

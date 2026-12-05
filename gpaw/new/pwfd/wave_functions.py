@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import partial
 from math import pi
@@ -21,6 +22,10 @@ from gpaw.new.wave_functions import WaveFunctions
 from gpaw.setup import Setups
 from gpaw.typing import Array2D, Array3D, Vector
 from gpaw.utilities import as_complex_dtype, as_real_dtype
+
+_P_WORK_MAX_ENTRIES = 2
+_P_WORK_MAX_BYTES = 256 * 1024 * 1024
+_P_work_cache: OrderedDict[tuple, AtomArrays] = OrderedDict()
 
 
 class PWFDWaveFunctions(WaveFunctions, XP):
@@ -55,7 +60,6 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                          domain_band_comm=domain_band_comm,
                          band_comm=psit_nX.comm)
         self._pt_aiX: AtomCenteredFunctions | None = None
-        self._P_work_ani: AtomArrays | None = None
         self.orthonormalized = False
         self.bytes_per_band = (prod(self.array_shape(global_shape=True)) *
                                psit_nX.desc.itemsize)
@@ -142,11 +146,28 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         return self._P_ani
 
     def _get_P_work_ani(self, P_ani: AtomArrays) -> AtomArrays:
-        if (self._P_work_ani is None or
-                self._P_work_ani.layout != P_ani.layout or
-                self._P_work_ani.dims != P_ani.dims):
-            self._P_work_ani = P_ani.new()
-        return self._P_work_ani
+        key = (id(P_ani.layout.xp),
+               P_ani.data.dtype,
+               P_ani.data.shape,
+               P_ani.dims,
+               id(P_ani.comm),
+               id(P_ani.domain_comm))
+        work = _P_work_cache.get(key)
+        if (work is not None and
+                work is not P_ani and
+                work.data is not P_ani.data and
+                work.data.flags.c_contiguous and
+                len(work.layout) == len(P_ani.layout) and
+                work.layout == P_ani.layout):
+            _P_work_cache.move_to_end(key)
+            return work
+        work = P_ani.new()
+        if work.data.nbytes <= _P_WORK_MAX_BYTES:
+            _P_work_cache[key] = work
+            _P_work_cache.move_to_end(key)
+            while len(_P_work_cache) > _P_WORK_MAX_ENTRIES:
+                _P_work_cache.popitem(last=False)
+        return work
 
     def move(self,
              relpos_ac: Array2D,
@@ -163,7 +184,6 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         self.orthonormalized = False
         if self.other_spin is None and self._pt_aiX is not None:
             self._pt_aiX.move(relpos_ac, atomdist)
-        self._P_work_ani = None
 
     def add_to_density(self,
                        nt_sR: UGArray,
@@ -454,10 +474,12 @@ class PWFDWaveFunctions(WaveFunctions, XP):
             dH_ssii[1, 0] = dH_vii[0] + 1j * dH_vii[1]
             dH_ssii[1, 1] = dH_ii - dH_vii[2]
             P_nsi = self.P_ani[a]
-            F_v = xp.einsum('nsvi, stij, ntj -> v', F_nsvi, dH_ssii, P_nsi)
+            F_v = xp.einsum(
+                'nsvi, stij, ntj -> v', F_nsvi, dH_ssii, P_nsi, optimize=True)
             F_nsvi *= myeig_n[:, np.newaxis, np.newaxis, np.newaxis]
             dO_ii = xp.asarray(self.setups[a].dO_ii)
-            F_v -= xp.einsum('nsvi, ij, nsj -> v', F_nsvi, dO_ii, P_nsi)
+            F_v -= xp.einsum(
+                'nsvi, ij, nsj -> v', F_nsvi, dO_ii, P_nsi, optimize=True)
             F_av[a] += 2 * F_v.real
 
     def collect_bands(self,
@@ -727,7 +749,6 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         self.psit_nX.data = None
         self._P_ani = None
         self._pt_aiX = None
-        self._P_work_ani = None
 
         return PWFDWaveFunctions.from_wfs(self, psit_nX,
                                           relpos_ac=relpos_ac,
