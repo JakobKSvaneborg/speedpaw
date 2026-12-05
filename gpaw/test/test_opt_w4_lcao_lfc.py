@@ -7,7 +7,7 @@ import scipy.linalg as sla
 from ase import Atoms
 from ase.build import bulk
 
-import gpaw.gpu.cpupy as cpupy
+from gpaw.gpu import as_np, cupy as cp
 import gpaw.new.lcao.forces as lcao_forces
 from gpaw import GPAW
 from gpaw.benchmark.systems import systems
@@ -87,6 +87,7 @@ def test_matrix_eighl_trmm_and_partial_nvecs(dtype, dist_mode):
             assert np.allclose(overlap, np.eye(nv), rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize('dtype', [np.float64, np.complex128])
 def test_cupy_eighl_partial_nvecs(dtype):
     if world.size > 1:
@@ -104,13 +105,14 @@ def test_cupy_eighl_partial_nvecs(dtype):
     eigs_ref, _ = sla.eigh(H_ref, S_ref)
     L_ref = sla.inv(sla.cholesky(S_ref, lower=True))
 
-    H = Matrix(M, M, dtype=dtype, data=cpupy.asarray(H_ref.copy()), xp=cpupy)
-    L = Matrix(M, M, dtype=dtype, data=cpupy.asarray(L_ref.copy()), xp=cpupy)
+    H = Matrix(M, M, dtype=dtype, data=cp.asarray(H_ref.copy()), xp=cp)
+    L = Matrix(M, M, dtype=dtype, data=cp.asarray(L_ref.copy()), xp=cp)
     eigs = H.eighl(L, n_vecs=nv)
     assert len(eigs) == nv
-    assert np.allclose(eigs.get(), eigs_ref[:nv], rtol=1e-12, atol=1e-12)
-    C_got = H.data.get()[:, :nv]
-    res = H_ref @ C_got - S_ref @ C_got @ np.diag(eigs.get())
+    eigs_np = as_np(eigs)
+    assert np.allclose(eigs_np, eigs_ref[:nv], rtol=1e-12, atol=1e-12)
+    C_got = as_np(H.data)[:, :nv]
+    res = H_ref @ C_got - S_ref @ C_got @ np.diag(eigs_np)
     assert np.max(np.abs(res)) < 1e-11
 
 

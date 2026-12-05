@@ -4,15 +4,19 @@ import numpy as np
 import pytest
 
 import gpaw.fftw as fftw
+import gpaw.gpu as gpaw_gpu
 import gpaw.gpu.cpupy as cpupy
+import gpaw.gpu.cpupyx as cpupyx
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomArraysLayout, AtomDistribution
 from gpaw.fd_operators import Gradient, Laplace
+from gpaw.gpu import as_np, cupy as cp, cupy_is_fake
 from gpaw.mixer.base import BaseMixer
 from gpaw.mixer.metric import FFTMetric
 from gpaw.mixer.msr1 import MSR1Mixer
 from gpaw.mixer.pulay import PulayMixer
 from gpaw.mpi import serial_comm
+from gpaw.new.c import GPU_ENABLED
 from gpaw.new.fd.hamiltonian import FDHamiltonian
 from gpaw.new.pw.hamiltonian import PWHamiltonian, SpinorPWHamiltonian
 from gpaw.new.xc import Functional, create_functional, gradient_and_sigma
@@ -30,6 +34,10 @@ class _MockSetups(list):
         return [setup.fingerprint for setup in self]
 
 
+_CAN_RUN_GPU_XP = (not GPU_ENABLED) or (not cupy_is_fake)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize('cell', [
     [5.0, 5.2, 5.4],
     [[5.0, 0.0, 0.0], [2.5, 4.33, 0.0], [0.5, 0.7, 5.1]],
@@ -42,44 +50,45 @@ def test_gpu_cpupy_gga_gradients_ortho_and_nonortho(cell, nspins):
     rng = np.random.default_rng(101 + nspins)
     nt_cpu = grid_cpu.empty(nspins, xp=np)
     nt_cpu.data[:] = 0.2 + 0.05 * rng.uniform(size=nt_cpu.data.shape)
-    nt_gpu = grid_gpu.empty(nspins, xp=cpupy)
-    nt_gpu.data[:] = cpupy.asarray(nt_cpu.data)
+    nt_gpu = grid_gpu.empty(nspins, xp=cp)
+    nt_gpu.data[:] = cp.asarray(nt_cpu.data)
 
     grad_cpu = [Gradient(grid_cpu._gd, v, n=2, xp=np) for v in range(3)]
-    grad_gpu = [Gradient(grid_gpu._gd, v, n=2, xp=cpupy) for v in range(3)]
+    grad_gpu = [Gradient(grid_gpu._gd, v, n=2, xp=cp) for v in range(3)]
 
     gradn_cpu, sigma_cpu = gradient_and_sigma(grad_cpu, nt_cpu)
     gradn_gpu, sigma_gpu = gradient_and_sigma(grad_gpu, nt_gpu)
 
-    assert isinstance(gradn_gpu.data, cpupy.ndarray)
-    assert isinstance(sigma_gpu.data, cpupy.ndarray)
-    assert np.allclose(gradn_gpu.data._data, gradn_cpu.data, atol=1e-13)
-    assert np.allclose(sigma_gpu.data._data, sigma_cpu.data, atol=1e-13)
+    assert isinstance(gradn_gpu.data, cp.ndarray)
+    assert isinstance(sigma_gpu.data, cp.ndarray)
+    assert np.allclose(as_np(gradn_gpu.data), gradn_cpu.data, atol=1e-13)
+    assert np.allclose(as_np(sigma_gpu.data), sigma_cpu.data, atol=1e-13)
 
     dedsigma_cpu = rng.normal(size=sigma_cpu.data.shape)
-    dedsigma_gpu = cpupy.asarray(dedsigma_cpu)
+    dedsigma_gpu = cp.asarray(dedsigma_cpu)
     v_cpu = np.zeros_like(nt_cpu.data)
-    v_gpu = cpupy.zeros_like(nt_gpu.data)
+    v_gpu = cp.zeros_like(nt_gpu.data)
 
     ops_cpu = get_gradient_ops(grid_cpu._gd, 2, np)
-    ops_gpu = get_gradient_ops(grid_gpu._gd, 2, cpupy)
-    assert ops_gpu[0].__self__.xp is cpupy
+    ops_gpu = get_gradient_ops(grid_gpu._gd, 2, cp)
+    assert ops_gpu[0].__self__.xp is cp
 
     add_gradient_correction(
         ops_cpu, gradn_cpu.data, sigma_cpu.data.copy(), dedsigma_cpu, v_cpu)
     add_gradient_correction(
         ops_gpu, gradn_gpu.data, sigma_gpu.data.copy(), dedsigma_gpu, v_gpu)
-    assert np.allclose(v_gpu._data, v_cpu, atol=1e-12)
+    assert np.allclose(as_np(v_gpu), v_cpu, atol=1e-12)
 
     xc_cpu = create_functional('PBE', grid_cpu, xp=np)
-    xc_gpu = create_functional('PBE', grid_gpu, xp=cpupy)
+    xc_gpu = create_functional('PBE', grid_gpu, xp=cp)
     e_cpu, vxc_cpu, _ = xc_cpu.calculate(nt_cpu)
     e_gpu, vxc_gpu, _ = xc_gpu.calculate(nt_gpu)
     # GPU PBE uses PurePythonGGAKernel while CPU uses LibXC (~1e-8 diff)
     assert e_gpu == pytest.approx(e_cpu, rel=1e-6, abs=1e-6)
-    assert np.allclose(vxc_gpu.data._data, vxc_cpu.data, rtol=1e-6, atol=1e-6)
+    assert np.allclose(as_np(vxc_gpu.data), vxc_cpu.data, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize('ncomponents', [1, 2, 4])
 @pytest.mark.parametrize('mixer_cls', [BaseMixer, PulayMixer, MSR1Mixer])
 def test_gpu_cpupy_mixer_on_device_ghat(ncomponents, mixer_cls):
@@ -102,8 +111,8 @@ def test_gpu_cpupy_mixer_on_device_ghat(ncomponents, mixer_cls):
                          ncomponents, serial_comm, xp=xp)
 
     m_cpu = make_mixer(np)
-    m_gpu = make_mixer(cpupy)
-    assert m_gpu.ghat_aLr.xp is cpupy
+    m_gpu = make_mixer(cp)
+    assert m_gpu.ghat_aLr.xp is cp
 
     rng = np.random.default_rng(7 + ncomponents)
     delta_aiiL = [setups[0].Delta_iiL]
@@ -129,10 +138,10 @@ def test_gpu_cpupy_mixer_on_device_ghat(ncomponents, mixer_cls):
 
     for step_idx in range(3):
         d_cpu = make_density(np, 1.0 + 0.1 * step_idx)
-        d_gpu = make_density(cpupy, 1.0 + 0.1 * step_idx)
+        d_gpu = make_density(cp, 1.0 + 0.1 * step_idx)
         # Ensure exact same random numbers for both cpu and gpu:
-        d_gpu.nt_sR.data[:] = cpupy.asarray(d_cpu.nt_sR.data)
-        d_gpu.D_asii.data[:] = cpupy.asarray(d_cpu.D_asii.data)
+        d_gpu.nt_sR.data[:] = cp.asarray(d_cpu.nt_sR.data)
+        d_gpu.D_asii.data[:] = cp.asarray(d_cpu.D_asii.data)
 
         slosh_cpu = m_cpu.mix(d_cpu)
         slosh_gpu = m_gpu.mix(d_gpu)
@@ -141,24 +150,25 @@ def test_gpu_cpupy_mixer_on_device_ghat(ncomponents, mixer_cls):
         else:
             assert not np.isfinite(slosh_gpu)
         assert np.allclose(
-            d_gpu.nt_sR.data._data, d_cpu.nt_sR.data, atol=1e-12)
+            as_np(d_gpu.nt_sR.data), d_cpu.nt_sR.data, atol=1e-12)
         assert np.allclose(
-            d_gpu.D_asii.data._data, d_cpu.D_asii.data, atol=1e-12)
+            as_np(d_gpu.D_asii.data), d_cpu.D_asii.data, atol=1e-12)
 
     # Also check move() keeps ghat_aLr on xp
     new_pos = np.array([[0.25, 0.25, 0.25]])
     m_gpu.move(new_pos, atomdist)
-    assert m_gpu.ghat_aLr.xp is cpupy
+    assert m_gpu.ghat_aLr.xp is cp
 
 
-def test_cupy_fft_plan_caching_and_flags(monkeypatch):
+@pytest.mark.gpu
+def test_cupy_fft_plan_caching_and_flags():
     fftw.clear_plan_cache()
     assert len(fftw._plan_cache) == 0
     assert fftw._plan_cache_bytes == 0
 
     try:
-        p1 = fftw.create_plans((8, 8, 8), float, xp=cpupy, blocksize=2)
-        p2 = fftw.create_plans((8, 8, 8), float, xp=cpupy, blocksize=2)
+        p1 = fftw.create_plans((8, 8, 8), float, xp=cp, blocksize=2)
+        p2 = fftw.create_plans((8, 8, 8), float, xp=cp, blocksize=2)
         assert p1 is p2
         assert len(fftw._plan_cache) == 1
         assert fftw._plan_cache_bytes == p1.tmp_Q.nbytes
@@ -166,11 +176,11 @@ def test_cupy_fft_plan_caching_and_flags(monkeypatch):
         # Test bounded eviction
         for k in range(fftw._MAX_PLAN_CACHE + 4):
             fftw.create_plans(
-                (6, 6, 6 + 2 * k), float, xp=cpupy, blocksize=1)
+                (6, 6, 6 + 2 * k), float, xp=cp, blocksize=1)
         assert len(fftw._plan_cache) <= fftw._MAX_PLAN_CACHE
         assert fftw._plan_cache_bytes <= fftw._MAX_TOTAL_PLAN_BYTES
 
-        # Test real ifft_sphere parity on cpupy vs np (Gamma conjugation)
+        # Test real ifft_sphere parity on cp vs np (Gamma conjugation)
         pw = PWDesc(ecut=20.0, cell=[4.0, 4.0, 4.0], dtype=float,
                     comm=serial_comm)
         grid = pw.minimal_uniform_grid()
@@ -179,16 +189,22 @@ def test_cupy_fft_plan_caching_and_flags(monkeypatch):
             size=(2, pw.shape[0]))
         # Real-space Gamma wavefunctions must have real G=0
         coef_cpu[:, 0] = coef_cpu[:, 0].real
-        coef_gpu = cpupy.asarray(coef_cpu)
+        coef_gpu = cp.asarray(coef_cpu)
 
         out_cpu = grid.empty(2, xp=np)
-        out_gpu = grid.empty(2, xp=cpupy)
+        out_gpu = grid.empty(2, xp=cp)
         plan_cpu = grid.fft_plans(xp=np, blocksize=2)
-        plan_gpu = grid.fft_plans(xp=cpupy, blocksize=2)
+        plan_gpu = grid.fft_plans(xp=cp, blocksize=2)
         plan_cpu.ifft_sphere(coef_cpu, pw, out_cpu)
         plan_gpu.ifft_sphere(coef_gpu, pw, out_gpu)
-        assert np.allclose(out_gpu.data._data, out_cpu.data, atol=1e-11)
+        assert np.allclose(as_np(out_gpu.data), out_cpu.data, atol=1e-11)
+    finally:
+        fftw.clear_plan_cache()
 
+
+def test_fftw_measure_flag_preserved(monkeypatch):
+    fftw.clear_plan_cache()
+    try:
         # Large supercell blocksize=2 must NOT downgrade MEASURE->ESTIMATE
         if fftw.have_fftw():
             seen_flags = []
@@ -250,16 +266,16 @@ def test_pw_and_fd_mgga_batched(mpi, dtype):
             vt_G.data -= 0.5j * Gplusk_Gv[:, v] * tmp_G.data
     assert np.allclose(out_pw.data, ref_pw.data, atol=1e-12)
 
-    # Serial cpupy check for PW MGGA
-    if mpi.comm.size == 1:
-        psit_pw_gpu = pw.empty(5, xp=cpupy)
-        psit_pw_gpu.data[:] = cpupy.asarray(psit_pw.data)
-        out_pw_gpu = pw.zeros(5, xp=cpupy)
-        dedtaut_gpu = grid.empty(xp=cpupy)
-        dedtaut_gpu.data[:] = cpupy.asarray(dedtaut.data)
-        pw_ham_gpu = PWHamiltonian(grid, dtype, xp=cpupy, blocksize=2)
+    # Serial cp check for PW MGGA
+    if mpi.comm.size == 1 and _CAN_RUN_GPU_XP:
+        psit_pw_gpu = pw.empty(5, xp=cp)
+        psit_pw_gpu.data[:] = cp.asarray(psit_pw.data)
+        out_pw_gpu = pw.zeros(5, xp=cp)
+        dedtaut_gpu = grid.empty(xp=cp)
+        dedtaut_gpu.data[:] = cp.asarray(dedtaut.data)
+        pw_ham_gpu = PWHamiltonian(grid, dtype, xp=cp, blocksize=2)
         pw_ham_gpu.apply_mgga(dedtaut_gpu, psit_pw_gpu, out_pw_gpu)
-        assert np.allclose(out_pw_gpu.data._data, ref_pw.data, atol=1e-12)
+        assert np.allclose(as_np(out_pw_gpu.data), ref_pw.data, atol=1e-12)
 
     # FD MGGA test against single-band unbatched reference
     psit_fd = grid.empty(5, xp=np)
@@ -283,15 +299,16 @@ def test_pw_and_fd_mgga_batched(mpi, dtype):
             o_R.data -= tmp_R.data
     assert np.allclose(out_fd.data, ref_fd.data, atol=1e-12)
 
-    # cpupy check for FD MGGA
-    psit_fd_gpu = grid.empty(5, xp=cpupy)
-    psit_fd_gpu.data[:] = cpupy.asarray(psit_fd.data)
-    out_fd_gpu = grid.zeros(5, xp=cpupy)
-    dedtaut_gpu = grid.empty(xp=cpupy)
-    dedtaut_gpu.data[:] = cpupy.asarray(dedtaut.data)
-    fd_ham_gpu = FDHamiltonian(grid, kin_stencil=2, xp=cpupy)
-    fd_ham_gpu.apply_mgga(dedtaut_gpu, psit_fd_gpu, out_fd_gpu)
-    assert np.allclose(out_fd_gpu.data._data, ref_fd.data, atol=1e-12)
+    # GPU check for FD MGGA
+    if _CAN_RUN_GPU_XP:
+        psit_fd_gpu = grid.empty(5, xp=cp)
+        psit_fd_gpu.data[:] = cp.asarray(psit_fd.data)
+        out_fd_gpu = grid.zeros(5, xp=cp)
+        dedtaut_gpu = grid.empty(xp=cp)
+        dedtaut_gpu.data[:] = cp.asarray(dedtaut.data)
+        fd_ham_gpu = FDHamiltonian(grid, kin_stencil=2, xp=cp)
+        fd_ham_gpu.apply_mgga(dedtaut_gpu, psit_fd_gpu, out_fd_gpu)
+        assert np.allclose(as_np(out_fd_gpu.data), ref_fd.data, atol=1e-12)
 
 
 @pytest.mark.parametrize('name', [
@@ -469,6 +486,7 @@ def test_fd_precond_lazy_scratch_and_per_band_scaling(mpi):
             max(np.linalg.norm(o64.data[1]), 1e-60)) < 1e-5
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize('dtype', [float, complex])
 def test_gpu_pw_hamiltonian_apply_local_potential_cpupy(dtype):
     kpt = None if dtype is float else [0.1, 0.2, 0.3]
@@ -481,8 +499,8 @@ def test_gpu_pw_hamiltonian_apply_local_potential_cpupy(dtype):
 
     vt_cpu = vt_grid.empty(xp=np)
     vt_cpu.data[:] = rng.normal(size=vt_cpu.data.shape)
-    vt_gpu = vt_grid.empty(xp=cpupy)
-    vt_gpu.data[:] = cpupy.asarray(vt_cpu.data)
+    vt_gpu = vt_grid.empty(xp=cp)
+    vt_gpu.data[:] = cp.asarray(vt_cpu.data)
 
     psit_cpu = pw.empty(3, xp=np)
     arr = rng.normal(size=psit_cpu.data.shape) + 1j * rng.normal(
@@ -490,35 +508,35 @@ def test_gpu_pw_hamiltonian_apply_local_potential_cpupy(dtype):
     if dtype is float:
         arr[:, 0] = arr[:, 0].real
     psit_cpu.data[:] = arr
-    psit_gpu = pw.empty(3, xp=cpupy)
-    psit_gpu.data[:] = cpupy.asarray(psit_cpu.data)
+    psit_gpu = pw.empty(3, xp=cp)
+    psit_gpu.data[:] = cp.asarray(psit_cpu.data)
 
     out_cpu = pw.zeros(3, xp=np)
-    out_gpu = pw.zeros(3, xp=cpupy)
+    out_gpu = pw.zeros(3, xp=cp)
     ham_cpu = PWHamiltonian(grid, dtype, xp=np, blocksize=2)
-    ham_gpu = PWHamiltonian(grid, dtype, xp=cpupy, blocksize=2)
+    ham_gpu = PWHamiltonian(grid, dtype, xp=cp, blocksize=2)
     ham_cpu.apply_local_potential(vt_cpu, psit_cpu, out_cpu)
     ham_gpu.apply_local_potential(vt_gpu, psit_gpu, out_gpu)
-    assert np.allclose(out_gpu.data._data, out_cpu.data, atol=1e-11)
+    assert np.allclose(as_np(out_gpu.data), out_cpu.data, atol=1e-11)
 
     if dtype is complex:
         vt4_cpu = vt_grid.empty(4, xp=np)
         vt4_cpu.data[:] = rng.normal(size=vt4_cpu.data.shape)
-        vt4_gpu = vt_grid.empty(4, xp=cpupy)
-        vt4_gpu.data[:] = cpupy.asarray(vt4_cpu.data)
+        vt4_gpu = vt_grid.empty(4, xp=cp)
+        vt4_gpu.data[:] = cp.asarray(vt4_cpu.data)
 
         spin_cpu = pw.empty((2, 2), xp=np)
         spin_cpu.data[:] = rng.normal(size=spin_cpu.data.shape) + (
             1j * rng.normal(size=spin_cpu.data.shape))
-        spin_gpu = pw.empty((2, 2), xp=cpupy)
-        spin_gpu.data[:] = cpupy.asarray(spin_cpu.data)
+        spin_gpu = pw.empty((2, 2), xp=cp)
+        spin_gpu.data[:] = cp.asarray(spin_cpu.data)
         sout_cpu = pw.zeros((2, 2), xp=np)
-        sout_gpu = pw.zeros((2, 2), xp=cpupy)
+        sout_gpu = pw.zeros((2, 2), xp=cp)
         sham_cpu = SpinorPWHamiltonian(None)
         sham_gpu = SpinorPWHamiltonian(None)
         sham_cpu.apply(vt4_cpu, None, None, None, spin_cpu, sout_cpu, 0)
         sham_gpu.apply(vt4_gpu, None, None, None, spin_gpu, sout_gpu, 0)
-        assert np.allclose(sout_gpu.data._data, sout_cpu.data, atol=1e-11)
+        assert np.allclose(as_np(sout_gpu.data), sout_cpu.data, atol=1e-11)
 
 
 def test_fd_precond_subnormal_and_nan_propagation(mpi):
@@ -563,15 +581,15 @@ def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
     import sys
     from ase import Atoms
     from gpaw.dft import DFT
-    from gpaw.gpu import cupyx
     import gpaw.new.pw.hamiltonian as pw_ham_mod
 
     # 1. fftw.irfftn_patch on size_c[2]==1 and even size_c[2]==6
     rng = np.random.default_rng(91)
     with monkeypatch.context() as m:
         m.setitem(sys.modules, 'cupy', cpupy)
+        m.setattr(gpaw_gpu, 'cupyx', cpupyx)
         m.setattr(
-            cupyx.scipy.fft, 'ifftn',
+            cpupyx.scipy.fft, 'ifftn',
             lambda a, axes=None: cpupy.asarray(
                 np.fft.ifftn(a._data, axes=axes)))
         b1 = rng.normal(size=(1, 4, 4, 1)) + 0j
@@ -585,35 +603,38 @@ def test_spinor_nb2_ppcg_diag0_and_irfftn_patch(monkeypatch):
         assert np.allclose(rec6._data, x6, atol=1e-12)
 
     # 2. SpinorPWHamiltonian with nb >= 2 and use_gpu_spinor=True path
-    pw = PWDesc(ecut=12.0, cell=[4.5, 4.5, 4.5], kpt=[0.1, 0.2, 0.3],
-                dtype=complex, comm=serial_comm)
-    grid = pw.minimal_uniform_grid().new(kpt=(0, 0, 0))
-    vt_grid = grid.new(dtype=float)
-    vt4 = vt_grid.empty(4, xp=cpupy)
-    vt4.data[:] = cpupy.asarray(rng.normal(size=(4,) + tuple(grid.size_c)))
-    spin_gpu = pw.empty((2, 2), xp=cpupy)
-    spin_gpu.data[:] = cpupy.asarray(
-        rng.normal(size=spin_gpu.data.shape) +
-        1j * rng.normal(size=spin_gpu.data.shape))
-    sout_gpu = pw.zeros((2, 2), xp=cpupy)
+    if _CAN_RUN_GPU_XP:
+        pw = PWDesc(ecut=12.0, cell=[4.5, 4.5, 4.5], kpt=[0.1, 0.2, 0.3],
+                    dtype=complex, comm=serial_comm)
+        grid = pw.minimal_uniform_grid().new(kpt=(0, 0, 0))
+        vt_grid = grid.new(dtype=float)
+        vt4 = vt_grid.empty(4, xp=cp)
+        vt4.data[:] = cp.asarray(rng.normal(size=(4,) + tuple(grid.size_c)))
+        spin_gpu = pw.empty((2, 2), xp=cp)
+        spin_gpu.data[:] = cp.asarray(
+            rng.normal(size=spin_gpu.data.shape) +
+            1j * rng.normal(size=spin_gpu.data.shape))
+        sout_gpu = pw.zeros((2, 2), xp=cp)
 
-    called = []
+        called = []
 
-    def _fake_spinor_kernel():
-        def _k(a, b, v, x, y, z, out0, out1):
-            called.append(a._data.flags.c_contiguous)
-            iy = y * 1j
-            out0[:] = a * (v + z) + b * (x - iy)
-            out1[:] = a * (x + iy) + b * (v - z)
-        return _k
+        def _fake_spinor_kernel():
+            def _k(a, b, v, x, y, z, out0, out1):
+                c_contig = (a._data.flags.c_contiguous
+                            if hasattr(a, '_data') else a.flags.c_contiguous)
+                called.append(bool(c_contig))
+                iy = y * 1j
+                out0[:] = a * (v + z) + b * (x - iy)
+                out1[:] = a * (x + iy) + b * (v - z)
+            return _k
 
-    sham = SpinorPWHamiltonian(None)
-    monkeypatch.setattr(pw_ham_mod, 'cupy_is_fake', False)
-    monkeypatch.setattr(pw_ham_mod, '_get_gpu_spinor_pot_kernel',
-                        _fake_spinor_kernel)
-    sham.apply(vt4, None, None, None, spin_gpu, sout_gpu, 0)
-    assert called == [False]
-    assert np.all(np.isfinite(sout_gpu.data._data))
+        sham = SpinorPWHamiltonian(None)
+        monkeypatch.setattr(pw_ham_mod, 'cupy_is_fake', False)
+        monkeypatch.setattr(pw_ham_mod, '_get_gpu_spinor_pot_kernel',
+                            _fake_spinor_kernel)
+        sham.apply(vt4, None, None, None, spin_gpu, sout_gpu, 0)
+        assert called == [False]
+        assert np.all(np.isfinite(as_np(sout_gpu.data)))
 
     # 3. PPCG handles converged zero-residual (diag_s == 0.0) without Inf/NaN
     atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.8]],

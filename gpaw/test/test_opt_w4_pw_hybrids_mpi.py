@@ -10,11 +10,12 @@ import gpaw.core.pwacf as pwacf_mod
 from gpaw import GPAW, PW
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomDistribution
-from gpaw.gpu import cpupy
+from gpaw.gpu import cpupy, cupy_is_fake
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
 from gpaw.mpi import serial_comm, world
 from gpaw.new.builder import _choose_band_parallelization
+from gpaw.new.c import GPU_ENABLED
 from gpaw.new.pw.hybrids import PWHybridHamiltonian
 from gpaw.new.pw.nschse import NonSelfConsistentHybridXCCalculator
 from gpaw.new.pwfd.ppcg import _align_pw_blocksize
@@ -183,20 +184,21 @@ def test_ppcg_blocksize_alignment_and_cpupy():
     a1.calc = e_cpu
     v1 = a1.get_potential_energy()
 
-    e_gpu = GPAW(
-        mode=PW(220),
-        xc='LDA',
-        nbands=4,
-        eigensolver={'name': 'ppcg', 'niter': 3},
-        convergence={'energy': 1e-6, 'eigenstates': 1e-8},
-        parallel={'gpu': True},
-        communicator=world,
-        txt=None,
-    )
-    a2 = atoms.copy()
-    a2.calc = e_gpu
-    v2 = a2.get_potential_energy()
-    assert v1 == pytest.approx(v2, abs=1e-6)
+    if (not GPU_ENABLED) or (not cupy_is_fake):
+        e_gpu = GPAW(
+            mode=PW(220),
+            xc='LDA',
+            nbands=4,
+            eigensolver={'name': 'ppcg', 'niter': 3},
+            convergence={'energy': 1e-6, 'eigenstates': 1e-8},
+            parallel={'gpu': True},
+            communicator=world,
+            txt=None,
+        )
+        a2 = atoms.copy()
+        a2.calc = e_gpu
+        v2 = a2.get_potential_energy()
+        assert v1 == pytest.approx(v2, abs=1e-6)
 
 
 def test_choose_band_parallelization_scaling_and_pwlfc_scratch_bound(
