@@ -639,8 +639,10 @@ class NonSelfConsistentHybridXCCalculator:
                 [c for i1, i2 in p_ranges for c in range(i1, i2)], dtype=int))
             q_cols = (None if q_contig else xp.asarray(
                 [c for i1, i2 in q_ranges for c in range(i1, i2)], dtype=int))
+            atoms_idx = (np.asarray(atoms_g, dtype=int) if xp is np
+                         else xp.asarray(atoms_g, dtype=int))
             groups.append((
-                atoms_g, np.asarray(atoms_g, dtype=int),
+                atoms_g, atoms_idx,
                 S, ni, nL,
                 p_contig, p_slice, p_cols,
                 q_contig, q_slice, q_cols))
@@ -690,13 +692,14 @@ class NonSelfConsistentHybridXCCalculator:
         N1_act = len(active_n1)
         q_dtype = Q_anL.data.dtype
         q_is_real = bool(np.issubdtype(q_dtype, np.floating))
-        eikR_np_all = as_np(eikR_a)
+        eikR_xp = (eikR_a if (xp is np or not isinstance(eikR_a, np.ndarray))
+                   else xp.asarray(eikR_a))
         species_groups = self._get_species_paw_groups(
             P2_ani, Q_anL, Q1_aniL, xp)
         prepared_species = []
         total_q_cols = 0
         total_q1_elems = 0
-        for (atoms_g, atoms_np, S, ni, nL,
+        for (atoms_g, atoms_idx, S, ni, nL,
              p_contig, p_slice, p_cols,
              q_contig, q_slice, q_cols) in species_groups:
             total_q_cols += S * nL
@@ -707,10 +710,10 @@ class NonSelfConsistentHybridXCCalculator:
                 xp.moveaxis(p_mat.reshape((N2, S, ni)), 0, 1))
             if xp is not np and P2_g.dtype != q_dtype:
                 P2_g = P2_g.astype(q_dtype)
-            eikR_g_np = eikR_np_all[atoms_np]
-            eikR_conj = xp.asarray(
-                eikR_g_np.real if q_is_real else eikR_g_np.conj(),
-                dtype=q_dtype)
+            eikR_g = eikR_xp[atoms_idx]
+            eikR_conj = eikR_g.real if q_is_real else eikR_g.conj()
+            if eikR_conj.dtype != q_dtype:
+                eikR_conj = eikR_conj.astype(q_dtype)
             prepared_species.append((
                 atoms_g, S, ni, nL,
                 q_contig, q_slice, q_cols, P2_g, eikR_conj))
@@ -735,16 +738,23 @@ class NonSelfConsistentHybridXCCalculator:
             fwd_chunks = []
             for (atoms_g, S, ni, nL, q_contig, q_slice, q_cols,
                  P2_g, eikR_conj) in prepared_species:
-                Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
-                for s_i, a in enumerate(atoms_g):
-                    q1_arr = Q1_aniL[a]
-                    if isinstance(q1_arr, np.ndarray):
-                        q1_c = xp.asarray(q1_arr[sub_np], dtype=q_dtype)
-                    else:
-                        q1_c = q1_arr[sub_xp]
-                        if q1_c.dtype != q_dtype:
-                            q1_c = q1_c.astype(q_dtype)
-                    Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
+                if xp is not np and all(
+                        isinstance(Q1_aniL[a], np.ndarray) for a in atoms_g):
+                    q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
+                    for s_i, a in enumerate(atoms_g):
+                        q1_host[s_i] = np.moveaxis(Q1_aniL[a][sub_np], 0, 1)
+                    Q1_fwd_4d = xp.asarray(q1_host)
+                else:
+                    Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
+                    for s_i, a in enumerate(atoms_g):
+                        q1_arr = Q1_aniL[a]
+                        if isinstance(q1_arr, np.ndarray):
+                            q1_c = xp.asarray(q1_arr[sub_np], dtype=q_dtype)
+                        else:
+                            q1_c = q1_arr[sub_xp]
+                            if q1_c.dtype != q_dtype:
+                                q1_c = q1_c.astype(q_dtype)
+                        Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
                 Q1_fwd_4d *= eikR_conj[:, None, None, None]
                 Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
                 Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))

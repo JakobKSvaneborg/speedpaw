@@ -205,8 +205,19 @@ class FDHamiltonian(Hamiltonian):
                     tmp2_bR.data *= 0.5
                     out_bR.data -= tmp2_bR.data
 
-    def create_preconditioner(self, blocksize, xp=np, fp32: bool = True):
+    def create_preconditioner(
+            self, blocksize, xp=np, fp32: bool | None = None):
         from gpaw.preconditioner import Preconditioner as PC
+        if fp32 is None:
+            if xp is np:
+                fp32 = True
+            else:
+                local_bytes = (max(1, int(blocksize))
+                               * int(np.prod(self._gd.n_c))
+                               * np.dtype(self.grid.dtype).itemsize)
+                if self._gd.comm.size > 1:
+                    local_bytes = int(self._gd.comm.max_scalar(local_bytes))
+                fp32 = local_bytes >= 32 * 1024 * 1024
         pc = PC(self._gd, self.kin, self.grid.dtype, blocksize, xp=xp,
                 fp32=fp32)
 
