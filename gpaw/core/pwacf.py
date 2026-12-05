@@ -208,9 +208,12 @@ class _AtomTile:
                  eikR_a,
                  a_J,
                  s_J,
-                 I_J):
+                 I_J,
+                 atom_indices_xp=None):
         self.owner_rank = owner_rank
         self.atom_indices = atom_indices
+        self.atom_indices_xp = (atom_indices if atom_indices_xp is None
+                                else atom_indices_xp)
         self.local_indices = local_indices
         self.nI_tile = nI_tile
         self.pos_av = pos_av
@@ -619,6 +622,7 @@ class PWLFC:  # (BaseLFC)
                     cur_I += 2 * l + 1
                 tI1 = tI2
             if xp is np:
+                idx_xp = atom_idx_np
                 pos_av_t = np.ascontiguousarray(self.pos_av[atom_idx_np])
                 eikR_t = np.ascontiguousarray(
                     self._eikR_a_complex[atom_idx_np])
@@ -636,6 +640,7 @@ class PWLFC:  # (BaseLFC)
                 a_J=xp.asarray(np.asarray(a_j_list, dtype=np.int32)),
                 s_J=xp.asarray(np.asarray(s_j_list, dtype=np.int32)),
                 I_J=xp.asarray(np.asarray(i_j_list, dtype=np.int32)),
+                atom_indices_xp=idx_xp,
             ))
 
         for owner, atoms_r in enumerate(by_rank):
@@ -1497,7 +1502,9 @@ class PWLFC:  # (BaseLFC)
                             ]).transpose(1, 0, 2))
                     G_Gv = self.G_plus_k_Gv[G1:G2]
                     G_vG = xp.ascontiguousarray(G_Gv.T)
-                    emiGR_Ga = self._eval_emiGR(G1, G2, tile.atom_indices)
+                    atom_idx = (tile.atom_indices if self.emiGR_Ga is not None
+                                else tile.atom_indices_xp)
+                    emiGR_Ga = self._eval_emiGR(G1, G2, atom_idx)
 
                     f1_IG = f1_buf[:nI_t * nG_blk].reshape((nI_t, nG_blk))
                     f2_vIG = f2_buf[:3 * nI_t * nG_blk].reshape(

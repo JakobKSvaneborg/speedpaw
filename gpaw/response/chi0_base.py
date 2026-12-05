@@ -302,7 +302,7 @@ class TiledPointIntegrator(PointIntegrator):
     """PointIntegrator that streams Chi0Integrand in bounded tiles."""
 
     def integrate(self, *, task, wd, domain, integrand, out_wxx):
-        if type(integrand) is not Chi0Integrand:
+        if not isinstance(integrand, Chi0Integrand):
             return super().integrate(
                 task=task, wd=wd, domain=domain,
                 integrand=integrand, out_wxx=out_wxx)
@@ -340,7 +340,7 @@ class TiledTetrahedronIntegrator(TetrahedronIntegrator):
 
     @timer('Spectral function integration')
     def integrate(self, *, domain, integrand, wd, out_wxx, task):
-        if type(integrand) is not Chi0Integrand:
+        if not isinstance(integrand, Chi0Integrand):
             return super().integrate(
                 domain=domain, integrand=integrand,
                 wd=wd, out_wxx=out_wxx, task=task)

@@ -121,12 +121,15 @@ class Preconditioner:
         d0_buf = self.scratch0[0, :nb]
         q0 = self.scratch0[1, :nb]
         d0 = d0_buf if out is None else out
+        shares_fn = getattr(self.xp, 'shares_memory', None)
+        aliased = (d0 is residuals) or (
+            shares_fn is not None and bool(shares_fn(d0, residuals)))
         if (self.use_c_precond and self.xp is np and self._c_args is not None
                 and residuals.flags.c_contiguous and d0.flags.c_contiguous
                 and residuals.dtype == self.scratch0.dtype
                 and d0.dtype == residuals.dtype
                 and d0.dtype in (np.float64, np.complex128)
-                and not np.shares_memory(d0, residuals)):
+                and not aliased):
             if self.fp32:
                 cgpaw.fd_precond(*self._c_args,
                                  d0, q0, None, None, None, None, None, None,
@@ -158,10 +161,13 @@ class Preconditioner:
         q1 *= 4 * step
         d1 -= q1
         d1 *= -1.0
-        self.interpolator1(d1, d0, phases)
-        self.kin0.apply(d0, q0, phases)
+        work_d0 = d0_buf if aliased else d0
+        self.interpolator1(d1, work_d0, phases)
+        self.kin0.apply(work_d0, q0, phases)
         q0 -= residuals
         q0 *= step
-        d0 -= q0
-        d0 *= -1.0
+        work_d0 -= q0
+        work_d0 *= -1.0
+        if work_d0 is not d0:
+            d0[:] = work_d0
         return d0

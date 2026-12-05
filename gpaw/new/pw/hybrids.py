@@ -186,7 +186,8 @@ def _compute_pw_sym_map(pw: PWDesc,
 
     phase_G_xp = None
     if np.any(t_c != 0.0):
-        phase_G = np.exp(-2j * pi * ((g2_cG.T + pw.kpt_c) @ t_c))
+        t_rot = np.linalg.solve(U_cc.T, t_c)
+        phase_G = np.exp(2j * pi * ((g2_cG.T + pw.kpt_c) @ t_rot))
         phase_G_xp = xp.asarray(phase_G)
 
     return (xp.asarray(G1_G2),
@@ -303,10 +304,11 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
             assert isinstance(psit1_nG, PWArray)
             psit2_nG = psit1_nG.transform(U_cc, complex_conjugate)
             if np.any(t_c != 0.0):
+                t_rot = np.linalg.solve(U_cc.T, t_c)
                 phase_G = np.exp(
-                    -2j * pi * (
+                    2j * pi * (
                         (psit2_nG.desc.indices_cG.T + psit2_nG.desc.kpt_c)
-                        @ t_c))
+                        @ t_rot))
                 psit2_nG.data *= psit2_nG.xp.asarray(phase_G)
             if wfs.spin == 0:
                 kpt_Kc[K] = psit2_nG.desc.kpt_c
@@ -439,6 +441,7 @@ class PWHybridHamiltonian(PWHamiltonian):
 
         self._batch_plan = None
         self._ghat_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._ghat_tiled_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._ghat_cache_bytes = 0
         self._ghat_cache_maxbytes = 128 * 1024 * 1024
         self._serial_atom_layout = AtomArraysLayout(
@@ -522,6 +525,10 @@ class PWHybridHamiltonian(PWHamiltonian):
         if cached is not None:
             self._ghat_cache.move_to_end(key)
             return cached
+        cached = self._ghat_tiled_cache.get(key)
+        if cached is not None:
+            self._ghat_tiled_cache.move_to_end(key)
+            return cached
         ghat_aLG = self.setups.create_compensation_charges(
             pw, self.relpos_ac, xp=self._xp)
         ghat_aLG._lazy_init()
@@ -541,11 +548,14 @@ class PWHybridHamiltonian(PWHamiltonian):
                     _, (_, old_GA) = self._ghat_cache.popitem(last=False)
                     self._ghat_cache_bytes = max(
                         0, self._ghat_cache_bytes - int(old_GA.nbytes))
-        else:
-            tile_bytes = 32 * 1024 * 1024
-            row_bytes = max(1, int(nI) * itemsize * (2 if self.real else 1))
-            ghat_aLG._lfc.blocksize = max(1, tile_bytes // row_bytes)
-            cached = (ghat_aLG, None)
+                return cached
+        tile_bytes = 32 * 1024 * 1024
+        row_bytes = max(1, int(nI) * itemsize * (2 if self.real else 1))
+        ghat_aLG._lfc.blocksize = max(1, tile_bytes // row_bytes)
+        cached = (ghat_aLG, None)
+        self._ghat_tiled_cache[key] = cached
+        while len(self._ghat_tiled_cache) > 16:
+            self._ghat_tiled_cache.popitem(last=False)
         return cached
 
     def _get_pw_sym_map(self, pw: PWDesc, s_idx: int, U_cc: np.ndarray,
@@ -557,6 +567,53 @@ class PWHybridHamiltonian(PWHamiltonian):
             cached = _compute_pw_sym_map(pw, U_cc, t_c, complex_conjugate, xp)
             self._pw_sym_cache[key] = cached
         return cached
+
+    def _is_littlegroup_subspace_closed(self,
+                                        pw: PWDesc,
+                                        psit_all_data,
+                                        stab_ops: list,
+                                        xp) -> bool:
+        if len(stab_ops) <= 1 or psit_all_data.shape[0] == 0:
+            return True
+        is_real = np.issubdtype(pw.dtype, np.floating)
+        if is_real:
+            p_f = psit_all_data.view(float)
+            M_pw = 2.0 * (p_f @ p_f.T) - p_f[:, :1] @ p_f[:, :1].T
+            M_diag_np = np.asarray(as_np(xp.diag(M_pw)), dtype=float)
+        else:
+            M_pw = psit_all_data.conj() @ psit_all_data.T
+            M_diag_np = np.real(as_np(xp.diag(M_pw)))
+        try:
+            M_pw_inv = xp.linalg.inv(M_pw)
+        except Exception:
+            return False
+        if not bool(xp.all(xp.isfinite(M_pw_inv))):
+            return False
+        M_diag_safe = np.maximum(M_diag_np, 1e-12)
+        eye3 = np.eye(3, dtype=int)
+        for s_idx, U_cc, t_c, complex_conjugate in stab_ops:
+            if ((U_cc == eye3).all() and not complex_conjugate and
+                    not np.any(t_c != 0.0)):
+                continue
+            G1_G2_xp, outside_xp, phase_G_xp = self._get_pw_sym_map(
+                pw, s_idx, U_cc, t_c, complex_conjugate, xp)
+            psit_rot = _apply_pw_sym_array(
+                psit_all_data, G1_G2_xp, outside_xp, phase_G_xp,
+                is_real, complex_conjugate)
+            if is_real:
+                pr_f = psit_rot.view(float)
+                O_mn = 2.0 * (pr_f @ p_f.T) - pr_f[:, :1] @ p_f[:, :1].T
+                proj_norm2 = as_np(xp.sum((O_mn @ M_pw_inv) * O_mn, axis=1))
+            else:
+                O_mn = psit_rot.conj() @ psit_all_data.T
+                proj_norm2 = np.real(
+                    as_np(xp.sum((O_mn @ M_pw_inv) * O_mn.conj(), axis=1)))
+            if (not np.all(np.isfinite(proj_norm2)) or
+                    float(np.max(
+                        np.abs(M_diag_np - proj_norm2) / M_diag_safe))
+                    > 1e-3):
+                return False
+        return True
 
     def _symmetrize_W_littlegroup(self,
                                   pw: PWDesc,
@@ -571,10 +628,10 @@ class PWHybridHamiltonian(PWHamiltonian):
         if is_real:
             p_f = psit_all_data.view(float)
             M_pw = 2.0 * (p_f @ p_f.T) - p_f[:, :1] @ p_f[:, :1].T
-            M_diag = xp.diag(M_pw)
+            M_diag_np = np.asarray(as_np(xp.diag(M_pw)), dtype=float)
         else:
             M_pw = psit_all_data.conj() @ psit_all_data.T
-            M_diag = xp.real(xp.diag(M_pw))
+            M_diag_np = np.real(as_np(xp.diag(M_pw)))
         try:
             M_pw_inv = xp.linalg.inv(M_pw)
         except Exception:
@@ -582,7 +639,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         if not bool(xp.all(xp.isfinite(M_pw_inv))):
             return W_all_data
         M_pw_inv_conj = M_pw_inv if is_real else M_pw_inv.conj()
-        M_diag_safe = xp.maximum(M_diag, 1e-12)
+        M_diag_safe = np.maximum(M_diag_np, 1e-12)
 
         W_acc = xp.zeros_like(W_all_data)
         eye3 = np.eye(3, dtype=int)
@@ -603,14 +660,17 @@ class PWHybridHamiltonian(PWHamiltonian):
                 pr_f = psit_rot.view(float)
                 O_mn = 2.0 * (pr_f @ p_f.T) - pr_f[:, :1] @ p_f[:, :1].T
                 C_eff = M_pw_inv @ O_mn
-                proj_norm2 = xp.sum(O_mn * C_eff, axis=0)
+                proj_norm2 = as_np(xp.sum((O_mn @ M_pw_inv) * O_mn, axis=1))
             else:
                 O_mn = psit_rot.conj() @ psit_all_data.T
                 C_eff = (M_pw_inv_conj @ O_mn
                          if complex_conjugate else M_pw_inv @ O_mn)
-                proj_norm2 = xp.real(xp.sum(O_mn.conj() * C_eff, axis=0))
+                proj_norm2 = np.real(
+                    as_np(xp.sum((O_mn @ M_pw_inv) * O_mn.conj(), axis=1)))
             if (not bool(xp.all(xp.isfinite(C_eff))) or
-                    float(xp.max(xp.abs(M_diag - proj_norm2) / M_diag_safe))
+                    not np.all(np.isfinite(proj_norm2)) or
+                    float(np.max(
+                        np.abs(M_diag_np - proj_norm2) / M_diag_safe))
                     > 1e-3):
                 return W_all_data
             if is_real:
@@ -670,12 +730,49 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._ace_keys.clear()
         self._ace_ibzwfs_ref = None
 
-    def _gather_band_pair(self, psit_nG: PWArray, W_nG: PWArray,
-                          n_ace: int) -> tuple[PWArray, PWArray]:
+    @staticmethod
+    def _unpack_gathered_bands(all_arr, counts, total_c: int, my_nG: int,
+                               dtype, xp):
+        if total_c == 0:
+            return xp.empty((0, my_nG), dtype=dtype)
+        out = xp.empty((total_c, my_nG), dtype=dtype)
+        pos = 0
+        for r, c in enumerate(counts):
+            if c > 0:
+                out[pos:pos + c] = all_arr[r, :c]
+                pos += c
+        return out
+
+    def _gather_band_single(self, psit_nG: PWArray, n_ace: int) -> PWArray:
         bcomm = psit_nG.comm
-        xp = psit_nG.xp
         if bcomm.size == 1:
-            return psit_nG[:n_ace], W_nG[:n_ace]
+            return psit_nG
+        xp = psit_nG.xp
+        dims0 = psit_nG.dims[0]
+        mydims0 = (dims0 + bcomm.size - 1) // bcomm.size
+        counts = []
+        for r in range(bcomm.size):
+            d1 = min(r * mydims0, dims0)
+            d2 = min((r + 1) * mydims0, dims0)
+            counts.append(max(0, min(d2, n_ace) - d1))
+        max_c = max(counts)
+        my_c = counts[bcomm.rank]
+        my_nG = psit_nG.myshape[0]
+        s_psi = xp.zeros((max_c, my_nG), dtype=psit_nG.data.dtype)
+        if my_c > 0:
+            s_psi[:my_c] = psit_nG.data[:my_c]
+        all_psi = xp.empty((bcomm.size, max_c, my_nG),
+                           dtype=psit_nG.data.dtype)
+        bcomm.all_gather(s_psi, all_psi)
+        psi_data = self._unpack_gathered_bands(
+            all_psi, counts, sum(counts), my_nG, psit_nG.data.dtype, xp)
+        return psit_nG.desc.from_data(psi_data)
+
+    def _gather_band_pair(self, psit_nG: PWArray, W_nG: PWArray, n_ace: int):
+        bcomm = psit_nG.comm
+        if bcomm.size == 1:
+            return psit_nG, W_nG
+        xp = psit_nG.xp
         dims0 = psit_nG.dims[0]
         mydims0 = (dims0 + bcomm.size - 1) // bcomm.size
         counts = []
@@ -697,12 +794,11 @@ class PWHybridHamiltonian(PWHamiltonian):
                          dtype=W_nG.data.dtype)
         bcomm.all_gather(s_psi, all_psi)
         bcomm.all_gather(s_W, all_W)
-        psi_list = [all_psi[r, :c] for r, c in enumerate(counts) if c > 0]
-        W_list = [all_W[r, :c] for r, c in enumerate(counts) if c > 0]
-        psi_data = (xp.concatenate(psi_list, axis=0) if psi_list
-                    else xp.empty((0, my_nG), dtype=psit_nG.data.dtype))
-        W_data = (xp.concatenate(W_list, axis=0) if W_list
-                  else xp.empty((0, my_nG), dtype=W_nG.data.dtype))
+        total_c = sum(counts)
+        psi_data = self._unpack_gathered_bands(
+            all_psi, counts, total_c, my_nG, psit_nG.data.dtype, xp)
+        W_data = self._unpack_gathered_bands(
+            all_W, counts, total_c, my_nG, W_nG.data.dtype, xp)
         return psit_nG.desc.from_data(psi_data), W_nG.desc.from_data(W_data)
 
     def _build_ace_op(self,
@@ -879,6 +975,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         should_build_ace = (
             F1_av is None and
             Htpsit2_nG is not None and
+            ace_op is None and
             ace_active and
             ace_key in self._ace_keys and
             psit2_nG.dims == wfs.psit_nX.dims and
@@ -892,6 +989,27 @@ class PWHybridHamiltonian(PWHamiltonian):
             psit2_nG.dims == wfs.psit_nX.dims and
             (should_build_ace or
              (calculate_energy and Htpsit2_nG is None)))
+        if use_lg and len(lg_entry[1]) > 1:
+            xp = self._xp
+            stab_ops = lg_entry[1]
+            psit_check = self._gather_band_single(psit2_nG, psit2_nG.dims[0])
+            domain_comm = psit2_nG.desc.comm
+            if domain_comm.size == 1:
+                ok = self._is_littlegroup_subspace_closed(
+                    psit_check.desc, psit_check.data, stab_ops, xp)
+            else:
+                psit_full = psit_check.gather()
+                if domain_comm.rank == 0:
+                    assert psit_full is not None
+                    ok = self._is_littlegroup_subspace_closed(
+                        psit_full.desc, psit_full.data, stab_ops, xp)
+                else:
+                    ok = False
+                flag = np.array([1 if ok else 0], dtype=int)
+                domain_comm.broadcast(flag, 0)
+                ok = bool(flag[0])
+            if not ok:
+                use_lg = False
 
         n_my = psit2_nG.mydims[0]
         if len(wfs.myocc_n) == n_my:

@@ -283,9 +283,18 @@ def calculate_non_local_potential1(setup: Setup,
         else:
             dH_sii += cp.asarray(dHU_sii)
 
-    for extension in extensions:
-        e_xc += extension.update_non_local_hamiltonian(
-            as_np(D_sii), setup, atom_index, as_np(dH_sii))
+    if extensions:
+        D_cpu = as_np(D_sii)
+        if isinstance(dH_sii, np.ndarray):
+            for extension in extensions:
+                e_xc += extension.update_non_local_hamiltonian(
+                    D_cpu, setup, atom_index, dH_sii)
+        else:
+            dH_cpu = as_np(dH_sii).copy()
+            for extension in extensions:
+                e_xc += extension.update_non_local_hamiltonian(
+                    D_cpu, setup, atom_index, dH_cpu)
+            dH_sii[:] = cp.asarray(dH_cpu)
 
     e_kinetic -= as_np((D_sii * dH_sii).sum().real)
 

@@ -26,6 +26,30 @@ from gpaw.utilities import pack_density
 from gpaw.utilities.timing import nulltimer
 
 
+class _ScaledArrayProxy:
+    """Lazy slice-scaling proxy for deferred ULM wavefunction data."""
+
+    def __init__(self, data, scale: float):
+        self._data = data
+        self._scale = scale
+        self.shape = data.shape
+        self.ndim = len(data.shape)
+        self.size = int(prod(data.shape))
+        self.dtype = (np.empty(0, dtype=data.dtype) * scale).dtype
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, item):
+        return np.asarray(self._data[item]) * self._scale
+
+    def __array__(self, dtype=None, copy=None):
+        arr = np.asarray(self._data[:]) * self._scale
+        if dtype is not None:
+            return np.asarray(arr, dtype=dtype)
+        return arr
+
+
 class PT:
     def __init__(self, ibzwfs):
         self.ibzwfs = ibzwfs
@@ -325,11 +349,9 @@ class KPT:
         data = self.psit_nX.data
         if self.scale == 1:
             return data
-        if 1:  # isinstance(data, np.ndarray):
-            # Use data[:] to read from file if needed ...
-            return data[:] * self.scale
-        data.scale *= self.scale
-        return data
+        if isinstance(data, np.ndarray):
+            return data * self.scale
+        return _ScaledArrayProxy(data, self.scale)
 
     @cached_property
     def psit(self):

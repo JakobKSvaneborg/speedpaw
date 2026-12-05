@@ -278,7 +278,7 @@ def test_universal_gpu_fine_grid_xc_and_stress(xcname):
 
 @pytest.mark.gpu
 def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
-    """LibXC.calculate_gpu clamps n>=1e-10 & tau>=1e-10 and handles 3D e_g."""
+    """LibXC.calculate_gpu clamps n>=1e-10, tau>=0 and zeros scratch."""
     if not _HAS_GPU_XP:
         pytest.skip('GPU/cpupy runtime not available')
     xp_gpu = _GPU_XP
@@ -301,6 +301,9 @@ def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
             return 2
 
     def fake_eval(dxc, index, np_arg, n_gs, e_scr, dn, sig, dsig, tau, dtau):
+        if index > 0:
+            assert float(as_np(dsig).max()) == 0.0
+            assert float(as_np(dtau).max()) == 0.0
         recorded[index] = (
             float(as_np(n_gs).min()),
             float(as_np(tau).min()),
@@ -319,7 +322,7 @@ def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
     for idx in (0, 1):
         n_min, t_min, eshape = recorded[idx]
         assert n_min >= 1e-10 - 1e-22
-        assert t_min >= 1e-10 - 1e-22
+        assert t_min >= -1e-22
         assert eshape == (npoints,)
     assert e_g.shape == shape
     assert np.allclose(as_np(e_g), 3.0 * 1e-10, atol=1e-18)
@@ -730,3 +733,260 @@ def test_pw_hybrid_symmetrize_littlegroup_fallbacks():
         pw, psit_closed, W_closed, stab_c4, np)
     assert W_sym is not W_closed
     assert np.all(np.isfinite(W_sym))
+
+
+def test_pw_sym_map_and_ibz2bz_nonsymmorphic_screw():
+    """Verify non-symmorphic 3-fold screw phase and U_cc cache key."""
+    from collections import OrderedDict
+    from gpaw.ibz2bz import IBZ2BZMap
+
+    # L3: IBZ2BZMap distinguishes different U_cc when sym_idx=None
+    U1 = np.array([[0, -1, 0], [1, -1, 0], [0, 0, 1]], dtype=int)
+    U2 = U1 @ U1
+    k_c = np.array([0.0, 0.0, 0.25])
+    shared_cache: OrderedDict = OrderedDict()
+    m1 = IBZ2BZMap(
+        k_c, U1, np.zeros(0, int), [], False, np.zeros((0, 3)), k_c,
+        perm_cache=shared_cache, sym_idx=None)
+    m2 = IBZ2BZMap(
+        k_c, U2, np.zeros(0, int), [], False, np.zeros((0, 3)), k_c,
+        perm_cache=shared_cache, sym_idx=None)
+    perm1 = m1._get_grid_permutation((12, 12, 12))
+    perm2 = m2._get_grid_permutation((12, 12, 12))
+    assert not np.array_equal(perm1, perm2)
+    assert len(shared_cache) == 2
+
+    # C3: 3-fold P3_1 screw (U^-T t_c != +/- t_c) end-to-end HSE06 parity
+    a, c = 4.3, 4.9
+    cell = np.array([
+        [a, 0.0, 0.0],
+        [-0.5 * a, np.sqrt(3.0) * 0.5 * a, 0.0],
+        [0.0, 0.0, c],
+    ])
+    x = 0.23
+    spos = (np.array([
+        [x, 0.0, 0.0],
+        [0.0, x, 1.0 / 3.0],
+        [-x, -x, 2.0 / 3.0],
+    ]) + np.array([1.0 / 6.0, 1.0 / 3.0, 0.0])) % 1.0
+    he_off = Atoms('He3', cell=cell, scaled_positions=spos, pbc=True)
+    he_off.calc = GPAW(
+        mode=PW(140),
+        kpts={'size': (3, 3, 2), 'gamma': True},
+        gpts=(18, 18, 18),
+        xc='PBE',
+        nbands=6,
+        symmetry='off',
+        convergence={'density': 1e-8},
+        communicator=serial_comm,
+        txt=None)
+    he_off.get_potential_energy()
+
+    he_ns = he_off.copy()
+    he_ns.calc = GPAW(
+        mode=PW(140),
+        kpts={'size': (3, 3, 2), 'gamma': True},
+        gpts=(18, 18, 18),
+        xc='PBE',
+        nbands=6,
+        symmetry={'symmorphic': False},
+        convergence={'density': 1e-8},
+        communicator=serial_comm,
+        txt=None)
+    he_ns.get_potential_energy()
+
+    sym = he_ns.calc.dft.ibzwfs.ibz.symmetries
+    assert any(
+        np.any(np.abs(t) > 1e-6)
+        and not np.allclose(np.linalg.solve(U.T, t) % 1.0,
+                            (-t) % 1.0, atol=1e-6)
+        and not np.allclose(np.linalg.solve(U.T, t) % 1.0,
+                            t % 1.0, atol=1e-6)
+        for U, t in zip(sym.rotation_scc, sym.translation_sc)
+    )
+
+    nsc_off = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        he_off.calc.dft, 'HSE06', log=None)
+    _, hse_off = nsc_off.calculate(he_off.calc.dft.ibzwfs)
+    nsc_ns = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        he_ns.calc.dft, 'HSE06', log=None)
+    _, hse_ns = nsc_ns.calculate(he_ns.calc.dft.ibzwfs)
+
+    ibz = he_ns.calc.dft.ibzwfs.ibz
+    max_diff = 0.0
+    for k_ibz, kc_i in enumerate(ibz.kpt_kc):
+        k_off = [
+            w.k for w in he_off.calc.dft.ibzwfs
+            if np.allclose((w.psit_nX.desc.kpt_c - kc_i + 0.5) % 1.0 - 0.5,
+                           0.0, atol=1e-6)
+        ][0]
+        diff = float(np.max(np.abs(hse_ns[0, k_ibz] - hse_off[0, k_off])))
+        max_diff = max(max_diff, diff)
+    assert max_diff < 1e-4
+
+
+def test_nschse_symmetrize_deg_block_antiunitary():
+    """Verify M_dd is conjugated under antiunitary time-reversal op."""
+    pw = PWDesc(ecut=8.0, cell=np.diag([5.0, 5.0, 5.0]),
+                kpt=[0.0, 0.0, 0.0], dtype=complex, comm=serial_comm)
+    calc = object.__new__(NonSelfConsistentHybridXCCalculator)
+    calc._pw_sym_cache = {}
+    rng = np.random.default_rng(404)
+    nG = pw.shape[0]
+    p0 = rng.normal(size=nG) + 1j * rng.normal(size=nG)
+    p0 /= np.linalg.norm(p0)
+    # Time-reversal at Gamma: T(psi)(G) = conj(psi(-G)) -> U=+I, cc=True
+    U_id = np.eye(3, dtype=int)
+    G1_G2, outside, phase = _compute_pw_sym_map(
+        pw, U_id, np.zeros(3), True, np)
+    p1 = _apply_pw_sym_array(p0[None], G1_G2, outside, phase, False, True)[0]
+    psi_dG = np.vstack([p0, p1])
+    # Arbitrary complex M_dd invariant only when conjugated under T
+    H_op = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))
+    H_op = 0.5 * (H_op + H_op.T.conj())
+    # Under T: T|p0> = |p1>, T|p1> = |p0>, so C_T swaps rows & T conjugates
+    M_dd = H_op.copy()
+    M_dd_t_invariant = np.array([
+        [M_dd[0, 0].real, 1j * M_dd[0, 1].imag],
+        [-1j * M_dd[0, 1].imag, M_dd[0, 0].real],
+    ], dtype=complex)
+    stab_tr = [(0, np.eye(3, dtype=int), np.zeros(3), True)]
+    M_sym = calc._symmetrize_deg_block(pw, psi_dG, M_dd_t_invariant, stab_tr)
+    # Must preserve T-invariant anti-Hermitian off-diagonal when conjugated
+    assert np.allclose(M_sym, M_dd_t_invariant, atol=1e-12)
+
+
+def test_pw_hybrid_unclosed_subspace_and_ace_step0(mpi, monkeypatch):
+    """Unclosed nbands=5 little-group matches non-LG EXX & builds ACE."""
+    import gpaw.new.pw.hybrids as hyb_mod
+
+    si_lg = bulk('Si', 'diamond', a=5.43)
+    si_lg.calc = GPAW(
+        mode=PW(140),
+        kpts=(2, 2, 2),
+        xc='EXX',
+        nbands=5,
+        occupations={'name': 'fermi-dirac', 'width': 0.05},
+        convergence={'density': 1e-6},
+        communicator=mpi.comm,
+        txt=None)
+    e_lg = si_lg.get_potential_energy()
+
+    # Ensure step 0 built ACE (via should_build_ace(..., ace_op=None))
+    ham = si_lg.calc.dft.scf_loop.hamiltonian
+    assert len(ham._ace_ops) > 0
+
+    si_nolg = bulk('Si', 'diamond', a=5.43)
+    si_nolg.calc = GPAW(
+        mode=PW(140),
+        kpts=(2, 2, 2),
+        xc='EXX',
+        nbands=5,
+        occupations={'name': 'fermi-dirac', 'width': 0.05},
+        convergence={'density': 1e-6},
+        communicator=mpi.comm,
+        txt=None)
+    monkeypatch.setattr(hyb_mod, 'build_little_group_data', lambda ibz: {})
+    e_nolg = si_nolg.get_potential_energy()
+    assert abs(e_lg - e_nolg) < 1e-10
+
+
+def test_poisson_decompose_2d_and_xc_pot_calc_guards(monkeypatch):
+    """Verify _decompose_2d, MGGA/TB09/noncollinear XC, pot_calc & precond."""
+    # C6: _decompose_2d exact factorization
+    for p in (1, 4, 6, 8, 9, 12, 16, 27, 64, 128, 256, 1024):
+        for s_ax in (0, 1, 2):
+            ps = poisson_mod._decompose_2d([24, 24, 24], s_ax, p)
+            assert ps[s_ax] == 1 and int(np.prod(ps)) == p
+
+    grid = UGDesc(cell=[4.0, 4.0, 4.0], size=(8, 8, 8), comm=serial_comm)
+    # H4: MGGAFunctional delegates get_setup_name to Functional (not 'PBE')
+    from gpaw.new.xc import MGGAFunctional
+    assert 'get_setup_name' not in MGGAFunctional.__dict__
+    xc_mgga = create_functional('TPSS', grid, xp=np)
+    xc_mgga.setup_name = 'SCAN'
+    assert xc_mgga.get_setup_name() == 'SCAN'
+
+    # H4: TB09 never uses paw_xc_batches
+    xc_tb09 = create_functional('TB09', grid, xp=np)
+    atoms = Atoms('He', cell=[4.0, 4.0, 4.0], positions=[[2.0, 2.0, 2.0]])
+    setups = Setups([2], 'paw', {}, 'LDA',
+                    world=serial_comm, filter=None)
+    layout = AtomArraysLayout([s.ni for s in setups], dtype=float)
+    D_asii = layout.empty(1)
+    D_asii.data[:] = 0.05
+    V_aL = AtomArraysLayout([(s.lmax + 1)**2 for s in setups],
+                            dtype=float).empty()
+    assert xc_tb09.calculate_paw_corrections(setups, D_asii, V_aL) is None
+
+    # C7: Non-collinear (ncomponents=4) does not hit GPU LDA fast path
+    import gpaw.new.xc as xc_mod
+
+    xc_lda = create_functional('LDA', grid, xp=cp)
+    called_cpu = []
+    monkeypatch.setattr(xc_mod, 'cupy_is_fake', False)
+    monkeypatch.setattr(xc_mod, 'cpupy', object())
+    monkeypatch.setattr(
+        xc_mod, 'evaluate_lda_gpu',
+        lambda *a: (_ for _ in ()).throw(
+            AssertionError('GPU LDA must not run for 4-comp')))
+    monkeypatch.setattr(xc_lda.xc.kernel, 'calculate',
+                        lambda *a: called_cpu.append((len(a), a[1].shape[0])))
+    nt_nc = grid.zeros(4, xp=cp)
+    e_r = grid.zeros(xp=cp)
+    vx_sr = grid.zeros(4, xp=cp)
+    xc_lda._evaluate_xc_args([e_r, nt_nc, vx_sr])
+    assert called_cpu == [(3, 4)]
+
+    # H7: calculate_non_local_potential1 GPU extension copy-back to GPU dH_sii
+    from gpaw.new.pot_calc import calculate_non_local_potential1
+
+    class MockExt:
+        def update_non_local_hamiltonian(self, D_cpu, setup, a, dH_cpu):
+            assert isinstance(D_cpu, np.ndarray)
+            assert isinstance(dH_cpu, np.ndarray)
+            dH_cpu[:] += 3.25
+            return 0.5
+
+    ni0 = setups[0].ni
+    D_sii_gpu = cp.asarray(D_asii[0])
+    V_L_val = V_aL[0]
+    xc_corr = {
+        'e_xc': 0.0,
+        'e_kin': 0.0,
+        'e_0': 0.0,
+        'e_cou': 0.0,
+        'e_soc': 0.0,
+        'gradient_sp': np.zeros((1, ni0 * (ni0 + 1) // 2)),
+        'gradient_sii': cp.zeros((1, ni0, ni0)),
+    }
+    dH_out, e_nl = calculate_non_local_potential1(
+        setups[0], xc_lda, D_sii_gpu, V_L_val, 'none',
+        [MockExt()], 0, xc_correction=xc_corr)
+    assert isinstance(dH_out, cp.ndarray)
+    assert np.allclose(as_np(dH_out), 3.25)
+    assert e_nl['xc'] == pytest.approx(0.5)
+
+    # L2: Preconditioner alias guard when out is residuals
+    from gpaw.fd_operators import Laplace
+    g_p = GridDescriptor((8, 8, 8), [4.0, 4.0, 4.0], comm=serial_comm)
+    kin0 = Laplace(g_p, -0.5, 1, float)
+    precond = Preconditioner(g_p, kin0, float, block=2)
+    rng = np.random.default_rng(505)
+    res = rng.normal(size=(2,) + tuple(g_p.n_c))
+    ref = precond(res.copy(), phases=np.ones((3, 2)), out=None).copy()
+    aliased = res.copy()
+    out_alias = precond(aliased, phases=np.ones((3, 2)), out=aliased)
+    assert out_alias is aliased
+    assert np.allclose(out_alias, ref, atol=1e-13)
+
+    # M1: PWLFC on cpupy executes with tile.atom_indices_xp cleanly
+    pw_m = PWDesc(ecut=8.0, cell=atoms.cell, comm=serial_comm)
+    lfc_m = pw_m.atom_centered_functions(
+        [s.pt_j for s in setups], atoms.get_scaled_positions(), xp=cp)
+    lfc_m._lazy_init()
+    tiles = lfc_m._lfc._get_atom_tiles(4)
+    assert all(hasattr(t, 'atom_indices_xp') for t in tiles)
+    emi = lfc_m._lfc._eval_emiGR(
+        0, min(4, pw_m.shape[0]), tiles[0].atom_indices_xp)
+    assert emi.shape[1] == len(tiles[0].atom_indices)

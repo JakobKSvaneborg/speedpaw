@@ -1,6 +1,7 @@
 # Copyright (C) 2003  CAMP
 # Please see the accompanying LICENSE file for further information.
 
+import math
 import warnings
 from math import pi
 
@@ -12,7 +13,6 @@ from scipy.fft import (dst as scipydst, fft as scipyfft, ifft as scipyifft,
 from gpaw import PoissonConvergenceError
 from gpaw.dipole_correction import DipoleCorrection, dipole_correction
 from gpaw.fd_operators import Laplace, LaplaceA, LaplaceB
-from gpaw.old.domain import decompose_domain
 from gpaw.transformers import Transformer
 from gpaw.utilities.ewald import madelung
 from gpaw.utilities.gauss import Gaussian
@@ -604,9 +604,7 @@ class FFTPoissonSolver(BasePoissonSolver):
 
         self.grids = [gd]
         for c in range(3):
-            N_c = gd.N_c.copy()
-            N_c[c] = 1  # Will be serial in that direction
-            parsize_c = decompose_domain(N_c, gd.comm.size)
+            parsize_c = _decompose_2d(gd.N_c, c, gd.comm.size)
             self.grids.append(gd.new_descriptor(parsize_c=parsize_c))
         self._initialized = False
 
@@ -950,6 +948,31 @@ def _irfft_1d(arr, n: int, axis: int, xp, fmod, scratch_buf=None):
         fmod.ifftn(full, (n,), axes=(axis,), overwrite_x=True).real)
 
 
+def _decompose_2d(N_c, serial_axis: int, size: int) -> list[int]:
+    """Factorize ``size`` strictly across the two axes != ``serial_axis``."""
+    parsize = [1, 1, 1]
+    if size <= 1:
+        return parsize
+    ax0, ax1 = (ax for ax in range(3) if ax != serial_axis)
+    n0, n1 = max(1, int(N_c[ax0])), max(1, int(N_c[ax1]))
+    best_p0 = 1
+    best_cost = None
+    for d in range(1, math.isqrt(size) + 1):
+        if size % d != 0:
+            continue
+        for p0 in (d, size // d):
+            p1 = size // p0
+            overflow = int(p0 > n0) + int(p1 > n1)
+            cost = (overflow, abs(n0 / p0 - n1 / p1), -min(n0 / p0, n1 / p1))
+            if best_cost is None or cost < best_cost:
+                best_cost = cost
+                best_p0 = p0
+    parsize[ax0] = best_p0
+    parsize[ax1] = size // best_p0
+    assert parsize[serial_axis] == 1 and math.prod(parsize) == size
+    return parsize
+
+
 class FastPoissonSolver(BasePoissonSolver):
     def __init__(self, nn=3, _explicit=True, **kwargs):
         super().__init__(**kwargs)
@@ -1093,31 +1116,17 @@ class FastPoissonSolver(BasePoissonSolver):
         for axis in fst_axes:
             fst_scale *= 0.5 / gd.N_c[axis]
 
-        # Create 1D-slab and 2D-pencil descriptors (kept for compatibility
-        # and fallback):
-        parsize_c = [1, 1, 1]
-        parsize_c[axes[2]] = gd.comm.size
-        gd1d = gd.new_descriptor(parsize_c=parsize_c,
-                                 allow_empty_domains=True)
-        self.gd1d = gd1d
-
-        domain = gd.N_c.copy()
-        domain[axes[2]] = 1
-        parsize_c = decompose_domain(domain, gd.comm.size)
-        gd2d = gd.new_descriptor(parsize_c=parsize_c,
-                                 allow_empty_domains=True)
-        self.gd2d = gd2d
-        self.inv_fft_lambdas = _build_inv_lambdas(gd2d)
-        self._inv_fft_lambdas_fst = self.inv_fft_lambdas * fst_scale
-
-        self._plan_to_1d = _make_plan(gd, gd1d)
-        self._plan_from_1d = _make_plan(gd1d, gd)
-        self._plan_1d_to_2d = _make_plan(gd1d, gd2d)
-        self._plan_2d_to_1d = _make_plan(gd2d, gd1d)
-
         self._use_pencil = False
         self._use_rfft = True
-        self._work1d_real = gd1d.empty(dtype=float, xp=xp)
+        self.gd1d = None
+        self.gd2d = None
+        self.inv_fft_lambdas = None
+        self._inv_fft_lambdas_fst = None
+        self._plan_to_1d = None
+        self._plan_from_1d = None
+        self._plan_1d_to_2d = None
+        self._plan_2d_to_1d = None
+        self._work1d_real = None
         self._work2d_real = None
         self._work1d_r = None
         self._work2d_r = None
@@ -1132,22 +1141,16 @@ class FastPoissonSolver(BasePoissonSolver):
         N_max = int(np.max(gd.N_c))
         if gd.comm.size > max(1, N_max // 2):
             try:
-                dom0 = gd.N_c.copy()
-                dom0[axes[0]] = 1
-                ps0 = decompose_domain(dom0, gd.comm.size)
+                ps0 = _decompose_2d(gd.N_c, axes[0], gd.comm.size)
                 gd_p0 = gd.new_descriptor(
                     parsize_c=ps0, allow_empty_domains=True)
                 gd_p0_r = (
                     gd_p0.new_descriptor(N_c=N_r_c, allow_empty_domains=True)
                     if has_fft else gd_p0)
-                dom1 = N_r_c.copy()
-                dom1[axes[1]] = 1
-                ps1 = decompose_domain(dom1, gd.comm.size)
+                ps1 = _decompose_2d(N_r_c, axes[1], gd.comm.size)
                 gd_p1_r = gd.new_descriptor(
                     N_c=N_r_c, parsize_c=ps1, allow_empty_domains=True)
-                dom2 = N_r_c.copy()
-                dom2[axes[2]] = 1
-                ps2 = decompose_domain(dom2, gd.comm.size)
+                ps2 = _decompose_2d(N_r_c, axes[2], gd.comm.size)
                 gd_p2_r = gd.new_descriptor(
                     N_c=N_r_c, parsize_c=ps2, allow_empty_domains=True)
             except RuntimeError:
@@ -1175,13 +1178,31 @@ class FastPoissonSolver(BasePoissonSolver):
                 self._work_p2_r = gd_p2_r.empty(dtype=work_dt, xp=xp)
 
         if not self._use_pencil:
+            parsize_c = [1, 1, 1]
+            parsize_c[axes[2]] = gd.comm.size
+            gd1d = gd.new_descriptor(parsize_c=parsize_c,
+                                     allow_empty_domains=True)
+            self.gd1d = gd1d
+
+            parsize_c = _decompose_2d(gd.N_c, axes[2], gd.comm.size)
+            gd2d = gd.new_descriptor(parsize_c=parsize_c,
+                                     allow_empty_domains=True)
+            self.gd2d = gd2d
+            self.inv_fft_lambdas = _build_inv_lambdas(gd2d)
+            self._inv_fft_lambdas_fst = self.inv_fft_lambdas * fst_scale
+
+            self._plan_to_1d = _make_plan(gd, gd1d)
+            self._plan_from_1d = _make_plan(gd1d, gd)
+            self._plan_1d_to_2d = _make_plan(gd1d, gd2d)
+            self._plan_2d_to_1d = _make_plan(gd2d, gd1d)
+            self._work1d_real = gd1d.empty(dtype=float, xp=xp)
+
             if not has_fft:
                 self._work2d_real = gd2d.empty(dtype=float, xp=xp)
             else:
-                domain_r = N_r_c.copy()
-                domain_r[axes[2]] = 1
                 try:
-                    parsize_r_c = decompose_domain(domain_r, gd.comm.size)
+                    parsize_r_c = _decompose_2d(
+                        N_r_c, axes[2], gd.comm.size)
                     gd1d_r = gd1d.new_descriptor(N_c=N_r_c,
                                                  allow_empty_domains=True)
                     gd2d_r = gd.new_descriptor(
@@ -1266,7 +1287,7 @@ class FastPoissonSolver(BasePoissonSolver):
 
         if self._use_pencil and self._use_rfft:
             rho_in = (rho_g if rho_g.dtype == np.float64
-                      else rho_g.astype(xp.float64))
+                      else rho_g.astype(np.float64))
             work_p0 = self._work_p0
             with timer('Communicate to P0'):
                 self._plan_to_p0.execute(rho_in, work_p0)
@@ -1437,9 +1458,13 @@ class FastPoissonSolver(BasePoissonSolver):
             else:
                 for ax in axes[:2]:
                     if pbc_c[ax]:
+                        work1d_in = (
+                            work1d_g
+                            if np.issubdtype(work1d_g.dtype,
+                                             np.complexfloating)
+                            else work1d_g.astype(complex))
                         work1d_g = _cfft_1d(
-                            work1d_g.astype(complex, copy=False),
-                            ax, xp, fmod, inverse=False)
+                            work1d_in, ax, xp, fmod, inverse=False)
                     else:
                         work1d_g = _dst1_1d(
                             work1d_g.copy(), ax, xp, fmod, self._dst_scratch)
@@ -1453,9 +1478,12 @@ class FastPoissonSolver(BasePoissonSolver):
                                      pbc=gd.pbc_c[axes[2]])
             else:
                 if pbc_c[axes[2]]:
+                    work2d_in = (
+                        work2d_g
+                        if np.issubdtype(work2d_g.dtype, np.complexfloating)
+                        else work2d_g.astype(complex))
                     work2d_g = _cfft_1d(
-                        work2d_g.astype(complex, copy=False),
-                        axes[2], xp, fmod, inverse=False)
+                        work2d_in, axes[2], xp, fmod, inverse=False)
                 else:
                     work2d_g = _dst1_1d(
                         work2d_g.copy(), axes[2], xp, fmod, self._dst_scratch)

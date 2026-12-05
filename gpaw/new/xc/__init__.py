@@ -7,6 +7,7 @@ import numpy as np
 
 from gpaw.core import UGArray, UGDesc
 from gpaw.gpu import as_np, cpupy, cupy_is_fake, einsum
+from gpaw.gpu.mpi import CuPyMPI
 from gpaw.new import zips
 from gpaw.new.c import (add_to_density, add_to_density_gpu, evaluate_lda_gpu,
                         evaluate_pbe_gpu)
@@ -115,12 +116,16 @@ class Functional:
             getattr(xc_base, 'type', None) in {'LDA', 'GGA', 'MGGA'}
             and kernel is not None
             and not isinstance(kernel, PurePython2DMGGAKernel)
+            and type(kernel).__name__ != 'TB09Kernel'
+            and getattr(xc_base, 'name', None) != 'TB09'
             and not isinstance(xc_base, QNA)
             and getattr(xc_base, 'name', None) != 'QNA'
             and D_asii.mydims[0] in {1, 2})
         if supported:
-            if hasattr(self, 'paw_xc_batches') and \
-                    self.paw_xc_batches is not None:
+            batch_key = (D_asii.mydims[0], D_asii.layout.xp,
+                         tuple(D_asii.keys()))
+            if (getattr(self, 'paw_xc_batches', None) is not None and
+                    getattr(self, '_paw_xc_batches_key', None) == batch_key):
                 batches = self.paw_xc_batches
                 for batch in batches:
                     batch.set_density(D_asii, V_aL)
@@ -128,6 +133,7 @@ class Functional:
                 batches = pack_xc_batches(D_asii, V_aL, setups,
                                           functional=self)
                 self.paw_xc_batches = batches
+                self._paw_xc_batches_key = batch_key
 
             results = [batch.evaluate() for batch in batches]
             return unpack_xc_batches(batches, results)
@@ -135,15 +141,24 @@ class Functional:
     def get_setup_name(self) -> str:
         return self.setup_name
 
+    def _init_vdw_backend(self, vdw_xc: VDWXC) -> None:
+        gd = vdw_xc.gd
+        comm = gd.comm
+        while isinstance(comm, CuPyMPI):
+            comm = comm.comm
+        if comm is not gd.comm:
+            gd = gd.new_descriptor(comm=comm)
+        vdw_xc.initialize_backend(gd)
+
     def _evaluate_xc_cpu(self, args):
-        if 'vdW' not in self.name:
+        if not isinstance(self.xc, (VDWXC, VDWFunctionalBase)):
             self.xc.kernel.calculate(*args)
         elif isinstance(self.xc, VDWXC):
             libvdwxc = self.xc.libvdwxc
             nspins = args[1].shape[0]
             if libvdwxc is None or self.xc._nspins != nspins:
                 self.xc._nspins = nspins
-                self.xc.initialize_backend(self.xc.gd)
+                self._init_vdw_backend(self.xc)
             self.xc.semilocal_xc.kernel.calculate(*args)
             self.xc.calculate_vdw(*args[:5])
         else:
@@ -162,7 +177,7 @@ class Functional:
 
         real_gpu = (self.xp is not cpupy and not cupy_is_fake)
         is_vdw = isinstance(self.xc, (VDWXC, VDWFunctionalBase))
-        if real_gpu and not is_vdw:
+        if real_gpu and not is_vdw and args[1].shape[0] in (1, 2):
             if len(args) == 3 and self.name == 'LDA':
                 evaluate_lda_gpu(args[1], args[2], args[0])
                 return
@@ -223,7 +238,7 @@ class Functional:
                 nspins = cpu_args[1].shape[0]
                 if libvdwxc is None or self.xc._nspins != nspins:
                     self.xc._nspins = nspins
-                    self.xc.initialize_backend(self.xc.gd)
+                    self._init_vdw_backend(self.xc)
                 self.xc.semilocal_xc.kernel.calculate(*cpu_args)
                 wrapper = self.xc.redist_wrapper
                 stress_vv = wrapper.calculate(
@@ -403,9 +418,6 @@ class MGGAFunctional(GGAFunctional):
             self.grad_v = [
                 grad.__self__
                 for grad in get_gradient_ops(grid._gd, stencil, xp)]
-
-    def get_setup_name(self):
-        return 'PBE'
 
     def calculate(self,
                   nt_sr: UGArray,

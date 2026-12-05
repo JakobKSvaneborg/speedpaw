@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from functools import partial
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
 from gpaw.gpu import as_np, cpupy, cupy as cp, cupy_is_fake
 from gpaw.new.xc.gga_xc_batch import (GGAXCCorrection, _radial_derivative,
                                       _radial_derivative_backward)
+
+_TAU_TABLE_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 class MGGAXCCorrection(GGAXCCorrection):
@@ -29,12 +32,23 @@ class MGGAXCCorrection(GGAXCCorrection):
             xcc.tau_npg, xcc.taut_npg = xc.initialize_kinetic(xcc)
 
         np_packed = self.density_sap.shape[-1]
-        ae_tau_p_ng = xcc.tau_npg.transpose(1, 0, 2).reshape(np_packed, -1)
-        ps_tau_p_ng = xcc.taut_npg.transpose(1, 0, 2).reshape(np_packed, -1)
-        self.ae_tau_p_ng = xp.asarray(ae_tau_p_ng)
-        self.ae_tau_ng_p = xp.asarray(ae_tau_p_ng.T.copy())
-        self.ps_tau_p_ng = xp.asarray(ps_tau_p_ng)
-        self.ps_tau_ng_p = xp.asarray(ps_tau_p_ng.T.copy())
+        by_xp = _TAU_TABLE_CACHE.setdefault(xcc, {})
+        tkey = (id(xp), np_packed)
+        cached_tables = by_xp.get(tkey)
+        if cached_tables is None:
+            ae_tau_p_ng_np = xcc.tau_npg.transpose(1, 0, 2).reshape(
+                np_packed, -1)
+            ps_tau_p_ng_np = xcc.taut_npg.transpose(1, 0, 2).reshape(
+                np_packed, -1)
+            cached_tables = (
+                xp.asarray(ae_tau_p_ng_np),
+                xp.asarray(ae_tau_p_ng_np.T.copy()),
+                xp.asarray(ps_tau_p_ng_np),
+                xp.asarray(ps_tau_p_ng_np.T.copy()),
+            )
+            by_xp[tkey] = cached_tables
+        (self.ae_tau_p_ng, self.ae_tau_ng_p,
+         self.ps_tau_p_ng, self.ps_tau_ng_p) = cached_tables
 
         nspins = self.density_sap.shape[0]
         norm = np.sqrt(4.0 * np.pi) * nspins

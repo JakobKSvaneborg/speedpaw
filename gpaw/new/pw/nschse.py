@@ -149,7 +149,7 @@ class NonSelfConsistentHybridXCCalculator:
             setup = setups[a]
             # Valence-core EXX PAW-corrections:
             VC_ii = unpack_hermitian(setup.X_p * self.exx_fraction)
-            for D_ii, dhyb_ii in zip(D_sii, self.dhyb_asii[a]):
+            for D_ii, dhyb_ii in zip(as_np(D_sii), self.dhyb_asii[a]):
                 # Valence-valence EXX PAW-corrections:
                 VV_ii = self.exx_fraction * (
                     pawexxvv(2 * setup.M_pp, D_ii / ibzwfs.spin_degeneracy))
@@ -413,9 +413,11 @@ class NonSelfConsistentHybridXCCalculator:
                 O_dd = psi_rot.conj() @ psi_dG.T
             if complex_conjugate and not is_real:
                 C_eff = M_pw_inv_conj @ O_dd
+                M_use = M_dd.conj()
             else:
                 C_eff = M_pw_inv @ O_dd
-            M_acc += C_eff.T.conj() @ M_dd @ C_eff
+                M_use = M_dd
+            M_acc += C_eff.T.conj() @ M_use @ C_eff
         M_acc *= (1.0 / len(stab_ops))
         return M_acc
 
@@ -619,24 +621,30 @@ def nsc_corrections(density: Density,
         σ,XC
     """
     nt_sr = density.nt_sR.interpolate(grid=pot_calc.fine_grid)
+    taut_sr = None
     xc = pot_calc.xc
-    _, dxc_sr, _ = xc.calculate(nt_sr)
-    hyb = create_functional(semilocal_xc_name, pot_calc.fine_grid)
-    _, dhyb_sr, _ = hyb.calculate(nt_sr)
+    if xc.type == 'MGGA' and density.taut_sR is not None:
+        taut_sr = density.taut_sR.interpolate(grid=pot_calc.fine_grid)
+    _, dxc_sr, _ = xc.calculate(nt_sr, taut_sr)
+    hyb = create_functional(semilocal_xc_name, pot_calc.fine_grid,
+                            xp=nt_sr.xp)
+    _, dhyb_sr, _ = hyb.calculate(nt_sr, taut_sr)
     dxc_sr = dxc_sr.gather()
     dhyb_sr = dhyb_sr.gather()
     if dxc_sr is not None:
         grid = density.nt_sR.desc.new(comm=None)
-        dxc_sR = dxc_sr.fft_restrict(grid=grid)
-        dhyb_sR = dhyb_sr.fft_restrict(grid=grid)
+        dxc_sR = dxc_sr.fft_restrict(grid=grid).to_xp(np)
+        dhyb_sR = dhyb_sr.fft_restrict(grid=grid).to_xp(np)
     else:
         dxc_sR = None
         dhyb_sR = None
-    dxc_asii = density.D_asii.new()
-    dhyb_asii = density.D_asii.new()
+    asii_layout = density.D_asii.layout.new(xp=np)
+    dxc_asii = asii_layout.empty(density.D_asii.dims)
+    dhyb_asii = asii_layout.empty(density.D_asii.dims)
     for a, D_sii in density.D_asii.items():
         setup = pot_calc.setups[a]
-        D_sp = np.array([pack_density(D_ii.real) for D_ii in D_sii])
+        D_sii_np = as_np(D_sii)
+        D_sp = np.array([pack_density(D_ii.real) for D_ii in D_sii_np])
         dV_sp = np.zeros_like(D_sp)
         xc.calculate_paw_correction(setup, D_sp, dV_sp)
         dxc_asii[a][:] = unpack_hermitian(dV_sp)
@@ -644,7 +652,7 @@ def nsc_corrections(density: Density,
         hyb.calculate_paw_correction(setup, D_sp, dV_sp)
         dhyb_asii[a][:] = unpack_hermitian(dV_sp)
         if setup.hubbard_u is not None:
-            _, dHU_sii = setup.hubbard_u.calculate(setup, D_sii)
+            _, dHU_sii = setup.hubbard_u.calculate(setup, D_sii_np)
             dxc_asii[a][:] += dHU_sii
 
     return dxc_sR, dhyb_sR, dxc_asii, dhyb_asii

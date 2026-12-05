@@ -810,3 +810,36 @@ def test_ibz2bz_4d_ndarray_no_id_aliasing(gpw_files):
     s0 = int(ibz2bz.kd.sym_k[0])
     for a in range(4):
         np.testing.assert_allclose(ibz2bz[0].R_aii[a], R_4d[a, s0], atol=1e-14)
+
+
+def test_backwards_compat_scaled_array_proxy():
+    """KPT.psit_nG lazily scales non-ndarray readers per slice."""
+    from gpaw.new.backwards_compatibility import KPT, _ScaledArrayProxy
+
+    calls = []
+    backing = np.arange(24, dtype=np.complex128).reshape(4, 6)
+
+    class LazyReader:
+        shape = backing.shape
+        dtype = backing.dtype
+
+        def __getitem__(self, item):
+            calls.append(item)
+            return backing[item]
+
+    kpt = object.__new__(KPT)
+    kpt.psit_nX = SimpleNamespace(data=LazyReader())
+    kpt.scale = 2.5
+
+    proxy = kpt.psit_nG
+    assert isinstance(proxy, _ScaledArrayProxy)
+    assert calls == []
+    assert proxy.shape == (4, 6)
+    assert proxy.ndim == 2
+    assert proxy.size == 24
+    assert len(proxy) == 4
+    s1 = proxy[1:2]
+    assert calls == [slice(1, 2, None)]
+    np.testing.assert_allclose(s1, backing[1:2] * 2.5, atol=1e-14)
+    full = np.asarray(proxy)
+    np.testing.assert_allclose(full, backing * 2.5, atol=1e-14)

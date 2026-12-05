@@ -181,7 +181,12 @@ class IBZ2BZMap:
         return [self._R_species_ii_T[sid].T for sid in self._species_id_a]
 
     def _get_grid_permutation(self, N_c):
-        key = (self._sym_idx, tuple(N_c))
+        key = (
+            self._sym_idx
+            if self._sym_idx is not None
+            else tuple(int(v) for v in self.U_cc.ravel()),
+            tuple(N_c),
+        )
         perm = self._perm_cache.get(key)
         if perm is not None:
             if isinstance(self._perm_cache, OrderedDict):

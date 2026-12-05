@@ -156,7 +156,7 @@ class LibXC(XCKernel):
             n_gs = cp.maximum(_to_libxc_layout(n_sg), 1e-10)
             tau_gs = (
                 None if tau_sg is None
-                else cp.maximum(_to_libxc_layout(tau_sg), 1e-10))
+                else cp.maximum(_to_libxc_layout(tau_sg), 0.0))
         else:
             n_gs = _to_libxc_layout(n_sg).copy()
             n_gs[n_gs < 1e-10] = 1e-10
@@ -164,7 +164,7 @@ class LibXC(XCKernel):
                 tau_gs = None
             else:
                 tau_gs = _to_libxc_layout(tau_sg).copy()
-                tau_gs[tau_gs < 1e-10] = 1e-10
+                tau_gs[tau_gs < 0.0] = 0.0
         sigma_gx = None if sigma_xg is None else _to_libxc_layout(sigma_xg)
 
         # Accumulate results over each functional type. Scratch space for
@@ -181,6 +181,10 @@ class LibXC(XCKernel):
         density_g_total = n_gs.sum(axis=-1)
 
         for index in range(device_xc.number_of_functionals()):
+            if dedsigma_gx_scratch is not None:
+                dedsigma_gx_scratch[:] = 0.0
+            if dedtau_gs_scratch is not None:
+                dedtau_gs_scratch[:] = 0.0
             cgpaw.evaluate_lxcfunctional_device(
                 device_xc,
                 index,
