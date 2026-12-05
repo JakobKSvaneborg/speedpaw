@@ -13,7 +13,6 @@
 
 #include "extensions.h"
 #include "gpaw_utils.h"
-#include "_gpaw.h"
 #include "operators.h"
 #include "transformers.h"
 #include "threading.h"
