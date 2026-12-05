@@ -46,7 +46,7 @@ class LCAOEigensolver(Eigensolver):
         L_MM = wfs.L_MM
         comm = L_MM.dist.comm
         if H_MM.dist.comm.size == comm.size:
-            eig_M = H_MM.eighl(L_MM, wfs.domain_comm)
+            eig_M = H_MM.eighl(L_MM, wfs.domain_comm, n_vecs=wfs.nbands)
         else:
             M, M = H_MM.shape
             # New view into H_MM:
@@ -57,7 +57,7 @@ class LCAOEigensolver(Eigensolver):
                 data=H_MM.data if wfs.domain_comm.rank == 0 else None)
             H2_MM = L_MM.new()
             H1_MM.redist(H2_MM)  # distribute to L_MM layout
-            eig_M = H2_MM.eighl(L_MM)
+            eig_M = H2_MM.eighl(L_MM, n_vecs=wfs.nbands)
             H2_MM.redist(H1_MM)
             wfs.domain_comm.broadcast(H_MM.data, 0)
         C_Mn = H_MM  # rename (H_MM now contains the eigenvectors)

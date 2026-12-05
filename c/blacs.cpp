@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cassert>
+#include <climits>
+#include <cstddef>
 
 // BLACS
 #define BLOCK_CYCLIC_2D 1
@@ -380,6 +382,28 @@ CLINKAGE_END
 static inline int get_lwork(double_complex c_work)
 {
   return static_cast<int>(c_work.real());
+}
+
+static inline bool safe_work_to_int(double val, int* out,
+                                    bool double_up = false, int min_val = 1)
+{
+  if (!(val >= 0.0) || val > static_cast<double>(INT_MAX))
+    return false;
+  ptrdiff_t w = static_cast<ptrdiff_t>(val);
+  if (double_up)
+    {
+      w = 2 * w + 1;
+      if (w < 131072)
+        w = 131072;
+      if (w > static_cast<ptrdiff_t>(INT_MAX))
+        w = static_cast<ptrdiff_t>(INT_MAX);
+    }
+  if (w < min_val)
+    w = min_val;
+  if (w > static_cast<ptrdiff_t>(INT_MAX))
+    return false;
+  *out = static_cast<int>(w);
+  return true;
 }
 
 PyObject* pblas_tran(PyObject *self, PyObject *args)
@@ -952,12 +976,12 @@ PyObject* scalapack_diagonalize_dc(PyObject *self, PyObject *args)
   int info;
   int querywork = -1;
   int* iwork;
-  int liwork;
-  int lwork;
-  int lrwork;
-  int i_work;
-  double d_work;
-  double_complex c_work;
+  int liwork = 1;
+  int lwork = 1;
+  int lrwork = 1;
+  int i_work = 0;
+  double d_work = 0.0;
+  double_complex c_work = 0.0;
 
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -966,10 +990,6 @@ PyObject* scalapack_diagonalize_dc(PyObject *self, PyObject *args)
                DOUBLEP(w),
                DOUBLEP(z), &one,  &one, INTP(desca),
                &d_work, &querywork, &i_work, &querywork, &info);
-      lwork = (int)(d_work);
-      // Sometimes lwork is not large enough.  Found this formula on
-      // the internet:
-      lwork = MAX(131072, 2 * (int) lwork + 1);
     }
   else
     {
@@ -979,8 +999,6 @@ PyObject* scalapack_diagonalize_dc(PyObject *self, PyObject *args)
                (void*)COMPLEXP(z), &one,  &one, INTP(desca),
                (void*)&c_work, &querywork, &d_work, &querywork,
                &i_work, &querywork, &info);
-      lwork = get_lwork(c_work);
-      lrwork = (int)(d_work);
     }
 
   if (info != 0)
@@ -990,8 +1008,34 @@ PyObject* scalapack_diagonalize_dc(PyObject *self, PyObject *args)
       return NULL;
     }
 
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      // Sometimes lwork is not large enough; use 64-bit intermediate to
+      // avoid signed int32 overflow on large matrices.
+      if (!safe_work_to_int(d_work, &lwork, /*double_up=*/true))
+        {
+          PyErr_SetString(PyExc_OverflowError,
+                          "scalapack_diagonalize_dc lwork exceeds int32.");
+          return NULL;
+        }
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork) ||
+          !safe_work_to_int(d_work, &lrwork))
+        {
+          PyErr_SetString(PyExc_OverflowError,
+                          "scalapack_diagonalize_dc workspace exceeds int32.");
+          return NULL;
+        }
+    }
+
   // Computation part
-  liwork = MAX(8 * n, i_work + 1);
+  ptrdiff_t liw_64 = MAX(static_cast<ptrdiff_t>(8) * static_cast<ptrdiff_t>(n),
+                         static_cast<ptrdiff_t>(i_work) + 1);
+  if (liw_64 > static_cast<ptrdiff_t>(INT_MAX))
+    liw_64 = static_cast<ptrdiff_t>(INT_MAX);
+  liwork = static_cast<int>(liw_64);
   iwork = GPAW_MALLOC(int, liwork);
   if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
     {
@@ -1413,7 +1457,6 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
                DOUBLEP(w),
                DOUBLEP(z), &one,  &one, INTP(desca),
                &d_work, &querywork, &i_work, &querywork, &info);
-      lwork = (int)(d_work);
     }
   else
     {
@@ -1423,8 +1466,6 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
                (void*)COMPLEXP(z), &one,  &one, INTP(desca),
                (void*)&c_work, &querywork, &d_work, &querywork,
                &i_work, &querywork, &info);
-      lwork = get_lwork(c_work);
-      lrwork = (int)(d_work);
     }
 
   if (info != 0)
@@ -1432,6 +1473,26 @@ PyObject* scalapack_general_diagonalize_dc(PyObject *self, PyObject *args)
       PyErr_SetString(PyExc_RuntimeError,
                       "scalapack_general_diagonalize_dc error in EVD query.");
       return NULL;
+    }
+
+  if (PyArray_DESCR(a)->type_num == NPY_DOUBLE)
+    {
+      if (!safe_work_to_int(d_work, &lwork))
+        {
+          PyErr_SetString(PyExc_OverflowError,
+                          "scalapack_general_diagonalize_dc lwork exceeds int32.");
+          return NULL;
+        }
+    }
+  else
+    {
+      if (!safe_work_to_int(c_work.real(), &lwork) ||
+          !safe_work_to_int(d_work, &lrwork))
+        {
+          PyErr_SetString(PyExc_OverflowError,
+                          "scalapack_general_diagonalize_dc workspace exceeds int32.");
+          return NULL;
+        }
     }
 
   // EVD Computation

@@ -33,9 +33,10 @@ def _get_local_ranks(comm):
     """Best-effort count of MPI ranks sharing the same node as this rank."""
     if comm.size <= 1:
         return 1
-    for env_var in ('OMPI_COMM_WORLD_LOCAL_SIZE', 'MPI_LOCALNRANKS',
-                    'PMI_LOCAL_SIZE', 'MV2_COMM_WORLD_LOCAL_SIZE',
-                    'SLURM_NTASKS_PER_NODE'):
+    for env_var in ('PALS_LOCAL_SIZE', 'OMPI_COMM_WORLD_LOCAL_SIZE',
+                    'MPI_LOCALNRANKS', 'MV2_COMM_WORLD_LOCAL_SIZE',
+                    'PMI_LOCAL_SIZE', 'SLURM_NTASKS_PER_NODE',
+                    'SLURM_TASKS_PER_NODE'):
         val = os.environ.get(env_var)
         if val:
             head = val.split('(', 1)[0].split(',', 1)[0].strip()
@@ -45,7 +46,7 @@ def _get_local_ranks(comm):
                     return min(comm.size, n)
             except ValueError:
                 pass
-    return comm.size
+    return min(comm.size, os.cpu_count() or 64)
 
 
 def decide_whether_tammdancoff(val_m, con_m):
@@ -630,21 +631,34 @@ class BSEBackend:
             deps_kmm[df_kmm < -1e-3] -= self.eshift
 
         comm = self.context.comm
+        mySsize = self.myKsize * self.nv * self.nc
+        self._rho_k_sG = np.ascontiguousarray(
+            rhoex_kmmG.reshape((mySsize, len(self.v_G))))
+        total_rho_bytes = self.nS * len(self.v_G) * 16
         if comm.size == 1:
             deps_Kmm = deps_kmm
             df_Kmm = df_kmm
             rhoex_KmmG = rhoex_kmmG
+            self.rho_SG = self._rho_k_sG
+            self._rho_S0 = None
             if self.susc_component != '00':
                 rhomag_KmmG = rhomag_kmmG
         else:
             kblocks = Blocks1D(comm, self.nK)
             deps_Kmm = kblocks.all_gather(deps_kmm)
             df_Kmm = kblocks.all_gather(df_kmm)
-            rhoex_KmmG = kblocks.all_gather(rhoex_kmmG)
+            if total_rho_bytes <= 256 * 1024**2:
+                rhoex_KmmG = kblocks.all_gather(rhoex_kmmG)
+                self.rho_SG = rhoex_KmmG.reshape((self.nS, -1))
+                self._rho_S0 = None
+            else:
+                rhoex_KmmG = None
+                self.rho_SG = None
+                self._rho_S0 = kblocks.all_gather(
+                    np.ascontiguousarray(rhoex_kmmG[..., 0])).reshape(self.nS)
             if self.susc_component != '00':
                 rhomag_KmmG = kblocks.all_gather(rhomag_kmmG)
 
-        self.rho_SG = rhoex_KmmG.reshape((self.nS, -1))
         if self.susc_component != '00':
             self.rhomag_SG = np.reshape(rhomag_KmmG, (self.nS, -1))
             G_Gv = qpd0.get_reciprocal_vectors(add_q=False)
@@ -707,6 +721,8 @@ class BSEBackend:
         # Bounded caches for IBZ wavefunctions (avoid re-iFFTing nK times)
         # and BZ KPoint objects (avoid remapping ut_nR & P_ani nK times).
         local_ranks = _get_local_ranks(self.context.comm)
+        self._max_fft_bytes = min(
+            32 * 1024**2, (512 * 1024**2) // max(1, local_ranks))
         max_cache_bytes = min(256 * 1024**2,
                               (2 * 1024**3) // max(1, local_ranks))
         ibz_ut_cache: OrderedDict[tuple[int, int, int, int],
@@ -923,10 +939,17 @@ class BSEBackend:
                         W_GG_eff = W_GG_c
 
                     self.context.timer.start('Screened exchange')
-                    rho3_conj = np.ascontiguousarray(
-                        rho3_nnG.conj()).reshape((nv_out * nv_out, nG))
-                    rho4_mat = np.ascontiguousarray(
-                        rho4_nnG).reshape((nc_out * nc_out, nG))
+                    if rho3_nnG.flags.c_contiguous:
+                        np.conjugate(rho3_nnG, out=rho3_nnG)
+                        rho3_conj = rho3_nnG.reshape((nv_out * nv_out, nG))
+                    else:
+                        rho3_conj = np.ascontiguousarray(
+                            rho3_nnG.conj()).reshape((nv_out * nv_out, nG))
+                    if rho4_nnG.flags.c_contiguous:
+                        rho4_mat = rho4_nnG.reshape((nc_out * nc_out, nG))
+                    else:
+                        rho4_mat = np.ascontiguousarray(
+                            rho4_nnG).reshape((nc_out * nc_out, nG))
                     if X_buf is not None:
                         mmm(1.0, rho3_conj, 'N', W_GG_eff, 'N', 0.0, X_buf)
                         mmm(factor, X_buf, 'N', rho4_mat, 'T', 0.0, W_buf)
@@ -959,18 +982,55 @@ class BSEBackend:
 
     @timer('add_indirect_kernel')
     def add_indirect_kernel(self, kptpair_factory, rhoex_KmmG, H_kmmKmm):
-        if self.myKsize == 0:
-            return
+        comm = self.context.comm
         mySsize = self.myKsize * self.nv * self.nc
-        rho_SG = np.ascontiguousarray(rhoex_KmmG.reshape((self.nS, -1)))
-        rho_sG = rhoex_KmmG[self.myKrange].reshape((mySsize, -1))
-        rhoV_sG = np.ascontiguousarray(rho_sG.conj() * self.v_G)
-        H_sS = H_kmmKmm.reshape((mySsize, self.nS))
+        if rhoex_KmmG is not None:
+            if self.myKsize == 0:
+                return
+            rho_SG = np.ascontiguousarray(rhoex_KmmG.reshape((self.nS, -1)))
+            rho_sG = self._rho_k_sG
+            rhoV_sG = np.ascontiguousarray(rho_sG.conj() * self.v_G)
+            H_sS = H_kmmKmm.reshape((mySsize, self.nS))
+            with self.context.timer('Coulomb'):
+                if H_sS.flags.c_contiguous:
+                    mmm(1.0, rhoV_sG, 'N', rho_SG, 'T', 1.0, H_sS)
+                else:
+                    H_sS += rhoV_sG @ rho_SG.T
+            return
+
+        # Large-scale distributed path: stream peer blocks without all_gather
+        nG = len(self.v_G)
+        pair_per_k = self.nv * self.nc
+        kblocks = Blocks1D(comm, self.nK)
+        rhoV_sG = (np.ascontiguousarray(self._rho_k_sG.conj() * self.v_G)
+                   if mySsize > 0 else None)
+        H_sS = H_kmmKmm.reshape((mySsize, self.nS)) if mySsize > 0 else None
+        max_bcast_bytes = 64 * 1024 * 1024
+        row_chunk = max(1, max_bcast_bytes // max(1, nG * 16))
         with self.context.timer('Coulomb'):
-            if H_sS.flags.c_contiguous:
-                mmm(1.0, rhoV_sG, 'N', rho_SG, 'T', 1.0, H_sS)
-            else:
-                H_sS += rhoV_sG @ rho_SG.T
+            for r in range(comm.size):
+                ra = min(r * kblocks.blocksize, self.nK)
+                rb = min(ra + kblocks.blocksize, self.nK)
+                r_rows = (rb - ra) * pair_per_k
+                if r_rows <= 0:
+                    continue
+                s0 = ra * pair_per_k
+                for off0 in range(0, r_rows, row_chunk):
+                    off1 = min(off0 + row_chunk, r_rows)
+                    if comm.rank == r:
+                        peer_chunk = np.ascontiguousarray(
+                            self._rho_k_sG[off0:off1])
+                    else:
+                        peer_chunk = np.empty((off1 - off0, nG), dtype=complex)
+                    comm.broadcast(peer_chunk, r)
+                    if mySsize > 0:
+                        col0 = s0 + off0
+                        col1 = s0 + off1
+                        H_sub = H_sS[:, col0:col1]
+                        if H_sub.flags.c_contiguous:
+                            mmm(1.0, rhoV_sG, 'N', peer_chunk, 'T', 1.0, H_sub)
+                        else:
+                            H_sub += rhoV_sG @ peer_chunk.T
 
     @timer('get_density_matrix')
     def get_density_matrix(self, pair_calc, kpt1, kpt2,
@@ -1010,43 +1070,43 @@ class BSEBackend:
 
         rho_nnG = np.empty((n1_len, n2_len, nG), dtype=complex)
         bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
-        max_pairs = max(1, min(16, (4 * 1024 * 1024) // bytes_per_pair))
+        max_fft_bytes = getattr(self, '_max_fft_bytes', 32 * 1024 * 1024)
+        max_pairs = max(1, min(64, max_fft_bytes // bytes_per_pair))
         n_chunk = max(1, max_pairs // n2_len)
 
         with self.context.timer('Calculate pair-densities'):
+            ut1_conj = kpt1.ut_nR[:n1_len].conj()
             if n2_len <= max_pairs:
+                buf = np.empty(
+                    (min(n_chunk, n1_len) * n2_len, *qpd.gd.N_c),
+                    dtype=complex)
                 for n0 in range(0, n1_len, n_chunk):
                     n1 = min(n0 + n_chunk, n1_len)
-                    buf = (np.conj(kpt1.ut_nR[n0:n1, np.newaxis])
-                           * kpt2.ut_nR[np.newaxis, :n2_len])
+                    cnt = (n1 - n0) * n2_len
+                    bview = buf[:cnt].reshape(n1 - n0, n2_len, *qpd.gd.N_c)
+                    np.multiply(ut1_conj[n0:n1, np.newaxis],
+                                kpt2.ut_nR[np.newaxis, :n2_len],
+                                out=bview)
                     with self.context.timer('fft'):
                         rho_nnG[n0:n1] = qpd.fft_many(
-                            buf.reshape((n1 - n0) * n2_len, *qpd.gd.N_c),
-                            0, I_G).reshape((n1 - n0, n2_len, nG))
+                            buf[:cnt], 0, I_G).reshape((n1 - n0, n2_len, nG))
             else:
+                buf = np.empty((max_pairs, *qpd.gd.N_c), dtype=complex)
                 for n in range(n1_len):
-                    ut1cc_R = kpt1.ut_nR[n].conj()
+                    ut1cc_R = ut1_conj[n]
                     for m0 in range(0, n2_len, max_pairs):
                         m1 = min(m0 + max_pairs, n2_len)
-                        buf = ut1cc_R * kpt2.ut_nR[m0:m1]
+                        bview = buf[:m1 - m0]
+                        np.multiply(ut1cc_R, kpt2.ut_nR[m0:m1], out=bview)
                         with self.context.timer('fft'):
-                            rho_nnG[n, m0:m1] = qpd.fft_many(buf, 0, I_G)
+                            rho_nnG[n, m0:m1] = qpd.fft_many(bview, 0, I_G)
             rho_nnG *= qpd.gd.dv
 
-            with self.context.timer('gemm'):
-                for Q_Gii, P1_ni, P2_mi in zip(
-                        pawcorr.Q_aGii, kpt1.P_ani, kpt2.P_ani):
-                    ni = Q_Gii.shape[1]
-                    if ni == 0 or nG == 0:
-                        continue
-                    if n1_len <= n2_len:
-                        C1_Gin = Q_Gii @ P1_ni[:n1_len].conj().T
-                        rho_nnG += (
-                            P2_mi[:n2_len] @ C1_Gin).transpose(2, 1, 0)
-                    else:
-                        C2_Gnj = P1_ni[:n1_len].conj() @ Q_Gii
-                        rho_nnG += (
-                            C2_Gnj @ P2_mi[:n2_len].T).transpose(1, 2, 0)
+            if nG > 0 and len(kpt1.P_ani) > 0:
+                with self.context.timer('gemm'):
+                    P1_ani = [P[:n1_len] for P in kpt1.P_ani]
+                    P2_ami = [P[:n2_len] for P in kpt2.P_ani]
+                    pawcorr.contract(P1_ani, P2_ami, rho_nnG)
 
         return rho_nnG, iq, symop.sign
 
@@ -1148,7 +1208,8 @@ class BSEBackend:
     @timer('get_spectral_weights')
     def get_spectral_weights(self, eig_data, df_S, mode_c):
         if mode_c is None:
-            rho_S = self.rho_SG[:, 0]
+            rho_S = (self.rho_SG[:, 0] if self.rho_SG is not None
+                     else self._rho_S0)
         else:
             G_Gc = self.G_Gc
             index = np.where(np.all(np.round(G_Gc) == mode_c, axis=1))[0][0]
@@ -1262,16 +1323,21 @@ class BSEBackend:
             self.eig_data[0], self.eig_data[1], self.eig_data[2]
         rho_SG = self.rho_SG
         df_S = self.df_S
-        nG = rho_SG.shape[-1]
+        nG = (rho_SG.shape[-1] if rho_SG is not None
+              else self._rho_k_sG.shape[-1])
         nR = self.nS - len(exclude_S)
         if len(exclude_S) == 0:
             keep_idx = None
+            keep_mask = None
             df_R = df_S
+            s_to_r = None
         else:
             keep_mask = np.ones(self.nS, dtype=bool)
             keep_mask[exclude_S] = False
             keep_idx = np.flatnonzero(keep_mask)
             df_R = df_S[keep_idx]
+            s_to_r = np.full(self.nS, -1, dtype=int)
+            s_to_r[keep_idx] = np.arange(nR)
 
         comm = self.context.comm
         nr = -(-nR // comm.size)
@@ -1282,26 +1348,78 @@ class BSEBackend:
         self.blocks = Blocks1D(comm, len(w_T))
 
         def _project_rho(v_mat):
-            ncols = v_mat.shape[1]
-            A_mat = np.zeros((nG, ncols), dtype=complex)
-            B_mat = np.zeros((nG, ncols), dtype=complex)
-            if nR == 0 or nG == 0 or ncols == 0:
+            if rho_SG is not None:
+                ncols = v_mat.shape[1]
+                A_mat = np.zeros((nG, ncols), dtype=complex)
+                B_mat = np.zeros((nG, ncols), dtype=complex)
+                if nR == 0 or nG == 0 or ncols == 0:
+                    return A_mat, B_mat
+                rchunk = max(1, (64 * 1024 * 1024) // max(1, nG * 16))
+                for r0 in range(0, nR, rchunk):
+                    r1 = min(r0 + rchunk, nR)
+                    if keep_idx is None:
+                        rho_chunk = rho_SG[r0:r1]
+                    else:
+                        rho_chunk = rho_SG[keep_idx[r0:r1]]
+                    v_chunk = v_mat[r0:r1]
+                    A_mat += rho_chunk.T @ v_chunk
+                    B_mat += (
+                        rho_chunk.T * df_R[r0:r1][np.newaxis]) @ v_chunk
                 return A_mat, B_mat
-            rchunk = max(1, (64 * 1024 * 1024) // max(1, nG * 16))
-            for r0 in range(0, nR, rchunk):
-                r1 = min(r0 + rchunk, nR)
-                if keep_idx is None:
-                    rho_chunk = rho_SG[r0:r1]
-                else:
-                    rho_chunk = rho_SG[keep_idx[r0:r1]]
-                v_chunk = v_mat[r0:r1]
-                A_mat += rho_chunk.T @ v_chunk
-                B_mat += (
-                    rho_chunk.T * df_R[r0:r1][np.newaxis]) @ v_chunk
+
+            ncols = v_mat.shape[1] if v_mat is not None else 0
+            A_mat = (np.zeros((nG, ncols), dtype=complex)
+                     if v_mat is not None else None)
+            B_mat = (np.zeros((nG, ncols), dtype=complex)
+                     if v_mat is not None else None)
+            kblocks = Blocks1D(comm, self.nK)
+            pair_per_k = self.nv * self.nc
+            row_chunk = max(1, (64 * 1024 * 1024) // max(1, nG * 16))
+            for r in range(comm.size):
+                ra = min(r * kblocks.blocksize, self.nK)
+                rb = min(ra + kblocks.blocksize, self.nK)
+                r_rows = (rb - ra) * pair_per_k
+                if r_rows <= 0:
+                    continue
+                s0 = ra * pair_per_k
+                for off0 in range(0, r_rows, row_chunk):
+                    off1 = min(off0 + row_chunk, r_rows)
+                    if comm.rank == r:
+                        peer_chunk = np.ascontiguousarray(
+                            self._rho_k_sG[off0:off1])
+                    else:
+                        peer_chunk = np.empty((off1 - off0, nG), dtype=complex)
+                    comm.broadcast(peer_chunk, r)
+                    if v_mat is None or nR == 0 or nG == 0 or ncols == 0:
+                        continue
+                    g0 = s0 + off0
+                    g1 = s0 + off1
+                    if s_to_r is None:
+                        rho_sub = peer_chunk
+                        r_idx = slice(g0, g1)
+                    else:
+                        local_mask = keep_mask[g0:g1]
+                        if not np.any(local_mask):
+                            continue
+                        rho_sub = peer_chunk[local_mask]
+                        r_idx = s_to_r[g0:g1][local_mask]
+                    v_sub = v_mat[r_idx]
+                    A_mat += rho_sub.T @ v_sub
+                    B_mat += (rho_sub.T * df_R[r_idx][np.newaxis]) @ v_sub
             return A_mat, B_mat
 
         if not self.use_tammdancoff:
-            if comm.rank == 0:
+            if rho_SG is None:
+                v_RT = v_Rt if comm.rank == 0 else None
+                A_GT, B_GT = _project_rho(v_RT)
+                if comm.rank == 0:
+                    tmp = v_RT.conj().T @ v_RT
+                    overlap_tt = np.linalg.inv(tmp)
+                    D_GT = B_GT.conj() @ overlap_tt.T
+                else:
+                    A_GT = np.empty((nG, nR), dtype=complex)
+                    D_GT = np.empty((nG, nR), dtype=complex)
+            elif comm.rank == 0:
                 v_RT = v_Rt
                 A_GT, B_GT = _project_rho(v_RT)
                 tmp = v_RT.conj().T @ v_RT

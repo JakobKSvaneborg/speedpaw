@@ -51,25 +51,38 @@ class FDHamiltonian(Hamiltonian):
                    dedtaut_R: UGArray,
                    psit_nR: XArray,
                    vt_nR: XArray) -> None:
+        nbands = len(psit_nR.data)
+        if nbands == 0:
+            return
+        xp = self.kin.xp
         if len(self.grad_v) == 0:
             grid = psit_nR.desc
             self.grad_v = [
-                Gradient(grid._gd, v, n=3, dtype=grid.dtype)
+                Gradient(grid._gd, v, n=3, dtype=grid.dtype, xp=xp)
                 for v in range(3)]
 
-        tmp_R = psit_nR.desc.empty()
-        for psit_R, out_R in zips(psit_nR, vt_nR):
+        batch = min(16, nbands)
+        tmp1_buf = psit_nR.desc.empty(batch, xp=xp)
+        tmp2_buf = psit_nR.desc.empty(batch, xp=xp)
+        dedtaut_data = dedtaut_R.data
+        for b0 in range(0, nbands, batch):
+            b1 = min(b0 + batch, nbands)
+            nb = b1 - b0
+            psit_bR = psit_nR[b0:b1]
+            out_bR = vt_nR[b0:b1]
+            tmp1_bR = tmp1_buf[:nb]
+            tmp2_bR = tmp2_buf[:nb]
             for grad in self.grad_v:
-                grad(psit_R, tmp_R)
-                tmp_R.data *= dedtaut_R.data
-                grad(tmp_R, tmp_R)
-                tmp_R.data *= 0.5
-                out_R.data -= tmp_R.data
+                grad(psit_bR, tmp1_bR)
+                tmp1_bR.data *= dedtaut_data
+                grad(tmp1_bR, tmp2_bR)
+                tmp2_bR.data *= 0.5
+                out_bR.data -= tmp2_bR.data
 
-    def create_preconditioner(self, blocksize, xp=np):
+    def create_preconditioner(self, blocksize, xp=np, fp32: bool = True):
         from gpaw.preconditioner import Preconditioner as PC
         pc = PC(self._gd, self.kin, self.grid.dtype, blocksize, xp=xp,
-                fp32=True)
+                fp32=fp32)
 
         def apply(psit, residuals, out, ekin_n=None):
             pc(residuals.data, out=out.data, phases=psit.desc.phase_factor_cd)

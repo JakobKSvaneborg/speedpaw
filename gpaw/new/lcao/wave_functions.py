@@ -17,6 +17,22 @@ from gpaw.utilities.blas import mmm, rk
 from gpaw.utilities import compiled_with_sl
 
 
+def _accumulate_rho_tril(C_occ: np.ndarray,
+                         f_occ: np.ndarray,
+                         rho_MM: Matrix) -> None:
+    pos = f_occ > 0.0
+    neg = ~pos
+    beta = 0.0
+    if pos.any():
+        C_pos = C_occ[pos] * np.sqrt(f_occ[pos])[:, None]
+        rk(1.0, C_pos, 0.0, rho_MM.data, 'n')
+        beta = 1.0
+    if neg.any():
+        C_neg = C_occ[neg] * np.sqrt(-f_occ[neg])[:, None]
+        rk(-1.0, C_neg, beta, rho_MM.data, 'n')
+    rho_MM.tril2full()
+
+
 class LCAOWaveFunctions(WaveFunctions, XP):
     def __init__(self,
                  *,
@@ -102,17 +118,21 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         if self._L_MM is not None:
             return self._L_MM
         S_MM = self.S_MM.copy()
-        S_MM.invcholesky()
+        M = S_MM.shape[0]
         if self.ncomponents < 4:
             distribute = (self.domain_comm.size > 1 and
                           self.xp is np and
                           compiled_with_sl())
             if not distribute:
+                if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
+                    if self.domain_comm.rank == 0:
+                        S_MM.invcholesky()
+                    self.domain_comm.broadcast(S_MM.data, 0)
+                else:
+                    S_MM.invcholesky()
                 self._L_MM = S_MM
             else:
                 # Distribute L_MM over both band and domain comms:
-                M, M = S_MM.shape
-                # New view into S_MM:
                 S2_MM = S_MM.new(
                     dist=(self.domain_band_comm,
                           self.band_comm.size, self.domain_comm.size,
@@ -121,9 +141,21 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 self._L_MM = S_MM.new(
                     dist=(self.domain_band_comm,
                           self.domain_band_comm.size, 1))
-                S2_MM.redist(self._L_MM)
+                if (M > 256 and self.domain_band_comm.size > 1 and
+                        S_MM.dtype in (np.float64, np.complex128)):
+                    S2_MM.redist(self._L_MM)
+                    self._L_MM.invcholesky()
+                else:
+                    if self.domain_comm.rank == 0:
+                        S_MM.invcholesky()
+                    S2_MM.redist(self._L_MM)
         else:
-            M, M = S_MM.shape
+            if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
+                if self.domain_comm.rank == 0:
+                    S_MM.invcholesky()
+                self.domain_comm.broadcast(S_MM.data, 0)
+            else:
+                S_MM.invcholesky()
             L_sMsM = Matrix(2 * M, 2 * M, dtype=complex)
             L_sMsM.data[:] = 0.0
             L_sMsM.data[:M, :M] = S_MM.data
@@ -274,44 +306,55 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         -------
         The density matrix in the LCAO basis
         """
+        M = self.C_nM.shape[1]
+        if (self.xp is np and self.band_comm.size == 1 and
+                self.dtype in (np.float64, np.complex128)):
+            f_n = self.weight * self.spin_degeneracy * self.myocc_n
+            if eigs:
+                f_n *= self.myeig_n
+            occ_idx = np.flatnonzero(f_n != 0.0)
+            n_occ = len(occ_idx)
+            dc_size = self.domain_comm.size
+            if dc_size > 1 and n_occ >= dc_size and M > 0:
+                dc_rank = self.domain_comm.rank
+                b1 = (dc_rank * n_occ) // dc_size
+                b2 = ((dc_rank + 1) * n_occ) // dc_size
+                my_idx = occ_idx[b1:b2]
+                rho_MM = Matrix(M, M, dtype=self.dtype)
+                _accumulate_rho_tril(
+                    self.C_nM.data[my_idx], f_n[my_idx], rho_MM)
+                self.domain_comm.sum(rho_MM.data)
+                if transposed:
+                    rho_MM.complex_conjugate()
+                return rho_MM.data
+
+            if self.domain_comm.rank == 0:
+                rho_MM = Matrix(M, M, dtype=self.dtype)
+                rho_MM_data = rho_MM.data
+                if n_occ == 0 or M == 0:
+                    rho_MM_data[:] = 0.0
+                else:
+                    _accumulate_rho_tril(
+                        self.C_nM.data[occ_idx], f_n[occ_idx], rho_MM)
+                    if transposed:
+                        rho_MM.complex_conjugate()
+            else:
+                rho_MM_data = self.xp.empty((M, M), dtype=self.dtype)
+            self.domain_comm.broadcast(rho_MM_data, 0)
+            return rho_MM_data
+
         if self.domain_comm.rank == 0:
             f_n = self.weight * self.spin_degeneracy * self.myocc_n
             if eigs:
                 f_n *= self.myeig_n
-            if (self.xp is np and self.band_comm.size == 1 and
-                    self.dtype in (np.float64, np.complex128)):
-                M = self.C_nM.shape[1]
-                rho_MM = Matrix(M, M, dtype=self.dtype)
-                rho_MM_data = rho_MM.data
-                mask = f_n != 0.0
-                if not mask.any() or M == 0:
-                    rho_MM_data[:] = 0.0
-                else:
-                    f_occ = f_n[mask]
-                    C_occ = self.C_nM.data[mask]
-                    pos = f_occ > 0.0
-                    neg = ~pos
-                    beta = 0.0
-                    if pos.any():
-                        C_pos = C_occ[pos] * np.sqrt(f_occ[pos])[:, None]
-                        rk(1.0, C_pos, 0.0, rho_MM_data, 'n')
-                        beta = 1.0
-                    if neg.any():
-                        C_neg = C_occ[neg] * np.sqrt(-f_occ[neg])[:, None]
-                        rk(-1.0, C_neg, beta, rho_MM_data, 'n')
-                    rho_MM.tril2full()
-                    if transposed:
-                        rho_MM.complex_conjugate()
-            else:
-                f_n = self.xp.asarray(f_n)
-                TempC_nM = self.C_nM.copy()
-                TempC_nM.data *= f_n[:, None]
-                rho_MM = TempC_nM.multiply(self.C_nM, opa='C')
-                if transposed:
-                    rho_MM.complex_conjugate()
-                rho_MM_data = rho_MM.data
+            f_n = self.xp.asarray(f_n)
+            TempC_nM = self.C_nM.copy()
+            TempC_nM.data *= f_n[:, None]
+            rho_MM = TempC_nM.multiply(self.C_nM, opa='C')
+            if transposed:
+                rho_MM.complex_conjugate()
+            rho_MM_data = rho_MM.data
         else:
-            M = self.C_nM.shape[1]
             if self.band_comm.size == 1:
                 rho_MM_data = self.xp.empty((M, M), dtype=self.dtype)
             else:

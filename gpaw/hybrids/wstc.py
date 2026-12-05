@@ -10,11 +10,12 @@ See:
     in nontrivial systems
 """
 from math import pi
+import warnings
 
 import numpy as np
 from ase.units import Bohr
 from ase.utils import seterr
-from scipy.special import erf
+from scipy.special import erf, erfc
 
 import gpaw.mpi as mpi
 from gpaw.core import PWDesc
@@ -37,10 +38,40 @@ class WignerSeitzTruncatedCoulomb:
         max_pts = 16 * 1024 * 1024
         total_pts = int(np.prod(nr_c))
         if total_pts > max_pts:
-            scale = (max_pts / total_pts) ** (1.0 / 3.0)
-            nr_c = [get_efficient_fft_size(max(12, int(n * scale)))
-                    for n in nr_c]
-            self.a = min(self.a, *(n / (6.0 * L) for n, L in zip(nr_c, L_c)))
+            nr_arr = np.array(nr_c, dtype=float)
+            while True:
+                free = nr_arr > 12.0
+                if not free.any():
+                    break
+                cur_total = float(np.prod(nr_arr))
+                if cur_total > max_pts:
+                    s = (max_pts / cur_total) ** (1.0 / int(free.sum()))
+                    nr_arr[free] = np.maximum(12.0, nr_arr[free] * s)
+                cand = [get_efficient_fft_size(max(12, int(n)))
+                        for n in nr_arr]
+                if int(np.prod(cand)) <= max_pts:
+                    nr_c = cand
+                    break
+                # Account for get_efficient_fft_size rounding up:
+                s_adj = (max_pts / float(np.prod(cand))) * 0.99
+                biggest = int(np.argmax(np.where(free, nr_arr, 0.0)))
+                nr_arr[biggest] = max(12.0, nr_arr[biggest] * s_adj)
+                if nr_arr[biggest] <= 12.0:
+                    nr_c = cand
+                    break
+            a_nyq6 = min(n / (6.0 * L) for n, L in zip(nr_c, L_c))
+            # Keep erfc(a * rc) tiny while preserving <1e-22 Nyquist decay:
+            min_a_for_erfc = 3.5 / self.rc
+            if a_nyq6 < min_a_for_erfc:
+                a_nyq45 = min(n / (4.5 * L) for n, L in zip(nr_c, L_c))
+                self.a = min(self.a, max(a_nyq6, min(min_a_for_erfc, a_nyq45)))
+            else:
+                self.a = min(self.a, a_nyq6)
+            if erfc(self.a * self.rc) > 1e-5:
+                warnings.warn(
+                    f'Wigner-Seitz truncated Coulomb grid capped at '
+                    f'{int(np.prod(nr_c))} points; '
+                    f'erfc(a * rc)={erfc(self.a * self.rc):.2e} > 1e-5.')
 
         self.gd = GridDescriptor(nr_c, bigcell_cv, comm=mpi.serial_comm)
         v_ijk = self.gd.empty()

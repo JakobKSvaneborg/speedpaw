@@ -24,6 +24,10 @@
 #include <cassert>
 #include <vector>
 
+#ifndef MPI_MAX
+#define MPI_MAX 0
+#endif
+
 void bmgs_fd_f(const bmgsstencil* s, const float* GPAW_RESTRICT a,
                float* GPAW_RESTRICT b);
 void bmgs_fd_fz(const bmgsstencil* s, const float_complex* GPAW_RESTRICT a,
@@ -274,28 +278,54 @@ static thread_local PrecondF32Workspace g_precond_f32_ws;
 
 PyObject *fd_precond(PyObject *self, PyObject *args)
 {
-    PyArrayObject *d0, *q0, *r1, *d1, *q1, *r2, *d2, *q2;
+    PyObject *d0_obj, *q0_obj, *r1_obj, *d1_obj, *q1_obj, *r2_obj, *d2_obj, *q2_obj;
+    PyArrayObject *d0, *q0;
+    PyArrayObject *r1 = NULL, *d1 = NULL, *q1 = NULL;
+    PyArrayObject *r2 = NULL, *d2 = NULL, *q2 = NULL;
     PyArrayObject *residuals;
     PyObject *nresiduals_obj, *phases_obj = Py_None;
     TransformerObject *rest0, *rest1, *intp1, *intp2;
     OperatorObject *kin0, *kin1, *kin2;
     double step;
-    size_t size0, size1, size2;  /* Grid sizes on different levels */
+    size_t size0, size1 = 0, size2 = 0;  /* Grid sizes on different levels */
     int nin;
     int use_fp32 = 0;
 
     if (PyArg_ParseTuple(args, "OOOOOOOOOOOOOOOOOd|Oi",
                 &rest0, &rest1, &intp1, &intp2, &kin0, &kin1, &kin2,
-                &d0, &q0, &r1, &d1, &q1, &r2, &d2, &q2,
+                &d0_obj, &q0_obj, &r1_obj, &d1_obj, &q1_obj,
+                &r2_obj, &d2_obj, &q2_obj,
                 &residuals, &nresiduals_obj, &step, &phases_obj,
                 &use_fp32) == 0)
         return NULL;
 
+    const bool allow_none_coarse = (use_fp32 != 0);
     if (!PyArray_Check((PyObject*)residuals) ||
-        !PyArray_Check((PyObject*)d0) || !PyArray_Check((PyObject*)q0) ||
-        !PyArray_Check((PyObject*)r1) || !PyArray_Check((PyObject*)d1) ||
-        !PyArray_Check((PyObject*)q1) || !PyArray_Check((PyObject*)r2) ||
-        !PyArray_Check((PyObject*)d2) || !PyArray_Check((PyObject*)q2)) {
+        !PyArray_Check(d0_obj) || !PyArray_Check(q0_obj) ||
+        ((!allow_none_coarse || r1_obj != Py_None) && !PyArray_Check(r1_obj)) ||
+        ((!allow_none_coarse || d1_obj != Py_None) && !PyArray_Check(d1_obj)) ||
+        ((!allow_none_coarse || q1_obj != Py_None) && !PyArray_Check(q1_obj)) ||
+        ((!allow_none_coarse || r2_obj != Py_None) && !PyArray_Check(r2_obj)) ||
+        ((!allow_none_coarse || d2_obj != Py_None) && !PyArray_Check(d2_obj)) ||
+        ((!allow_none_coarse || q2_obj != Py_None) && !PyArray_Check(q2_obj))) {
+        PyErr_SetString(PyExc_TypeError, "All array arguments must be numpy arrays.");
+        return NULL;
+    }
+    d0 = (PyArrayObject*)d0_obj;
+    q0 = (PyArrayObject*)q0_obj;
+    if (r1_obj != Py_None)
+        r1 = (PyArrayObject*)r1_obj;
+    if (d1_obj != Py_None)
+        d1 = (PyArrayObject*)d1_obj;
+    if (q1_obj != Py_None)
+        q1 = (PyArrayObject*)q1_obj;
+    if (r2_obj != Py_None)
+        r2 = (PyArrayObject*)r2_obj;
+    if (d2_obj != Py_None)
+        d2 = (PyArrayObject*)d2_obj;
+    if (q2_obj != Py_None)
+        q2 = (PyArrayObject*)q2_obj;
+    if (!allow_none_coarse && (!r1 || !d1 || !q1 || !r2 || !d2 || !q2)) {
         PyErr_SetString(PyExc_TypeError, "All array arguments must be numpy arrays.");
         return NULL;
     }
@@ -312,18 +342,21 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 
     if (!PyArray_ISCARRAY_RO(residuals) ||
         !PyArray_ISCARRAY(d0) || !PyArray_ISCARRAY(q0) ||
-        !PyArray_ISCARRAY(r1) || !PyArray_ISCARRAY(d1) ||
-        !PyArray_ISCARRAY(q1) || !PyArray_ISCARRAY(r2) ||
-        !PyArray_ISCARRAY(d2) || !PyArray_ISCARRAY(q2)) {
+        (r1 && !PyArray_ISCARRAY(r1)) || (d1 && !PyArray_ISCARRAY(d1)) ||
+        (q1 && !PyArray_ISCARRAY(q1)) || (r2 && !PyArray_ISCARRAY(r2)) ||
+        (d2 && !PyArray_ISCARRAY(d2)) || (q2 && !PyArray_ISCARRAY(q2))) {
         PyErr_SetString(PyExc_TypeError,
                         "residuals and work arrays must be C-contiguous.");
         return NULL;
     }
     if (PyArray_TYPE(residuals) != expected_type ||
         PyArray_TYPE(d0) != expected_type || PyArray_TYPE(q0) != expected_type ||
-        PyArray_TYPE(r1) != expected_type || PyArray_TYPE(d1) != expected_type ||
-        PyArray_TYPE(q1) != expected_type || PyArray_TYPE(r2) != expected_type ||
-        PyArray_TYPE(d2) != expected_type || PyArray_TYPE(q2) != expected_type) {
+        (r1 && PyArray_TYPE(r1) != expected_type) ||
+        (d1 && PyArray_TYPE(d1) != expected_type) ||
+        (q1 && PyArray_TYPE(q1) != expected_type) ||
+        (r2 && PyArray_TYPE(r2) != expected_type) ||
+        (d2 && PyArray_TYPE(d2) != expected_type) ||
+        (q2 && PyArray_TYPE(q2) != expected_type)) {
         PyErr_SetString(PyExc_TypeError,
                         "residuals and work arrays must match operator dtype.");
         return NULL;
@@ -346,8 +379,9 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     assert(nin >= 0);
 
     if (PyArray_NDIM(d0) != 4 || PyArray_NDIM(q0) != 4 ||
-        PyArray_NDIM(r1) != 4 || PyArray_NDIM(d1) != 4 || PyArray_NDIM(q1) != 4 ||
-        PyArray_NDIM(r2) != 4 || PyArray_NDIM(d2) != 4 || PyArray_NDIM(q2) != 4) {
+        (r1 && PyArray_NDIM(r1) != 4) || (d1 && PyArray_NDIM(d1) != 4) ||
+        (q1 && PyArray_NDIM(q1) != 4) || (r2 && PyArray_NDIM(r2) != 4) ||
+        (d2 && PyArray_NDIM(d2) != 4) || (q2 && PyArray_NDIM(q2) != 4)) {
         PyErr_SetString(PyExc_TypeError,
                 "Work arrays do not have 4 dimensions.");
         return NULL;
@@ -355,8 +389,14 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 
     /* Calculate the size of a single grid on every level of coarseness. */
     size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
-    size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
-    size2 = (size_t)PyArray_DIMS(d2)[1] * PyArray_DIMS(d2)[2] * PyArray_DIMS(d2)[3];
+    if (d1)
+        size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
+    else
+        size1 = (size_t)kin1->bc->size1[0] * kin1->bc->size1[1] * kin1->bc->size1[2];
+    if (d2)
+        size2 = (size_t)PyArray_DIMS(d2)[1] * PyArray_DIMS(d2)[2] * PyArray_DIMS(d2)[3];
+    else
+        size2 = (size_t)kin2->bc->size1[0] * kin2->bc->size1[1] * kin2->bc->size1[2];
 
     PyArrayObject* nresiduals = NULL;
     if (nresiduals_obj != NULL && nresiduals_obj != Py_None) {
@@ -384,12 +424,14 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
           "Arrays d0 and q0 do not have the same shape.");
         return NULL;
     }
-    if (!DIMS_SAME(d1, r1) || !DIMS_SAME(d1, q1)) {
+    if ((d1 && r1 && !DIMS_SAME(d1, r1)) || (d1 && q1 && !DIMS_SAME(d1, q1)) ||
+        (r1 && q1 && !DIMS_SAME(r1, q1))) {
         PyErr_SetString(PyExc_TypeError,
           "Arrays d1, q1, r1 do not have the same shape.");
         return NULL;
     }
-    if (!DIMS_SAME(d2, r2) || !DIMS_SAME(d2, q2)) {
+    if ((d2 && r2 && !DIMS_SAME(d2, r2)) || (d2 && q2 && !DIMS_SAME(d2, q2)) ||
+        (r2 && q2 && !DIMS_SAME(r2, q2))) {
         PyErr_SetString(PyExc_TypeError,
           "Arrays d2, q2, r2 do not have the same shape.");
         return NULL;
@@ -407,8 +449,12 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         return NULL;
     }
     if (nin != PyArray_DIMS(d0)[0] ||
-            nin != PyArray_DIMS(d1)[0] ||
-            nin != PyArray_DIMS(d2)[0]) {
+            (d1 && nin != PyArray_DIMS(d1)[0]) ||
+            (r1 && nin != PyArray_DIMS(r1)[0]) ||
+            (q1 && nin != PyArray_DIMS(q1)[0]) ||
+            (d2 && nin != PyArray_DIMS(d2)[0]) ||
+            (r2 && nin != PyArray_DIMS(r2)[0]) ||
+            (q2 && nin != PyArray_DIMS(q2)[0])) {
         PyErr_SetString(PyExc_TypeError,
           "Number of input grids does not match with work arrays.");
         return NULL;
@@ -447,13 +493,18 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #ifdef _OPENMP
     max_threads = omp_get_max_threads();
 #endif
-    bc_ensure_threads(rest0->bc, max_threads);
-    bc_ensure_threads(rest1->bc, max_threads);
-    bc_ensure_threads(intp1->bc, max_threads);
-    bc_ensure_threads(intp2->bc, max_threads);
-    bc_ensure_threads(kin0->bc, max_threads);
-    bc_ensure_threads(kin1->bc, max_threads);
-    bc_ensure_threads(kin2->bc, max_threads);
+    boundary_conditions* all_bcs[7] = {
+        rest0->bc, rest1->bc, intp1->bc, intp2->bc,
+        kin0->bc, kin1->bc, kin2->bc
+    };
+    int safe_threads = max_threads;
+    for (int i = 0; i < 7; i++) {
+        bc_ensure_threads(all_bcs[i], max_threads);
+        if (all_bcs[i]->global_maxsend > 0 && all_bcs[i]->nthread_bufs > 0)
+            safe_threads = std::min(safe_threads, all_bcs[i]->nthread_bufs);
+    }
+    if (safe_threads < 1)
+        safe_threads = 1;
 
     const size_t nd = real ? 1 : 2;
     const size_t n0 = size0 * nd;
@@ -464,12 +515,12 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const double* const nres_base = nresiduals ? DOUBLEP(nresiduals) : NULL;
     double* const d0_base = DOUBLEP(d0);
     double* const q0_base = DOUBLEP(q0);
-    double* const r1_base = DOUBLEP(r1);
-    double* const d1_base = DOUBLEP(d1);
-    double* const q1_base = DOUBLEP(q1);
-    double* const r2_base = DOUBLEP(r2);
-    double* const d2_base = DOUBLEP(d2);
-    double* const q2_base = DOUBLEP(q2);
+    double* const r1_base = r1 ? DOUBLEP(r1) : NULL;
+    double* const d1_base = d1 ? DOUBLEP(d1) : NULL;
+    double* const q1_base = q1 ? DOUBLEP(q1) : NULL;
+    double* const r2_base = r2 ? DOUBLEP(r2) : NULL;
+    double* const d2_base = d2 ? DOUBLEP(d2) : NULL;
+    double* const q2_base = q2 ? DOUBLEP(q2) : NULL;
 
     const double step4 = 4.0 * step;
     const double step16 = 16.0 * step;
@@ -481,34 +532,55 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             ph_f[k] = float_complex((float)ph[k].real(), (float)ph[k].imag());
     }
 
-    double fp32_scale = 1.0;
-    double fp32_inv_scale = 1.0;
+    std::vector<double> band_scale;
+    std::vector<double> band_inv_scale;
+    std::vector<char> band_zero;
     if (use_fp32 && nin > 0 && n0 > 0) {
-        const size_t total_elems = (size_t)nin * n0;
+        band_scale.assign(nin, 1.0);
+        band_inv_scale.assign(nin, 1.0);
+        band_zero.assign(nin, 0);
         const double* src_scan = nres_base ? nres_base : res_base;
-        double local_max = 0.0;
-        #pragma omp parallel for reduction(max:local_max) schedule(static)
-        for (size_t i = 0; i < total_elems; i++) {
-            double v = std::fabs(src_scan[i]);
-            if (v > local_max)
-                local_max = v;
+        std::vector<double> band_max(nin, 0.0);
+        for (int b = 0; b < nin; b++) {
+            const double* sb = src_scan + (size_t)b * n0;
+            double bmax = 0.0;
+            #pragma omp parallel for reduction(max:bmax) schedule(static) if(n0 > 4096)
+            for (size_t i = 0; i < n0; i++) {
+                double v = std::fabs(sb[i]);
+                if (v > bmax)
+                    bmax = v;
+            }
+            band_max[b] = bmax;
         }
-        double global_max = local_max;
+#ifdef PARALLEL
         if (kin0->bc->comm != MPI_COMM_NULL) {
-            MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX,
-                          kin0->bc->comm);
+            MPI_Allreduce(MPI_IN_PLACE, band_max.data(), nin, MPI_DOUBLE,
+                          MPI_MAX, kin0->bc->comm);
         }
-        if (global_max == 0.0) {
-            std::memset(d0_base, 0, total_elems * sizeof(double));
+#endif
+        bool all_zero = true;
+        for (int b = 0; b < nin; b++) {
+            double bmax = band_max[b];
+            if (bmax == 0.0) {
+                band_zero[b] = 1;
+            } else {
+                all_zero = false;
+                if (std::isfinite(bmax)) {
+                    band_scale[b] = bmax;
+                    band_inv_scale[b] = 1.0 / bmax;
+                }
+            }
+        }
+        if (all_zero) {
+            std::memset(d0_base, 0, (size_t)nin * n0 * sizeof(double));
             Py_RETURN_NONE;
-        }
-        if (std::isfinite(global_max)) {
-            fp32_scale = global_max;
-            fp32_inv_scale = 1.0 / global_max;
         }
     }
 
-    #pragma omp parallel
+    constexpr size_t MAX_RETAIN_FLOATS =
+        (64ULL * 1024ULL * 1024ULL) / sizeof(float);
+
+    #pragma omp parallel num_threads(safe_threads)
     {
         int nthreads, thread_id;
         int start, end;
@@ -540,12 +612,10 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 
             if (use_fp32) {
                 const size_t total_f = len0 + 3 * len1 + 3 * len2;
-                constexpr size_t MAX_RETAIN_FLOATS =
-                    (256ULL * 1024ULL * 1024ULL) / sizeof(float);
                 if (g_precond_f32_ws.data.size() < total_f) {
                     g_precond_f32_ws.data.resize(total_f);
-                } else if (g_precond_f32_ws.data.size() > MAX_RETAIN_FLOATS &&
-                           total_f * 4 < g_precond_f32_ws.data.size()) {
+                } else if (g_precond_f32_ws.data.capacity() > MAX_RETAIN_FLOATS &&
+                           total_f * 4 < g_precond_f32_ws.data.capacity()) {
                     std::vector<float>(total_f).swap(g_precond_f32_ws.data);
                 }
                 float* GPAW_RESTRICT buf0_f = g_precond_f32_ws.data.data();
@@ -556,22 +626,32 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 float* GPAW_RESTRICT d2_f = r2_f + len2;
                 float* GPAW_RESTRICT q2_f = d2_f + len2;
 
-                if (nres_base) {
-                    const double* GPAW_RESTRICT nresp = nres_base + off0;
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                    for (size_t i = 0; i < len0; i++) {
-                        float v = (float)(nresp[i] * fp32_inv_scale);
-                        buf0_f[i] = (std::fabs(v) < 1e-30f) ? 0.0f : v;
+                auto flush_denorm = [](float v) -> float {
+                    return (std::fabs(v) < 1e-30f) ? 0.0f : v;
+                };
+
+                for (int m = 0; m < nb; m++) {
+                    const size_t moff = (size_t)m * n0;
+                    float* GPAW_RESTRICT dst_f = buf0_f + moff;
+                    if (band_zero[b0 + m]) {
+                        std::memset(dst_f, 0, n0 * sizeof(float));
+                        continue;
                     }
-                } else {
+                    const double inv_s = band_inv_scale[b0 + m];
+                    if (nres_base) {
+                        const double* GPAW_RESTRICT nresp = nres_base + off0 + moff;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                    for (size_t i = 0; i < len0; i++) {
-                        float v = (float)(-resp[i] * fp32_inv_scale);
-                        buf0_f[i] = (std::fabs(v) < 1e-30f) ? 0.0f : v;
+                        for (size_t i = 0; i < n0; i++)
+                            dst_f[i] = flush_denorm((float)(nresp[i] * inv_s));
+                    } else {
+                        const double* GPAW_RESTRICT r_m = resp + moff;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                        for (size_t i = 0; i < n0; i++)
+                            dst_f[i] = flush_denorm((float)(-r_m[i] * inv_s));
                     }
                 }
 
@@ -583,7 +663,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len1; i++)
-                    d1_f[i] = step4_f * r1_f[i];
+                    d1_f[i] = flush_denorm(step4_f * r1_f[i]);
 
                 apply_worker_f(kin1, nb, d1_f, q1_f, real, ph_f_ptr, thread_id);
 
@@ -591,7 +671,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len1; i++)
-                    q1_f[i] -= r1_f[i];
+                    q1_f[i] = flush_denorm(q1_f[i] - r1_f[i]);
 
                 transapply_worker_f(rest1, nb, q1_f, r2_f, real, ph_f_ptr,
                                     thread_id);
@@ -600,7 +680,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len2; i++)
-                    d2_f[i] = step16_f * r2_f[i];
+                    d2_f[i] = flush_denorm(step16_f * r2_f[i]);
 
                 apply_worker_f(kin2, nb, d2_f, q2_f, real, ph_f_ptr, thread_id);
 
@@ -608,7 +688,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len2; i++)
-                    d2_f[i] -= step16_f * (q2_f[i] - r2_f[i]);
+                    d2_f[i] = flush_denorm(d2_f[i] - step16_f * (q2_f[i] - r2_f[i]));
 
                 transapply_worker_f(intp2, nb, d2_f, q1_f, real, ph_f_ptr,
                                     thread_id);
@@ -617,7 +697,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len1; i++)
-                    d1_f[i] -= q1_f[i];
+                    d1_f[i] = flush_denorm(d1_f[i] - q1_f[i]);
 
                 apply_worker_f(kin1, nb, d1_f, q1_f, real, ph_f_ptr, thread_id);
 
@@ -625,16 +705,22 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #pragma omp simd
 #endif
                 for (size_t i = 0; i < len1; i++)
-                    d1_f[i] = step4_f * (q1_f[i] - r1_f[i]) - d1_f[i];
+                    d1_f[i] = flush_denorm(step4_f * (q1_f[i] - r1_f[i]) - d1_f[i]);
 
                 transapply_worker_f(intp1, nb, d1_f, buf0_f, real, ph_f_ptr,
                                     thread_id);
 
+                for (int m = 0; m < nb; m++) {
+                    const size_t moff = (size_t)m * n0;
+                    const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
+                    const float* GPAW_RESTRICT src_f = buf0_f + moff;
+                    double* GPAW_RESTRICT dst_d = d0p + moff;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (size_t i = 0; i < len0; i++)
-                    d0p[i] = (double)buf0_f[i] * fp32_scale;
+                    for (size_t i = 0; i < n0; i++)
+                        dst_d[i] = (double)src_f[i] * s;
+                }
 
                 apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
                              d0_base, q0_base, real, ph);
@@ -747,6 +833,9 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #endif
             for (size_t i = 0; i < len0; i++)
                 d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
+        }
+        if (use_fp32 && g_precond_f32_ws.data.capacity() > MAX_RETAIN_FLOATS) {
+            std::vector<float>().swap(g_precond_f32_ws.data);
         }
     }
 

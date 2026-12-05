@@ -10,7 +10,7 @@ from gpaw import debug
 # from gpaw.typing import Array2D
 from gpaw.core import PWDesc  # , PWArray
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import as_np
+from gpaw.gpu import as_np, cupy_is_fake
 from gpaw.new import prod, tracectx  # , trace
 from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
@@ -45,6 +45,22 @@ def _gpu_free_vram_bytes(xp) -> int:
         return max(256 * 1024**2, int(free_bytes))
     except Exception:
         return 4 * 1024**3
+
+
+def _align_pw_blocksize(target: int, S: int, max_allowed: int) -> int:
+    """Align PW blocksize to a multiple or divisor of domain size S."""
+    if S <= 1 or S > 128:
+        return min(target, max_allowed) if max_allowed > 0 else target
+    aligned = ((max(1, target) + S - 1) // S) * S
+    if aligned <= max_allowed:
+        return aligned
+    mult = (max_allowed // S) * S
+    if mult >= S:
+        return mult
+    for d in range(min(S, max_allowed), 0, -1):
+        if S % d == 0:
+            return d
+    return max(1, max_allowed)
 
 
 class PPCG(PWFDEigensolver):
@@ -158,30 +174,33 @@ class PPCG(PWFDEigensolver):
             if xp is not np else 0)
 
         if self.max_blocksize is None:
+            S = (self.wf_grid.comm.size
+                 if isinstance(self.wf_grid, PWDesc) else 1)
             if xp is np:
-                self.max_blocksize = 32
-                if isinstance(self.wf_grid, PWDesc):
-                    S = self.wf_grid.comm.size
-                    if 1 < S <= 64:
-                        self.max_blocksize = int(
-                            np.ceil(self.max_blocksize / S)) * S
+                raw_mem = (self.max_buffer_mem
+                           if self.max_buffer_mem is not None
+                           else self._raw_max_buffer_mem)
+                cpu_budget = max(512 * 1024**2, raw_mem or 512 * 1024**2)
+                max_allowed = max(32, cpu_budget // max(1, 5 * band_bytes_one))
+                self.max_blocksize = _align_pw_blocksize(32, S, max_allowed)
             else:
                 vram_budget = min(
                     4 * 1024**3, max(256 * 1024**2, free_vram // 4))
                 cap = max(
                     1, min(512, vram_budget // max(1, 5 * band_bytes_one)))
-                if isinstance(self.wf_grid, PWDesc):
-                    S = self.wf_grid.comm.size
-                    if 1 < S <= 64:
-                        if cap >= S:
-                            cap = (cap // S) * S
-                        elif 5 * S * band_bytes_one <= vram_budget:
-                            cap = S
+                if S > 1:
+                    if cap >= S:
+                        cap = (cap // S) * S
+                    elif 5 * S * band_bytes_one <= vram_budget:
+                        cap = S
+                    else:
+                        cap = _align_pw_blocksize(cap, S, cap)
                 self.max_blocksize = cap
         elif isinstance(self.wf_grid, PWDesc):
             S = self.wf_grid.comm.size
-            if 1 < S <= 64:
-                self.max_blocksize = int(np.ceil(self.max_blocksize / S)) * S
+            if 1 < S <= 128:
+                self.max_blocksize = int(
+                    np.ceil(self.max_blocksize / S)) * S
 
         super()._initialize(ibzwfs)
         band_bytes = float(b) * band_bytes_one
@@ -218,6 +237,8 @@ class PPCG(PWFDEigensolver):
         self._HPbuf_abi = None
         self._buff_bX_buf = None
         self._Hbuff_bX_buf = None
+        self._hs_allreduce_buf = None
+        self._eye_fallback_cache: dict[tuple, object] = {}
         self._block_matrices: dict[tuple[int, int], tuple] = {}
 
         band_comm = ibzwfs.band_comm
@@ -308,6 +329,15 @@ class PPCG(PWFDEigensolver):
                   MBuf_S_off, MBuf_S_diag, MBuf_H_bb)
         self._block_matrices[key] = cached
         return cached
+
+    def _get_eye_fallback(self, block: int, nblocks: int, dtype, xp):
+        key = (block, nblocks, dtype)
+        fb = self._eye_fallback_cache.get(key)
+        if fb is None:
+            fb = xp.zeros((block, nblocks), dtype=dtype)
+            fb[:, :block] = xp.eye(block, dtype=dtype)
+            self._eye_fallback_cache[key] = fb
+        return fb
 
     def iterate1(self,
                  wfs: PWFDWaveFunctions,
@@ -472,7 +502,13 @@ class PPCG(PWFDEigensolver):
                 else (psit_nX.dims[0] + band_comm.size - 1) // band_comm.size
 
             with tracectx('Block-diagonal Update'):
-                new_eigs_n = np.zeros_like(wfs.myeig_n)  # New eigenvalues
+                if xp is np:
+                    new_eigs_n = np.zeros_like(wfs.myeig_n)  # New eigenvalues
+                else:
+                    myeig_xp = xp.asarray(wfs.myeig_n)
+                    new_eigs_xp = xp.zeros_like(myeig_xp)
+                    all_ok_dev = (True if cupy_is_fake
+                                  else xp.ones((), dtype=bool))
                 for j in range(0, loop_limit, self.max_blocksize):
                     s0 = min(j, active_bands)
                     s1 = min(j + self.max_blocksize, active_bands)
@@ -550,24 +586,11 @@ class PPCG(PWFDEigensolver):
                         S_bb[block:nblocks, block:nblocks] += \
                             buffer_bb[block:nblocks, block:nblocks]
 
-                    if domain_comm.size > 1:
-                        domain_comm.sum(S_bb[block:nblocks])
-
-                    # Scale the diagonal elements, to improve numerical
-                    # stability. Here, we use the expontent -0.25, which
-                    # makes the diagonal elements closer to 1, by the a
-                    # factor of sqrt(X), with X being the previous diagonal.
-                    # This value performed best of the ones attempted.
-                    diag_scale_b = xp.diag(S_bb)[block:]**(-0.25)
-                    S_bb[block:, :] *= diag_scale_b[:, None]
-                    S_bb[block:, block:] *= diag_scale_b[None, :]
-                    buff_mat[block:nblocks, :] *= diag_scale_b[:, None]
-                    Pbuf_mat[block:nblocks, :] *= diag_scale_b[:, None]
-
+                    # Compute Ht and H_bb on unscaled buff_bn so S_bb and H_bb
+                    # can share a single fused domain_comm allreduce per block:
                     if i > 0 and self.include_cg and self.maintain_hp:
                         Ht(buff_b2, out=Hbuff_b)
-                        Hbuff_mat[block:m] = (
-                            HP_mat[block_slice] * diag_scale_b[block:, None])
+                        Hbuff_mat[block:m] = HP_mat[block_slice]
                     else:
                         Ht(buff_bn, out=Hbuff_m)
                     dH(Pbuf_bn, out_ani=HPbuf_m)
@@ -583,57 +606,101 @@ class PPCG(PWFDEigensolver):
                         symmetric=False, beta=1, opb='C')
                     if self.promote_inner_dtype:
                         H_bb[block:nblocks] += buffer_bb[block:nblocks]
+
                     if domain_comm.size > 1:
-                        domain_comm.sum(H_bb[block:nblocks])
+                        mn = m * nblocks
+                        need_ar = 2 * mn
+                        if (self._hs_allreduce_buf is None or
+                                self._hs_allreduce_buf.size < need_ar or
+                                self._hs_allreduce_buf.dtype != S_bb.dtype):
+                            self._hs_allreduce_buf = xp.empty(
+                                2 * self.nblocksizes * self.nblocksizes,
+                                dtype=S_bb.dtype)
+                        ar_buf = self._hs_allreduce_buf[:need_ar]
+                        ar_buf[:mn] = S_bb[block:nblocks].ravel()
+                        ar_buf[mn:] = H_bb[block:nblocks].ravel()
+                        domain_comm.sum(ar_buf)
+                        S_bb[block:nblocks] = ar_buf[:mn].reshape(
+                            (m, nblocks))
+                        H_bb[block:nblocks] = ar_buf[mn:].reshape(
+                            (m, nblocks))
+
+                    # Scale the diagonal elements, to improve numerical
+                    # stability. Here, we use the exponent -0.25, which
+                    # makes the diagonal elements closer to 1, by a
+                    # factor of sqrt(X), with X being the previous diagonal.
+                    diag_scale_b = xp.diag(S_bb)[block:]**(-0.25)
+                    S_bb[block:, :] *= diag_scale_b[:, None]
+                    S_bb[block:, block:] *= diag_scale_b[None, :]
+                    H_bb[block:, :] *= diag_scale_b[:, None]
+                    H_bb[block:, block:] *= diag_scale_b[None, :]
+                    buff_mat[block:nblocks, :] *= diag_scale_b[:, None]
+                    Pbuf_mat[block:nblocks, :] *= diag_scale_b[:, None]
 
                     H_bb[:block, :block] = 0
-                    H_bb.ravel()[:block * nblocks:nblocks + 1] = xp.asarray(
-                        wfs.myeig_n[block_slice])
+                    if xp is np:
+                        H_bb.ravel()[:block * nblocks:nblocks + 1] = (
+                            wfs.myeig_n[block_slice])
+                    else:
+                        H_bb.ravel()[:block * nblocks:nblocks + 1] = (
+                            myeig_xp[block_slice])
                     S_bb[:block, :block] = 0
                     S_bb.ravel()[:block * nblocks:nblocks + 1] = 1.0
                     MS_bb.tril2full()
 
-                    if nblocks > 2 * block:
-                        with tracectx('eigvalsh', gpu=xp is not np):
-                            eps = (np.finfo(psit_nX.data.dtype).eps *
-                                   nblocks**0.5)
-                            try:
-                                if not bool(as_np(xp.isfinite(S_bb).all())):
-                                    pos_def = False
-                                else:
-                                    if xp is np:
+                    if xp is np:
+                        if nblocks > 2 * block:
+                            with tracectx('eigvalsh'):
+                                eps = (np.finfo(psit_nX.data.dtype).eps *
+                                       nblocks**0.5)
+                                try:
+                                    if not bool(np.isfinite(S_bb).all()):
+                                        pos_def = False
+                                    else:
                                         min_eig = float(sla.eigvalsh(
                                             S_bb, subset_by_index=[0, 0],
                                             check_finite=False)[0])
-                                    else:
-                                        min_eig = float(
-                                            as_np(xp.linalg.eigvalsh(S_bb))[0])
-                                    pos_def = (not np.isnan(min_eig) and
-                                               min_eig >= eps)
+                                        pos_def = (not np.isnan(min_eig) and
+                                                   min_eig >= eps)
+                                except np.linalg.LinAlgError:
+                                    pos_def = False
+                            if not pos_def:
+                                nblocks = 2 * block
+                                MH_bb = Matrix(M=nblocks, N=nblocks,
+                                               data=H_bb[:nblocks, :nblocks],
+                                               xp=xp)
+                                MS_bb = Matrix(M=nblocks, N=nblocks,
+                                               data=S_bb[:nblocks, :nblocks],
+                                               xp=xp)
+                                eig_b = MH_bb.eigh(MS_bb)
+                            elif is_complex_inner:
+                                eig_b = MH_bb.eigh(MS_bb, limit=block)
+                            else:
+                                eig_b = MH_bb.eigh(MS_bb)
+                        else:
+                            eig_b = MH_bb.eigh(MS_bb)
+                    else:
+                        if nblocks > 2 * block:
+                            H_2b_save = H_bb[:2 * block, :2 * block].copy()
+                            S_2b_save = S_bb[:2 * block, :2 * block].copy()
+                            try:
+                                eig_b = MH_bb.eigh(MS_bb)
                             except (np.linalg.LinAlgError,
                                     getattr(xp.linalg, 'LinAlgError',
                                             np.linalg.LinAlgError)):
-                                pos_def = False
-                        if not pos_def:
-                            # Insufficient numerical precision for CG,
-                            # thus we only do the steepest descent step
-                            nblocks = 2 * block
-                            MH_bb = Matrix(M=nblocks, N=nblocks,
-                                           data=H_bb[:nblocks,
-                                                     :nblocks],
-                                           xp=xp)
-                            MS_bb = Matrix(M=nblocks, N=nblocks,
-                                           data=S_bb[:nblocks,
-                                                     :nblocks],
-                                           xp=xp)
-                            eig_b = MH_bb.eigh(MS_bb)
-                        elif xp is np and is_complex_inner:
-                            eig_b = MH_bb.eigh(MS_bb, limit=block)
+                                nblocks = 2 * block
+                                H_bb[:nblocks, :nblocks] = H_2b_save
+                                S_bb[:nblocks, :nblocks] = S_2b_save
+                                MH_bb = Matrix(M=nblocks, N=nblocks,
+                                               data=H_bb[:nblocks, :nblocks],
+                                               xp=xp)
+                                MS_bb = Matrix(M=nblocks, N=nblocks,
+                                               data=S_bb[:nblocks, :nblocks],
+                                               xp=xp)
+                                eig_b = MH_bb.eigh(MS_bb)
                         else:
-                            # Do the full PPCG update
                             eig_b = MH_bb.eigh(MS_bb)
-                    else:
-                        eig_b = MH_bb.eigh(MS_bb)
+
                     if self.promote_inner_dtype:
                         buffer_bb[:block, :nblocks] = (
                             H_bb[:block, :nblocks] if is_real_inner
@@ -643,16 +710,40 @@ class PPCG(PWFDEigensolver):
                         cmin = H_bb[:block, :nblocks]
                     else:
                         cmin = H_bb[:block, :nblocks].conj()
-                    if not xp.isfinite(cmin).all():
-                        break_after_update = True
-                        new_eigs_n[block_slice] = wfs.myeig_n[block_slice]
-                        continue
-                    new_eigs_n[block_slice] = as_np(eig_b[:block])
+
+                    if xp is np:
+                        if not np.isfinite(cmin).all():
+                            break_after_update = True
+                            new_eigs_n[block_slice] = wfs.myeig_n[block_slice]
+                            continue
+                        new_eigs_n[block_slice] = eig_b[:block]
+                    else:
+                        eye_fb = self._get_eye_fallback(
+                            block, nblocks, cmin.dtype, xp)
+                        if cupy_is_fake:
+                            ok = (bool(xp.isfinite(cmin).all()) and
+                                  float(xp.max(xp.abs(cmin))) < 1e8)
+                            if not ok:
+                                all_ok_dev = False
+                                cmin = eye_fb
+                                new_eigs_xp[block_slice] = (
+                                    myeig_xp[block_slice])
+                            else:
+                                new_eigs_xp[block_slice] = eig_b[:block]
+                        else:
+                            ok_dev = (xp.isfinite(cmin).all() &
+                                      (xp.max(xp.abs(cmin)) < 1e8))
+                            all_ok_dev &= ok_dev
+                            cmin = xp.where(ok_dev, cmin, eye_fb)
+                            new_eigs_xp[block_slice] = xp.where(
+                                ok_dev, eig_b[:block], myeig_xp[block_slice])
 
                     update_cg = (
                         self.include_cg and
                         not ((self.allow_dynamic_breakout and
                               break_after_update) or i >= self.niter - 1))
+                    if update_cg and self.maintain_hp and has_X:
+                        Hbuff_mat[:m] *= diag_scale_b[:, None]
                     with tracectx('rotations', gpu=xp is not np):
                         is_slice = isinstance(block_slice, slice)
                         if is_slice and use_direct_mmm:
@@ -726,6 +817,13 @@ class PPCG(PWFDEigensolver):
                                     cmin @ buff_mat[:nblocks])
                                 P_mat[block_slice] = (
                                     cmin @ Pbuf_mat[:nblocks])
+
+            if xp is not np:
+                new_eigs_n = as_np(new_eigs_xp)
+                ok_final = (all_ok_dev if cupy_is_fake
+                            else bool(as_np(all_ok_dev)))
+                if not ok_final:
+                    break_after_update = True
 
             if band_comm.size > 1:
                 wfs.eig_n[:] = 0

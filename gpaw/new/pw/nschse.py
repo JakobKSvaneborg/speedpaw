@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import warnings
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
@@ -12,8 +13,9 @@ import numpy as np
 from ase.units import Ha
 
 from gpaw.core import PWArray, PWDesc, UGArray
-from gpaw.core.atom_arrays import AtomArrays
-from gpaw.mpi import broadcast
+from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
+                                   AtomDistribution)
+from gpaw.mpi import serial_comm
 from gpaw.new import zips as zip
 from gpaw.new.brillouin import MonkhorstPackKPoints
 from gpaw.new.c import add_to_density
@@ -25,6 +27,7 @@ from gpaw.new.pwfd.ibzwfs import PWFDIBZWaveFunctions
 from gpaw.new.xc import create_functional
 from gpaw.setup import Setups
 from gpaw.utilities import pack_density, unpack_hermitian
+from gpaw.utilities.blas import mmm
 
 if TYPE_CHECKING:
     from gpaw.dft import DFT
@@ -66,7 +69,17 @@ class NonSelfConsistentHybridXCCalculator:
         self.delta_aiiL = [setup.Delta_iiL for setup in setups]
         self.nbzk = len(ibzwfs.ibz.bz)
         xp = np
-        self.plan = self.grid.fft_plans(xp=xp)
+        bytes_per_grid = max(
+            1,
+            int(np.prod(self.grid.size_c)) * np.dtype(ibzwfs.dtype).itemsize)
+        batch_b = max(1, min(16, (32 * 1024**2) // bytes_per_grid))
+        self.plan = self.grid.fft_plans(xp=xp, blocksize=batch_b)
+        self._ghat_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._ghat_cache_maxsize = 512
+        self._serial_atom_layout = AtomArraysLayout(
+            [setup.ni for setup in setups],
+            AtomDistribution.from_number_of_atoms(len(setups), serial_comm),
+            dtype=ibzwfs.dtype)
 
         self.mypsits, self.nocc = ibz2bz(
             ibzwfs, setups, relpos_ac, self.grid, self.plan, self.log)
@@ -148,23 +161,58 @@ class NonSelfConsistentHybridXCCalculator:
         eig_isn = []  # self-consistent DFT eigenvalues
         dxc_isn = []  # DFT eigenvalue changes
         dhyb_isn = []  # Hybrid eigenvalue changes
+        pw_base = next(iter(ibzwfs)).psit_nX.desc
         for i, k in enumerate(ibz_indices):
             eig_sn = []
             dxc_sn = []
             dhyb_sn = []
             for spin in range(ibzwfs.nspins):
-                data = None
                 tb -= time()
-                if ibzwfs.rank_ks[k, spin] == kpt_comm.rank:
+                root_rank = int(comm_rank_is[i, spin])
+                if comm.size == 1:
                     wfs = ibzwfs._get_wfs(k, spin).collect_bands_and_domain(
                         na, nb)
-                    if wfs is not None:
-                        data = (wfs.psit_nX,
-                                wfs.P_ani,
-                                wfs.eig_n * Ha,
-                                spin)
-                psit_nG, P_ani, eig_n, spin = broadcast(
-                    data, comm_rank_is[i, spin], comm=comm)
+                    assert wfs is not None
+                    psit_nG = wfs.psit_nX
+                    P_ani = wfs.P_ani
+                    eig_n = wfs.eig_n * Ha
+                else:
+                    meta = np.empty(6, dtype=np.float64)
+                    psit_nG = None
+                    P_ani = None
+                    eig_n = None
+                    if ibzwfs.rank_ks[k, spin] == kpt_comm.rank:
+                        wfs = ibzwfs._get_wfs(
+                            k, spin).collect_bands_and_domain(na, nb)
+                        if wfs is not None:
+                            psit_nG = wfs.psit_nX[:]
+                            P_ani = AtomArrays(
+                                wfs.P_ani.layout,
+                                dims=(len(wfs.P_ani.data),),
+                                data=np.ascontiguousarray(wfs.P_ani.data))
+                            eig_n = np.ascontiguousarray(
+                                wfs.eig_n * Ha, dtype=np.float64)
+                            meta[0] = float(len(psit_nG))
+                            meta[1:4] = psit_nG.desc.kpt_c
+                            meta[4] = float(spin)
+                            meta[5] = float(psit_nG.desc.ecut)
+                    comm.broadcast(meta, root_rank)
+                    n_loc = int(round(meta[0]))
+                    kpt_c = meta[1:4]
+                    spin = int(round(meta[4]))
+                    ecut = float(meta[5])
+                    if comm.rank != root_rank:
+                        pw_k = pw_base.new(
+                            ecut=ecut, kpt=kpt_c, comm=serial_comm)
+                        psit_nG = pw_k.empty(n_loc)
+                        P_ani = self._serial_atom_layout.empty(n_loc)
+                        eig_n = np.empty(n_loc, dtype=np.float64)
+                    assert (psit_nG is not None and P_ani is not None and
+                            eig_n is not None)
+                    if n_loc > 0:
+                        comm.broadcast(psit_nG.data, root_rank)
+                        comm.broadcast(P_ani.data, root_rank)
+                        comm.broadcast(eig_n, root_rank)
                 tb += time()
                 eig_sn.append(eig_n)
                 dxc_n, dhyb_n = self.calculate_one_kpt(psit_nG, P_ani, spin)
@@ -228,6 +276,22 @@ class NonSelfConsistentHybridXCCalculator:
 
         return dxc_n * Ha, dhyb_n * Ha
 
+    def _get_ghat(self, pw: PWDesc):
+        is_real = np.issubdtype(pw.dtype, np.floating)
+        key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype)
+        cached = self._ghat_cache.get(key)
+        if cached is not None:
+            self._ghat_cache.move_to_end(key)
+            return cached
+        ghat_aLG = self.setups.create_compensation_charges(pw, self.relpos_ac)
+        ghat_aLG._lazy_init()
+        ghat_GA = ghat_aLG._lfc.expand(cc=not is_real)
+        cached = (ghat_aLG, ghat_GA)
+        self._ghat_cache[key] = cached
+        if len(self._ghat_cache) > self._ghat_cache_maxsize:
+            self._ghat_cache.popitem(last=False)
+        return cached
+
     def _exx_part(self,
                   pw: PWDesc,
                   v_G: np.ndarray,
@@ -238,27 +302,52 @@ class NonSelfConsistentHybridXCCalculator:
         ut1_nR = psit1.ut_nR
         Q1_aniL = psit1.Q_aniL
         f1_n = psit1.f_n
-        phase_a = np.exp(-2j * np.pi * (self.relpos_ac @ pw.kpt_c))
-        ghat_aLG = self.setups.create_compensation_charges(
-            pw, self.relpos_ac)
-        e_n = np.zeros(len(ut2_nR))
+        is_real = np.issubdtype(pw.dtype, np.floating)
+        ghat_aLG, ghat_GA = self._get_ghat(pw)
+        N2 = len(ut2_nR)
+        e_n = np.zeros(N2)
+        if N2 == 0:
+            return e_n
+        Q_anL = ghat_aLG.layout.empty(N2)
+        rhot_nG = pw.empty(N2)
+        eikR_a = ghat_aLG._lfc.eikR_a
+        B = self.plan.blocksize or 1
+        tmp_Q = self.plan.tmp_Q
+        tmp_R = self.plan.tmp_R
+        grid_shape = tmp_Q.shape[-3:]
+        NR = int(np.prod(grid_shape))
+        NG = pw.myshape[0]
+        Q_G = pw.indices(grid_shape)
         for n1, ut1_R in enumerate(ut1_nR.data):
-            rhot_nR = ut2_nR.copy()
-            rhot_nR.data *= ut1_R.conj()
-            Q_anL = {}
-            if 1:
-                for a, Q1_niL in Q1_aniL.items():
-                    Q_anL[a] = P2_ani[a] @ Q1_niL[n1]
-                rhot_nG = pw.empty(len(rhot_nR))
-                rhot_nR.fft(out=rhot_nG, plan=self.plan)
-                ghat_aLG.add_to(rhot_nG, Q_anL)
+            f1 = f1_n[n1]
+            if f1 == 0.0:
+                continue
+            for a, Q1_niL in Q1_aniL.items():
+                Q_anL[a] = P2_ani[a] @ Q1_niL[n1] * eikR_a[a].conj()
+            ut1_conj = ut1_R if is_real else ut1_R.conj()
+            for b1 in range(0, N2, B):
+                b2 = min(b1 + B, N2)
+                ny = b2 - b1
+                tmp_yR = (tmp_R[:ny] if self.plan.blocksize is not None
+                          else tmp_R[np.newaxis])
+                tmp_yQ = (tmp_Q[:ny] if self.plan.blocksize is not None
+                          else tmp_Q[np.newaxis])
+                tmp_yR[:] = ut2_nR.data[b1:b2]
+                tmp_yR *= ut1_conj
+                self.plan.fft(ny if self.plan.blocksize is not None else None)
+                rhot_nG.data[b1:b2] = (
+                    tmp_yQ.reshape((ny, -1))[:, Q_G] * (1.0 / NR))
+            if is_real:
+                mmm(1.0 / pw.dv, Q_anL.data, 'N', ghat_GA, 'T',
+                    1.0, rhot_nG.data.view(float))
             else:
-                for a, Q1_niL in Q1_aniL.items():
-                    Q_anL[a] = P2_ani[a] @ Q1_niL[n1] * phase_a[a]
-                self.ghat_aLR.add_to(rhot_nR, Q_anL)
-                rhot_nG = pw.empty(len(rhot_nR))
-                rhot_nR.fft(out=rhot_nG, plan=self.plan)
-            e_n += rhot_nG.norm2('weighted', v_G) * f1_n[n1]
+                mmm(1.0 / pw.dv, Q_anL.data, 'N', ghat_GA, 'C',
+                    1.0, rhot_nG.data)
+            rhot_xGz = rhot_nG.data.view(float).reshape((N2, NG, 2))
+            e_cur = np.einsum('xGz, xGz, G -> x', rhot_xGz, rhot_xGz, v_G)
+            if is_real and NG > 0:
+                e_cur = 2.0 * e_cur - rhot_nG.data[:, 0].real**2 * v_G[0]
+            e_n += e_cur * (pw.dv * f1)
         return e_n
 
     def _semi_local_xc_parts(self,

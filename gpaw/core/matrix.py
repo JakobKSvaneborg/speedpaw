@@ -7,6 +7,7 @@ from typing import Literal, overload
 
 import numpy as np
 import scipy.linalg as sla
+import scipy.linalg.blas as sblas
 
 import gpaw.cgpaw as cgpaw
 import gpaw.utilities.blas as blas
@@ -531,7 +532,8 @@ class Matrix(XP):
     def eighl(self,
               L: Matrix,
               comm2: MPIComm = serial_comm,
-              parallel_size_limit=500) -> Array1D:
+              parallel_size_limit=500,
+              n_vecs: int | None = None) -> Array1D:
         """Solve generalized eigenvalue problem.
 
         With `H` being self, we solve for the eigenvectors `C` and the
@@ -556,19 +558,93 @@ class Matrix(XP):
         assert M == N
         comm = self.dist.comm
         H = self
+        nv = M if n_vecs is None else min(n_vecs, M)
+        eig_len = M if n_vecs is None else nv
+
+        if M == 0:
+            return self.xp.empty(0)
+
+        if self.xp is cp and comm.size == 1:
+            if comm2.rank == 0:
+                eig_n = self.dist.eighl(H, L, n_vecs=n_vecs)
+            else:
+                eig_n = cp.empty(eig_len)
+            comm2.broadcast(eig_n, 0)
+            comm2.broadcast(H.data, 0)
+            return eig_n
 
         if comm2.rank == 0:
-            LH = L.multiply(H)
-            LH.multiply(L, opb='C', out=H)
-            if M > parallel_size_limit:
-                r, c, b = suggest_blocking(M, comm.size)
-                eig_n = H.eigh(scalapack=(comm, r, c, b))
+            use_trmm = (
+                self.xp is np and
+                self.dist.all_data_on_rank_zero and
+                self.dtype in (np.float64, np.complex128))
+            if use_trmm:
+                if comm.rank == 0 and (
+                        H.data.flags.c_contiguous and
+                        L.data.flags.c_contiguous):
+                    trmm = (sblas.dtrmm if self.dtype == np.float64
+                            else sblas.ztrmm)
+                    ta = 1 if self.dtype == np.float64 else 2
+                    # Row-major H <- L @ H via column-major H.T <- H.T @ L.T
+                    trmm(1.0, L.data.T, H.data.T,
+                         side=1, lower=0, trans_a=0, overwrite_b=1)
+                    # Row-major H <- H @ L^H via column-major H.T <- L^* @ H.T
+                    trmm(1.0, L.data.T, H.data.T,
+                         side=0, lower=0, trans_a=ta, overwrite_b=1)
+                if M > parallel_size_limit and comm.size > 1:
+                    r, c, b = suggest_blocking(M, comm.size)
+                    eig_n = H.eigh(scalapack=(comm, r, c, b),
+                                   limit=nv if n_vecs is not None else None)
+                else:
+                    eig_n = H.eigh()
+                    if n_vecs is not None:
+                        eig_n = eig_n[:nv]
+                if comm.rank == 0 and nv > 0:
+                    if (H.data.flags.c_contiguous and
+                            L.data.flags.c_contiguous):
+                        trmm = (sblas.dtrmm if self.dtype == np.float64
+                                else sblas.ztrmm)
+                        ta = 1 if self.dtype == np.float64 else 2
+                        W = np.ascontiguousarray(H.data[:nv, :].T)
+                        trmm(1.0, L.data.T, W.T,
+                             side=1, lower=0, trans_a=ta, overwrite_b=1)
+                        H.data[:, :nv] = W
+                    else:
+                        H.data[:, :nv] = L.data.T.conj() @ H.data[:nv, :].T
             else:
-                eig_n = H.eigh()
-            L.multiply(H, opa='C', opb='T', out=LH)
-            H.data[:] = LH.data
+                LH = L.multiply(H)
+                LH.multiply(L, opb='C', out=H)
+                if M > parallel_size_limit:
+                    r, c, b = suggest_blocking(M, comm.size)
+                    eig_n = H.eigh(scalapack=(comm, r, c, b),
+                                   limit=nv if n_vecs is not None else None)
+                else:
+                    eig_n = H.eigh()
+                    if n_vecs is not None:
+                        eig_n = eig_n[:nv]
+                if (nv < M and nv > 0 and self.xp is np and HAS_SCALAPACK and
+                        isinstance(H.dist, BLACSDistribution)):
+                    H_sub = Matrix(nv, M, dtype=H.dtype,
+                                   dist=(comm, H.dist.rows, H.dist.columns))
+                    ctx = int(H.dist.desc[1])
+                    cgpaw.scalapack_redist(H.dist.desc, H_sub.dist.desc,
+                                           H.data, H_sub.data,
+                                           M, nv, 1, 1, 1, 1, ctx, 'G')
+                    C_out = Matrix(M, nv, dtype=H.dtype,
+                                   dist=(comm, H.dist.rows, H.dist.columns,
+                                         H.dist.br, nv))
+                    L.multiply(H_sub, opa='C', opb='T', out=C_out)
+                    if H.dist.columns == 1:
+                        H.data[:, :nv] = C_out.data
+                    else:
+                        cgpaw.scalapack_redist(C_out.dist.desc, H.dist.desc,
+                                               C_out.data, H.data,
+                                               nv, M, 1, 1, 1, 1, ctx, 'G')
+                else:
+                    L.multiply(H, opa='C', opb='T', out=LH)
+                    H.data[:] = LH.data
         else:
-            eig_n = np.empty(M)
+            eig_n = self.xp.empty(eig_len)
 
         comm2.broadcast(eig_n, 0)
         comm2.broadcast(H.data, 0)
@@ -1044,6 +1120,21 @@ class _ElpaMatrixDesc:
         assert array.shape == self.shape
 
 
+_elpa_cache: dict[tuple, LibElpa] = {}
+
+
+def _get_elpa(H: Matrix, limit: int | None) -> LibElpa:
+    dist = H.dist
+    key = (int(dist.desc[1]), H.shape, dist.shape, dist.br, dist.bc, limit)
+    elpa = _elpa_cache.get(key)
+    if elpa is None:
+        if len(_elpa_cache) >= 8:
+            _elpa_cache.pop(next(iter(_elpa_cache)))
+        elpa = LibElpa(_ElpaMatrixDesc(H), nev=limit)
+        _elpa_cache[key] = elpa
+    return elpa
+
+
 def eigh_parallel(H: Matrix,
                   S: Matrix | None,
                   eigs: np.ndarray,
@@ -1063,8 +1154,7 @@ def eigh_parallel(H: Matrix,
         if not cc and np.issubdtype(H.dtype, np.complexfloating):
             np.negative(array.imag, array.imag)
         eigs0 = np.empty(H.shape[0])
-        desc = _ElpaMatrixDesc(H)
-        elpa = LibElpa(desc, nev=limit)
+        elpa = _get_elpa(H, limit)
         if S is None:
             elpa.diagonalize(array, H.data, eigs0)
         else:
@@ -1230,7 +1320,7 @@ class CuPyDistribution(MatrixDistribution):
         options.inplace = True
         eigs[:], _ = diagonalizer.eigh(H, options)
 
-    def eighl(self, H, L):
+    def eighl(self, H, L, n_vecs: int | None = None):
         """
         :::
 
@@ -1238,6 +1328,8 @@ class CuPyDistribution(MatrixDistribution):
            H = LHL ,  HC = CΛ,  C = L C.
         """
         assert self.comm.size == 1
+        M = H.shape[0]
+        nv = M if n_vecs is None else min(n_vecs, M)
         tmp = H.new()
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
@@ -1249,6 +1341,17 @@ class CuPyDistribution(MatrixDistribution):
         Ct_MM = Ct.data.T
 
         assert Ct_MM.flags.f_contiguous
+        if nv < M:
+            if nv > 0:
+                Ct_sub = Matrix(nv, M, dtype=H.dtype,
+                                dist=(self.comm, 1, 1),
+                                data=cp.ascontiguousarray(Ct.data[:nv]),
+                                xp=cp)
+                C_out = Matrix(M, nv, dtype=H.dtype,
+                               dist=(self.comm, 1, 1), xp=cp)
+                self.multiply(1.0, L, 'C', Ct_sub, 'T', 0.0, C_out)
+                H.data[:, :nv] = C_out.data
+            return eig_M[:nv]
         Ct = H.new(data=Ct_MM.T)
         self.multiply(1.0, L, 'C', Ct, 'T', 0.0, H)
         # H.complex_conjugate()

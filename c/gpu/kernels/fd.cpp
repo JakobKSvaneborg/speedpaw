@@ -67,6 +67,8 @@ __global__ void FD_kernel(
         int xstart = xind * xlen;
         if ((c_n.x - xstart) < xlen)
             xlen = c_n.x - xstart;
+        if (xlen <= 0)
+            return;
 
         a += a_size.x * blocksi + xstart * a_size.y + i1 * a_size.z + i2;
         b += b_size.x * blocksi + xstart * b_size.y + i1 * b_size.z + i2;
@@ -89,14 +91,16 @@ __global__ void FD_kernel(
 
     for (int i0=0; i0 < xlen; i0++) {
         if (i1 < c_n.y + MYJ) {
-            acache12p[-MYJ_X] = a[-MYJ_X];
+            if (i2 < c_n.z + 2 * MYJ_X)
+                acache12p[-MYJ_X] = a[-MYJ_X];
             if ((i2tid < MYJ_X * 2)
                     && (i2 < c_n.z + MYJ_X - BLOCK_X + MYJ_X)) {
                 acache12p[BLOCK_X - MYJ_X] = a[BLOCK_X - MYJ_X];
             }
         }
-        if (i1tid < MYJ) {
-            acache12p[-ACACHE_X * MYJ] = a[-a_size.z * MYJ];
+        if (i1tid < MYJ && i2 < c_n.z + MYJ_X) {
+            if (i1 < c_n.y + 2 * MYJ)
+                acache12p[-ACACHE_X * MYJ] = a[-a_size.z * MYJ];
             if (i1 < c_n.y + MYJ - BLOCK_Y) {
                 acache12p[ACACHE_X * BLOCK_Y] = a[a_size.z * BLOCK_Y];
             }
@@ -119,8 +123,10 @@ __global__ void FD_kernel(
         acache0t[0] += acache12p[0] * s_coefs0[MYJ];
         for (int c=0; c < MYJ; c++)
             acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
-        for (int c=0; c < ncoefs; c++)
-            acache0t[0] += a[NDOUBLE * c_offsets[c]] * c_coefs[c];
+        if ((i1 < c_n.y) && (i2 < c_n.z)) {
+            for (int c=0; c < ncoefs; c++)
+                acache0t[0] += a[NDOUBLE * c_offsets[c]] * c_coefs[c];
+        }
 
         if (i0 >= MYJ) {
             if ((i1 < c_n.y) && (i2 < c_n.z)) {
@@ -175,14 +181,12 @@ __global__ void FD_kernel(
 }
 
 
-__global__ void FD_kernel_onlyb(
-        const int ncoefs,
-        const double *c_coefs, const long *c_offsets,
-        const double *c_coefs0, const double *c_coefs1,
-        const double *c_coefs2,
-        const double *a, double *b,
-        const int3 c_n, const int3 c_jb,
-        const int boundary, const int xdiv, const int blocks)
+#ifndef FD_ONLYB_COORDS_DEFINED
+#define FD_ONLYB_COORDS_DEFINED
+__device__ static inline void fd_onlyb_coords(
+        const int3 c_n, const int3 c_jb, const int boundary, const int xdiv,
+        int& xstart, int& xlen, int& xmax, int& ymax, int& zmax,
+        int& i1, int& i2, int& i1tid, int& i2tid, int& blocksi)
 {
     int xx = MAX((c_n.z + BLOCK_X - 1) / BLOCK_X, 1);
     int yy = MAX((c_n.y + BLOCK_Y - 1) / BLOCK_Y, 1);
@@ -193,18 +197,16 @@ __global__ void FD_kernel_onlyb(
         ysiz -= BLOCK_Y;
     int yy2 = MAX((ysiz + BLOCK_Y - 1) / BLOCK_Y, 0);
 
-    int i2bl, i1bl;
-    int xlen = c_n.x;
+    int i2bl = 0, i1bl = 0;
+    xlen = c_n.x;
     int xind = 0;
-    int xstart = 0;
+    xstart = 0;
     int i2pitch = 0;
     int i1pitch = 0;
-    int ymax = c_n.y;
-    int zmax = c_n.z;
-    int xmax = c_n.x;
-    int blockix;
-
-    blockix = blockIdx.x;
+    ymax = c_n.y;
+    zmax = c_n.z;
+    xmax = c_n.x;
+    int blockix = blockIdx.x;
 
     if ((boundary & GPAW_BOUNDARY_X0) != 0) {
         if ((blockix >= 0) && (blockix < xx * yy)) {
@@ -281,27 +283,42 @@ __global__ void FD_kernel_onlyb(
         xstart += xind * xlen;
     }
 
-    int i2tid = threadIdx.x;
-    int i2 = i2pitch + i2bl * BLOCK_X + i2tid;
+    i2tid = threadIdx.x;
+    i2 = i2pitch + i2bl * BLOCK_X + i2tid;
+    blocksi = blockIdx.y;
+    i1tid = threadIdx.y;
+    i1 = i1pitch + i1bl * BLOCK_Y + i1tid;
+}
+#endif
 
-    int blocksi = blockIdx.y;
-
-    int i1tid = threadIdx.y;
-    int i1 = i1pitch + i1bl * BLOCK_Y + i1tid;
+__global__ void FD_kernel_onlyb(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const double *c_coefs0, const double *c_coefs1,
+        const double *c_coefs2,
+        const double *a, double *b,
+        const int3 c_n, const int3 c_jb,
+        const int boundary, const int xdiv, const int blocks)
+{
+    int xstart, xlen, xmax, ymax, zmax, i1, i2, i1tid, i2tid, blocksi;
+    fd_onlyb_coords(c_n, c_jb, boundary, xdiv, xstart, xlen, xmax, ymax, zmax,
+                    i1, i2, i1tid, i2tid, blocksi);
 
     __shared__ double s_coefs0[MYJ * 2 + 1];
     __shared__ double s_coefs1[MYJ * 2];
     __shared__ double s_coefs2[MYJ * 2];
     __shared__ double acache12[ACACHE_X * ACACHE_Y];
 
-    double acache0[MYJ];
-    double acache0t[MYJ + 1];
+    double acache0[MYJ] = {0.0};
+    double acache0t[MYJ + 1] = {0.0};
     double *acache12p;
     int sizez = c_jb.z + c_n.z;
     int sizeyz = (c_jb.y + c_n.y) * sizez;
 
-    if ((xmax-xstart) < xlen)
+    if ((xmax - xstart) < xlen)
         xlen = xmax - xstart;
+    if (xlen <= 0)
+        return;
 
     a += ((c_jb.x + c_n.x) * sizeyz) * blocksi;
     b += (c_n.x * c_n.y * c_n.z) * blocksi;
@@ -326,13 +343,15 @@ __global__ void FD_kernel_onlyb(
 
     for (int i0=0; i0 < xlen; i0++) {
         if (i1 < ymax + MYJ) {
-            acache12p[-MYJ_X] = a[-MYJ_X];
+            if (i2 < zmax + 2 * MYJ_X)
+                acache12p[-MYJ_X] = a[-MYJ_X];
             if ((i2tid < MYJ_X * 2) && (i2 < zmax + MYJ_X - BLOCK_X + MYJ_X))
                 acache12p[BLOCK_X - MYJ_X] = a[BLOCK_X - MYJ_X];
         }
-        if  (i1tid < MYJ) {
-            acache12p[-ACACHE_X * MYJ] = a[-sizez * MYJ];
-            if  (i1 < ymax + MYJ - BLOCK_Y)
+        if (i1tid < MYJ && i2 < zmax + MYJ_X) {
+            if (i1 < ymax + 2 * MYJ)
+                acache12p[-ACACHE_X * MYJ] = a[-sizez * MYJ];
+            if (i1 < ymax + MYJ - BLOCK_Y)
                 acache12p[ACACHE_X * BLOCK_Y] = a[sizez * BLOCK_Y];
         }
         __syncthreads();
@@ -353,8 +372,10 @@ __global__ void FD_kernel_onlyb(
         acache0t[0] += acache12p[0] * s_coefs0[MYJ];
         for (int c=0; c < MYJ; c++)
             acache0t[c+1] += acache12p[0] * s_coefs0[c + 1 + MYJ];
-        for (int c=0; c < ncoefs; c++)
-            acache0t[0] += a[NDOUBLE * c_offsets[c]] * c_coefs[c];
+        if ((i1 < ymax) && (i2 < zmax)) {
+            for (int c=0; c < ncoefs; c++)
+                acache0t[0] += a[NDOUBLE * c_offsets[c]] * c_coefs[c];
+        }
 
         if (i0 >= MYJ) {
             if ((i1 < ymax) && (i2 < zmax)) {
@@ -376,7 +397,7 @@ __global__ void FD_kernel_onlyb(
     }
 #pragma unroll
     for (int i0=0; i0 < MYJ; i0++) {
-        if ((i1 < c_n.y) && (i2 < c_n.z))
+        if ((i1 < ymax) && (i2 < zmax))
             acache0[0] = a[0];
 
         if (i0 < 1)
@@ -445,6 +466,118 @@ __global__ void FD_kernel_onlyb(
 #  undef FD_kernel
 #  undef FD_kernel_onlyb
 #  undef MYJ
+
+
+__global__ void Zgpu(fd_kernel_general)(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const int ncoefs0, const double *c_coefs0,
+        const int ncoefs1, const double *c_coefs1,
+        const int ncoefs2, const double *c_coefs2,
+        const double *a, double *b,
+        const int3 c_n, const int3 a_size, const int3 b_size,
+        const int xdiv, const int blocks)
+{
+    int i2tid = threadIdx.x;
+    int i1tid = threadIdx.y;
+    int xx = gridDim.x / xdiv;
+    int yy = gridDim.y / blocks;
+    int xind = blockIdx.x / xx;
+    int i2 = (blockIdx.x - xind * xx) * BLOCK_X + i2tid;
+    int blocksi = blockIdx.y / yy;
+    int i1 = (blockIdx.y - blocksi * yy) * BLOCK_Y + i1tid;
+
+    int xlen = (c_n.x + xdiv - 1) / xdiv;
+    int xstart = xind * xlen;
+    if ((c_n.x - xstart) < xlen)
+        xlen = c_n.x - xstart;
+    if (xlen <= 0 || i1 >= c_n.y || i2 >= c_n.z)
+        return;
+
+    a += (long)a_size.x * blocksi + (long)xstart * a_size.y
+       + (long)i1 * a_size.z + i2;
+    b += (long)b_size.x * blocksi + (long)xstart * b_size.y
+       + (long)i1 * b_size.z + i2;
+
+    const int half0 = ncoefs0 / 2;
+    const int half1 = ncoefs1 / 2;
+    const int half2 = ncoefs2 / 2;
+
+    for (int i0 = 0; i0 < xlen; i0++) {
+        double sum = 0.0;
+        for (int c = 0; c < ncoefs0; c++)
+            sum += a[(long)(c - half0) * a_size.y] * c_coefs0[c];
+        for (int c = 0; c < ncoefs1; c++) {
+            int dy = (c < half1) ? (c - half1) : (c - half1 + 1);
+            sum += a[(long)dy * a_size.z] * c_coefs1[c];
+        }
+        for (int c = 0; c < ncoefs2; c++) {
+            int dz = (c < half2) ? (c - half2) : (c - half2 + 1);
+            sum += a[(long)dz * NDOUBLE] * c_coefs2[c];
+        }
+        for (int c = 0; c < ncoefs; c++)
+            sum += a[(long)NDOUBLE * c_offsets[c]] * c_coefs[c];
+        b[0] = sum;
+        a += a_size.y;
+        b += b_size.y;
+    }
+}
+
+
+__global__ void Zgpu(fd_kernel_general_onlyb)(
+        const int ncoefs,
+        const double *c_coefs, const long *c_offsets,
+        const int ncoefs0, const double *c_coefs0,
+        const int ncoefs1, const double *c_coefs1,
+        const int ncoefs2, const double *c_coefs2,
+        const double *a, double *b,
+        const int3 c_n, const int3 c_jb,
+        const int boundary, const int xdiv, const int blocks)
+{
+    int xstart, xlen, xmax, ymax, zmax, i1, i2, i1tid, i2tid, blocksi;
+    fd_onlyb_coords(c_n, c_jb, boundary, xdiv, xstart, xlen, xmax, ymax, zmax,
+                    i1, i2, i1tid, i2tid, blocksi);
+    (void)i1tid;
+    (void)i2tid;
+    (void)blocks;
+
+    if ((xmax - xstart) < xlen)
+        xlen = xmax - xstart;
+    if (xlen <= 0 || i1 >= ymax || i2 >= zmax)
+        return;
+
+    long sizez = (long)c_jb.z + c_n.z;
+    long sizeyz = (long)(c_jb.y + c_n.y) * sizez;
+    long out_yz = (long)c_n.y * c_n.z;
+
+    a += ((long)c_jb.x + c_n.x) * sizeyz * blocksi
+       + (long)xstart * sizeyz + (long)i1 * sizez + i2;
+    b += (long)c_n.x * out_yz * blocksi
+       + (long)xstart * out_yz + (long)i1 * c_n.z + i2;
+
+    const int half0 = ncoefs0 / 2;
+    const int half1 = ncoefs1 / 2;
+    const int half2 = ncoefs2 / 2;
+
+    for (int i0 = 0; i0 < xlen; i0++) {
+        double sum = 0.0;
+        for (int c = 0; c < ncoefs0; c++)
+            sum += a[(long)(c - half0) * sizeyz] * c_coefs0[c];
+        for (int c = 0; c < ncoefs1; c++) {
+            int dy = (c < half1) ? (c - half1) : (c - half1 + 1);
+            sum += a[(long)dy * sizez] * c_coefs1[c];
+        }
+        for (int c = 0; c < ncoefs2; c++) {
+            int dz = (c < half2) ? (c - half2) : (c - half2 + 1);
+            sum += a[(long)dz * NDOUBLE] * c_coefs2[c];
+        }
+        for (int c = 0; c < ncoefs; c++)
+            sum += a[(long)NDOUBLE * c_offsets[c]] * c_coefs[c];
+        b[0] = sum;
+        a += sizeyz;
+        b += out_yz;
+    }
+}
 
 
 void Zgpu(bmgs_fd_gpu)(
@@ -602,71 +735,97 @@ void Zgpu(bmgs_fd_gpu)(
     sizeb.y = sizeb.z * hc_n.y + hc_bj.y;
     sizeb.x = sizeb.y * hc_n.x + hc_bj.x;
 
+    const bool use_fast = (s_gpu->ncoefs1 == s_gpu->ncoefs0 - 1 &&
+                           s_gpu->ncoefs2 == s_gpu->ncoefs0 - 1 &&
+                           (s_gpu->ncoefs0 == 3 || s_gpu->ncoefs0 == 5 ||
+                            s_gpu->ncoefs0 == 7 || s_gpu->ncoefs0 == 9 ||
+                            s_gpu->ncoefs0 == 11));
+
     if (((boundary & GPAW_BOUNDARY_NORMAL) != 0) ||
             ((boundary & GPAW_BOUNDARY_SKIP) != 0)) {
-        void (*fd_kernel)(const int ncoefs, const double *c_coefs,
-                          const long *c_offsets, const double *c_coefs0,
-                          const double *c_coefs1, const double *c_coefs2,
-                          const double* a, double* b, const int3 c_n,
-                          const int3 a_size, const int3 b_size,
-                          const int xdiv, const int blocks);
-        switch (s_gpu->ncoefs0) {
-            case 3:
-                fd_kernel = Zgpu(fd_kernel2);
-                break;
-            case 5:
-                fd_kernel = Zgpu(fd_kernel4);
-                break;
-            case 7:
-                fd_kernel = Zgpu(fd_kernel6);
-                break;
-            case 9:
-                fd_kernel = Zgpu(fd_kernel8);
-                break;
-            case 11:
-                fd_kernel = Zgpu(fd_kernel10);
-                break;
-            default:
-                assert(0);
+        if (use_fast) {
+            void (*fd_kernel)(const int ncoefs, const double *c_coefs,
+                              const long *c_offsets, const double *c_coefs0,
+                              const double *c_coefs1, const double *c_coefs2,
+                              const double* a, double* b, const int3 c_n,
+                              const int3 a_size, const int3 b_size,
+                              const int xdiv, const int blocks);
+            switch (s_gpu->ncoefs0) {
+                case 3:
+                    fd_kernel = Zgpu(fd_kernel2);
+                    break;
+                case 5:
+                    fd_kernel = Zgpu(fd_kernel4);
+                    break;
+                case 7:
+                    fd_kernel = Zgpu(fd_kernel6);
+                    break;
+                case 9:
+                    fd_kernel = Zgpu(fd_kernel8);
+                    break;
+                case 11:
+                default:
+                    fd_kernel = Zgpu(fd_kernel10);
+                    break;
+            }
+            gpuLaunchKernel(
+                    (*fd_kernel), dimGrid, dimBlock, 0, stream,
+                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                    s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
+                    (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
+                    blocks);
+        } else {
+            gpuLaunchKernel(
+                    Zgpu(fd_kernel_general), dimGrid, dimBlock, 0, stream,
+                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                    s_gpu->ncoefs0, s_gpu->coefs0_gpu,
+                    s_gpu->ncoefs1, s_gpu->coefs1_gpu,
+                    s_gpu->ncoefs2, s_gpu->coefs2_gpu,
+                    (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
+                    blocks);
         }
-        gpuLaunchKernel(
-                (*fd_kernel), dimGrid, dimBlock, 0, stream,
-                s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
-                s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
-                (double*) adev, (double*) bdev, hc_n, sizea, sizeb, xdiv,
-                blocks);
     } else if ((boundary & GPAW_BOUNDARY_ONLY) != 0) {
-        void (*fd_kernel)(const int ncoefs, const double *c_coefs,
-                          const long *c_offsets, const double *c_coefs0,
-                          const double *c_coefs1, const double *c_coefs2,
-                          const double *a, double *b, const int3 c_n,
-                          const int3 c_jb, const int boundary,
-                          const int xdiv, const int blocks);
-        switch (s_gpu->ncoefs0) {
-            case 3:
-                fd_kernel = Zgpu(fd_kernel2_onlyb);
-                break;
-            case 5:
-                fd_kernel = Zgpu(fd_kernel4_onlyb);
-                break;
-            case 7:
-                fd_kernel = Zgpu(fd_kernel6_onlyb);
-                break;
-            case 9:
-                fd_kernel = Zgpu(fd_kernel8_onlyb);
-                break;
-            case 11:
-                fd_kernel = Zgpu(fd_kernel10_onlyb);
-                break;
-            default:
-                assert(0);
+        if (use_fast) {
+            void (*fd_kernel)(const int ncoefs, const double *c_coefs,
+                              const long *c_offsets, const double *c_coefs0,
+                              const double *c_coefs1, const double *c_coefs2,
+                              const double *a, double *b, const int3 c_n,
+                              const int3 c_jb, const int boundary,
+                              const int xdiv, const int blocks);
+            switch (s_gpu->ncoefs0) {
+                case 3:
+                    fd_kernel = Zgpu(fd_kernel2_onlyb);
+                    break;
+                case 5:
+                    fd_kernel = Zgpu(fd_kernel4_onlyb);
+                    break;
+                case 7:
+                    fd_kernel = Zgpu(fd_kernel6_onlyb);
+                    break;
+                case 9:
+                    fd_kernel = Zgpu(fd_kernel8_onlyb);
+                    break;
+                case 11:
+                default:
+                    fd_kernel = Zgpu(fd_kernel10_onlyb);
+                    break;
+            }
+            gpuLaunchKernel(
+                    (*fd_kernel), dimGrid, dimBlock, 0, stream,
+                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                    s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
+                    (double*) adev, (double*) bdev, hc_n, jb, boundary, xdiv,
+                    blocks);
+        } else {
+            gpuLaunchKernel(
+                    Zgpu(fd_kernel_general_onlyb), dimGrid, dimBlock, 0, stream,
+                    s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
+                    s_gpu->ncoefs0, s_gpu->coefs0_gpu,
+                    s_gpu->ncoefs1, s_gpu->coefs1_gpu,
+                    s_gpu->ncoefs2, s_gpu->coefs2_gpu,
+                    (double*) adev, (double*) bdev, hc_n, jb, boundary, xdiv,
+                    blocks);
         }
-        gpuLaunchKernel(
-                (*fd_kernel), dimGrid, dimBlock, 0, stream,
-                s_gpu->ncoefs, s_gpu->coefs_gpu, offsets_gpu,
-                s_gpu->coefs0_gpu, s_gpu->coefs1_gpu, s_gpu->coefs2_gpu,
-                (double*) adev, (double*) bdev, hc_n, jb, boundary, xdiv,
-                blocks);
     }
     gpuCheckLastError();
 }
@@ -741,7 +900,7 @@ int bmgs_fd_boundary_test(const bmgsstencil_gpu* s, int boundary,
 
 bmgsstencil_gpu bmgs_stencil_to_gpu(const bmgsstencil* s)
 {
-    bmgsstencil_gpu s_gpu;
+    bmgsstencil_gpu s_gpu = {};
     long offsets[s->ncoefs];
     double coefs[s->ncoefs];
     int ncoefs=0, ncoefs0=0, ncoefs1=0, ncoefs2=0;
@@ -780,13 +939,13 @@ bmgsstencil_gpu bmgs_stencil_to_gpu(const bmgsstencil* s)
         i2 -= jb[2] / 2;
         if (i1 == 0 && i2 == 0 && abs(i0) <= jb[0] / 2) {
             int offset = ncoefs0 / 2 + i0;
-            coefs0[offset] = s->coefs[i];
+            coefs0[offset] += s->coefs[i];
         } else if (i0 == 0 && i1 == 0 && abs(i2) <= jb[2] / 2) {
             int offset = i2 > 0 ? ncoefs2 / 2 + i2 - 1 : ncoefs2 / 2 + i2;
-            coefs2[offset] = s->coefs[i];
+            coefs2[offset] += s->coefs[i];
         } else if (i0 == 0 && i2 == 0 && abs(i1) <= jb[1] / 2) {
             int offset = i1 > 0 ? ncoefs1 / 2 + i1 - 1 : ncoefs1 / 2 + i1;
-            coefs1[offset] = s->coefs[i];
+            coefs1[offset] += s->coefs[i];
         } else {
             offsets[ncoefs] = s->offsets[i];
             coefs[ncoefs] = s->coefs[i];
@@ -813,13 +972,17 @@ bmgsstencil_gpu bmgs_stencil_to_gpu(const bmgsstencil* s)
     gpuMemcpy(s_gpu.coefs0_gpu, coefs0, sizeof(double) * ncoefs0,
               gpuMemcpyHostToDevice);
 
-    gpuMalloc(&(s_gpu.coefs1_gpu), sizeof(double) * ncoefs1);
-    gpuMemcpy(s_gpu.coefs1_gpu, coefs1, sizeof(double) * ncoefs1,
-              gpuMemcpyHostToDevice);
+    if (ncoefs1 > 0) {
+        gpuMalloc(&(s_gpu.coefs1_gpu), sizeof(double) * ncoefs1);
+        gpuMemcpy(s_gpu.coefs1_gpu, coefs1, sizeof(double) * ncoefs1,
+                  gpuMemcpyHostToDevice);
+    }
 
-    gpuMalloc(&(s_gpu.coefs2_gpu), sizeof(double) * ncoefs2);
-    gpuMemcpy(s_gpu.coefs2_gpu, coefs2, sizeof(double) * ncoefs2,
-              gpuMemcpyHostToDevice);
+    if (ncoefs2 > 0) {
+        gpuMalloc(&(s_gpu.coefs2_gpu), sizeof(double) * ncoefs2);
+        gpuMemcpy(s_gpu.coefs2_gpu, coefs2, sizeof(double) * ncoefs2,
+                  gpuMemcpyHostToDevice);
+    }
     return s_gpu;
 }
 

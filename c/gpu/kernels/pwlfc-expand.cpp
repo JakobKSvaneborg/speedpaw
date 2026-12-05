@@ -535,7 +535,7 @@ __global__ void pw_insert_many(Tindex nb,
     Tindex G = (Tindex) threadIdx.x + (Tindex) blockIdx.x * (Tindex) blockDim.x;
     Tindex b = (Tindex) threadIdx.y + (Tindex) blockIdx.y * (Tindex) blockDim.y;
     __shared__ npy_int32 locQ_G[16];
-    if (threadIdx.y == 0)
+    if ((threadIdx.y == 0) && (G < nG))
 	locQ_G[threadIdx.x] = Q_G[G];
     __syncthreads();
 

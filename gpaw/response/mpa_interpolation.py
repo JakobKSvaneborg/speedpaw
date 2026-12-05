@@ -23,42 +23,56 @@ from gpaw.typing import Array1D, Array2D, Array3D
 def fit_residue(
     npr_GG: Array2D, omega_w: Array1D, X_wGG: Array3D, E_pGG: Array3D
 ) -> Array3D:
-    npols = len(E_pGG)
-    E2_pGG = E_pGG**2
+    npols, nG1, nG2 = E_pGG.shape
+    nw = len(omega_w)
+    ntot = nG1 * nG2
+    if ntot == 0 or npols == 0:
+        return np.zeros((npols, nG1, nG2), dtype=np.complex128)
+
     w2_w = omega_w**2
-    # A_GGwp has shape (nG1, nG2, nw, npols)
-    A_GGwp = (2.0 * E_pGG[:, np.newaxis, :, :]
-              / (w2_w[np.newaxis, :, np.newaxis, np.newaxis]
-                 - E2_pGG[:, np.newaxis, :, :])).transpose((2, 3, 1, 0))
-    b_GGw = np.ascontiguousarray(X_wGG.transpose((1, 2, 0)),
-                                 dtype=np.complex128)
+    E_flat = np.ascontiguousarray(
+        E_pGG.reshape((npols, ntot)).T, dtype=np.complex128)
+    npr_flat = np.asarray(npr_GG).reshape(ntot)
+    b_flat = np.ascontiguousarray(
+        X_wGG.reshape((nw, ntot)).T, dtype=np.complex128)
+    R_flat = np.empty((ntot, npols), dtype=np.complex128)
 
-    inactive_GGp = (
-        np.arange(npols)[np.newaxis, np.newaxis, :]
-        >= npr_GG[:, :, np.newaxis])
-    A_GGwp *= ~inactive_GGp[:, :, np.newaxis, :]
+    # Bound A_sub (chunk, nw, npols) + XTX_sub (chunk, npols, npols) <= 64 MiB
+    bytes_per_pair = max(1, (nw * npols + npols * npols) * 16)
+    chunk = max(1, min(ntot, (64 * 1024 * 1024) // bytes_per_pair))
+    p_idx = np.arange(npols)
 
-    A_H = A_GGwp.conj().swapaxes(-1, -2)
-    temp_GGp = np.matmul(A_H, b_GGw[..., np.newaxis])[..., 0]
-    XTX_GGpp = np.matmul(A_H, A_GGwp)
+    for i0 in range(0, ntot, chunk):
+        i1 = min(ntot, i0 + chunk)
+        E_sub = E_flat[i0:i1]
+        E2_sub = E_sub**2
+        A_sub = (2.0 * E_sub[:, np.newaxis, :]
+                 / (w2_w[np.newaxis, :, np.newaxis]
+                    - E2_sub[:, np.newaxis, :]))
+        inactive_sub = p_idx[np.newaxis, :] >= npr_flat[i0:i1, np.newaxis]
+        A_sub *= ~inactive_sub[:, np.newaxis, :]
 
-    if npols == 1:
-        # 1D matrix, invert the number
-        R_GGp = temp_GGp / np.where(inactive_GGp, 1.0, XTX_GGpp[..., 0])
-        R_GGp[inactive_GGp] = 0.0
-    else:
-        p_idx = np.arange(npols)
-        XTX_GGpp[:, :, p_idx, p_idx] = np.where(
-            inactive_GGp, 1.0, XTX_GGpp[:, :, p_idx, p_idx])
-        temp_GGp[inactive_GGp] = 0.0
-        try:
-            R_GGp = np.linalg.solve(
-                XTX_GGpp, temp_GGp[..., np.newaxis])[..., 0]
-        except np.linalg.LinAlgError:
-            XTX_pinv = np.linalg.pinv(XTX_GGpp)
-            R_GGp = np.matmul(XTX_pinv, temp_GGp[..., np.newaxis])[..., 0]
+        A_H = A_sub.conj().swapaxes(-1, -2)
+        temp_sub = np.matmul(A_H, b_flat[i0:i1, :, np.newaxis])[..., 0]
+        XTX_sub = np.matmul(A_H, A_sub)
 
-    return R_GGp.transpose((2, 0, 1))
+        if npols == 1:
+            R_sub = temp_sub / np.where(inactive_sub, 1.0, XTX_sub[..., 0])
+            R_sub[inactive_sub] = 0.0
+        else:
+            XTX_sub[:, p_idx, p_idx] = np.where(
+                inactive_sub, 1.0, XTX_sub[:, p_idx, p_idx])
+            temp_sub[inactive_sub] = 0.0
+            try:
+                R_sub = np.linalg.solve(
+                    XTX_sub, temp_sub[..., np.newaxis])[..., 0]
+            except np.linalg.LinAlgError:
+                XTX_pinv = np.linalg.pinv(XTX_sub)
+                R_sub = np.matmul(
+                    XTX_pinv, temp_sub[..., np.newaxis])[..., 0]
+        R_flat[i0:i1] = R_sub
+
+    return np.ascontiguousarray(R_flat.T.reshape((npols, nG1, nG2)))
 
 
 class Solver:

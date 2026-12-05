@@ -80,6 +80,7 @@ static void lfc_dealloc(LFCObject *self)
 
 PyObject* calculate_potential_matrix(LFCObject *self, PyObject *args);
 PyObject* calculate_potential_matrices(LFCObject *self, PyObject *args);
+PyObject* active_x_displacements(LFCObject *self, PyObject *args);
 PyObject* lfcintegrate(LFCObject *self, PyObject *args);
 PyObject* derivative(LFCObject *self, PyObject *args);
 PyObject* normalized_derivative(LFCObject *self, PyObject *args);
@@ -103,6 +104,8 @@ static PyMethodDef lfc_methods[] = {
      (PyCFunction)calculate_potential_matrix, METH_VARARGS, 0},
     {"calculate_potential_matrices",
      (PyCFunction)calculate_potential_matrices, METH_VARARGS, 0},
+    {"active_x_displacements",
+     (PyCFunction)active_x_displacements, METH_VARARGS, 0},
     {"integrate",
      (PyCFunction)lfcintegrate, METH_VARARGS, 0},
     {"derivative",
@@ -576,6 +579,42 @@ static void walk_lfc_batches(
   if (batch_G > 0)
     emit_batch(seg_beg, (int)segs.size(), batch_G);
 }
+
+static inline void lfc_lock_row_range(
+    LFCLock* locks, int nl, int M_beg, int nm_len, bool acquire)
+{
+  if (!locks || nm_len <= 0 || nl <= 0)
+    return;
+  int b0 = M_beg >> 4;
+  int b1 = (M_beg + nm_len - 1) >> 4;
+  if (b0 == b1) {
+    int idx = ((b0 % nl) + nl) % nl;
+    if (acquire)
+      lfc_lock_set(&locks[idx]);
+    else
+      lfc_lock_unset(&locks[idx]);
+    return;
+  }
+  int n_b = std::min(b1 - b0 + 1, nl);
+  int idxs_s[256];
+  std::vector<int> idxs_v;
+  int* idxs = idxs_s;
+  if (n_b > 256) {
+    idxs_v.resize(n_b);
+    idxs = idxs_v.data();
+  }
+  for (int i = 0; i < n_b; i++)
+    idxs[i] = (((b0 + i) % nl) + nl) % nl;
+  std::sort(idxs, idxs + n_b);
+  int uniq = (int)(std::unique(idxs, idxs + n_b) - idxs);
+  if (acquire) {
+    for (int i = 0; i < uniq; i++)
+      lfc_lock_set(&locks[idxs[i]]);
+  } else {
+    for (int i = uniq - 1; i >= 0; i--)
+      lfc_lock_unset(&locks[idxs[i]]);
+  }
+}
 #endif
 
 PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
@@ -788,41 +827,6 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
       Py_RETURN_NONE;
     }
 
-    auto lock_row_range = [](LFCLock* locks, int nl, int M_beg, int nm_len,
-                           bool acquire) {
-      if (!locks || nm_len <= 0 || nl <= 0)
-        return;
-      int b0 = M_beg >> 4;
-      int b1 = (M_beg + nm_len - 1) >> 4;
-      if (b0 == b1) {
-        int idx = ((b0 % nl) + nl) % nl;
-        if (acquire)
-          lfc_lock_set(&locks[idx]);
-        else
-          lfc_lock_unset(&locks[idx]);
-        return;
-      }
-      int n_b = std::min(b1 - b0 + 1, nl);
-      int idxs_s[256];
-      std::vector<int> idxs_v;
-      int* idxs = idxs_s;
-      if (n_b > 256) {
-        idxs_v.resize(n_b);
-        idxs = idxs_v.data();
-      }
-      for (int i = 0; i < n_b; i++)
-        idxs[i] = (((b0 + i) % nl) + nl) % nl;
-      std::sort(idxs, idxs + n_b);
-      int uniq = (int)(std::unique(idxs, idxs + n_b) - idxs);
-      if (acquire) {
-        for (int i = 0; i < uniq; i++)
-          lfc_lock_set(&locks[idxs[i]]);
-      } else {
-        for (int i = uniq - 1; i >= 0; i--)
-          lfc_lock_unset(&locks[idxs[i]]);
-      }
-    };
-
     auto process_pot_batch = [&](const LFCBatchDesc& batch, LFCThreadWS& ws,
                                  void* vt_dst, LFCLock* row_locks, int nlocks) {
       int Nu = 0, Nu1 = 0;
@@ -873,7 +877,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
           int M1 = ws.uniq_M[u1];
           int M1p = ws.uniq_M1p[u1];
           int r1 = ws.uniq_r1[u1];
-          lock_row_range(row_locks, nlocks, M1p, nm1p, true);
+          lfc_lock_row_range(row_locks, nlocks, M1p, nm1p, true);
           for (int u2 = 0; u2 < nu; u2++) {
             int M2 = ws.uniq_M[u2];
             if (M1 >= M2) {
@@ -889,7 +893,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
               }
             }
           }
-          lock_row_range(row_locks, nlocks, M1p, nm1p, false);
+          lfc_lock_row_range(row_locks, nlocks, M1p, nm1p, false);
         }
       } else {
         pack_A_fold_complex(batch, segs.data(), items.data(), ws, Nu);
@@ -939,7 +943,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
           int M1 = ws.uniq_M[u1];
           int M1p = ws.uniq_M1p[u1];
           int r1 = ws.uniq_r1[u1];
-          lock_row_range(row_locks, nlocks, M1p, nm1p, true);
+          lfc_lock_row_range(row_locks, nlocks, M1p, nm1p, true);
           for (int u2 = 0; u2 < nu; u2++) {
             int M2 = ws.uniq_M[u2];
             if (M1 >= M2) {
@@ -962,7 +966,7 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
               }
             }
           }
-          lock_row_range(row_locks, nlocks, M1p, nm1p, false);
+          lfc_lock_row_range(row_locks, nlocks, M1p, nm1p, false);
         }
       }
     };
@@ -1100,6 +1104,48 @@ PyObject* calculate_potential_matrix(LFCObject *lfc, PyObject *args)
   Py_RETURN_NONE;
 }
 
+PyObject* active_x_displacements(LFCObject *lfc, PyObject *args)
+{
+    PyArrayObject* x_W_obj;
+    int n_x;
+
+    if (!PyArg_ParseTuple(args, "Oi", &x_W_obj, &n_x))
+        return NULL;
+
+    if (!PyArray_Check(x_W_obj) || !PyArray_ISCARRAY_RO(x_W_obj) ||
+        PyArray_TYPE(x_W_obj) != NPY_INT) {
+        PyErr_SetString(PyExc_TypeError,
+                        "active_x_displacements expects contiguous intc x_W.");
+        return NULL;
+    }
+
+    npy_intp dims[1] = {MAX(0, n_x)};
+    PyArrayObject* mask_obj =
+        (PyArrayObject*)PyArray_ZEROS(1, dims, NPY_INT, 0);
+    if (!mask_obj)
+        return NULL;
+    if (n_x <= 0)
+        return (PyObject*)mask_obj;
+
+    const int* x_W = (const int*)PyArray_DATA(x_W_obj);
+    int* mask = (int*)PyArray_DATA(mask_obj);
+    mask[0] = 1;
+
+    GRID_LOOP_START(lfc, -1, 0) {
+        for (int i1 = 0; i1 < ni; i1++) {
+            int x1 = x_W[volume_i[i1]->W];
+            for (int i2 = 0; i2 < ni; i2++) {
+                int dx = x_W[volume_i[i2]->W] - x1;
+                if (dx >= 0 && dx < n_x)
+                    mask[dx] = 1;
+            }
+        }
+    }
+    GRID_LOOP_STOP(lfc, -1, 0);
+
+    return (PyObject*)mask_obj;
+}
+
 PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
 {
     PyArrayObject* vt_G_obj;
@@ -1107,10 +1153,26 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
     PyArrayObject* x_W_obj;
     int Mstart;
     int Mstop;
+    PyObject* x_map_obj = Py_None;
 
-    if (!PyArg_ParseTuple(args, "OOOii", &vt_G_obj, &Vt_xMM_obj, &x_W_obj,
-                          &Mstart, &Mstop))
+    if (!PyArg_ParseTuple(args, "OOOii|O", &vt_G_obj, &Vt_xMM_obj, &x_W_obj,
+                          &Mstart, &Mstop, &x_map_obj))
         return NULL;
+
+    const int* x_map = nullptr;
+    int n_x_map = 0;
+    if (x_map_obj != Py_None) {
+        if (!PyArray_Check(x_map_obj) ||
+            !PyArray_ISCARRAY_RO((PyArrayObject*)x_map_obj) ||
+            PyArray_TYPE((PyArrayObject*)x_map_obj) != NPY_INT) {
+            PyErr_SetString(PyExc_TypeError,
+                            "x_map must be a contiguous intc NumPy array.");
+            return NULL;
+        }
+        x_map = (const int*)PyArray_DATA((PyArrayObject*)x_map_obj);
+        n_x_map = (int)PyArray_SIZE((PyArrayObject*)x_map_obj);
+    }
+    int n_x_out = (int)PyArray_DIMS(Vt_xMM_obj)[0];
 
     const double* vt_G = (const double*)PyArray_DATA(vt_G_obj);
 
@@ -1282,7 +1344,15 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
                         int gx2_start = (sl1 == sl2) ? gx1 : gb2;
                         for (int gx2 = gx2_start; gx2 < ge2; gx2++) {
                             const XGroup& g2 = ws.x_groups[gx2];
-                            int x = g2.x_val - g1.x_val;
+                            int x_raw = g2.x_val - g1.x_val;
+                            int x = x_raw;
+                            if (x_map != nullptr) {
+                                if (x_raw < 0 || x_raw >= n_x_map)
+                                    continue;
+                                x = x_map[x_raw];
+                                if (x < 0 || x >= n_x_out)
+                                    continue;
+                            }
                             if (locks)
                                 lfc_lock_set(&locks[(unsigned)x % (unsigned)nlocks]);
                             double* Vt_x = Vt_xMM + (size_t)x * xstride;
@@ -1378,8 +1448,16 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
             }
             for (int i2 = 0; i2 < ni; i2++) {
                 LFVolume* v2 = volume_i[i2];
-                int x = x_W[v2->W] - x1;
-                if (x >= 0) {
+                int x_raw = x_W[v2->W] - x1;
+                if (x_raw >= 0) {
+                    int x = x_raw;
+                    if (x_map != nullptr) {
+                        if (x_raw >= n_x_map)
+                            continue;
+                        x = x_map[x_raw];
+                        if (x < 0 || x >= n_x_out)
+                            continue;
+                    }
                     int M2 = v2->M;
                     int nm2 = v2->nm;
                     const double* A2_gm = v2->A_gm;
@@ -2170,57 +2248,304 @@ PyObject* lcao_to_grid(LFCObject *lfc, PyObject *args)
   if (!PyArg_ParseTuple(args, "OOi", &c_M_obj, &psit_G_obj, &k))
     return NULL;
 
+  int nd_c = PyArray_NDIM(c_M_obj);
+  int nd_g = PyArray_NDIM(psit_G_obj);
+  if (nd_c < 1 || nd_g < 3) {
+    PyErr_SetString(PyExc_ValueError, "Unexpected array dimensions in lcao_to_grid.");
+    return NULL;
+  }
+  if (lfc->bloch_boundary_conditions &&
+      (PyArray_TYPE(c_M_obj) != NPY_CDOUBLE ||
+       PyArray_TYPE(psit_G_obj) != NPY_CDOUBLE)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "lcao_to_grid with Bloch phases requires complex128 arrays.");
+    return NULL;
+  }
+  if (!lfc->bloch_boundary_conditions &&
+      PyArray_TYPE(c_M_obj) != PyArray_TYPE(psit_G_obj)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "lcao_to_grid requires matching c_M and psit_G dtypes.");
+    return NULL;
+  }
+  npy_intp nx = PyArray_MultiplyList(PyArray_DIMS(c_M_obj), nd_c - 1);
+  npy_intp Mmax = PyArray_DIMS(c_M_obj)[nd_c - 1];
+  npy_intp Gmax = PyArray_MultiplyList(PyArray_DIMS(psit_G_obj) + nd_g - 3, 3);
+  if (nx == 0 || Gmax == 0 || Mmax == 0)
+    Py_RETURN_NONE;
+
+#ifndef GPAW_WITHOUT_BLAS
+  if (!lfc->bloch_boundary_conditions && nx >= 2 &&
+      PyArray_ISCARRAY_RO(c_M_obj) && PyArray_ISCARRAY(psit_G_obj) &&
+      Mmax <= INT32_MAX &&
+      (PyArray_DESCR(c_M_obj)->type_num == NPY_DOUBLE ||
+       PyArray_DESCR(c_M_obj)->type_num == NPY_CDOUBLE) &&
+      PyArray_DESCR(c_M_obj)->type_num == PyArray_DESCR(psit_G_obj)->type_num) {
+    const bool is_complex = (PyArray_DESCR(c_M_obj)->type_num == NPY_CDOUBLE);
+    const int B_G = 128;
+    const int MAX_NW = 512;
+    const npy_intp BX = 128;
+    const LFVolume* vol_W = lfc->volume_W;
+    int Mmax_i = (int)Mmax;
+    int max_threads = 1;
+#ifdef _OPENMP
+    max_threads = omp_get_max_threads();
+#endif
+
+    // L2-cache-resident dense single-thread fast path (Wave-2/Wave-3 guard)
+    if (!is_complex && Mmax <= 320 && max_threads <= 1 &&
+        nx <= INT32_MAX && Gmax <= INT32_MAX) {
+      const double* c_xM = (const double*)PyArray_DATA(c_M_obj);
+      double* psit_xG = (double*)PyArray_DATA(psit_G_obj);
+      int nx_i = (int)nx;
+      int Gmax_i = (int)Gmax;
+      int Mcur = Mmax_i;
+      int B_G_dense = std::max(32, std::min(192, 16384 / std::max(1, Mcur)));
+      std::vector<double> tmp_GM((size_t)B_G_dense * Mcur);
+      bool chunk_active = false;
+      int G0 = 0;
+      int G_hi = 0;
+      auto flush_lcao_real = [&]() {
+        if (!chunk_active)
+          return;
+        int cnt = G_hi - G0;
+        if (cnt > 0) {
+          double one = 1.0;
+          dgemm_("T", "N", &cnt, &nx_i, &Mcur, &one,
+                 tmp_GM.data(), &Mcur,
+                 const_cast<double*>(c_xM), &Mmax_i,
+                 &one, psit_xG + G0, &Gmax_i);
+        }
+        chunk_active = false;
+      };
+      GRID_LOOP_START(lfc, -1, 0) {
+        int g_pos = Ga;
+        while (g_pos < Gb) {
+          if (chunk_active && g_pos >= G0 + B_G_dense)
+            flush_lcao_real();
+          if (!chunk_active) {
+            G0 = g_pos;
+            G_hi = g_pos;
+            int zlen = std::min(B_G_dense, Gmax_i - G0);
+            std::memset(tmp_GM.data(), 0,
+                        (size_t)zlen * Mcur * sizeof(double));
+            chunk_active = true;
+          }
+          int g_end = std::min(Gb, G0 + B_G_dense);
+          int cnt = g_end - g_pos;
+          G_hi = std::max(G_hi, g_end);
+          for (int i = 0; i < ni; i++) {
+            LFVolume* v = volume_i[i];
+            int M1 = v->M;
+            int nm = v->nm;
+            const double* A_gm = v->A_gm + (size_t)(g_pos - Ga) * nm;
+            for (int g = 0; g < cnt; g++) {
+              double* dst = tmp_GM.data() + (size_t)(g_pos - G0 + g) * Mcur + M1;
+              const double* src = A_gm + (size_t)g * nm;
+              for (int m = 0; m < nm; m++)
+                dst[m] += src[m];
+            }
+          }
+          g_pos = g_end;
+        }
+      }
+      GRID_LOOP_STOP(lfc, -1, 0);
+      flush_lcao_real();
+      Py_RETURN_NONE;
+    }
+
+    // Batched active-M-folded OpenMP + dgemm path
+    std::vector<LFCSegRef> segs;
+    std::vector<LFCSegItem> items;
+    std::vector<LFCBatchDesc> batches;
+
+    auto process_lcao_gamma_batch = [&](const LFCBatchDesc& batch,
+                                        LFCThreadWS& ws) {
+      int Nu = 0, Nu1 = 0;
+      fold_batch_items(batch, segs.data(), items.data(), vol_W,
+                       Mmax_i, 0, Mmax_i, ws, Nu, Nu1);
+      if (Nu <= 0)
+        return;
+      int nu = (int)ws.uniq_M.size();
+      int K = batch.batch_G;
+      pack_A_fold_real(batch, segs.data(), items.data(), ws, Nu);
+
+      double one = 1.0, zero = 0.0;
+      if (!is_complex) {
+        const double* c_xM = (const double*)PyArray_DATA(c_M_obj);
+        double* psit_xG = (double*)PyArray_DATA(psit_G_obj);
+        for (npy_intp x0 = 0; x0 < nx; x0 += BX) {
+          int bx = (int)std::min(BX, nx - x0);
+          ws.B_buf.resize((size_t)bx * Nu);
+          ws.W_buf.resize((size_t)bx * K);
+          for (int b = 0; b < bx; b++) {
+            const double* c_row = c_xM + (ptrdiff_t)(x0 + b) * Mmax;
+            double* dst_row = ws.B_buf.data() + (size_t)b * Nu;
+            for (int u = 0; u < nu; u++) {
+              std::memcpy(dst_row + ws.uniq_col[u],
+                          c_row + ws.uniq_M[u],
+                          (size_t)ws.uniq_nm[u] * sizeof(double));
+            }
+          }
+          dgemm_("T", "N", &K, &bx, &Nu, &one,
+                 ws.A_fold.data(), &Nu,
+                 ws.B_buf.data(), &Nu,
+                 &zero, ws.W_buf.data(), &K);
+          for (int b = 0; b < bx; b++) {
+            double* psit_row = psit_xG + (ptrdiff_t)(x0 + b) * Gmax;
+            const double* out_row = ws.W_buf.data() + (size_t)b * K;
+            int gc = 0;
+            for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+              const LFCSegRef& seg = segs[s];
+              double* dst = psit_row + seg.Ga;
+              const double* src = out_row + gc;
+              for (int g = 0; g < seg.nG; g++)
+                dst[g] += src[g];
+              gc += seg.nG;
+            }
+          }
+        }
+      } else {
+        const double_complex* c_xM =
+            (const double_complex*)PyArray_DATA(c_M_obj);
+        double_complex* psit_xG =
+            (double_complex*)PyArray_DATA(psit_G_obj);
+        for (npy_intp x0 = 0; x0 < nx; x0 += BX) {
+          int bx = (int)std::min(BX, nx - x0);
+          int two_bx = 2 * bx;
+          ws.B_buf.resize((size_t)two_bx * Nu);
+          ws.W_buf.resize((size_t)two_bx * K);
+          for (int b = 0; b < bx; b++) {
+            const double* c_row = reinterpret_cast<const double*>(
+                c_xM + (ptrdiff_t)(x0 + b) * Mmax);
+            double* dr = ws.B_buf.data() + (size_t)b * Nu;
+            double* di = ws.B_buf.data() + (size_t)(bx + b) * Nu;
+            for (int u = 0; u < nu; u++) {
+              const double* src = c_row + 2 * ws.uniq_M[u];
+              int col = ws.uniq_col[u];
+              int nm = ws.uniq_nm[u];
+              for (int m = 0; m < nm; m++) {
+                dr[col + m] = src[2 * m];
+                di[col + m] = src[2 * m + 1];
+              }
+            }
+          }
+          dgemm_("T", "N", &K, &two_bx, &Nu, &one,
+                 ws.A_fold.data(), &Nu,
+                 ws.B_buf.data(), &Nu,
+                 &zero, ws.W_buf.data(), &K);
+          for (int b = 0; b < bx; b++) {
+            double* psit_row = reinterpret_cast<double*>(
+                psit_xG + (ptrdiff_t)(x0 + b) * Gmax);
+            const double* or_row = ws.W_buf.data() + (size_t)b * K;
+            const double* oi_row = ws.W_buf.data() + (size_t)(bx + b) * K;
+            int gc = 0;
+            for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+              const LFCSegRef& seg = segs[s];
+              double* dst = psit_row + 2 * seg.Ga;
+              for (int g = 0; g < seg.nG; g++) {
+                dst[2 * g] += or_row[gc + g];
+                dst[2 * g + 1] += oi_row[gc + g];
+              }
+              gc += seg.nG;
+            }
+          }
+        }
+      }
+    };
+
+    if (max_threads <= 1 || lfc->nB < 16) {
+      LFCThreadWS ws;
+      walk_lfc_batches(lfc, -1, B_G, MAX_NW, nullptr, segs, items,
+                       [&](int sb, int se, int bg) {
+                         LFCBatchDesc b{sb, se, bg};
+                         process_lcao_gamma_batch(b, ws);
+                         segs.clear();
+                         items.clear();
+                       });
+    } else {
+      walk_lfc_batches(lfc, -1, B_G, MAX_NW, nullptr, segs, items,
+                       [&](int sb, int se, int bg) {
+                         batches.push_back({sb, se, bg});
+                       });
+      int nb = (int)batches.size();
+      if (nb > 0) {
+        #pragma omp parallel
+        {
+          LFCThreadWS ws;
+          #pragma omp for schedule(dynamic, 1)
+          for (int b = 0; b < nb; b++)
+            process_lcao_gamma_batch(batches[b], ws);
+        }
+      }
+    }
+    Py_RETURN_NONE;
+  }
+#endif
+
   if (!lfc->bloch_boundary_conditions) {
     if (PyArray_DESCR(c_M_obj)->type_num == NPY_DOUBLE) {
-      const double* c_M = (const double*)PyArray_DATA(c_M_obj);
-      double* psit_G = (double*)PyArray_DATA(psit_G_obj);
-      GRID_LOOP_START(lfc, -1, 0) {
-        for (int i = 0; i < ni; i++) {
-          LFVolume* v = volume_i[i];
-          for (int gm = 0, G = Ga; G < Gb; G++) {
-            for (int m = 0; m < v->nm; m++, gm++) {
-              psit_G[G] += v->A_gm[gm] * c_M[v->M + m];
+      const double* c_xM = (const double*)PyArray_DATA(c_M_obj);
+      double* psit_xG = (double*)PyArray_DATA(psit_G_obj);
+      for (npy_intp x = 0; x < nx; x++) {
+        const double* c_M = c_xM + (ptrdiff_t)x * Mmax;
+        double* psit_G = psit_xG + (ptrdiff_t)x * Gmax;
+        GRID_LOOP_START(lfc, -1, 0) {
+          for (int i = 0; i < ni; i++) {
+            LFVolume* v = volume_i[i];
+            for (int gm = 0, G = Ga; G < Gb; G++) {
+              for (int m = 0; m < v->nm; m++, gm++) {
+                psit_G[G] += v->A_gm[gm] * c_M[v->M + m];
+              }
             }
           }
         }
+        GRID_LOOP_STOP(lfc, -1, 0);
       }
-      GRID_LOOP_STOP(lfc, -1, 0);
     }
     else {
-      const double_complex* c_M = (const double_complex*)PyArray_DATA(c_M_obj);
-      double_complex* psit_G = (double_complex*)PyArray_DATA(psit_G_obj);
-      GRID_LOOP_START(lfc, -1, 0) {
-        for (int i = 0; i < ni; i++) {
-          LFVolume* v = volume_i[i];
-          for (int gm = 0, G = Ga; G < Gb; G++) {
-            for (int m = 0; m < v->nm; m++, gm++) {
-              psit_G[G] += v->A_gm[gm] * c_M[v->M + m];
+      const double_complex* c_xM =
+          (const double_complex*)PyArray_DATA(c_M_obj);
+      double_complex* psit_xG = (double_complex*)PyArray_DATA(psit_G_obj);
+      for (npy_intp x = 0; x < nx; x++) {
+        const double_complex* c_M = c_xM + (ptrdiff_t)x * Mmax;
+        double_complex* psit_G = psit_xG + (ptrdiff_t)x * Gmax;
+        GRID_LOOP_START(lfc, -1, 0) {
+          for (int i = 0; i < ni; i++) {
+            LFVolume* v = volume_i[i];
+            for (int gm = 0, G = Ga; G < Gb; G++) {
+              for (int m = 0; m < v->nm; m++, gm++) {
+                psit_G[G] += v->A_gm[gm] * c_M[v->M + m];
+              }
             }
           }
         }
+        GRID_LOOP_STOP(lfc, -1, 0);
       }
-      GRID_LOOP_STOP(lfc, -1, 0);
     }
   }
   else {
-    const double_complex* c_M = (const double_complex*)PyArray_DATA(c_M_obj);
-    double_complex* psit_G = (double_complex*)PyArray_DATA(psit_G_obj);
-    GRID_LOOP_START(lfc, k, 0) {
-      for (int i = 0; i < ni; i++) {
-        LFVolume* v = volume_i[i];
-        double_complex conjphase = conj(phase_i[i]);
-        const double* A_gm = v->A_gm;
-        const double_complex* c_M1 = c_M + v->M;
-        for (int gm = 0, G = Ga; G < Gb; G++) {
-          double_complex psit = 0.0;
-          for (int m = 0; m < v->nm; m++, gm++) {
-            psit += A_gm[gm] * c_M1[m];
+    const double_complex* c_xM = (const double_complex*)PyArray_DATA(c_M_obj);
+    double_complex* psit_xG = (double_complex*)PyArray_DATA(psit_G_obj);
+    for (npy_intp x = 0; x < nx; x++) {
+      const double_complex* c_M = c_xM + (ptrdiff_t)x * Mmax;
+      double_complex* psit_G = psit_xG + (ptrdiff_t)x * Gmax;
+      GRID_LOOP_START(lfc, k, 0) {
+        for (int i = 0; i < ni; i++) {
+          LFVolume* v = volume_i[i];
+          double_complex conjphase = conj(phase_i[i]);
+          const double* A_gm = v->A_gm;
+          const double_complex* c_M1 = c_M + v->M;
+          for (int gm = 0, G = Ga; G < Gb; G++) {
+            double_complex psit = 0.0;
+            for (int m = 0; m < v->nm; m++, gm++) {
+              psit += A_gm[gm] * c_M1[m];
+            }
+            psit_G[G] += psit * conjphase;
           }
-          psit_G[G] += psit * conjphase;
         }
       }
+      GRID_LOOP_STOP(lfc, k, 0);
     }
-    GRID_LOOP_STOP(lfc, k, 0);
   }
   Py_RETURN_NONE;
 }
@@ -4068,19 +4393,310 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
   npy_intp nx = PyArray_MultiplyList(dims, nd - 3);
   npy_intp nG = PyArray_MultiplyList(dims + nd - 3, 3);
   npy_intp nM = PyArray_DIMS(c_xMv_obj)[PyArray_NDIM(c_xMv_obj) - 2];
+  if (nx == 0 || nG == 0 || nM == 0)
+    Py_RETURN_NONE;
 
   const double* h_cv = (const double*)PyArray_DATA(h_cv_obj);
   const long* n_c = (const long*)PyArray_DATA(n_c_obj);
   const double (*pos_Wc)[3] = (const double (*)[3])PyArray_DATA(pos_Wc_obj);
-
   long* beg_c = LONGP(beg_c_obj);
+  const bool bloch = lfc->bloch_boundary_conditions;
+  const int expected_type = bloch ? NPY_CDOUBLE : NPY_DOUBLE;
+  if (PyArray_TYPE(a_xG_obj) != expected_type ||
+      PyArray_TYPE(c_xMv_obj) != expected_type) {
+    PyErr_SetString(
+        PyExc_TypeError,
+        "derivative requires float64 (Gamma) or complex128 (k) arrays.");
+    return NULL;
+  }
 
-  if (!lfc->bloch_boundary_conditions) {
+  // Pre-extract spline pointers on the main thread (CPython calls not OMP-safe)
+  std::vector<const bmgsspline*> splines_M((size_t)nM);
+  for (npy_intp M = 0; M < nM; M++) {
+    splines_M[(size_t)M] =
+        (const bmgsspline*)&((const SplineObject*)PyList_GetItem(
+            spline_M_obj, (Py_ssize_t)M))->spline;
+  }
+
+#ifndef GPAW_WITHOUT_BLAS
+  if (nx >= 2 && nM <= INT32_MAX &&
+      PyArray_ISCARRAY_RO(a_xG_obj) && PyArray_ISCARRAY(c_xMv_obj)) {
+    const int B_G = 64;
+    const int MAX_NW = 256;
+    const npy_intp BX = 64;
+    const LFVolume* vol_W = lfc->volume_W;
+    const double dv = lfc->dv;
+    int nM_i = (int)nM;
+    int max_threads = 1;
+#ifdef _OPENMP
+    max_threads = omp_get_max_threads();
+#endif
+
+    std::vector<LFCSegRef> segs;
+    std::vector<LFCSegItem> items;
+    std::vector<LFCBatchDesc> batches;
+
+    auto process_deriv_batch = [&](const LFCBatchDesc& batch, LFCThreadWS& ws,
+                                   LFCLock* row_locks, int nlocks) {
+      int Nu = 0, Nu1 = 0;
+      fold_batch_items(batch, segs.data(), items.data(), vol_W,
+                       nM_i, 0, nM_i, ws, Nu, Nu1);
+      if (Nu <= 0)
+        return;
+      int nu = (int)ws.uniq_M.size();
+      int K = batch.batch_G;
+      int ThreeNu = 3 * Nu;
+      int base_item = (batch.seg_beg < batch.seg_end) ? segs[batch.seg_beg].item_off : 0;
+      const ptrdiff_t nc12 = (ptrdiff_t)n_c[2] * n_c[1];
+
+      int max_nm = 1;
+      for (int u = 0; u < nu; u++)
+        max_nm = std::max(max_nm, ws.uniq_nm[u]);
+      std::vector<double> sh_buf((size_t)4 * max_nm);
+      double* fdYx_m = sh_buf.data();
+      double* fdYy_m = fdYx_m + max_nm;
+      double* fdYz_m = fdYy_m + max_nm;
+      double* rly_m = fdYz_m + max_nm;
+
+      if (!bloch) {
+        ws.A_fold.assign((size_t)K * ThreeNu, 0.0);
+        int g_cur = 0;
+        for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+          const LFCSegRef& seg = segs[s];
+          int i2 = seg.Ga % n_c[2] + beg_c[2];
+          int i1 = (seg.Ga / n_c[2]) % n_c[1] + beg_c[1];
+          int i0 = (int)(seg.Ga / nc12) + beg_c[0];
+          double xG = h_cv[0] * i0 + h_cv[3] * i1 + h_cv[6] * i2;
+          double yG = h_cv[1] * i0 + h_cv[4] * i1 + h_cv[7] * i2;
+          double zG = h_cv[2] * i0 + h_cv[5] * i1 + h_cv[8] * i2;
+          for (int g = 0; g < seg.nG; g++) {
+            double* D_row = ws.A_fold.data() + (size_t)(g_cur + g) * ThreeNu;
+            for (int it_k = 0; it_k < seg.ni; it_k++) {
+              int it_idx = seg.item_off + it_k;
+              int W = items[it_idx].W;
+              int u = ws.item_u[it_idx - base_item];
+              int col = ws.uniq_col[u];
+              int M = vol_W[W].M;
+              int nm = vol_W[W].nm;
+              int l = (nm - 1) / 2;
+              double x = xG - pos_Wc[W][0];
+              double y = yG - pos_Wc[W][1];
+              double z = zG - pos_Wc[W][2];
+              double r2 = x * x + y * y + z * z;
+              double r = sqrt(r2);
+              double f = 0.0, dfdr = 0.0;
+              bmgs_get_value_and_derivative(splines_M[M], r, &f, &dfdr);
+              spherical_harmonics_derivative_x(l, f, x, y, z, r2, fdYx_m);
+              spherical_harmonics_derivative_y(l, f, x, y, z, r2, fdYy_m);
+              spherical_harmonics_derivative_z(l, f, x, y, z, r2, fdYz_m);
+              double* d_mv = D_row + 3 * col;
+              if (r > 1e-15) {
+                spherical_harmonics(l, dfdr / r, x, y, z, r2, rly_m);
+                for (int m = 0; m < nm; m++) {
+                  double rl = rly_m[m];
+                  d_mv[3 * m] += dv * (fdYx_m[m] + rl * x);
+                  d_mv[3 * m + 1] += dv * (fdYy_m[m] + rl * y);
+                  d_mv[3 * m + 2] += dv * (fdYz_m[m] + rl * z);
+                }
+              } else {
+                for (int m = 0; m < nm; m++) {
+                  d_mv[3 * m] += dv * fdYx_m[m];
+                  d_mv[3 * m + 1] += dv * fdYy_m[m];
+                  d_mv[3 * m + 2] += dv * fdYz_m[m];
+                }
+              }
+            }
+            xG += h_cv[6];
+            yG += h_cv[7];
+            zG += h_cv[8];
+          }
+          g_cur += seg.nG;
+        }
+
+        const double* a_xG = (const double*)PyArray_DATA(a_xG_obj);
+        double* c_xMv = (double*)PyArray_DATA(c_xMv_obj);
+        double one = 1.0, zero = 0.0;
+        for (npy_intp x0 = 0; x0 < nx; x0 += BX) {
+          int bx = (int)std::min(BX, nx - x0);
+          ws.W_buf.resize((size_t)bx * K);
+          ws.R_sub.resize((size_t)bx * ThreeNu);
+          for (int b = 0; b < bx; b++) {
+            const double* a_row = a_xG + (ptrdiff_t)(x0 + b) * nG;
+            double* dst = ws.W_buf.data() + (size_t)b * K;
+            int gc = 0;
+            for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+              const LFCSegRef& seg = segs[s];
+              std::memcpy(dst + gc, a_row + seg.Ga,
+                          (size_t)seg.nG * sizeof(double));
+              gc += seg.nG;
+            }
+          }
+          dgemm_("N", "N", &ThreeNu, &bx, &K, &one,
+                 ws.A_fold.data(), &ThreeNu,
+                 ws.W_buf.data(), &K,
+                 &zero, ws.R_sub.data(), &ThreeNu);
+          for (int u = 0; u < nu; u++) {
+            int M = ws.uniq_M[u];
+            int nm = ws.uniq_nm[u];
+            int col3 = 3 * ws.uniq_col[u];
+            int nm3 = 3 * nm;
+            lfc_lock_row_range(row_locks, nlocks, M, nm, true);
+            for (int b = 0; b < bx; b++) {
+              double* dst = c_xMv + ((ptrdiff_t)(x0 + b) * nM + M) * 3;
+              const double* src = ws.R_sub.data() + (size_t)b * ThreeNu + col3;
+              for (int k3 = 0; k3 < nm3; k3++)
+                dst[k3] += src[k3];
+            }
+            lfc_lock_row_range(row_locks, nlocks, M, nm, false);
+          }
+        }
+      } else {
+        ws.Ac_fold.assign((size_t)K * ThreeNu, double_complex(0.0, 0.0));
+        int g_cur = 0;
+        for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+          const LFCSegRef& seg = segs[s];
+          int i2 = seg.Ga % n_c[2] + beg_c[2];
+          int i1 = (seg.Ga / n_c[2]) % n_c[1] + beg_c[1];
+          int i0 = (int)(seg.Ga / nc12) + beg_c[0];
+          double xG = h_cv[0] * i0 + h_cv[3] * i1 + h_cv[6] * i2;
+          double yG = h_cv[1] * i0 + h_cv[4] * i1 + h_cv[7] * i2;
+          double zG = h_cv[2] * i0 + h_cv[5] * i1 + h_cv[8] * i2;
+          for (int g = 0; g < seg.nG; g++) {
+            double_complex* D_row =
+                ws.Ac_fold.data() + (size_t)(g_cur + g) * ThreeNu;
+            for (int it_k = 0; it_k < seg.ni; it_k++) {
+              int it_idx = seg.item_off + it_k;
+              int W = items[it_idx].W;
+              int u = ws.item_u[it_idx - base_item];
+              int col = ws.uniq_col[u];
+              int M = vol_W[W].M;
+              int nm = vol_W[W].nm;
+              int l = (nm - 1) / 2;
+              double_complex phdv = items[it_idx].phase * dv;
+              double x = xG - pos_Wc[W][0];
+              double y = yG - pos_Wc[W][1];
+              double z = zG - pos_Wc[W][2];
+              double r2 = x * x + y * y + z * z;
+              double r = sqrt(r2);
+              double f = 0.0, dfdr = 0.0;
+              bmgs_get_value_and_derivative(splines_M[M], r, &f, &dfdr);
+              spherical_harmonics_derivative_x(l, f, x, y, z, r2, fdYx_m);
+              spherical_harmonics_derivative_y(l, f, x, y, z, r2, fdYy_m);
+              spherical_harmonics_derivative_z(l, f, x, y, z, r2, fdYz_m);
+              double_complex* d_mv = D_row + 3 * col;
+              if (r > 1e-15) {
+                spherical_harmonics(l, dfdr / r, x, y, z, r2, rly_m);
+                for (int m = 0; m < nm; m++) {
+                  double rl = rly_m[m];
+                  d_mv[3 * m] += phdv * (fdYx_m[m] + rl * x);
+                  d_mv[3 * m + 1] += phdv * (fdYy_m[m] + rl * y);
+                  d_mv[3 * m + 2] += phdv * (fdYz_m[m] + rl * z);
+                }
+              } else {
+                for (int m = 0; m < nm; m++) {
+                  d_mv[3 * m] += phdv * fdYx_m[m];
+                  d_mv[3 * m + 1] += phdv * fdYy_m[m];
+                  d_mv[3 * m + 2] += phdv * fdYz_m[m];
+                }
+              }
+            }
+            xG += h_cv[6];
+            yG += h_cv[7];
+            zG += h_cv[8];
+          }
+          g_cur += seg.nG;
+        }
+
+        const double_complex* a_xG =
+            (const double_complex*)PyArray_DATA(a_xG_obj);
+        double_complex* c_xMv = (double_complex*)PyArray_DATA(c_xMv_obj);
+        double_complex one(1.0, 0.0), zero(0.0, 0.0);
+        for (npy_intp x0 = 0; x0 < nx; x0 += BX) {
+          int bx = (int)std::min(BX, nx - x0);
+          ws.Wc_buf.resize((size_t)bx * K);
+          ws.Out_c.resize((size_t)bx * ThreeNu);
+          for (int b = 0; b < bx; b++) {
+            const double_complex* a_row = a_xG + (ptrdiff_t)(x0 + b) * nG;
+            double_complex* dst = ws.Wc_buf.data() + (size_t)b * K;
+            int gc = 0;
+            for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+              const LFCSegRef& seg = segs[s];
+              std::memcpy(dst + gc, a_row + seg.Ga,
+                          (size_t)seg.nG * sizeof(double_complex));
+              gc += seg.nG;
+            }
+          }
+          myzgemm("N", "N", &ThreeNu, &bx, &K, &one,
+                  ws.Ac_fold.data(), &ThreeNu,
+                  ws.Wc_buf.data(), &K,
+                  &zero, ws.Out_c.data(), &ThreeNu);
+          for (int u = 0; u < nu; u++) {
+            int M = ws.uniq_M[u];
+            int nm = ws.uniq_nm[u];
+            int col3 = 3 * ws.uniq_col[u];
+            int nm3 = 3 * nm;
+            lfc_lock_row_range(row_locks, nlocks, M, nm, true);
+            for (int b = 0; b < bx; b++) {
+              double_complex* dst = c_xMv + ((ptrdiff_t)(x0 + b) * nM + M) * 3;
+              const double_complex* src =
+                  ws.Out_c.data() + (size_t)b * ThreeNu + col3;
+              for (int k3 = 0; k3 < nm3; k3++)
+                dst[k3] += src[k3];
+            }
+            lfc_lock_row_range(row_locks, nlocks, M, nm, false);
+          }
+        }
+      }
+    };
+
+    const int k_arg = bloch ? q : -1;
+    if (max_threads <= 1 || lfc->nB < 16) {
+      LFCThreadWS ws;
+      walk_lfc_batches(lfc, k_arg, B_G, MAX_NW, nullptr, segs, items,
+                       [&](int sb, int se, int bg) {
+                         LFCBatchDesc b{sb, se, bg};
+                         process_deriv_batch(b, ws, nullptr, 0);
+                         segs.clear();
+                         items.clear();
+                       });
+    } else {
+      walk_lfc_batches(lfc, k_arg, B_G, MAX_NW, nullptr, segs, items,
+                       [&](int sb, int se, int bg) {
+                         batches.push_back({sb, se, bg});
+                       });
+      int nb = (int)batches.size();
+      if (nb > 0) {
+#ifdef _OPENMP
+        const int nlocks = 256;
+        std::vector<LFCLock> row_locks(nlocks);
+        for (int l = 0; l < nlocks; l++)
+          lfc_lock_init(&row_locks[l]);
+        #pragma omp parallel
+        {
+          LFCThreadWS ws;
+          #pragma omp for schedule(dynamic, 1)
+          for (int b = 0; b < nb; b++)
+            process_deriv_batch(batches[b], ws, row_locks.data(), nlocks);
+        }
+        for (int l = 0; l < nlocks; l++)
+          lfc_lock_destroy(&row_locks[l]);
+#else
+        LFCThreadWS ws;
+        for (int b = 0; b < nb; b++)
+          process_deriv_batch(batches[b], ws, nullptr, 0);
+#endif
+      }
+    }
+    Py_RETURN_NONE;
+  }
+#endif
+
+  if (!bloch) {
     const double* a_G = (const double*)PyArray_DATA(a_xG_obj);
     double* c_Mv = (double*)PyArray_DATA(c_xMv_obj);
-    for (npy_intp x = 0; x < nx; x++) {
+    std::vector<double> sh_buf;
+    for (npy_intp x_b = 0; x_b < nx; x_b++) {
       GRID_LOOP_START(lfc, -1, 0) {
-        // In one grid loop iteration, only i2 changes.
         int i2 = Ga % n_c[2] + beg_c[2];
         int i1 = (Ga / n_c[2]) % n_c[1] + beg_c[1];
         int i0 = Ga / (n_c[2] * n_c[1]) + beg_c[0];
@@ -4092,11 +4708,12 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
             LFVolume* vol = volume_i[i];
             int M = vol->M;
             double* c_mv = c_Mv + 3 * M;
-            const bmgsspline* spline = (const bmgsspline*) \
-              &((const SplineObject*)PyList_GetItem(spline_M_obj, M))->spline;
-
+            const bmgsspline* spline = splines_M[M];
             int nm = vol->nm;
             int l = (nm - 1) / 2;
+            sh_buf.resize(2 * nm);
+            double* afdrlYdx_m = sh_buf.data();
+            double* arlm1Ydfdr_m = afdrlYdx_m + nm;
             double x = xG - pos_Wc[vol->W][0];
             double y = yG - pos_Wc[vol->W][1];
             double z = zG - pos_Wc[vol->W][2];
@@ -4107,7 +4724,6 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
             double dfdr;
             bmgs_get_value_and_derivative(spline, r, &af, &dfdr);
             af *= a_G[G] * lfc->dv;
-            double afdrlYdx_m[nm];  // a * f * d(r^l * Y)/dx
             spherical_harmonics_derivative_x(l, af, x, y, z, r2, afdrlYdx_m);
             for (int m = 0; m < nm; m++)
               c_mv[3 * m] += afdrlYdx_m[m];
@@ -4118,7 +4734,6 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
             for (int m = 0; m < nm; m++)
               c_mv[3 * m + 2] += afdrlYdx_m[m];
             if (r > 1e-15) {
-              double arlm1Ydfdr_m[nm]; // a * r^(l-1) * Y * df/dr
               double arm1dfdr = a_G[G] / r * dfdr * lfc->dv;
               spherical_harmonics(l, arm1dfdr, x, y, z, r2, arlm1Ydfdr_m);
               for (int m = 0; m < nm; m++)
@@ -4139,9 +4754,9 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
   else {
     const double_complex* a_G = (const double_complex*)PyArray_DATA(a_xG_obj);
     double_complex* c_Mv = (double_complex*)PyArray_DATA(c_xMv_obj);
-    for (npy_intp x = 0; x < nx; x++) {
+    std::vector<double> sh_buf;
+    for (npy_intp x_b = 0; x_b < nx; x_b++) {
       GRID_LOOP_START(lfc, q, 0) {
-        // In one grid loop iteration, only i2 changes.
         int i2 = Ga % n_c[2] + beg_c[2];
         int i1 = (Ga / n_c[2]) % n_c[1] + beg_c[1];
         int i0 = Ga / (n_c[2] * n_c[1]) + beg_c[0];
@@ -4153,11 +4768,12 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
             LFVolume* vol = volume_i[i];
             int M = vol->M;
             double_complex* c_mv = c_Mv + 3 * M;
-            const bmgsspline* spline = (const bmgsspline*) \
-              &((const SplineObject*)PyList_GetItem(spline_M_obj, M))->spline;
-
+            const bmgsspline* spline = splines_M[M];
             int nm = vol->nm;
             int l = (nm - 1) / 2;
+            sh_buf.resize(2 * nm);
+            double* fdrlYdx_m = sh_buf.data();
+            double* rlm1Ydfdr_m = fdrlYdx_m + nm;
             double x = xG - pos_Wc[vol->W][0];
             double y = yG - pos_Wc[vol->W][1];
             double z = zG - pos_Wc[vol->W][2];
@@ -4167,7 +4783,6 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
             double f;
             double dfdr;
             bmgs_get_value_and_derivative(spline, r, &f, &dfdr);
-            double fdrlYdx_m[nm];  // a * f * d(r^l * Y)/dx
             double_complex ap = a_G[G] * phase_i[i] * lfc->dv;
             spherical_harmonics_derivative_x(l, f, x, y, z, r2, fdrlYdx_m);
             for (int m = 0; m < nm; m++)
@@ -4179,7 +4794,6 @@ PyObject* derivative(LFCObject *lfc, PyObject *args)
             for (int m = 0; m < nm; m++)
               c_mv[3 * m + 2] += ap * fdrlYdx_m[m];
             if (r > 1e-15) {
-              double rlm1Ydfdr_m[nm];  // r^(l-1) * Y * df/dr
               double rm1dfdr = dfdr / r;
               spherical_harmonics(l, rm1dfdr, x, y, z, r2, rlm1Ydfdr_m);
               for (int m = 0; m < nm; m++)

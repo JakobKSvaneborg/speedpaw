@@ -107,6 +107,9 @@ _F_GI_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _F_GI_GLOBAL_MAX_BYTES = 256 * 1024 * 1024
 _F_GI_GPU_GLOBAL_MAX_BYTES = 2 * 1024**3
 _F_GI_SAVE_MEMORY_MAX_BYTES = 4 * 1024 * 1024
+_SCRATCH_MAX_BYTES = 64 * 1024 * 1024
+_SCRATCH_GPU_MAX_BYTES = 512 * 1024 * 1024
+_SCRATCH_MAX_ENTRIES = 4
 
 
 def _pwlfc_global_cap_bytes(xp) -> int:
@@ -129,14 +132,63 @@ def _init_f_gi_registry():
 
 _f_GI_lru, _pwlfc_id_counter, _weakref_mod = _init_f_gi_registry()
 _f_GI_global_bytes = 0
+_scratch_lru, _, _ = _init_f_gi_registry()
+_scratch_global_bytes = 0
+
+
+def _pwlfc_scratch_cap_bytes(xp) -> int:
+    if xp is np:
+        return _SCRATCH_MAX_BYTES
+    try:
+        free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
+        return min(_SCRATCH_GPU_MAX_BYTES,
+                   max(_SCRATCH_MAX_BYTES, int(free_bytes) // 8))
+    except Exception:
+        return _SCRATCH_MAX_BYTES
 
 
 def _evict_pwlfc_cache(cache_id: int) -> None:
-    global _f_GI_global_bytes
+    global _f_GI_global_bytes, _scratch_global_bytes
     for cc_bool in (False, True):
         entry = _f_GI_lru.pop((cache_id, cc_bool), None)
         if entry is not None:
             _f_GI_global_bytes = max(0, _f_GI_global_bytes - entry[1])
+    for kind in ('f_GI', 'deriv'):
+        entry = _scratch_lru.pop((cache_id, kind), None)
+        if entry is not None:
+            _scratch_global_bytes = max(0, _scratch_global_bytes - entry[1])
+
+
+def _touch_scratch_lru(cache_id: int, kind: str) -> None:
+    key = (cache_id, kind)
+    if key in _scratch_lru:
+        _scratch_lru.move_to_end(key)
+
+
+def _register_scratch_lru(lfc: 'PWLFC', kind: str, nbytes: int) -> bool:
+    global _scratch_global_bytes
+    key = (lfc._cache_id, kind)
+    old = _scratch_lru.pop(key, None)
+    if old is not None:
+        _scratch_global_bytes = max(0, _scratch_global_bytes - old[1])
+    cap = _pwlfc_scratch_cap_bytes(lfc.xp)
+    if nbytes > cap:
+        return False
+    while _scratch_lru and (
+            len(_scratch_lru) >= _SCRATCH_MAX_ENTRIES or
+            _scratch_global_bytes + nbytes > cap):
+        (old_id, old_kind), (inst_ref, old_bytes) = _scratch_lru.popitem(
+            last=False)
+        _scratch_global_bytes = max(0, _scratch_global_bytes - old_bytes)
+        inst = inst_ref()
+        if inst is not None:
+            if old_kind == 'f_GI':
+                inst._f_GI_buf = None
+            else:
+                inst._deriv_buf = None
+    _scratch_lru[key] = (_weakref_mod.ref(lfc), nbytes)
+    _scratch_global_bytes += nbytes
+    return True
 
 
 def _touch_f_gi_lru(cache_id: int, cc_bool: bool) -> None:
@@ -303,6 +355,8 @@ class PWLFC:  # (BaseLFC)
     @trace
     def set_positions(self, spos_ac, atomdist):
         self._f_GI_cache.clear()
+        self._f_GI_buf = None
+        self._deriv_buf = None
         _evict_pwlfc_cache(self._cache_id)
         self.initialize()
 
@@ -417,15 +471,24 @@ class PWLFC:  # (BaseLFC)
 
         nrows = (G2 - G1) if not self.real else 2 * (G2 - G1)
         if use_buf:
-            if (self._f_GI_buf is None or
-                    self._f_GI_buf.shape[0] < nrows or
-                    self._f_GI_buf.shape[1] != self.nI or
-                    self._f_GI_buf.dtype != fdtype):
+            if (self._f_GI_buf is not None and
+                    self._f_GI_buf.shape[0] >= nrows and
+                    self._f_GI_buf.shape[1] == self.nI and
+                    self._f_GI_buf.dtype == fdtype):
+                _touch_scratch_lru(self._cache_id, 'f_GI')
+                f_GI = self._f_GI_buf[:nrows]
+            else:
                 max_nrows = (self.blocksize or nG_total) * (
                     2 if self.real else 1)
-                self._f_GI_buf = xp.empty(
-                    (max(max_nrows, nrows), self.nI), fdtype)
-            f_GI = self._f_GI_buf[:nrows]
+                alloc_rows = max(max_nrows, nrows)
+                nbytes = alloc_rows * self.nI * np.dtype(fdtype).itemsize
+                if _register_scratch_lru(self, 'f_GI', nbytes):
+                    buf = xp.empty((alloc_rows, self.nI), fdtype)
+                    self._f_GI_buf = buf
+                else:
+                    self._f_GI_buf = None
+                    buf = xp.empty((nrows, self.nI), fdtype)
+                f_GI = buf[:nrows]
         else:
             f_GI = xp.empty((nrows, self.nI), fdtype)
 
@@ -571,13 +634,22 @@ class PWLFC:  # (BaseLFC)
             G_Gv = self.G_plus_k_Gv[G1:G2]
             if self.real:
                 needed = 3 * nx * 2 * nG_blk
-                if (self._deriv_buf is None or
-                        self._deriv_buf.size < needed or
-                        self._deriv_buf.dtype != a_xG.dtype):
+                if (self._deriv_buf is not None and
+                        self._deriv_buf.size >= needed and
+                        self._deriv_buf.dtype == a_xG.dtype):
+                    _touch_scratch_lru(self._cache_id, 'deriv')
+                    dbuf = self._deriv_buf
+                else:
                     max_nG = self.blocksize or self.Y_GL.shape[0]
-                    self._deriv_buf = xp.empty(
-                        max(needed, 3 * nx * 2 * max_nG), dtype=a_xG.dtype)
-                a_vxGz = self._deriv_buf[:needed].reshape((3, nx, nG_blk, 2))
+                    alloc_elems = max(needed, 3 * nx * 2 * max_nG)
+                    nbytes = alloc_elems * a_xG.dtype.itemsize
+                    if _register_scratch_lru(self, 'deriv', nbytes):
+                        dbuf = xp.empty(alloc_elems, dtype=a_xG.dtype)
+                        self._deriv_buf = dbuf
+                    else:
+                        self._deriv_buf = None
+                        dbuf = xp.empty(needed, dtype=a_xG.dtype)
+                a_vxGz = dbuf[:needed].reshape((3, nx, nG_blk, 2))
                 a_xGz = a_xG[:, 2 * G1:2 * G2].reshape((nx, nG_blk, 2))
                 G_vG = G_Gv.T[:, None, :]
                 a_vxGz[..., 0] = a_xGz[None, :, :, 1] * G_vG
@@ -589,13 +661,22 @@ class PWLFC:  # (BaseLFC)
                     gpu_gemm('N', 'N', a_vxG, f_GI, b_vxI, 2 * alpha, x)
             else:
                 needed = 3 * nx * nG_blk
-                if (self._deriv_buf is None or
-                        self._deriv_buf.size < needed or
-                        self._deriv_buf.dtype != a_xG.dtype):
+                if (self._deriv_buf is not None and
+                        self._deriv_buf.size >= needed and
+                        self._deriv_buf.dtype == a_xG.dtype):
+                    _touch_scratch_lru(self._cache_id, 'deriv')
+                    dbuf = self._deriv_buf
+                else:
                     max_nG = self.blocksize or self.Y_GL.shape[0]
-                    self._deriv_buf = xp.empty(
-                        max(needed, 3 * nx * max_nG), dtype=a_xG.dtype)
-                a_vxG = self._deriv_buf[:needed].reshape((3, nx, nG_blk))
+                    alloc_elems = max(needed, 3 * nx * max_nG)
+                    nbytes = alloc_elems * a_xG.dtype.itemsize
+                    if _register_scratch_lru(self, 'deriv', nbytes):
+                        dbuf = xp.empty(alloc_elems, dtype=a_xG.dtype)
+                        self._deriv_buf = dbuf
+                    else:
+                        self._deriv_buf = None
+                        dbuf = xp.empty(needed, dtype=a_xG.dtype)
+                a_vxG = dbuf[:needed].reshape((3, nx, nG_blk))
                 a_vxG[:] = a_xG[:, G1:G2][None, :, :] * G_Gv.T[:, None, :]
                 a_vxG2 = a_vxG.reshape((3 * nx, nG_blk))
                 if xp is np:

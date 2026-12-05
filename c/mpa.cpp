@@ -12,6 +12,38 @@
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, optimize("no-fast-math")))
 #endif
+static inline bool mpa_cdiv(double ar, double ai, double br, double bi,
+                            double& qr, double& qi)
+{
+    double abr = std::abs(br);
+    double abi = std::abs(bi);
+    if (abr == 0.0 && abi == 0.0)
+        return false;
+    if (abr >= abi)
+    {
+        double r = bi / br;
+        double den = br + bi * r;
+        if (den == 0.0 || !std::isfinite(den))
+            return false;
+        qr = (ar + ai * r) / den;
+        qi = (ai - ar * r) / den;
+    }
+    else
+    {
+        double r = br / bi;
+        double den = br * r + bi;
+        if (den == 0.0 || !std::isfinite(den))
+            return false;
+        qr = (ar * r + ai) / den;
+        qi = (ai * r - ar) / den;
+    }
+    return std::isfinite(qr) && std::isfinite(qi);
+}
+
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("no-fast-math")))
+#endif
 static PyObject* aberth_roots_impl(PyObject* args)
 {
     PyArrayObject* b_GGm_obj;
@@ -86,9 +118,9 @@ static PyObject* aberth_roots_impl(PyObject* args)
         const double* b = b_data + idx * nm * 2;
         double* out = E_data + idx * np * 2;
 
-        double br[16], bi[16];
+        double br[16], bi[16], mag[16];
         bool ok = true;
-        double r_max = 0.0;
+        npy_intp k0 = np;
         for (npy_intp k = 0; k < np; k++)
         {
             br[k] = b[2 * k];
@@ -98,20 +130,16 @@ static PyObject* aberth_roots_impl(PyObject* args)
                 ok = false;
                 break;
             }
-            double mag = std::hypot(br[k], bi[k]);
-            if (mag > 0.0)
-            {
-                double r_k = std::pow(mag, 1.0 / double(np - k));
-                if (r_k > r_max)
-                    r_max = r_k;
-            }
+            mag[k] = std::hypot(br[k], bi[k]);
+            if (mag[k] > 0.0 && k < k0)
+                k0 = k;
         }
         if (!ok)
         {
             fb_data[idx] = 1;
             continue;
         }
-        if (r_max == 0.0)
+        if (k0 == np)
         {
             for (npy_intp j = 0; j < np; j++)
             {
@@ -122,23 +150,78 @@ static PyObject* aberth_roots_impl(PyObject* args)
             continue;
         }
 
-        double cr = -br[np - 1] / double(np);
-        double ci = -bi[np - 1] / double(np);
-        double rad = std::max(1e-6, 0.9 * r_max);
-        double zr[16], zi[16];
-        for (npy_intp j = 0; j < np; j++)
+        // Factor out exact zero roots z^k0 = 0
+        for (npy_intp j = 0; j < k0; j++)
         {
-            double ang = TWO_PI * double(j) / double(np) + 0.123456789;
-            zr[j] = cr + rad * std::cos(ang);
-            zi[j] = ci + rad * std::sin(ang);
+            out[2 * j] = 0.0;
+            out[2 * j + 1] = 0.0;
+        }
+        const npy_intp deg = np - k0;
+        if (deg == 1)
+        {
+            out[2 * k0] = -br[np - 1];
+            out[2 * k0 + 1] = -bi[np - 1];
+            fb_data[idx] = 0;
+            continue;
+        }
+
+        double ar[16], ai[16], u[17];
+        for (npy_intp m = 0; m < deg; m++)
+        {
+            ar[m] = br[k0 + m];
+            ai[m] = bi[k0 + m];
+        }
+
+        // Bini's Newton-polygon multi-ring initialization via upper convex hull
+        // of (m, log |a_m|) for m in 0..deg.
+        npy_intp hull[17];
+        npy_intp nhull = 0;
+        for (npy_intp m = 0; m <= deg; m++)
+        {
+            double mk = (m == deg) ? 1.0 : mag[k0 + m];
+            if (mk <= 0.0)
+                continue;
+            double um = (m == deg) ? 0.0 : std::log(mk);
+            u[m] = um;
+            while (nhull >= 2)
+            {
+                npy_intp hi = hull[nhull - 2];
+                npy_intp hj = hull[nhull - 1];
+                if ((u[hj] - u[hi]) * double(m - hj)
+                        <= (um - u[hj]) * double(hj - hi))
+                    nhull--;
+                else
+                    break;
+            }
+            hull[nhull++] = m;
+        }
+
+        double zr[16], zi[16];
+        npy_intp r_idx = 0;
+        for (npy_intp e = 0; e < nhull - 1; e++)
+        {
+            npy_intp h1 = hull[e];
+            npy_intp h2 = hull[e + 1];
+            npy_intp mult = h2 - h1;
+            double rad = std::exp((u[h1] - u[h2]) / double(mult));
+            if (!std::isfinite(rad) || rad < 1e-150)
+                rad = 1e-150;
+            double phase0 = 0.37 * double(e) + 0.123456789;
+            for (npy_intp s = 0; s < mult; s++)
+            {
+                double ang = TWO_PI * (double(s) + 0.5) / double(mult) + phase0;
+                zr[r_idx] = rad * std::cos(ang);
+                zi[r_idx] = rad * std::sin(ang);
+                r_idx++;
+            }
         }
 
         bool converged = false;
-        for (int iter = 0; iter < 80; iter++)
+        for (int iter = 0; iter < 100; iter++)
         {
             double max_step = 0.0;
             bool step_ok = true;
-            for (npy_intp j = 0; j < np; j++)
+            for (npy_intp j = 0; j < deg; j++)
             {
                 double xr = zr[j], xi = zi[j];
                 double az2 = xr * xr + xi * xi;
@@ -147,40 +230,37 @@ static PyObject* aberth_roots_impl(PyObject* args)
                 {
                     double pr = 1.0, pi = 0.0;
                     double dpr = 0.0, dpi = 0.0;
-                    for (npy_intp k = np - 1; k >= 0; k--)
+                    for (npy_intp k = deg - 1; k >= 0; k--)
                     {
                         double ndpr = dpr * xr - dpi * xi + pr;
                         double ndpi = dpr * xi + dpi * xr + pi;
                         dpr = ndpr;
                         dpi = ndpi;
-                        double npr = pr * xr - pi * xi + br[k];
-                        double npi = pr * xi + pi * xr + bi[k];
+                        double npr = pr * xr - pi * xi + ar[k];
+                        double npi = pr * xi + pi * xr + ai[k];
                         pr = npr;
                         pi = npi;
                     }
-                    double d2 = dpr * dpr + dpi * dpi;
-                    if (d2 < 1e-300 || !std::isfinite(d2))
+                    if (!mpa_cdiv(pr, pi, dpr, dpi, wr, wi))
                     {
                         step_ok = false;
                         break;
                     }
-                    wr = (pr * dpr + pi * dpi) / d2;
-                    wi = (pi * dpr - pr * dpi) / d2;
                 }
                 else
                 {
                     double inv_z = 1.0 / az2;
                     double ur = xr * inv_z, ui = -xi * inv_z;
-                    double qr = br[0], qi = bi[0];
+                    double qr = ar[0], qi = ai[0];
                     double dqr = 0.0, dqi = 0.0;
-                    for (npy_intp k = 1; k < np; k++)
+                    for (npy_intp k = 1; k < deg; k++)
                     {
                         double ndqr = dqr * ur - dqi * ui + qr;
                         double ndqi = dqr * ui + dqi * ur + qi;
                         dqr = ndqr;
                         dqi = ndqi;
-                        double nqr = qr * ur - qi * ui + br[k];
-                        double nqi = qr * ui + qi * ur + bi[k];
+                        double nqr = qr * ur - qi * ui + ar[k];
+                        double nqi = qr * ui + qi * ur + ai[k];
                         qr = nqr;
                         qi = nqi;
                     }
@@ -193,49 +273,43 @@ static PyObject* aberth_roots_impl(PyObject* args)
                     qr = nqr;
                     qi = nqi;
 
-                    double dr = double(np) * qr - (ur * dqr - ui * dqi);
-                    double di = double(np) * qi - (ur * dqi + ui * dqr);
-                    double d2 = dr * dr + di * di;
-                    if (d2 < 1e-300 || !std::isfinite(d2))
+                    double dr = double(deg) * qr - (ur * dqr - ui * dqi);
+                    double di = double(deg) * qi - (ur * dqi + ui * dqr);
+                    double num_r = xr * qr - xi * qi;
+                    double num_i = xr * qi + xi * qr;
+                    if (!mpa_cdiv(num_r, num_i, dr, di, wr, wi))
                     {
                         step_ok = false;
                         break;
                     }
-                    double num_r = xr * qr - xi * qi;
-                    double num_i = xr * qi + xi * qr;
-                    wr = (num_r * dr + num_i * di) / d2;
-                    wi = (num_i * dr - num_r * di) / d2;
                 }
 
                 double sr = 0.0, si = 0.0;
-                for (npy_intp k = 0; k < np; k++)
+                for (npy_intp k = 0; k < deg; k++)
                 {
                     if (k == j)
                         continue;
-                    double dxr = xr - zr[k];
-                    double dxi = xi - zi[k];
-                    double dd = dxr * dxr + dxi * dxi;
-                    if (dd < 1e-300)
+                    double inv_r, inv_i;
+                    if (!mpa_cdiv(1.0, 0.0, xr - zr[k], xi - zi[k],
+                                  inv_r, inv_i))
                     {
                         step_ok = false;
                         break;
                     }
-                    sr += dxr / dd;
-                    si -= dxi / dd;
+                    sr += inv_r;
+                    si += inv_i;
                 }
                 if (!step_ok)
                     break;
 
                 double den_r = 1.0 - (wr * sr - wi * si);
                 double den_i = -(wr * si + wi * sr);
-                double dd2 = den_r * den_r + den_i * den_i;
-                if (dd2 < 1e-300 || !std::isfinite(dd2))
+                double dzr, dzi;
+                if (!mpa_cdiv(wr, wi, den_r, den_i, dzr, dzi))
                 {
                     step_ok = false;
                     break;
                 }
-                double dzr = (wr * den_r + wi * den_i) / dd2;
-                double dzi = (wi * den_r - wr * den_i) / dd2;
                 zr[j] -= dzr;
                 zi[j] -= dzi;
                 if (!std::isfinite(zr[j]) || !std::isfinite(zi[j]))
@@ -243,8 +317,8 @@ static PyObject* aberth_roots_impl(PyObject* args)
                     step_ok = false;
                     break;
                 }
-                double step = std::hypot(dzr, dzi) /
-                    std::max(1.0, std::hypot(zr[j], zi[j]));
+                double az = std::hypot(zr[j], zi[j]);
+                double step = std::hypot(dzr, dzi) / std::max(1e-15, az);
                 if (step > max_step)
                     max_step = step;
             }
@@ -264,7 +338,7 @@ static PyObject* aberth_roots_impl(PyObject* args)
         }
 
         bool res_ok = true;
-        for (npy_intp j = 0; j < np; j++)
+        for (npy_intp j = 0; j < deg; j++)
         {
             double xr = zr[j], xi = zi[j];
             double az = std::hypot(xr, xi);
@@ -273,43 +347,43 @@ static PyObject* aberth_roots_impl(PyObject* args)
             {
                 double pr = 1.0, pi = 0.0;
                 double norm = 1.0;
-                for (npy_intp k = np - 1; k >= 0; k--)
+                for (npy_intp k = deg - 1; k >= 0; k--)
                 {
-                    double npr = pr * xr - pi * xi + br[k];
-                    double npi = pr * xi + pi * xr + bi[k];
+                    double npr = pr * xr - pi * xi + ar[k];
+                    double npi = pr * xi + pi * xr + ai[k];
                     pr = npr;
                     pi = npi;
-                    norm = norm * az + std::hypot(br[k], bi[k]);
+                    norm = norm * az + mag[k0 + k];
                 }
-                rel_res = std::hypot(pr, pi) / std::max(1.0, norm);
+                rel_res = std::hypot(pr, pi) / std::max(1e-300, norm);
             }
             else
             {
                 double inv_z = 1.0 / (az * az);
                 double ur = xr * inv_z, ui = -xi * inv_z;
                 double au = 1.0 / az;
-                double qr = br[0], qi = bi[0];
-                double norm = std::hypot(br[0], bi[0]);
-                for (npy_intp k = 1; k < np; k++)
+                double qr = ar[0], qi = ai[0];
+                double norm = mag[k0];
+                for (npy_intp k = 1; k < deg; k++)
                 {
-                    double nqr = qr * ur - qi * ui + br[k];
-                    double nqi = qr * ui + qi * ur + bi[k];
+                    double nqr = qr * ur - qi * ui + ar[k];
+                    double nqi = qr * ui + qi * ur + ai[k];
                     qr = nqr;
                     qi = nqi;
-                    norm = norm * au + std::hypot(br[k], bi[k]);
+                    norm = norm * au + mag[k0 + k];
                 }
                 double nqr = qr * ur - qi * ui + 1.0;
                 double nqi = qr * ui + qi * ur;
                 norm = norm * au + 1.0;
-                rel_res = std::hypot(nqr, nqi) / std::max(1.0, norm);
+                rel_res = std::hypot(nqr, nqi) / std::max(1e-300, norm);
             }
             if (!std::isfinite(rel_res) || rel_res > 1e-11)
             {
                 res_ok = false;
                 break;
             }
-            out[2 * j] = xr;
-            out[2 * j + 1] = xi;
+            out[2 * (k0 + j)] = xr;
+            out[2 * (k0 + j) + 1] = xi;
         }
         fb_data[idx] = res_ok ? 0 : 1;
     }
@@ -735,7 +809,7 @@ static PyObject* contract_mpa_hw_impl(PyObject* args)
 //  - 10 args: band-batched contraction (sigma_m, dsigma_m, deps_m, occ_m,
 //             myn_gm, n_Gm, omegat_GGp, W_GGp, eta, factor)
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("fast-math")))
+__attribute__((optimize("no-math-errno")))
 #endif
 static PyObject* evaluate_mpa_poly_8_9(PyObject* args)
 {

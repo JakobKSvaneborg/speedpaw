@@ -66,6 +66,7 @@ void transformer_dealloc_gpu(int force)
 
     if (transformer_init_count == 1) {
         gpuFree(transformer_buf_gpu);
+        gpuFree(transformer_buf16_gpu);
         gpuCheckLastError();
         transformer_init_buffers_gpu();
         return;
