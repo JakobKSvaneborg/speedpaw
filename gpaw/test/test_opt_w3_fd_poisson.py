@@ -48,18 +48,18 @@ def test_fast_poisson_float32_and_rfft_fallback(mpi, monkeypatch, pbc):
     ps_ref.solve(phi64_from_32, rho32, charge=0.0)
     assert np.allclose(phi64_from_32, phi_ref64, rtol=1e-5, atol=1e-5)
 
-    # 3. RuntimeError from decompose_domain on domain_r falls back cleanly
+    # 3. RuntimeError from _decompose_2d on domain_r falls back cleanly
     if any(pbc):
-        orig_decompose = poisson_mod.decompose_domain
+        orig_decompose = poisson_mod._decompose_2d
         calls = [0]
 
-        def failing_rfft_decompose(domain, ncores):
+        def failing_rfft_decompose(domain, serial_axis, ncores):
             calls[0] += 1
             if calls[0] == 2:
                 raise RuntimeError('Simulated tight rfft domain failure')
-            return orig_decompose(domain, ncores)
+            return orig_decompose(domain, serial_axis, ncores)
 
-        monkeypatch.setattr(poisson_mod, 'decompose_domain',
+        monkeypatch.setattr(poisson_mod, '_decompose_2d',
                             failing_rfft_decompose)
         ps_fb = FastPoissonSolver()
         ps_fb.set_grid_descriptor(gd)

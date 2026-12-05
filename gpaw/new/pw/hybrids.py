@@ -265,7 +265,8 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
            grid: UGDesc,
            plan,  # FFT-plan
            log: Logger | None = None,
-           forces: bool = False) -> tuple[list[Psit], int]:
+           forces: bool = False,
+           xp=None) -> tuple[list[Psit], int]:
     """Compute BZ from IBZ and distribute."""
     log = log or Logger(None, ibzwfs.comm)
     nocc_s = ibzwfs.highest_occupied_bands()
@@ -280,7 +281,7 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
     t1 = time()
     nbzk = len(ibz.bz)
     comm = ibzwfs.comm
-    xp = getattr(ibzwfs, 'xp', np)
+    xp = getattr(ibzwfs, 'xp', np) if xp is None else xp
     if xp is not np and not GPU_AWARE_MPI and not isinstance(comm, CuPyMPI):
         comm = CuPyMPI(comm)
     symmetries = ibzwfs.ibz.symmetries
@@ -310,6 +311,8 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
                         (psit2_nG.desc.indices_cG.T + psit2_nG.desc.kpt_c)
                         @ t_rot))
                 psit2_nG.data *= psit2_nG.xp.asarray(phase_G)
+            if psit2_nG.xp is not xp:
+                psit2_nG = psit2_nG.to_xp(xp)
             if wfs.spin == 0:
                 kpt_Kc[K] = psit2_nG.desc.kpt_c
             dk_c = psit2_nG.desc.kpt_c - ibz.bz.kpt_Kc[K]
@@ -364,6 +367,8 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
                 tag = (K * nspins + spin) % 32767
                 comm.receive(psit_nG.data, rank_Ks[K, spin],
                              tag=tag)
+            if psit_nG.xp is not xp:
+                psit_nG = psit_nG.to_xp(xp)
             pt_aiG = pt_aiG or psit_nG.desc.atom_centered_functions(
                 [setup.pt_j for setup in setups],
                 relpos_ac, xp=xp)
@@ -472,6 +477,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._plan = None
         self._batch_plan = None
         self._ghat_cache.clear()
+        self._ghat_tiled_cache.clear()
         self._ghat_cache_bytes = 0
         self._ace_ops.clear()
         self._pw_sym_cache.clear()
@@ -690,7 +696,8 @@ class PWHybridHamiltonian(PWHamiltonian):
         self.mypsits, _ = ibz2bz(
             ibzwfs, self.setups, self.relpos_ac, self.grid_local,
             self._get_batch_plan(),
-            self.log if self.nupdates == 0 else None, forces)
+            self.log if self.nupdates == 0 else None, forces,
+            xp=self._xp)
         self._lg_data = build_little_group_data(ibzwfs.ibz)
         self._ace_ops.clear()
         self._ace_keys.clear()
@@ -725,6 +732,7 @@ class PWHybridHamiltonian(PWHamiltonian):
     def move(self, relpos_av: np.ndarray) -> None:
         self.relpos_ac = relpos_av
         self._ghat_cache.clear()
+        self._ghat_tiled_cache.clear()
         self._ghat_cache_bytes = 0
         self._ace_ops.clear()
         self._ace_keys.clear()
@@ -1500,10 +1508,21 @@ def _semilocal_xc_energy(dft: DFT,
     xp = dft.density.nt_sR.xp
     slxc = create_functional(semilocal_xc_name, fine_grid, xp=xp)
     nt_sr = dft.density.nt_sR.interpolate(grid=fine_grid)
+    taut_sr = None
+    if slxc.type == 'MGGA':
+        taut_sR = dft.density.taut_sR
+        if taut_sR is None:
+            taut_sR = dft.density.nt_sR.new()
+            dft.ibzwfs.add_to_ked(taut_sR)
+            taut_sR.data[:dft.density.ndensities] += dft.density.tauct_R.data
+            symmetries = dft.ibzwfs.ibz.symmetries
+            taut_sR.symmetrize(symmetries.rotation_scc,
+                               symmetries.translation_sc)
+        taut_sr = taut_sR.interpolate(grid=fine_grid)
     energy = 0.0
     for a, D_sii in dft.density.D_asii.items():
         D_sp = np.array([pack_density(as_np(D_ii).real) for D_ii in D_sii])
         energy += slxc.calculate_paw_correction(dft.setups[a], D_sp)
     energy = dft.density.comm.sum_scalar(energy)
-    energy += slxc.calculate(nt_sr)[0]
+    energy += slxc.calculate(nt_sr, taut_sr)[0]
     return energy

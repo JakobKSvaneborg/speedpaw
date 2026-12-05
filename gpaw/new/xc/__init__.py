@@ -400,6 +400,9 @@ def dot_product(a_vr, b_vr, out_r):
         if xp is np:
             for a_r in a_vr.data:
                 add_to_density(1.0, a_r, out_r.data)
+        elif cupy_is_fake:
+            for a_r in a_vr.data:
+                add_to_density(1.0, a_r._data, out_r.data._data)
         else:
             add_to_density_gpu(xp.ones(3), a_vr.data, out_r.data)
     else:

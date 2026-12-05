@@ -684,37 +684,83 @@ class PWLFC:  # (BaseLFC)
                 return True
         return False
 
+    def _expand_single_precision_cpu(
+            self, f_Gs, Y_GL, l_s, a_J, s_J, cc, f_GI_out, *,
+            emiGR=None, Gk_Gv=None, pos_av=None, eikR_a=None) -> None:
+        out64_dtype = (
+            np.complex128 if np.iscomplexobj(f_GI_out) else np.float64)
+        f_GI_64 = np.empty(f_GI_out.shape, dtype=out64_dtype)
+        f_Gs_64 = np.ascontiguousarray(f_Gs, dtype=np.float64)
+        Y_GL_64 = np.ascontiguousarray(Y_GL, dtype=np.float64)
+        if emiGR is not None:
+            emiGR_64 = np.ascontiguousarray(emiGR, dtype=np.complex128)
+            pwlfc_expand_old(f_Gs_64, emiGR_64, Y_GL_64,
+                             l_s, a_J, s_J, cc, f_GI_64)
+        else:
+            Gk_Gv_64 = np.ascontiguousarray(Gk_Gv, dtype=np.float64)
+            pos_av_64 = np.ascontiguousarray(pos_av, dtype=np.float64)
+            eikR_a_64 = np.ascontiguousarray(eikR_a, dtype=np.complex128)
+            pwlfc_expand(f_Gs_64, Gk_Gv_64, pos_av_64, eikR_a_64, Y_GL_64,
+                         l_s, a_J, s_J, cc, f_GI_64)
+        f_GI_out[:] = f_GI_64
+
     def _expand_tile(self, tile: _AtomTile, G1: int, G2: int, cc: bool,
                      f_GI) -> None:
         xp = self.xp
         if G2 <= G1 or tile.nI_tile == 0:
             return
+        need_fp64_stage = as_real_dtype(self.dtype) != np.float64
         if xp is np:
             if self.emiGR_Ga is not None:
                 _touch_emigr_lru(self._cache_id)
                 emiGR = np.ascontiguousarray(
                     self.emiGR_Ga[G1:G2, tile.atom_indices])
-                pwlfc_expand_old(self.f_Gs[G1:G2], emiGR, self.Y_GL[G1:G2],
-                                 self.l_s, tile.a_J, tile.s_J, cc, f_GI)
+                if need_fp64_stage:
+                    self._expand_single_precision_cpu(
+                        self.f_Gs[G1:G2], self.Y_GL[G1:G2],
+                        self.l_s, tile.a_J, tile.s_J, cc, f_GI, emiGR=emiGR)
+                else:
+                    pwlfc_expand_old(self.f_Gs[G1:G2], emiGR, self.Y_GL[G1:G2],
+                                     self.l_s, tile.a_J, tile.s_J, cc, f_GI)
             elif self._can_use_separable_phase():
                 for g0 in range(G1, G2, _SEP_PHASE_SUBBLOCK):
                     g1 = min(g0 + _SEP_PHASE_SUBBLOCK, G2)
                     r0 = 2 * (g0 - G1) if self.real else (g0 - G1)
                     r1 = 2 * (g1 - G1) if self.real else (g1 - G1)
                     emiGR = self._eval_emiGR(g0, g1, tile.atom_indices)
-                    pwlfc_expand_old(self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
-                                     self.l_s, tile.a_J, tile.s_J, cc,
-                                     f_GI[r0:r1])
+                    if need_fp64_stage:
+                        self._expand_single_precision_cpu(
+                            self.f_Gs[g0:g1], self.Y_GL[g0:g1],
+                            self.l_s, tile.a_J, tile.s_J, cc, f_GI[r0:r1],
+                            emiGR=emiGR)
+                    else:
+                        pwlfc_expand_old(
+                            self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
+                            self.l_s, tile.a_J, tile.s_J, cc, f_GI[r0:r1])
+            elif need_fp64_stage:
+                self._expand_single_precision_cpu(
+                    self.f_Gs[G1:G2], self.Y_GL[G1:G2],
+                    self.l_s, tile.a_J, tile.s_J, cc, f_GI,
+                    Gk_Gv=self.G_plus_k_Gv[G1:G2],
+                    pos_av=tile.pos_av, eikR_a=tile.eikR_a)
             else:
                 pwlfc_expand(self.f_Gs[G1:G2], self.G_plus_k_Gv[G1:G2],
                              tile.pos_av, tile.eikR_a, self.Y_GL[G1:G2],
                              self.l_s, tile.a_J, tile.s_J, cc, f_GI)
         elif cupy_is_fake:
-            pwlfc_expand(self.f_Gs[G1:G2]._data,
-                         self.G_plus_k_Gv[G1:G2]._data,
-                         tile.pos_av._data, tile.eikR_a._data,
-                         self.Y_GL[G1:G2]._data, self.l_s._data,
-                         tile.a_J._data, tile.s_J._data, cc, f_GI._data)
+            if need_fp64_stage:
+                self._expand_single_precision_cpu(
+                    self.f_Gs[G1:G2]._data, self.Y_GL[G1:G2]._data,
+                    self.l_s._data, tile.a_J._data, tile.s_J._data,
+                    cc, f_GI._data,
+                    Gk_Gv=self.G_plus_k_Gv[G1:G2]._data,
+                    pos_av=tile.pos_av._data, eikR_a=tile.eikR_a._data)
+            else:
+                pwlfc_expand(self.f_Gs[G1:G2]._data,
+                             self.G_plus_k_Gv[G1:G2]._data,
+                             tile.pos_av._data, tile.eikR_a._data,
+                             self.Y_GL[G1:G2]._data, self.l_s._data,
+                             tile.a_J._data, tile.s_J._data, cc, f_GI._data)
         else:
             pwlfc_expand_gpu(self.f_Gs[G1:G2], self.G_plus_k_Gv[G1:G2],
                              tile.pos_av, tile.eikR_a, self.Y_GL[G1:G2],
@@ -728,12 +774,18 @@ class PWLFC:  # (BaseLFC)
         eikR_a = self._eikR_a_complex
         f_Gs = self.f_Gs[G1:G2]
         Y_GL = self.Y_GL[G1:G2]
+        need_fp64_stage = as_real_dtype(self.dtype) != np.float64
 
         if self.emiGR_Ga is not None:
             _touch_emigr_lru(self._cache_id)
-            pwlfc_expand_old(f_Gs, self.emiGR_Ga[G1:G2], Y_GL,
-                             self.l_s, self.a_J, self.s_J,
-                             cc, f_GI)
+            if need_fp64_stage:
+                self._expand_single_precision_cpu(
+                    f_Gs, Y_GL, self.l_s, self.a_J, self.s_J, cc, f_GI,
+                    emiGR=self.emiGR_Ga[G1:G2])
+            else:
+                pwlfc_expand_old(f_Gs, self.emiGR_Ga[G1:G2], Y_GL,
+                                 self.l_s, self.a_J, self.s_J,
+                                 cc, f_GI)
         elif xp is np:
             if len(pos_av) > 8 and self._can_use_separable_phase():
                 for g0 in range(G1, G2, _SEP_PHASE_SUBBLOCK):
@@ -741,18 +793,35 @@ class PWLFC:  # (BaseLFC)
                     r0 = 2 * (g0 - G1) if self.real else (g0 - G1)
                     r1 = 2 * (g1 - G1) if self.real else (g1 - G1)
                     emiGR = self._eval_emiGR(g0, g1)
-                    pwlfc_expand_old(self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
-                                     self.l_s, self.a_J, self.s_J, cc,
-                                     f_GI[r0:r1])
+                    if need_fp64_stage:
+                        self._expand_single_precision_cpu(
+                            self.f_Gs[g0:g1], self.Y_GL[g0:g1],
+                            self.l_s, self.a_J, self.s_J, cc, f_GI[r0:r1],
+                            emiGR=emiGR)
+                    else:
+                        pwlfc_expand_old(
+                            self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
+                            self.l_s, self.a_J, self.s_J, cc, f_GI[r0:r1])
+            elif need_fp64_stage:
+                self._expand_single_precision_cpu(
+                    f_Gs, Y_GL, self.l_s, self.a_J, self.s_J, cc, f_GI,
+                    Gk_Gv=Gk_Gv, pos_av=pos_av, eikR_a=eikR_a)
             else:
                 pwlfc_expand(f_Gs, Gk_Gv, pos_av, eikR_a, Y_GL,
                              self.l_s, self.a_J, self.s_J,
                              cc, f_GI)
         elif cupy_is_fake:
-            pwlfc_expand(f_Gs._data, Gk_Gv._data, pos_av._data,
-                         eikR_a._data, Y_GL._data,
-                         self.l_s._data, self.a_J._data, self.s_J._data,
-                         cc, f_GI._data)
+            if need_fp64_stage:
+                self._expand_single_precision_cpu(
+                    f_Gs._data, Y_GL._data, self.l_s._data,
+                    self.a_J._data, self.s_J._data, cc, f_GI._data,
+                    Gk_Gv=Gk_Gv._data, pos_av=pos_av._data,
+                    eikR_a=eikR_a._data)
+            else:
+                pwlfc_expand(f_Gs._data, Gk_Gv._data, pos_av._data,
+                             eikR_a._data, Y_GL._data,
+                             self.l_s._data, self.a_J._data, self.s_J._data,
+                             cc, f_GI._data)
         else:
             pwlfc_expand_gpu(f_Gs, Gk_Gv, pos_av, eikR_a, Y_GL,
                              self.l_s, self.a_J, self.s_J,

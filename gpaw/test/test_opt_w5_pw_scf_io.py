@@ -581,3 +581,78 @@ def test_part4_wave5a_matrix_mpi_builder_pwlfc_ppcg():
         nibzkpts=16, kpt_size=1, domain_band=1, nbands=64,
         size_c=(100, 100, 100), mode='lcao', nao=80)
     assert est_lcao < 100 * 1024 * 1024
+
+
+def test_phase9c_pw_single_precision_ked_and_matrix_fixes():
+    """Verify C1/H1 add_ked/dot_product, C2 single PWLFC, H3/H4 Matrix."""
+    from ase import Atoms
+    from gpaw.core import UGDesc
+    from gpaw.gpu import cupy_is_fake
+    from gpaw.mpi import serial_comm
+    from gpaw.new.xc import dot_product
+    import gpaw.cgpaw as cgpaw
+
+    # H3 & H4: serial Matrix.eigh(limit=k, S=None) and CuPyDistribution.simple
+    rng = np.random.default_rng(909)
+    A = rng.normal(size=(8, 8))
+    H_sym = A + A.T
+    H_mat = Matrix(8, 8, data=H_sym.copy(), xp=np)
+    eigs_lim = H_mat.eigh(limit=3)
+    assert len(eigs_lim) == 3
+    np.testing.assert_allclose(eigs_lim, np.linalg.eigvalsh(H_sym)[:3],
+                               atol=1e-12)
+    np.testing.assert_allclose(
+        H_mat.data[:3].conj() @ H_sym @ H_mat.data[:3].T,
+        np.diag(eigs_lim), atol=1e-11)
+
+    if world.size >= 2:
+        d_col2 = matrix_mod.CuPyDistribution(8, 8, world, 1, world.size, 8, 8)
+        assert d_col2.simple is False
+
+    # C2: single-precision PW PWLFC expand works & C++ rejects wrong dtype
+    atoms = Atoms('H2', positions=[[2.0, 2.0, 2.0], [2.0, 2.0, 2.8]],
+                  cell=[4.5, 4.5, 5.3], pbc=True)
+    pw32 = PWDesc(ecut=8.0, cell=atoms.cell, dtype=np.float32,
+                  comm=serial_comm)
+    s0 = Spline.from_data(0, 1.0, np.linspace(1.0, 0.0, 15))
+    lfc32 = pw32.atom_centered_functions([[s0], [s0]],
+                                         atoms.get_scaled_positions())
+    lfc32._lazy_init()
+    f32_GI = lfc32._lfc.expand(0, pw32.myshape[0])
+    assert f32_GI.dtype == np.float32
+    assert np.all(np.isfinite(f32_GI))
+    with pytest.raises(TypeError):
+        cgpaw.pwlfc_expand(
+            np.ones((2, 1), dtype=np.float32),
+            np.ones((2, 3), dtype=np.float64),
+            np.zeros((1, 3), dtype=np.float64),
+            np.ones(1, dtype=np.complex128),
+            np.ones((2, 1), dtype=np.float64),
+            np.zeros(1, dtype=np.intc),
+            np.zeros(1, dtype=np.intc),
+            np.zeros(1, dtype=np.intc),
+            0,
+            np.zeros((2, 1), dtype=np.complex64))
+
+    # C1 & H1: add_ked & dot_product work under cpupy without CUDA driver
+    if cupy_is_fake:
+        pw_c = PWDesc(ecut=8.0, cell=[4.0, 4.0, 4.0], dtype=float,
+                      comm=serial_comm)
+        g_c = UGDesc(cell=[4.0, 4.0, 4.0], size=(8, 8, 8), comm=serial_comm)
+        psit_c = pw_c.empty(2, xp=cp)
+        psit_c.data[:] = 0.25 + 0.1j
+        tau_pw = g_c.zeros(xp=cp)
+        psit_c.add_ked(np.array([1.0, 0.5]), tau_pw)
+        assert np.all(np.isfinite(as_np(tau_pw.data)))
+
+        u_c = g_c.empty(2, xp=cp)
+        u_c.data[:] = 0.5
+        tau_ug = g_c.zeros(xp=cp)
+        u_c.add_ked(np.array([1.0, 0.5]), tau_ug)
+        assert np.all(np.isfinite(as_np(tau_ug.data)))
+
+        a_vr = g_c.zeros(3, xp=cp)
+        a_vr.data[:] = 2.0
+        out_r = g_c.zeros(xp=cp)
+        dot_product(a_vr, None, out_r)
+        np.testing.assert_allclose(as_np(out_r.data), 12.0, atol=1e-13)

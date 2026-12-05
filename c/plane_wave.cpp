@@ -347,6 +347,19 @@ PyObject *pwlfc_expand(PyObject *self, PyObject *args)
     CHK_ARRAY(s_J_obj);
     CHK_ARRAY(f_GI_obj);
 
+    if (PyArray_TYPE(f_Gs_obj) != NPY_DOUBLE ||
+        PyArray_TYPE(GK_Gv_obj) != NPY_DOUBLE ||
+        PyArray_TYPE(pos_av_obj) != NPY_DOUBLE ||
+        PyArray_TYPE(eikR_a_obj) != NPY_CDOUBLE ||
+        PyArray_TYPE(Y_GL_obj) != NPY_DOUBLE ||
+        (PyArray_TYPE(f_GI_obj) != NPY_DOUBLE &&
+         PyArray_TYPE(f_GI_obj) != NPY_CDOUBLE)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_expand requires float64/complex128 arrays.");
+        return NULL;
+    }
+
     double *f_Gs = (double*) PyArray_DATA(f_Gs_obj);
     double *GK_Gv = (double*) PyArray_DATA(GK_Gv_obj);
     double *pos_av = (double*) PyArray_DATA(pos_av_obj);
@@ -403,6 +416,17 @@ PyObject *pwlfc_expand_old(PyObject *self, PyObject *args)
     CHK_ARRAY(a_J_obj);
     CHK_ARRAY(s_J_obj);
     CHK_ARRAY(f_GI_obj);
+
+    if (PyArray_TYPE(f_Gs_obj) != NPY_DOUBLE ||
+        PyArray_TYPE(emiGR_Ga_obj) != NPY_CDOUBLE ||
+        PyArray_TYPE(Y_GL_obj) != NPY_DOUBLE ||
+        (PyArray_TYPE(f_GI_obj) != NPY_DOUBLE &&
+         PyArray_TYPE(f_GI_obj) != NPY_CDOUBLE)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_expand_old requires float64/complex128 arrays.");
+        return NULL;
+    }
 
     double *f_Gs = (double*) PyArray_DATA(f_Gs_obj);
     double_complex *emiGR_Ga = (double_complex*) PyArray_DATA(emiGR_Ga_obj);

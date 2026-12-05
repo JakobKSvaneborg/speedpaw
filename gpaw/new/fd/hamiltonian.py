@@ -136,7 +136,7 @@ class FDHamiltonian(Hamiltonian):
 
     def calculate_kinetic_energy(self, wfs, skip_sum=False):
         e_kin = 0.0
-        mask = wfs.myocc_n > 1.0e-10
+        mask = np.abs(wfs.myocc_n) > 1.0e-10
         if mask.any():
             xp = wfs.xp
             desc = wfs.psit_nX.desc
@@ -145,7 +145,11 @@ class FDHamiltonian(Hamiltonian):
             if idx[-1] - idx[0] + 1 == len(idx):
                 psit_occ = wfs.psit_nX[int(idx[0]):int(idx[-1]) + 1]
             else:
-                psit_occ = wfs.psit_nX[xp.asarray(mask)]
+                if hasattr(desc, 'from_data'):
+                    psit_occ = desc.from_data(
+                        wfs.psit_nX.data[xp.asarray(idx)])
+                else:
+                    psit_occ = wfs.psit_nX[xp.asarray(idx)]
             nocc = len(f_occ)
             batch = min(16, nocc)
             kin_buf = desc.empty(batch, xp=xp)

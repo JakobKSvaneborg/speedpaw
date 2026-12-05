@@ -16,7 +16,7 @@ from gpaw.core.domain import Domain
 from gpaw.core.matrix import Matrix
 from gpaw.core.pwacf import PWAtomCenteredFunctions
 from gpaw.fftw import get_efficient_fft_size
-from gpaw.gpu import cupy as cp
+from gpaw.gpu import cupy as cp, cupy_is_fake
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import prod, zips
 from gpaw.new.c import (add_to_density, add_to_density_gpu, pw_insert,
@@ -1043,9 +1043,15 @@ class PWArray(XArray[PWDesc]):
                 w_3y = np.tile(0.5 * f_y, 3)
                 for w, dpsit_R in zip(w_3y, dpsit_3yR):
                     add_to_density(float(w), dpsit_R, taut_target.data)
+            elif cupy_is_fake:
+                w_3y = np.tile(0.5 * f_y, 3)
+                for w, dpsit_R in zip(w_3y, dpsit_3yR):
+                    add_to_density(float(w), dpsit_R._data,
+                                   taut_target.data._data)
             else:
                 w_3y = xp.asarray(np.tile(0.5 * f_y, 3), dtype=float)
-                add_to_density_gpu(w_3y, dpsit_3yR, taut_target.data)
+                add_to_density_gpu(
+                    w_3y, xp.ascontiguousarray(dpsit_3yR), taut_target.data)
 
         if domain_comm.size == 1:
             for b0 in range(0, n_active, B):

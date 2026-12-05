@@ -35,6 +35,20 @@ static void assert_corresponding_real(int dtypenum, PyObject* array)
     return;
 }
 
+static bool is_c_contiguous_pyobj(PyObject* obj)
+{
+    PyObject* flags = PyObject_GetAttrString(obj, "flags");
+    if (flags == nullptr)
+        return false;
+    PyObject* c_contig = PyObject_GetAttrString(flags, "c_contiguous");
+    Py_DECREF(flags);
+    if (c_contig == nullptr)
+        return false;
+    int res = PyObject_IsTrue(c_contig);
+    Py_DECREF(c_contig);
+    return res > 0;
+}
+
 PyObject* evaluate_lda_gpu(PyObject* self, PyObject* args)
 {
     PyObject* n_obj;
@@ -578,6 +592,17 @@ PyObject* add_to_density_gpu(PyObject* self, PyObject* args)
         return NULL;
 
     gpuStream_t stream = (gpuStream_t) PyLong_AsVoidPtr(stream_obj);
+
+    if (!is_c_contiguous_pyobj(f_n_obj) ||
+        !is_c_contiguous_pyobj(psit_nR_obj) ||
+        !is_c_contiguous_pyobj(rho_R_obj))
+    {
+        if (!PyErr_Occurred())
+            PyErr_SetString(
+                PyExc_ValueError,
+                "add_to_density_gpu requires C-contiguous arrays");
+        return NULL;
+    }
 
     int dtypenum = get_dtype(psit_nR_obj);
 

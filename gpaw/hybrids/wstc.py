@@ -36,7 +36,7 @@ class WignerSeitzTruncatedCoulomb:
         # Smooth continuous budget below 2^24 so get_efficient_fft_size()
         # rounding never pushes prod(nr_c) over max_pts or induces staircase
         # jumps in self.a / erfc(a * rc) under strain or slab-vacuum changes.
-        m_budget = 0.80 * max_pts
+        m_budget = 0.68 * max_pts
         ideal_vol = float(np.prod(np.maximum(12.0, 6.0 * a0 * L_c)))
         if ideal_vol > m_budget:
             lo = 0.0
@@ -61,7 +61,9 @@ class WignerSeitzTruncatedCoulomb:
                 if not free.any():
                     break
                 cur_total = float(np.prod(nr_arr))
-                s = (max_pts / cur_total) ** (1.0 / int(free.sum()))
+                s = min(
+                    0.999,
+                    (max_pts / cur_total) ** (1.0 / int(free.sum())))
                 nr_arr[free] = np.maximum(12.0, nr_arr[free] * s)
                 cand = [get_efficient_fft_size(max(12, int(n)))
                         for n in nr_arr]

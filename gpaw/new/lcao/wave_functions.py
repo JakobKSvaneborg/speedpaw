@@ -201,6 +201,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
     @property
     def P_ani(self):
         if self._P_ani is None:
+            if self.P_aMi is None:
+                raise RuntimeError(
+                    'Projections P_ani unavailable because P_aMi is None')
             dims = (self.nbands, 2) if self.ncomponents == 4 else self.nbands
             self._P_ani = self._layout.empty(dims,
                                              comm=self.C_nM.dist.comm)
@@ -758,8 +761,18 @@ class LCAOWaveFunctions(WaveFunctions, XP):
     def to_uniform_grid(self, n1, n2):
         nbands = n2 - n1
         grid = self.basis.grid.new(kpt=self.kpt_c, dtype=self.dtype)
-        psit_nR = grid.zeros(nbands, self.band_comm)
         C_loc = self._redist_C_nM_for_bands(n1, n2)
+        if self.ncomponents == 4:
+            psit_nR = grid.zeros((nbands, 2), self.band_comm)
+            if len(C_loc) > 0:
+                nb_loc, M2 = C_loc.shape
+                out_view = psit_nR.data[:nb_loc].reshape(
+                    (2 * nb_loc, *psit_nR.data.shape[2:]))
+                self.basis.lcao_to_grid(
+                    np.ascontiguousarray(C_loc.reshape((2 * nb_loc, M2 // 2))),
+                    out_view, self.q)
+            return psit_nR.to_xp(self.xp)
+        psit_nR = grid.zeros(nbands, self.band_comm)
         if len(C_loc) > 0:
             self.basis.lcao_to_grid(
                 C_loc, psit_nR.data[:len(C_loc)], self.q)

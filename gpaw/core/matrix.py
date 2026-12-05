@@ -436,25 +436,27 @@ class Matrix(XP):
                 M >= _MULTI_GPU_SCALAPACK_MIN_M and
                 comm.size >= _MULTI_GPU_SCALAPACK_MIN_RANKS and
                 HAS_SCALAPACK and
+                self.dist.columns == 1 and
                 self.dtype in (np.float64, np.complex128)):
             cpu_comm = _unwrap_cpu_comm(comm)
             cpu_dist = create_distribution(
                 M, M, cpu_comm,
                 self.dist.rows, self.dist.columns,
                 self.dist.br, self.dist.bc, xp=np)
-            if (self.data.size > 0
-                    and cpu_dist.shape[0] * cpu_dist.shape[1] > 0):
-                h_host = get_pinned_staging_buffer(
-                    self.data.shape, self.dtype, slot=0)
-                copy_to_host_buffer(self.data, h_host)
-            else:
-                h_host = np.empty(cpu_dist.shape, dtype=self.dtype)
-            S_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
-                           dist=cpu_dist, xp=np)
-            S_cpu.invcholesky()
-            if self.data.size > 0 and h_host.size > 0:
-                copy_from_host_buffer(self.data, h_host)
-            return
+            if self.dist.shape == cpu_dist.shape:
+                if (self.data.size > 0
+                        and cpu_dist.shape[0] * cpu_dist.shape[1] > 0):
+                    h_host = get_pinned_staging_buffer(
+                        self.data.shape, self.dtype, slot=0)
+                    copy_to_host_buffer(self.data, h_host)
+                else:
+                    h_host = np.empty(cpu_dist.shape, dtype=self.dtype)
+                S_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
+                               dist=cpu_dist, xp=np)
+                S_cpu.invcholesky()
+                if self.data.size > 0 and h_host.size > 0:
+                    copy_from_host_buffer(self.data, h_host)
+                return
 
         if (comm.size > 1 and M > 256 and self.xp is np and HAS_SCALAPACK and
                 self.dtype in (np.float64, np.complex128)):
@@ -571,52 +573,56 @@ class Matrix(XP):
                 M >= _MULTI_GPU_SCALAPACK_MIN_M and
                 self.dist.comm.size >= _MULTI_GPU_SCALAPACK_MIN_RANKS and
                 HAS_SCALAPACK and
+                self.dist.columns == 1 and
+                (S is None or S.dist.columns == 1) and
                 self.dtype in (np.float64, np.complex128)):
             cpu_comm = _unwrap_cpu_comm(self.dist.comm)
             h_cpu_dist = create_distribution(
                 M, M, cpu_comm,
                 self.dist.rows, self.dist.columns,
                 self.dist.br, self.dist.bc, xp=np)
-            if (self.data.size > 0
-                    and h_cpu_dist.shape[0] * h_cpu_dist.shape[1] > 0):
-                h_host = get_pinned_staging_buffer(
-                    self.data.shape, self.dtype, slot=0)
-                copy_to_host_buffer(self.data, h_host)
-            else:
-                h_host = np.empty(h_cpu_dist.shape, dtype=self.dtype)
-            H_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
-                           dist=h_cpu_dist, xp=np)
-            if S is not None:
-                s_cpu_dist = create_distribution(
-                    M, M, _unwrap_cpu_comm(S.dist.comm),
-                    S.dist.rows, S.dist.columns,
-                    S.dist.br, S.dist.bc, xp=np)
-                if (S.data.size > 0
-                        and s_cpu_dist.shape[0] * s_cpu_dist.shape[1] > 0):
-                    s_host = get_pinned_staging_buffer(
-                        S.data.shape, S.dtype, slot=1)
-                    copy_to_host_buffer(S.data, s_host)
+            s_cpu_dist = (None if S is None else create_distribution(
+                M, M, _unwrap_cpu_comm(S.dist.comm),
+                S.dist.rows, S.dist.columns,
+                S.dist.br, S.dist.bc, xp=np))
+            if (self.dist.shape == h_cpu_dist.shape and
+                    (S is None or S.dist.shape == s_cpu_dist.shape)):
+                if (self.data.size > 0
+                        and h_cpu_dist.shape[0] * h_cpu_dist.shape[1] > 0):
+                    h_host = get_pinned_staging_buffer(
+                        self.data.shape, self.dtype, slot=0)
+                    copy_to_host_buffer(self.data, h_host)
                 else:
-                    s_host = np.empty(s_cpu_dist.shape, dtype=S.dtype)
-                S_cpu = Matrix(M, M, dtype=S.dtype, data=s_host,
-                               dist=s_cpu_dist, xp=np)
-            else:
-                S_cpu = None
+                    h_host = np.empty(h_cpu_dist.shape, dtype=self.dtype)
+                H_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
+                               dist=h_cpu_dist, xp=np)
+                if S is not None:
+                    if (S.data.size > 0
+                            and s_cpu_dist.shape[0] * s_cpu_dist.shape[1] > 0):
+                        s_host = get_pinned_staging_buffer(
+                            S.data.shape, S.dtype, slot=1)
+                        copy_to_host_buffer(S.data, s_host)
+                    else:
+                        s_host = np.empty(s_cpu_dist.shape, dtype=S.dtype)
+                    S_cpu = Matrix(M, M, dtype=S.dtype, data=s_host,
+                                   dist=s_cpu_dist, xp=np)
+                else:
+                    S_cpu = None
 
-            if rows * columns > 1:
-                sl_cpu = (_unwrap_cpu_comm(slcomm)
-                          if slcomm is not None else cpu_comm)
-                sl_params = (sl_cpu, rows, columns, blocksize)
-            else:
-                r, c, b = suggest_blocking(M, cpu_comm.size)
-                sl_params = (cpu_comm, r, c, b)
+                if rows * columns > 1:
+                    sl_cpu = (_unwrap_cpu_comm(slcomm)
+                              if slcomm is not None else cpu_comm)
+                    sl_params = (sl_cpu, rows, columns, blocksize)
+                else:
+                    r, c, b = suggest_blocking(M, cpu_comm.size)
+                    sl_params = (cpu_comm, r, c, b)
 
-            eigs_cpu = H_cpu.eigh(
-                S_cpu, cc=cc, scalapack=sl_params, limit=limit)
-            if self.data.size > 0 and h_host.size > 0:
-                copy_from_host_buffer(self.data, h_host)
-            eigs[:] = cp.asarray(eigs_cpu)
-            return eigs
+                eigs_cpu = H_cpu.eigh(
+                    S_cpu, cc=cc, scalapack=sl_params, limit=limit)
+                if self.data.size > 0 and h_host.size > 0:
+                    copy_from_host_buffer(self.data, h_host)
+                eigs[:] = cp.asarray(eigs_cpu)
+                return eigs
 
         serial = rows * columns == 1 or self.xp is cp
 
@@ -644,7 +650,11 @@ class Matrix(XP):
         if slcomm is not None and slcomm.size > 1:
             slcomm.broadcast(eigs, 0)
         if self.dist.comm is not slcomm and self.dist.comm.size > 1:
-            self.dist.comm.broadcast(eigs, 0)
+            is_sl_root = slcomm is not None and slcomm.rank == 0
+            root = int(self.dist.comm.max_scalar(
+                self.dist.comm.rank if is_sl_root else -1))
+            if root >= 0:
+                self.dist.comm.broadcast(eigs, root)
 
         H.redist(self)
         return eigs
@@ -1008,12 +1018,22 @@ class MatrixDistribution:
         if debug:
             H.data[np.triu_indices(H.shape[0], 1)] = 42.0
         if S is None:
-            eigs[:], H.data.T[:] = sla.eigh(
-                H.data,
-                lower=True,
-                overwrite_a=True,
-                check_finite=debug,
-                driver='evx' if H.data.size == 1 else 'evd')
+            if limit:
+                eigs[:], evecs = sla.eigh(
+                    H.data,
+                    lower=True,
+                    overwrite_a=True,
+                    check_finite=debug,
+                    driver='evr',
+                    subset_by_index=(0, limit - 1))
+                H.data.T[:, :limit] = evecs
+            else:
+                eigs[:], H.data.T[:] = sla.eigh(
+                    H.data,
+                    lower=True,
+                    overwrite_a=True,
+                    check_finite=debug,
+                    driver='evx' if H.data.size == 1 else 'evd')
         else:
             if debug:
                 S.data[np.triu_indices(H.shape[0], 1)] = 42.0
@@ -1379,6 +1399,7 @@ class CuPyDistribution(MatrixDistribution):
         else:
             raise ValueError
         n = N if col == 0 else 0
+        self.simple = (c == 1 and br == (M + r - 1) // r and bc == max(1, N))
         self.shape = (m, n)
 
     def __str__(self):

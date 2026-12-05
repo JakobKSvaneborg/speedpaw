@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 
 def _slice_preserves_degeneracy(full_eig: np.ndarray, na: int, nb: int,
-                                tol: float = 0.05) -> bool:
+                                tol: float = 1e-3) -> bool:
     if na == 0 and nb == len(full_eig):
         return True
     inside = full_eig[na:nb]
@@ -51,7 +51,7 @@ def _slice_preserves_degeneracy(full_eig: np.ndarray, na: int, nb: int,
 
 
 def _degenerate_groups(
-    eig_n: np.ndarray, tol: float = 0.05
+    eig_n: np.ndarray, tol: float = 1e-3
 ) -> list[list[int]]:
     n = len(eig_n)
     if n <= 1:
@@ -122,7 +122,7 @@ class NonSelfConsistentHybridXCCalculator:
             dtype=ibzwfs.dtype)
 
         self.mypsits, self.nocc = ibz2bz(
-            ibzwfs, setups, relpos_ac, self.grid, self.plan, self.log)
+            ibzwfs, setups, relpos_ac, self.grid, self.plan, self.log, xp=xp)
         for psit in self.mypsits:
             if psit.ut_nR.xp is not np:
                 psit.ut_nR = psit.ut_nR.to_xp(np)
@@ -142,7 +142,8 @@ class NonSelfConsistentHybridXCCalculator:
         # of the hybrid functional (for EXX, this will be all zeros).
         # self.dxc_asii and self.dhyb_asii are the corresponding PAW
         # corrections.
-        self.dxc_sR, self.dhyb_sR, self.dxc_asii, self.dhyb_asii = \
+        (self.dxc_sR, self.dhyb_sR, self.dxc_asii, self.dhyb_asii,
+         self.dedtaut_xc_sR, self.dedtaut_hyb_sR) = \
             nsc_corrections(density, pot_calc, semilocal_xc_name)
 
         for a, D_sii in density.D_asii.items():
@@ -311,7 +312,7 @@ class NonSelfConsistentHybridXCCalculator:
         ut2_nR = self.grid.empty(len(psit2_nG))
         psit2_nG.ifft(out=ut2_nR, plan=self.plan, periodic=False)
 
-        dxc_n, dhyb_n = self._semi_local_xc_parts(ut2_nR, spin)
+        dxc_n, dhyb_n = self._semi_local_xc_parts(ut2_nR, spin, psit2_nG)
 
         # PAW corrections:
         for a, dxc_sii in self.dxc_asii.items():
@@ -579,27 +580,56 @@ class NonSelfConsistentHybridXCCalculator:
                     M_grp += M_cur * w1
         return e_n
 
-    def _semi_local_xc_parts(self,
-                             ut2_nR: UGArray,
-                             spin: int) -> tuple[np.ndarray, np.ndarray]:
+    def _semi_local_xc_parts(
+            self,
+            ut2_nR: UGArray,
+            spin: int,
+            psit2_nG: PWArray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         dxc_n = np.zeros(len(ut2_nR))
         dhyb_n = np.zeros(len(ut2_nR))
         if self.dxc_sR is not None:
             dxc_R = self.dxc_sR[spin]
             dhyb_R = self.dhyb_sR[spin]
+            dedtaut_xc_R = (None if self.dedtaut_xc_sR is None
+                            else self.dedtaut_xc_sR[spin])
+            dedtaut_hyb_R = (None if self.dedtaut_hyb_sR is None
+                             else self.dedtaut_hyb_sR[spin])
+            need_tau = (psit2_nG is not None and
+                        (dedtaut_xc_R is not None or
+                         dedtaut_hyb_R is not None))
+            if need_tau:
+                pw2 = psit2_nG.desc
+                iG_vG = 1j * pw2.reciprocal_vectors().T
+                dpsit_G = pw2.empty()
+                dpsit_R = ut2_nR.desc.empty()
+                grad2_R = ut2_nR.desc.new(dtype=float).empty()
             nt_R = ut2_nR.desc.new(dtype=float).empty()
             for n, ut_R in enumerate(ut2_nR.data):
                 nt_R.data[:] = 0.0
                 add_to_density(1.0, ut_R, nt_R.data)
                 dxc_n[n] = dxc_R.integrate(nt_R)
                 dhyb_n[n] = dhyb_R.integrate(nt_R)
+                if need_tau:
+                    grad2_R.data[:] = 0.0
+                    coef_G = psit2_nG.data[n]
+                    for v in range(3):
+                        np.multiply(iG_vG[v], coef_G, out=dpsit_G.data)
+                        dpsit_G.ifft(out=dpsit_R, plan=self.plan)
+                        add_to_density(0.5, dpsit_R.data, grad2_R.data)
+                    if dedtaut_xc_R is not None:
+                        dxc_n[n] += dedtaut_xc_R.integrate(grad2_R)
+                    if dedtaut_hyb_R is not None:
+                        dhyb_n[n] += dedtaut_hyb_R.integrate(grad2_R)
         return dxc_n, dhyb_n
 
 
 def nsc_corrections(density: Density,
                     pot_calc: PlaneWavePotentialCalculator,
                     semilocal_xc_name: str
-                    ) -> tuple[UGArray, UGArray, AtomArrays, AtomArrays]:
+                    ) -> tuple[UGArray | None, UGArray | None,
+                               AtomArrays, AtomArrays,
+                               UGArray | None, UGArray | None]:
     """Semi-local XC-potential corrections.
 
     Pseudo-part (calculated from ``density.nt_sR``):::
@@ -623,21 +653,34 @@ def nsc_corrections(density: Density,
     nt_sr = density.nt_sR.interpolate(grid=pot_calc.fine_grid)
     taut_sr = None
     xc = pot_calc.xc
-    if xc.type == 'MGGA' and density.taut_sR is not None:
-        taut_sr = density.taut_sR.interpolate(grid=pot_calc.fine_grid)
-    _, dxc_sr, _ = xc.calculate(nt_sr, taut_sr)
     hyb = create_functional(semilocal_xc_name, pot_calc.fine_grid,
                             xp=nt_sr.xp)
-    _, dhyb_sr, _ = hyb.calculate(nt_sr, taut_sr)
+    if ((xc.type == 'MGGA' or hyb.type == 'MGGA') and
+            density.taut_sR is not None):
+        taut_sr = density.taut_sR.interpolate(grid=pot_calc.fine_grid)
+    _, dxc_sr, dedtaut_xc_sr = xc.calculate(nt_sr, taut_sr)
+    _, dhyb_sr, dedtaut_hyb_sr = hyb.calculate(nt_sr, taut_sr)
     dxc_sr = dxc_sr.gather()
     dhyb_sr = dhyb_sr.gather()
+    if dedtaut_xc_sr is not None:
+        dedtaut_xc_sr = dedtaut_xc_sr.gather()
+    if dedtaut_hyb_sr is not None:
+        dedtaut_hyb_sr = dedtaut_hyb_sr.gather()
+    grid = density.nt_sR.desc.new(comm=None)
     if dxc_sr is not None:
-        grid = density.nt_sR.desc.new(comm=None)
         dxc_sR = dxc_sr.fft_restrict(grid=grid).to_xp(np)
         dhyb_sR = dhyb_sr.fft_restrict(grid=grid).to_xp(np)
+        dedtaut_xc_sR = (
+            None if dedtaut_xc_sr is None
+            else dedtaut_xc_sr.fft_restrict(grid=grid).to_xp(np))
+        dedtaut_hyb_sR = (
+            None if dedtaut_hyb_sr is None
+            else dedtaut_hyb_sr.fft_restrict(grid=grid).to_xp(np))
     else:
         dxc_sR = None
         dhyb_sR = None
+        dedtaut_xc_sR = None
+        dedtaut_hyb_sR = None
     asii_layout = density.D_asii.layout.new(xp=np)
     dxc_asii = asii_layout.empty(density.D_asii.dims)
     dhyb_asii = asii_layout.empty(density.D_asii.dims)
@@ -655,7 +698,8 @@ def nsc_corrections(density: Density,
             _, dHU_sii = setup.hubbard_u.calculate(setup, D_sii_np)
             dxc_asii[a][:] += dHU_sii
 
-    return dxc_sR, dhyb_sR, dxc_asii, dhyb_asii
+    return (dxc_sR, dhyb_sR, dxc_asii, dhyb_asii,
+            dedtaut_xc_sR, dedtaut_hyb_sR)
 
 
 def non_self_consistent_matrix_elements(dft: DFT,

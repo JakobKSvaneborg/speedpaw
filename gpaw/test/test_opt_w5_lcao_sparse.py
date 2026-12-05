@@ -586,10 +586,11 @@ def test_sparse_block_diag_product_bounds_and_int64_high6():
     np.testing.assert_allclose(out, 2.0, atol=1e-13)
 
 
-def test_part4_wave5b_noncollinear_sparse_and_lcao_fixes(in_tmp_dir):
+def test_part4_wave5b_noncollinear_sparse_and_lcao_fixes(tmp_path):
     """Verify O2 sigma_y sign, non-Hermitian sparse BDP, masks, kick, gpw."""
     from gpaw.core.atom_arrays import _get_sparse_block_diag_product_fn
-    from gpaw.gpu import as_np, cupy as cp_mod
+    from gpaw.gpu import (as_np, cupy as cp_mod, cupy_is_fake)
+    from gpaw.new.c import GPU_ENABLED
     from gpaw.new.lcao.hamiltonian import CollinearHamiltonianMatrixCalculator
 
     # 5B-2: Non-collinear O2 LCAO magmoms along +y and +z agree identically
@@ -671,30 +672,43 @@ def test_part4_wave5b_noncollinear_sparse_and_lcao_fixes(in_tmp_dir):
         with pytest.raises(ValueError):
             bf.lfc.active_x_masks(xw, 2, 0, 2, 0)
 
-    # 5B-1A & 5B-1C & 5B-9 & 5B-6: GPU (cpupy) LCAO forces + V_xMM immut + gpw
-    h2_gpu = Atoms('H2', positions=[[2.0, 2.0, 2.0], [2.0, 2.0, 2.8]],
-                   cell=[5.0, 5.0, 5.8], pbc=True)
-    h2_gpu.calc = GPAW(
-        mode='lcao', basis='sz(dzp)', xc='LDA',
-        parallel={'gpu': True},
-        convergence={'density': 1e-5}, communicator=serial_comm, txt=None)
-    e_g = h2_gpu.get_potential_energy()
-    F_g = h2_gpu.get_forces()
-    assert np.all(np.isfinite(F_g))
+    # 5B-1A & 5B-1C & 5B-9 & 5B-6: GPU (cpupy or real CUDA) LCAO forces + gpw
+    try:
+        has_real_cuda = (not cupy_is_fake) and bool(cp_mod.cuda.is_available())
+    except Exception:
+        has_real_cuda = False
+    can_run_gpu = (not GPU_ENABLED and cupy_is_fake) or has_real_cuda
 
-    h2_gpu.calc.write('lcao_gpu_p4_test.gpw', mode='all')
-    calc_re = GPAW('lcao_gpu_p4_test.gpw', parallel={'gpu': True},
-                   communicator=serial_comm, txt=None)
-    assert abs(calc_re.get_potential_energy() - e_g) < 1e-8
+    h2_ref = Atoms('H2', positions=[[2.0, 2.0, 2.0], [2.0, 2.0, 2.8]],
+                   cell=[5.0, 5.0, 5.8], pbc=True)
+    if can_run_gpu:
+        h2_ref.calc = GPAW(
+            mode='lcao', basis='sz(dzp)', xc='LDA',
+            parallel={'gpu': True},
+            convergence={'density': 1e-5}, communicator=serial_comm, txt=None)
+        e_g = h2_ref.get_potential_energy()
+        F_g = h2_ref.get_forces()
+        assert np.all(np.isfinite(F_g))
+
+        gpw_path = str(tmp_path / 'lcao_gpu_p4_test.gpw')
+        h2_ref.calc.write(gpw_path, mode='all')
+        calc_re = GPAW(gpw_path, parallel={'gpu': True},
+                       communicator=serial_comm, txt=None)
+        assert abs(calc_re.get_potential_energy() - e_g) < 1e-8
+    else:
+        h2_ref.calc = GPAW(
+            mode='lcao', basis='sz(dzp)', xc='LDA',
+            convergence={'density': 1e-5}, communicator=serial_comm, txt=None)
+        h2_ref.get_potential_energy()
 
     # 5B-9: CollinearHamiltonianMatrixCalculator(include_kinetic=False)
     ham_calc = CollinearHamiltonianMatrixCalculator(
-        V_sxMM=h2_gpu.calc.dft.potential.v_sMM if hasattr(
-            h2_gpu.calc.dft.potential, 'v_sMM') else [np.zeros((1, 2, 2))],
-        dH_asii=h2_gpu.calc.dft.potential.dH_asii,
-        basis=h2_gpu.calc.dft.scf_loop.hamiltonian.basis,
+        V_sxMM=h2_ref.calc.dft.potential.v_sMM if hasattr(
+            h2_ref.calc.dft.potential, 'v_sMM') else [np.zeros((1, 2, 2))],
+        dH_asii=h2_ref.calc.dft.potential.dH_asii,
+        basis=h2_ref.calc.dft.scf_loop.hamiltonian.basis,
         include_kinetic=False)
-    wfs_g = h2_gpu.calc.dft.ibzwfs._wfs_u[0]
+    wfs_g = h2_ref.calc.dft.ibzwfs._wfs_u[0]
     V_test = np.zeros((1, wfs_g.C_nM.shape[1], wfs_g.C_nM.shape[1]))
     V_test[0] = np.eye(V_test.shape[1]) * 0.5
     ham_calc.V_sxMM = [V_test]
@@ -719,3 +733,27 @@ def test_part4_lcao_all_electron_wf_mpi():
         assert psi is not None and np.all(np.isfinite(psi.data))
     else:
         assert psi is None
+
+
+def test_phase9c_spinor_lcao_to_uniform_grid():
+    """Verify H5 spinor ncomponents==4 LCAOWaveFunctions.to_uniform_grid."""
+    atoms = Atoms('H2', positions=[[2.0, 2.0, 2.0], [2.0, 2.0, 2.8]],
+                  cell=[4.5, 4.5, 5.3], pbc=True)
+    atoms.calc = GPAW(
+        mode='lcao', basis='sz(dzp)', xc='LDA', symmetry='off',
+        magmoms=[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        convergence={'density': 1e-4}, communicator=serial_comm, txt=None)
+    atoms.get_potential_energy()
+    wfs = atoms.calc.dft.ibzwfs._wfs_u[0]
+    psit_nsR = wfs.to_uniform_grid(0, 2)
+    assert psit_nsR.data.shape[:2] == (2, 2)
+    assert np.all(np.isfinite(psit_nsR.data))
+
+    orig_pmi = wfs.P_aMi
+    wfs._P_ani = None
+    wfs.P_aMi = None
+    try:
+        with pytest.raises(RuntimeError):
+            _ = wfs.P_ani
+    finally:
+        wfs.P_aMi = orig_pmi

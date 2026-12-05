@@ -798,9 +798,22 @@ PyObject* mklscalapack_diagonalize_geev(PyObject *self, PyObject *args)
    int* descvr = (int*) PyArray_BYTES(desca_obj);
    int ilo = 1;
    int ihi = n;
-   double* scale = (double*) malloc( sizeof(double) * n);
+   double* scale = (double*) malloc(sizeof(double) * n);
    double abnrm = 0;
    double* rconde = (double*) malloc(sizeof(double) * n);
+   int alloc_ok = (scale != NULL && rconde != NULL) ? 1 : 0;
+   if (desca[1] >= 0)
+     {
+       int ra = 0, ca = 0;
+       Cigamn2d_(desca[1], "All", " ", 1, 1, &alloc_ok, 1,
+                 &ra, &ca, -1, -1, -1);
+     }
+   if (!alloc_ok)
+     {
+       free(scale);
+       free(rconde);
+       return PyErr_NoMemory();
+     }
    double* rcondv = NULL;
    double_complex qwork = 0.0;
    int lwork = -1;
@@ -853,7 +866,22 @@ PyObject* mklscalapack_diagonalize_geev(PyObject *self, PyObject *args)
                        "mklscalapack_diagonalize_geev workspace exceeds int32.");
        return NULL;
      }
-   double_complex* work = (double_complex*) malloc(sizeof(double_complex) * lwork);
+   double_complex* work = (double_complex*) malloc(
+       (size_t)lwork * sizeof(double_complex));
+   int w_ok = (work != NULL) ? 1 : 0;
+   if (desca[1] >= 0)
+     {
+       int ra = 0, ca = 0;
+       Cigamn2d_(desca[1], "All", " ", 1, 1, &w_ok, 1,
+                 &ra, &ca, -1, -1, -1);
+     }
+   if (!w_ok)
+     {
+       free(scale);
+       free(rconde);
+       free(work);
+       return PyErr_NoMemory();
+     }
 
    // Then we diagonalize
    pzgeevx(&balanc,

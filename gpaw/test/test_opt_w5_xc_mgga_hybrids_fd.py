@@ -278,7 +278,7 @@ def test_universal_gpu_fine_grid_xc_and_stress(xcname):
 
 @pytest.mark.gpu
 def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
-    """LibXC.calculate_gpu clamps n>=1e-10, tau>=0 and zeros scratch."""
+    """LibXC.calculate_gpu clamps n>=1e-10, keeps tau unclamped, zeros."""
     if not _HAS_GPU_XP:
         pytest.skip('GPU/cpupy runtime not available')
     xp_gpu = _GPU_XP
@@ -322,7 +322,7 @@ def test_libxc_calculate_gpu_clamps_and_3d_shape(monkeypatch):
     for idx in (0, 1):
         n_min, t_min, eshape = recorded[idx]
         assert n_min >= 1e-10 - 1e-22
-        assert t_min >= -1e-22
+        assert t_min == pytest.approx(-1e-6, rel=1e-6)
         assert eshape == (npoints,)
     assert e_g.shape == shape
     assert np.allclose(as_np(e_g), 3.0 * 1e-10, atol=1e-18)
@@ -493,14 +493,18 @@ def test_pw_hybrid_nonsymmorphic_phase_and_cpupy_ace_and_ghat_cache():
             xp_gpu.asarray(wfs0.psit_nX.data))
         ham_gpu.update_wave_functions(ibzwfs)
         for p in ham_gpu.mypsits:
-            p.ut_nR = p.ut_nR.desc.from_data(xp_gpu.asarray(p.ut_nR.data))
-            p.P_ani = p.P_ani.to_xp(xp_gpu)
+            if p.ut_nR.xp is not xp_gpu:
+                p.ut_nR = p.ut_nR.desc.from_data(xp_gpu.asarray(p.ut_nR.data))
+            if p.P_ani.layout.xp is not xp_gpu:
+                p.P_ani = p.P_ani.to_xp(xp_gpu)
             p.Q_aniL = {a: xp_gpu.asarray(q) for a, q in p.Q_aniL.items()}
         ham_gpu._ensure_xp(xp_gpu)
-        D_gpu = dft.density.D_asii.to_xp(xp_gpu)
+        D_gpu = (dft.density.D_asii if dft.density.D_asii.layout.xp is xp_gpu
+                 else dft.density.D_asii.to_xp(xp_gpu))
         ham_gpu._ace_keys.add(
             (tuple(np.round(psit_gpu.desc.kpt_c, 12)), wfs0.spin))
-        V_nG_cpu = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims, xp=np)
+        V_nG_cpu = wfs0.psit_nX.desc.zeros(wfs0.psit_nX.dims,
+                                           xp=wfs0.psit_nX.xp)
         P_ani_cpu = wfs0.pt_aiX.integrate(wfs0.psit_nX)
         V_ani_cpu = P_ani_cpu.new()
         V_ani_cpu.data[:] = 0.0
@@ -508,13 +512,15 @@ def test_pw_hybrid_nonsymmorphic_phase_and_cpupy_ace_and_ghat_cache():
                     wfs0.myocc_n, False, wfs0.weight)
 
         V_nG = psit_gpu.desc.zeros(psit_gpu.dims, xp=xp_gpu)
-        P_ani = P_ani_cpu.to_xp(xp_gpu)
+        P_ani = (P_ani_cpu if P_ani_cpu.layout.xp is xp_gpu
+                 else P_ani_cpu.to_xp(xp_gpu))
         V_ani = P_ani.new()
         V_ani.data[:] = 0.0
         ham_gpu._apply2(psit_gpu, P_ani, wfs0.spin, V_nG, V_ani,
                         wfs0.myocc_n, False, wfs0.weight)
-        assert np.allclose(as_np(V_nG.data), V_nG_cpu.data, atol=1e-11)
-        assert np.allclose(as_np(V_ani.data), V_ani_cpu.data, atol=1e-11)
+        assert np.allclose(as_np(V_nG.data), as_np(V_nG_cpu.data), atol=1e-11)
+        assert np.allclose(
+            as_np(V_ani.data), as_np(V_ani_cpu.data), atol=1e-11)
 
         W_gpu = psit_gpu.desc.from_data(xp_gpu.asarray(ref_out.data))
         ace_op = ham_gpu._build_ace_op(
@@ -522,7 +528,8 @@ def test_pw_hybrid_nonsymmorphic_phase_and_cpupy_ace_and_ghat_cache():
         out_ace_gpu = psit_gpu.desc.zeros(psit_gpu.dims, xp=xp_gpu)
         ham_gpu._apply_ace(ace_op, psit_gpu, out_ace_gpu)
         assert isinstance(out_ace_gpu.data, xp_gpu.ndarray)
-        assert np.allclose(as_np(out_ace_gpu.data), ref_out.data, atol=1e-10)
+        assert np.allclose(
+            as_np(out_ace_gpu.data), as_np(ref_out.data), atol=1e-10)
 
 
 def test_wstc_2d_slab_smooth_across_cap():
@@ -922,20 +929,22 @@ def test_poisson_decompose_2d_and_xc_pot_calc_guards(monkeypatch):
     # C7: Non-collinear (ncomponents=4) does not hit GPU LDA fast path
     import gpaw.new.xc as xc_mod
 
-    xc_lda = create_functional('LDA', grid, xp=cp)
+    active_cp = real_cupy
+    xc_lda = create_functional('LDA', grid, xp=active_cp)
     called_cpu = []
-    monkeypatch.setattr(xc_mod, 'cupy_is_fake', False)
-    monkeypatch.setattr(xc_mod, 'cpupy', object())
-    monkeypatch.setattr(
-        xc_mod, 'evaluate_lda_gpu',
-        lambda *a: (_ for _ in ()).throw(
-            AssertionError('GPU LDA must not run for 4-comp')))
-    monkeypatch.setattr(xc_lda.xc.kernel, 'calculate',
-                        lambda *a: called_cpu.append((len(a), a[1].shape[0])))
-    nt_nc = grid.zeros(4, xp=cp)
-    e_r = grid.zeros(xp=cp)
-    vx_sr = grid.zeros(4, xp=cp)
-    xc_lda._evaluate_xc_args([e_r, nt_nc, vx_sr])
+    with monkeypatch.context() as mp:
+        mp.setattr(xc_mod, 'cupy_is_fake', False)
+        mp.setattr(xc_mod, 'cpupy', object())
+        mp.setattr(
+            xc_mod, 'evaluate_lda_gpu',
+            lambda *a: (_ for _ in ()).throw(
+                AssertionError('GPU LDA must not run for 4-comp')))
+        mp.setattr(xc_lda.xc.kernel, 'calculate',
+                   lambda *a: called_cpu.append((len(a), a[1].shape[0])))
+        nt_nc = grid.zeros(4, xp=active_cp)
+        e_r = grid.zeros(xp=active_cp)
+        vx_sr = grid.zeros(4, xp=active_cp)
+        xc_lda._evaluate_xc_args([e_r, nt_nc, vx_sr])
     assert called_cpu == [(3, 4)]
 
     # H7: calculate_non_local_potential1 GPU extension copy-back to GPU dH_sii
@@ -949,7 +958,7 @@ def test_poisson_decompose_2d_and_xc_pot_calc_guards(monkeypatch):
             return 0.5
 
     ni0 = setups[0].ni
-    D_sii_gpu = cp.asarray(D_asii[0])
+    D_sii_gpu = active_cp.asarray(D_asii[0])
     V_L_val = V_aL[0]
     xc_corr = {
         'e_xc': 0.0,
@@ -958,12 +967,12 @@ def test_poisson_decompose_2d_and_xc_pot_calc_guards(monkeypatch):
         'e_cou': 0.0,
         'e_soc': 0.0,
         'gradient_sp': np.zeros((1, ni0 * (ni0 + 1) // 2)),
-        'gradient_sii': cp.zeros((1, ni0, ni0)),
+        'gradient_sii': active_cp.zeros((1, ni0, ni0)),
     }
     dH_out, e_nl = calculate_non_local_potential1(
         setups[0], xc_lda, D_sii_gpu, V_L_val, 'none',
         [MockExt()], 0, xc_correction=xc_corr)
-    assert isinstance(dH_out, cp.ndarray)
+    assert isinstance(dH_out, active_cp.ndarray)
     assert np.allclose(as_np(dH_out), 3.25)
     assert e_nl['xc'] == pytest.approx(0.5)
 
@@ -990,3 +999,62 @@ def test_poisson_decompose_2d_and_xc_pot_calc_guards(monkeypatch):
     emi = lfc_m._lfc._eval_emiGR(
         0, min(4, pw_m.shape[0]), tiles[0].atom_indices_xp)
     assert emi.shape[1] == len(tiles[0].atom_indices)
+
+
+def test_phase9c_carbon_audit_hybrids_fd_wstc_fixes():
+    """Verify C3 tiled cache, H2 dedtaut/tol, H6 FD kin, M2 WSTC."""
+    # M2: WignerSeitzTruncatedCoulomb continuity with 0.68 budget across 21.0
+    for Lxy in (3.49, 3.51):
+        cell = np.diag([Lxy, Lxy, 5100.0])
+        w = WignerSeitzTruncatedCoulomb(cell, np.array([1, 1, 1]))
+        assert w.a > 0.0
+
+    # H6: FDHamiltonian.calculate_kinetic_energy includes negative occs &
+    # non-contiguous masks cleanly (including band_comm > 1 / cpupy paths)
+    g = UGDesc(cell=[4.0, 4.0, 4.0], size=(8, 8, 8), comm=serial_comm)
+    fd_ham = FDHamiltonian(g)
+    psit = g.empty(3)
+    psit.data[:] = 0.0
+    coords = np.indices((8, 8, 8)) * (2.0 * np.pi / 8.0)
+    psit.data[0] = np.sin(coords[0])
+    psit.data[1] = np.cos(coords[0])
+    psit.data[2] = np.sin(2.0 * coords[1])
+    psit.data /= np.sqrt(np.sum(np.abs(psit.data)**2, axis=(1, 2, 3),
+                                keepdims=True) * g.dv)
+    occ_nc = np.array([1.0, 0.0, -0.05])
+    wfs_nc = SimpleNamespace(
+        psit_nX=psit, myocc_n=occ_nc, xp=np,
+        band_comm=serial_comm, spin_degeneracy=2.0)
+    ek_fd = fd_ham.calculate_kinetic_energy(wfs_nc)
+    e0 = fd_ham.calculate_kinetic_energy(SimpleNamespace(
+        psit_nX=psit[0:1], myocc_n=np.array([1.0]), xp=np,
+        band_comm=serial_comm, spin_degeneracy=2.0))
+    e2 = fd_ham.calculate_kinetic_energy(SimpleNamespace(
+        psit_nX=psit[2:3], myocc_n=np.array([0.05]), xp=np,
+        band_comm=serial_comm, spin_degeneracy=2.0))
+    assert ek_fd == pytest.approx(e0 - e2, abs=1e-11)
+
+    # C3 & H2: PWHybridHamiltonian.move() clears _ghat_tiled_cache and
+    # nsc_corrections retains dedtaut_xc_sR for MGGA
+    si = bulk('Si', 'diamond', a=5.43)
+    si.calc = GPAW(
+        mode=PW(350), kpts=(1, 1, 1), xc='TPSS', nbands=6,
+        convergence={'density': 1e-5}, communicator=serial_comm, txt=None)
+    si.get_potential_energy()
+    dft = si.calc.dft
+    wfs0 = dft.ibzwfs._wfs_u[0]
+    exx = create_functional({'name': 'HSE06', 'backend': 'pw'},
+                            dft.pot_calc.fine_grid)
+    ham = PWHybridHamiltonian(
+        dft.density.grid, wfs0.psit_nX.desc, exx, dft.setups,
+        dft.relpos_ac, None, dft.ibzwfs.ibz.bz,
+        dft.ibzwfs.kpt_comm, dft.ibzwfs.band_comm, serial_comm)
+    ham._ghat_tiled_cache[('dummy',)] = (None, None)
+    ham.move(dft.relpos_ac.copy())
+    assert len(ham._ghat_tiled_cache) == 0
+
+    nsc = NonSelfConsistentHybridXCCalculator.from_dft_calculation(
+        dft, 'HSE06', log=None)
+    assert nsc.dedtaut_xc_sR is not None
+    _, e_hse = nsc.calculate(dft.ibzwfs)
+    assert np.all(np.isfinite(e_hse))

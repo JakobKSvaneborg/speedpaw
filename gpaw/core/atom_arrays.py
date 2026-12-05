@@ -586,7 +586,7 @@ class AtomArrays:
                     self.layout.atomdist)
 
         xp = self.layout.xp
-        if xp is np:
+        if xp is np or np.iscomplexobj(block_diag_matrix_axii.data):
             if index is not None:
                 block_diag_matrix_axii = block_diag_matrix_axii[:, index]
             for P_ni, dX_ii, out_ni in zips(self.values(),

@@ -154,17 +154,10 @@ class LibXC(XCKernel):
 
         if hasattr(cp, 'maximum'):
             n_gs = cp.maximum(_to_libxc_layout(n_sg), 1e-10)
-            tau_gs = (
-                None if tau_sg is None
-                else cp.maximum(_to_libxc_layout(tau_sg), 0.0))
         else:
             n_gs = _to_libxc_layout(n_sg).copy()
             n_gs[n_gs < 1e-10] = 1e-10
-            if tau_sg is None:
-                tau_gs = None
-            else:
-                tau_gs = _to_libxc_layout(tau_sg).copy()
-                tau_gs[tau_gs < 0.0] = 0.0
+        tau_gs = None if tau_sg is None else _to_libxc_layout(tau_sg)
         sigma_gx = None if sigma_xg is None else _to_libxc_layout(sigma_xg)
 
         # Accumulate results over each functional type. Scratch space for

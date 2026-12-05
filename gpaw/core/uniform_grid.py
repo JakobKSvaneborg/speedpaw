@@ -1526,6 +1526,10 @@ class UGArray(XArray[UGDesc]):
                 if xp is np:
                     for f, tmp_R in zip(f_b, tmp_bR.data):
                         add_to_density(0.5 * float(f), tmp_R, taut_R.data)
+                elif cupy_is_fake:
+                    for f, tmp_R in zip(f_b, tmp_bR.data):
+                        add_to_density(0.5 * float(f), tmp_R._data,
+                                       taut_R.data._data)
                 else:
                     add_to_density_gpu(
                         xp.asarray(0.5 * f_b, dtype=float),

@@ -23,7 +23,7 @@ from gpaw.gpu import cpupy as fake_cupy
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.lfc import BasisFunctions
 from gpaw.mpi import (MPIComm, Parallelization, broadcast,
-                      normalize_communicator, serial_comm, synchronize_atoms)
+                      serial_comm, synchronize_atoms)
 from gpaw.new import prod
 from gpaw.new.basis import create_basis
 from gpaw.new.brillouin import BZPoints, MonkhorstPackKPoints
@@ -72,7 +72,6 @@ class DFTComponentsBuilder:
         if self.gpu:
             # XXX We should not be setting globals inside library code.
             # It should probably be set by main().
-            world = normalize_communicator(world)
             set_device(log, world)
 
         synchronize_atoms(atoms, comm)
