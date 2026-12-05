@@ -865,53 +865,53 @@ __global__ void pwlfc_expand_kernel(Treal* f_Gs,
     Tindex G = (Tindex) threadIdx.x + (Tindex) blockIdx.x * (Tindex) blockDim.x;
     Tindex J = (Tindex) threadIdx.y + (Tindex) blockIdx.y * (Tindex) blockDim.y;
 
-	__shared__ Tcomplex imag_powers[4];
-	if (threadIdx.y == 0 && threadIdx.x == 0)
-		imag_powers[0] = {1.0,0};
-	if (threadIdx.y == 0 && threadIdx.x == 1)
-		imag_powers[1] = {0,-1.0};
-	if (threadIdx.y == 0 && threadIdx.x == 2)
-		imag_powers[2] = {-1.0,0};
-	if (threadIdx.y == 0 && threadIdx.x == 3)
-		imag_powers[3] = {0,1.0};
-    __syncthreads();
-
-	//Tcomplex imag_powers[4] = {{1.0,0},{0,-1.0},{-1.0,0},{0,1.0}};
-
     if ((G < nG) && (J < nJ))
     {
+	const Tindex s = s_J[J];
+	const Tindex l = l_s[s];
+	if (l < 0)
+	    return;
+	const int a = a_J[J];
 	f_Gs += G*nsplines;
 	Gk_Gv += G*3;
-	pos_av += a_J[J]*3;
-	Treal GkPos = (Gk_Gv[0] * pos_av[0] +
-		       	   Gk_Gv[1] * pos_av[1] +
-		           Gk_Gv[2] * pos_av[2]);
-	Tcomplex emiGR = {cos(GkPos), -sin(GkPos)};
-	Tindex s = s_J[J]; // Is Tindex really needed here (and l and m)
-	Tindex l = l_s[s];
+	pos_av += a*3;
+	const Treal GkPos = (Gk_Gv[0] * pos_av[0] +
+			     Gk_Gv[1] * pos_av[1] +
+			     Gk_Gv[2] * pos_av[2]);
+	Treal sval, cval;
+	if constexpr (std::is_same<Treal, float>::value) {
+	    sincosf(GkPos, &sval, &cval);
+	} else {
+	    sincos(GkPos, &sval, &cval);
+	}
+	const Tcomplex eikR = eikR_a[a];
+	const Treal pr = cval * eikR.x + sval * eikR.y;
+	const Treal pi = cval * eikR.y - sval * eikR.x;
+	const int mod4 = static_cast<int>(l & 3);
+	const bool swap_ri = (mod4 & 1) != 0;
+	const Treal sr = (mod4 >= 2) ? Treal(-1) : Treal(1);
+	Treal si = (mod4 == 0 || mod4 == 3) ? Treal(1) : Treal(-1);
+	if constexpr (cc)
+	    si = -si;
+	const Treal fs = f_Gs[s];
+	const Treal f1_r = (swap_ri ? pi : pr) * (sr * fs);
+	const Treal f1_i = (swap_ri ? pr : pi) * (si * fs);
 	Y_GL += G*nL + l*l;
-	Tcomplex f1 = emiGR * eikR_a[a_J[J]] * imag_powers[l % 4] * f_Gs[s];
+	const Tindex nm = 2 * l + 1;
 	if constexpr(strided) {
 		f_GI += G*nI*2 + I_J[J];
-		for (Tindex m = 0; m < 2 * l + 1; m++) { // here
-	    	Tcomplex f = f1 * Y_GL[m];
-	    	f_GI[0] = f.x;
-			if constexpr(cc)
-	    		f_GI[nI] = -f.y;
-			else
-				f_GI[nI] = f.y;
+		for (Tindex m = 0; m < nm; m++) {
+	    	const Treal y = Y_GL[m];
+	    	f_GI[0] = f1_r * y;
+	    	f_GI[nI] = f1_i * y;
 	    	f_GI++;
 		}
 	} else {
 		f_GI += (G*nI + I_J[J])*2;
-	    for (Tindex m = 0; m < 2 * l + 1; m++) {
-	        Tcomplex f = f1 * Y_GL[m];
-	        *f_GI++ = f.x;
-			if constexpr(cc)
-				*f_GI++ = -f.y;
-			else
-				*f_GI++ = f.y;
-	        //*f_GI++ = cc ? -f.y : f.y;
+	    for (Tindex m = 0; m < nm; m++) {
+	        const Treal y = Y_GL[m];
+	        *f_GI++ = f1_r * y;
+	        *f_GI++ = f1_i * y;
    	    }
 	}
     }
@@ -1324,8 +1324,8 @@ void pwlfc_expand_gpu_launch_kernel(int dtypenum,
 {
     if ((!nG) || (!nJ)) return;
 
-	const dim3 blocks((nG+15)/16, (nJ+15)/16); // blockDimX must be > 4 due to shared initialization,
-	const dim3 threads(16, 16);
+	const dim3 blocks((nG+31)/32, (nJ+7)/8);
+	const dim3 threads(32, 8);
 	const int shmem = 0;
 
 	// FIXME way too much copy-pasting going on here. Kernel args for NP_DOUBLE_COMPLEX and NP_DOUBLE are identical!

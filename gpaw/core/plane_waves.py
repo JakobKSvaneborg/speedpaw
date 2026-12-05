@@ -153,6 +153,7 @@ class PWDesc(Domain['PWArray']):
         self.dv = float(abs(np.linalg.det(self.cell_cv)))
         self._shared_indices_cache = shared_indices_cache
         self._indices_cache: dict[tuple[int, ...], Array1D] = {}
+        self._ekin_xp_cache: dict[tuple, Array1D] = {}
 
     def __repr__(self) -> str:
         m = self.myshape[0]
@@ -193,6 +194,19 @@ class PWDesc(Domain['PWArray']):
     @cached_property
     def _cupy_G_plus_k_Gv(self):
         return cp.asarray(self.G_plus_k_Gv)
+
+    def ekin_G_xp(self, xp, dtype=None, scale: float = 1.0):
+        target_dtype = (np.dtype(self.ekin_G.dtype) if dtype is None
+                        else np.dtype(dtype))
+        if xp is np and scale == 1.0 and target_dtype == self.ekin_G.dtype:
+            return self.ekin_G
+        key = (xp is np, target_dtype, float(scale))
+        arr = self._ekin_xp_cache.get(key)
+        if arr is None:
+            src = self.ekin_G if scale == 1.0 else (self.ekin_G * scale)
+            arr = xp.asarray(src, dtype=target_dtype)
+            self._ekin_xp_cache[key] = arr
+        return arr
 
     def kinetic_energies(self) -> Array1D:
         """Kinetic energy of plane waves.
@@ -774,15 +788,15 @@ class PWArray(XArray[PWDesc]):
             x, G2 = a_xG.shape
             if self.xp is not np:
                 result_x = self.xp.empty((x,), dtype=self.real_dtype)
-                pw_norm_kinetic_gpu(result_x, self._arrays(),
-                                    self.xp.asarray(self.desc.ekin_G,
-                                                    dtype=self.real_dtype))
+                pw_norm_kinetic_gpu(
+                    result_x, self._arrays(),
+                    self.desc.ekin_G_xp(self.xp, self.real_dtype))
             else:
                 a_xGz = a_xG.reshape((x, G2 // 2, 2))
                 result_x = self.xp.einsum('xGz, xGz, G -> x',
                                           a_xGz,
                                           a_xGz,
-                                          self.xp.asarray(self.desc.ekin_G))
+                                          self.desc.ekin_G_xp(self.xp))
         elif kind == 'weighted':
             assert weights is not None
             x, G2 = a_xG.shape
@@ -825,7 +839,12 @@ class PWArray(XArray[PWDesc]):
         a_nG = self
 
         # Undistributed work arrays:
-        blocksize = 1 if self.xp is np else 16
+        if self.xp is np:
+            blocksize = 1
+        else:
+            bytes_per_grid = max(
+                1, int(prod(out.desc.size_c)) * np.dtype(pw.dtype).itemsize)
+            blocksize = max(1, min(16, (256 * 1024**2) // bytes_per_grid))
         if domain_comm.size == 1 and out.desc.comm.size == 1:
             pw0 = pw
             plan = out.desc.fft_plans(blocksize=blocksize, xp=xp,
@@ -845,11 +864,51 @@ class PWArray(XArray[PWDesc]):
                         plan.abs_square(a_nG.data, Q_G, weights_arr,
                                         out.data, is_real, batched=False)
                 return
-            desc0 = out.desc.new(comm=None, dtype=pw.dtype)
-        else:
-            desc0 = out.desc.new(comm=None, dtype=pw.dtype)
-            pw0 = pw.new(comm=None)
-            plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
+
+            a_2d = a_nG._arrays()
+            N = a_2d.shape[0]
+            if N == 0:
+                return
+            is_real_pw = bool(np.issubdtype(pw.dtype, np.floating))
+            real_gpu = (xp is not np and not cupy_is_fake)
+            weights_np = (weights if isinstance(weights, np.ndarray)
+                          else None)
+            weights_xp = xp.asarray(weights, dtype=float)
+            need_tmp_r = is_real_pw or (not real_gpu)
+            a_yR = (out.desc.new(comm=None, dtype=pw.dtype).empty(
+                blocksize, xp=xp) if need_tmp_r else None)
+            for n1 in range(0, N, blocksize):
+                n2 = min(n1 + blocksize, N)
+                ny = n2 - n1
+                if weights_np is not None:
+                    if not weights_np[n1:n2].any():
+                        continue
+                elif (weights_xp[n1:n2] == 0.0).all():
+                    continue
+                weight_x = weights_xp[n1:n2]
+                if real_gpu:
+                    plan.ifft_sphere(a_2d[n1:n2], pw0)
+                    if is_real_pw:
+                        assert a_yR is not None
+                        buf_R = a_yR.data[:ny]
+                        buf_R[:] = plan.tmp_R[:ny]
+                    else:
+                        buf_R = plan.tmp_R[:ny]
+                    add_to_density_gpu(weight_x, buf_R, out.data)
+                else:
+                    assert a_yR is not None
+                    a_xR = a_yR[:ny]
+                    plan.ifft_sphere(a_2d[n1:n2], pw0, a_xR)
+                    if xp is np:
+                        for w, a_R in zip(weight_x, a_xR.data):
+                            add_to_density(w, a_R, out.data)
+                    else:
+                        add_to_density_gpu(weight_x, a_xR.data, out.data)
+            return
+
+        desc0 = out.desc.new(comm=None, dtype=pw.dtype)
+        pw0 = pw.new(comm=None)
+        plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
 
         a_yG = pw0.empty(blocksize, xp=xp)
         b1_R = out.desc.new(comm=None).zeros(xp=xp)

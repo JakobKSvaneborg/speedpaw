@@ -21,6 +21,31 @@ from gpaw.typing import ArrayLike1D
 from gpaw.utilities import as_complex_dtype, as_real_dtype
 from gpaw.utilities.blas import mmm
 
+
+def _cpu_mmm(alpha, a, opa, b, opb, beta, c):
+    if (a.dtype in (np.float64, np.complex128) and
+            b.dtype == a.dtype and c.dtype == a.dtype):
+        mmm(alpha, a, opa, b, opb, beta, c)
+        return
+    a_op = a.T.conj() if opa == 'C' else (a.T if opa == 'T' else a)
+    b_op = b.T.conj() if opb == 'C' else (b.T if opb == 'T' else b)
+    prod_ab = alpha * (a_op @ b_op)
+    if beta == 0.0:
+        c[:] = prod_ab
+    elif beta == 1.0:
+        c += prod_ab
+    else:
+        c[:] = beta * c + prod_ab
+
+
+def _xp_gemm(transa, transb, a, b, c, alpha, beta):
+    if cupy_is_fake and a.dtype in (np.float32, np.complex64):
+        _cpu_mmm(alpha, a._data, transa.replace('H', 'C'),
+                 b._data, transb.replace('H', 'C'), beta, c._data)
+        return
+    gpu_gemm(transa, transb, a, b, c, alpha, beta)
+
+
 if TYPE_CHECKING:
     from gpaw.core.plane_waves import PWArray, PWDesc
 
@@ -99,24 +124,29 @@ class PWAtomCenteredFunctions(AtomCenteredFunctions):
             if lfc.real:
                 a_nG = a_nG.view(f_GI.dtype)
             if self.xp is np:
-                mmm(1.0 / self.pw.dv, C_nM.data, 'N', f_GI, 'T', 0.0, a_nG)
+                _cpu_mmm(1.0 / self.pw.dv, C_nM.data, 'N', f_GI, 'T',
+                         0.0, a_nG)
             else:
-                gpu_gemm('N', 'T',
+                _xp_gemm('N', 'T',
                          C_nM.data, f_GI, a_nG, 1.0 / self.pw.dv, 0.0)
 
 
 _F_GI_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_F_GI_GPU_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _F_GI_GLOBAL_MAX_BYTES = 256 * 1024 * 1024
 _F_GI_GPU_GLOBAL_MAX_BYTES = 2 * 1024**3
 _F_GI_SAVE_MEMORY_MAX_BYTES = 4 * 1024 * 1024
 _SCRATCH_MAX_BYTES = 64 * 1024 * 1024
 _SCRATCH_GPU_MAX_BYTES = 512 * 1024 * 1024
-_SCRATCH_MAX_ENTRIES = 4
+_SCRATCH_MAX_ENTRIES = 12
 _EMIGR_MAX_BYTES = 32 * 1024 * 1024
 _EMIGR_GLOBAL_MAX_BYTES = 256 * 1024 * 1024
 _ATOM_BLOCK_NI_THRESHOLD = 1024
 _ATOM_TILE_MAX_NI = 512
 _ATOM_WINDOW_MAX_BYTES = 32 * 1024 * 1024
+_ATOM_GPU_BLOCK_NI_THRESHOLD = 2048
+_ATOM_GPU_TILE_MAX_NI = 2048
+_ATOM_GPU_WINDOW_MAX_BYTES = 256 * 1024 * 1024
 _SEP_PHASE_SUBBLOCK = 1024
 
 
@@ -163,7 +193,7 @@ def _evict_pwlfc_cache(cache_id: int) -> None:
         entry = _f_GI_lru.pop((cache_id, cc_bool), None)
         if entry is not None:
             _f_GI_global_bytes = max(0, _f_GI_global_bytes - entry[1])
-    for kind in ('f_GI', 'deriv'):
+    for kind in ('f_GI', 'deriv', 'c_xI'):
         entry = _scratch_lru.pop((cache_id, kind), None)
         if entry is not None:
             _scratch_global_bytes = max(0, _scratch_global_bytes - entry[1])
@@ -221,6 +251,7 @@ class _AtomTile:
         self.a_J = a_J
         self.s_J = s_J
         self.I_J = I_J
+        self.sep_phase_c = None
 
 
 def _touch_scratch_lru(cache_id: int, kind: str) -> None:
@@ -248,8 +279,10 @@ def _register_scratch_lru(lfc: 'PWLFC', kind: str, nbytes: int) -> bool:
         if inst is not None:
             if old_kind == 'f_GI':
                 inst._f_GI_buf = None
-            else:
+            elif old_kind == 'deriv':
                 inst._deriv_buf = None
+            else:
+                inst._c_xI_buf = None
     _scratch_lru[key] = (_weakref_mod.ref(lfc), nbytes)
     _scratch_global_bytes += nbytes
     return True
@@ -316,6 +349,18 @@ class PWLFC:  # (BaseLFC)
         self.I_J: np.ndarray | None = None
         self.lmax = -1
 
+        if xp is not np and not cupy_is_fake and blocksize == 5000:
+            nI_est = max(
+                1,
+                sum(2 * spline.get_angular_momentum_number() + 1
+                    for spline_j in functions for spline in spline_j))
+            fdtype = (as_real_dtype(self.dtype) if self.real
+                      else as_complex_dtype(self.dtype))
+            row_bytes = (nI_est * np.dtype(fdtype).itemsize *
+                         (2 if self.real else 1))
+            blocksize = max(
+                5000, min(32768, (128 * 1024 * 1024) // max(1, row_bytes)))
+
         if blocksize is not None:
             if pw.maxmysize <= blocksize:
                 # No need to block G-vectors
@@ -346,6 +391,14 @@ class PWLFC:  # (BaseLFC)
         self._f_GI_buf = None
         self._f_GI_cache: dict[bool, np.ndarray] = {}
         self._deriv_buf = None
+        self._c_xI_buf = None
+        self._eikR_I = None
+        self._eikR_I_conj = None
+        self._my_I_range: tuple[int, int] | None = None
+        self._my_eikR_I = None
+        self._my_eikR_I_conj = None
+        self._sep_emi_buf = None
+        self._sep_tmp_buf = None
         self._spos_ac: np.ndarray | None = None
         self._atomdist_rank_a: np.ndarray | None = None
         self._sep_phase_c: tuple | None = None
@@ -446,6 +499,14 @@ class PWLFC:  # (BaseLFC)
         self._f_GI_cache.clear()
         self._f_GI_buf = None
         self._deriv_buf = None
+        self._c_xI_buf = None
+        self._eikR_I = None
+        self._eikR_I_conj = None
+        self._my_I_range = None
+        self._my_eikR_I = None
+        self._my_eikR_I_conj = None
+        self._sep_emi_buf = None
+        self._sep_tmp_buf = None
         self.emiGR_Ga = None
         self._sep_phase_c = None
         self._sep_idx_c = None
@@ -499,6 +560,18 @@ class PWLFC:  # (BaseLFC)
                 self.my_indices.append((a, I1, I2))
             I1 = I2
         self.nI = I1
+        if not self.my_indices:
+            self._my_I_range = (0, 0)
+        else:
+            contiguous = True
+            prev_I2 = self.my_indices[0][1]
+            for _a, i1, i2 in self.my_indices:
+                if i1 != prev_I2:
+                    contiguous = False
+                    break
+                prev_I2 = i2
+            self._my_I_range = (
+                (self.my_indices[0][1], prev_I2) if contiguous else None)
 
     @trace
     def expand(self, G1=0, G2=None, cc=False):
@@ -554,7 +627,86 @@ class PWLFC:  # (BaseLFC)
         self._sep_phase_c = tuple(phases)
         self._sep_idx_c = tuple(indices)
 
-    def _eval_emiGR(self, G1: int, G2: int, atom_indices=None):
+    def _is_real_gpu(self) -> bool:
+        return self.xp is not np and not cupy_is_fake
+
+    def _atom_window_max_bytes(self) -> int:
+        return (_ATOM_GPU_WINDOW_MAX_BYTES if self._is_real_gpu()
+                else _ATOM_WINDOW_MAX_BYTES)
+
+    def _atom_block_ni_threshold(self) -> int:
+        return (_ATOM_GPU_BLOCK_NI_THRESHOLD if self._is_real_gpu()
+                else _ATOM_BLOCK_NI_THRESHOLD)
+
+    def _atom_tile_max_ni(self) -> int:
+        return (_ATOM_GPU_TILE_MAX_NI if self._is_real_gpu()
+                else _ATOM_TILE_MAX_NI)
+
+    def _get_sep_scratch(self, nG_sub: int, natoms: int):
+        needed = nG_sub * natoms
+        cdtype = as_complex_dtype(self.dtype)
+        if (self._sep_emi_buf is None or
+                self._sep_emi_buf.size < needed or
+                self._sep_emi_buf.dtype != cdtype):
+            alloc = max(needed, _SEP_PHASE_SUBBLOCK * natoms)
+            self._sep_emi_buf = np.empty(alloc, dtype=cdtype)
+            self._sep_tmp_buf = np.empty(alloc, dtype=cdtype)
+        return (self._sep_emi_buf[:needed].reshape((nG_sub, natoms)),
+                self._sep_tmp_buf[:needed].reshape((nG_sub, natoms)))
+
+    def _get_c_xI_buf(self, nrows: int):
+        needed = nrows * self.nI
+        if (self._c_xI_buf is not None and
+                self._c_xI_buf.size >= needed and
+                self._c_xI_buf.dtype == self.dtype):
+            _touch_scratch_lru(self._cache_id, 'c_xI')
+            return self._c_xI_buf[:needed].reshape((nrows, self.nI))
+        nbytes = needed * np.dtype(self.dtype).itemsize
+        if _register_scratch_lru(self, 'c_xI', nbytes):
+            buf = self.xp.empty(needed, dtype=self.dtype)
+            self._c_xI_buf = buf
+        else:
+            self._c_xI_buf = None
+            buf = self.xp.empty(needed, dtype=self.dtype)
+        return buf[:needed].reshape((nrows, self.nI))
+
+    def _get_my_eikR_I(self, *, conj: bool = False):
+        attr = '_my_eikR_I_conj' if conj else '_my_eikR_I'
+        cached = getattr(self, attr)
+        if cached is not None:
+            return cached
+        assert self._my_I_range is not None
+        I_start, I_end = self._my_I_range
+        my_nI = I_end - I_start
+        vec = self.xp.empty(my_nI, dtype=self.dtype)
+        for a, I1, I2 in self.my_indices:
+            val = self.eikR_a[a].conj() if conj else self.eikR_a[a]
+            vec[I1 - I_start:I2 - I_start] = val
+        setattr(self, attr, vec)
+        return vec
+
+    def _is_matching_atom_arrays(self, c_axi, xshape: tuple[int, ...]) -> bool:
+        if (self._my_I_range is None or
+                not hasattr(c_axi, 'data') or
+                not hasattr(c_axi, 'layout')):
+            return False
+        data = c_axi.data
+        if (data.dtype != self.dtype or
+                not data.flags.c_contiguous or
+                data.shape[:-1] != xshape):
+            return False
+        I_start, I_end = self._my_I_range
+        if (data.shape[-1] != (I_end - I_start) or
+                len(c_axi.layout.myindices) != len(self.my_indices)):
+            return False
+        if self.comm.size == 1:
+            return True
+        assert self._atomdist_rank_a is not None
+        return np.array_equal(c_axi.layout.atomdist.rank_a,
+                              self._atomdist_rank_a)
+
+    def _eval_emiGR(self, G1: int, G2: int, atom_indices=None, *,
+                    sep_phase_c=None, out=None, tmp=None):
         if self.emiGR_Ga is not None:
             _touch_emigr_lru(self._cache_id)
             if atom_indices is None:
@@ -562,15 +714,23 @@ class PWLFC:  # (BaseLFC)
             return np.ascontiguousarray(self.emiGR_Ga[G1:G2, atom_indices])
         if self._can_use_separable_phase():
             self._ensure_separable_phases()
-            p0, p1, p2 = self._sep_phase_c
+            p0, p1, p2 = (sep_phase_c if sep_phase_c is not None
+                          else self._sep_phase_c)
             i0, i1, i2 = self._sep_idx_c
             s0 = i0[G1:G2]
             s1 = i1[G1:G2]
             s2 = i2[G1:G2]
-            if atom_indices is not None:
+            if atom_indices is not None and sep_phase_c is None:
                 p0 = p0[:, atom_indices]
                 p1 = p1[:, atom_indices]
                 p2 = p2[:, atom_indices]
+            if out is not None and tmp is not None and self.xp is np:
+                np.take(p0, s0, axis=0, out=out)
+                np.take(p1, s1, axis=0, out=tmp)
+                np.multiply(out, tmp, out=out)
+                np.take(p2, s2, axis=0, out=tmp)
+                np.multiply(out, tmp, out=out)
+                return out
             return p0[s0] * p1[s1] * p2[s2]
         pos = (self.pos_av if atom_indices is None
                else self.pos_av[atom_indices])
@@ -663,24 +823,24 @@ class PWLFC:  # (BaseLFC)
     def _use_atom_blocking(self, nx: int, *, stress: bool = False) -> bool:
         if self.nI == 0 or nx == 0:
             return False
-        if self.nI > _ATOM_BLOCK_NI_THRESHOLD:
+        if self.nI > self._atom_block_ni_threshold():
             return True
+        win_max = self._atom_window_max_bytes()
         itemsize = np.dtype(self.dtype).itemsize
-        if nx * self.nI * itemsize > _ATOM_WINDOW_MAX_BYTES:
+        if nx * self.nI * itemsize > win_max:
             return True
         fdtype = (as_real_dtype(self.dtype) if self.real
                   else as_complex_dtype(self.dtype))
         nrows_blk = (self.blocksize or self.pw.maxmysize) * (
             2 if self.real else 1)
-        if nrows_blk * self.nI * np.dtype(fdtype).itemsize > (
-                _ATOM_WINDOW_MAX_BYTES):
+        if nrows_blk * self.nI * np.dtype(fdtype).itemsize > win_max:
             return True
         if stress:
             max_nG = self.blocksize or self.pw.maxmysize
             csize = np.dtype(as_complex_dtype(self.dtype)).itemsize
-            if 3 * self.nI * max_nG * csize > _ATOM_WINDOW_MAX_BYTES:
+            if 3 * self.nI * max_nG * csize > win_max:
                 return True
-            if 15 * nx * self.nI * itemsize > _ATOM_WINDOW_MAX_BYTES:
+            if 15 * nx * self.nI * itemsize > win_max:
                 return True
         return False
 
@@ -723,11 +883,21 @@ class PWLFC:  # (BaseLFC)
                     pwlfc_expand_old(self.f_Gs[G1:G2], emiGR, self.Y_GL[G1:G2],
                                      self.l_s, tile.a_J, tile.s_J, cc, f_GI)
             elif self._can_use_separable_phase():
+                self._ensure_separable_phases()
+                if tile.sep_phase_c is None:
+                    tile.sep_phase_c = tuple(
+                        np.ascontiguousarray(p[:, tile.atom_indices])
+                        for p in self._sep_phase_c)
+                n_tile_a = len(tile.atom_indices)
                 for g0 in range(G1, G2, _SEP_PHASE_SUBBLOCK):
                     g1 = min(g0 + _SEP_PHASE_SUBBLOCK, G2)
                     r0 = 2 * (g0 - G1) if self.real else (g0 - G1)
                     r1 = 2 * (g1 - G1) if self.real else (g1 - G1)
-                    emiGR = self._eval_emiGR(g0, g1, tile.atom_indices)
+                    emi_buf, tmp_buf = self._get_sep_scratch(
+                        g1 - g0, n_tile_a)
+                    emiGR = self._eval_emiGR(
+                        g0, g1, sep_phase_c=tile.sep_phase_c,
+                        out=emi_buf, tmp=tmp_buf)
                     if need_fp64_stage:
                         self._expand_single_precision_cpu(
                             self.f_Gs[g0:g1], self.Y_GL[g0:g1],
@@ -788,11 +958,14 @@ class PWLFC:  # (BaseLFC)
                                  cc, f_GI)
         elif xp is np:
             if len(pos_av) > 8 and self._can_use_separable_phase():
+                natoms = len(pos_av)
                 for g0 in range(G1, G2, _SEP_PHASE_SUBBLOCK):
                     g1 = min(g0 + _SEP_PHASE_SUBBLOCK, G2)
                     r0 = 2 * (g0 - G1) if self.real else (g0 - G1)
                     r1 = 2 * (g1 - G1) if self.real else (g1 - G1)
-                    emiGR = self._eval_emiGR(g0, g1)
+                    emi_buf, tmp_buf = self._get_sep_scratch(g1 - g0, natoms)
+                    emiGR = self._eval_emiGR(
+                        g0, g1, out=emi_buf, tmp=tmp_buf)
                     if need_fp64_stage:
                         self._expand_single_precision_cpu(
                             self.f_Gs[g0:g1], self.Y_GL[g0:g1],
@@ -843,9 +1016,14 @@ class PWLFC:  # (BaseLFC)
         elif self.nI > 0 and nG_total > 0:
             nrows_total = (2 * nG_total) if self.real else nG_total
             nbytes = nrows_total * self.nI * np.dtype(fdtype).itemsize
-            inst_limit = (
-                min(_F_GI_CACHE_MAX_BYTES, _F_GI_SAVE_MEMORY_MAX_BYTES)
-                if self._user_save_memory else _F_GI_CACHE_MAX_BYTES)
+            if self._user_save_memory:
+                inst_limit = min(_F_GI_CACHE_MAX_BYTES,
+                                 _F_GI_SAVE_MEMORY_MAX_BYTES)
+            elif self._is_real_gpu():
+                inst_limit = min(_F_GI_GPU_CACHE_MAX_BYTES,
+                                 _pwlfc_global_cap_bytes(xp) // 2)
+            else:
+                inst_limit = _F_GI_CACHE_MAX_BYTES
             used_bytes = sum(arr.nbytes for arr in self._f_GI_cache.values())
             if (used_bytes + nbytes <= inst_limit and
                     _register_f_gi_lru(self, cc_bool, nbytes)):
@@ -956,41 +1134,63 @@ class PWLFC:  # (BaseLFC)
                   else as_complex_dtype(self.dtype))
         max_nG = max(1, self.blocksize or self.pw.maxmysize)
         nrows_blk = max_nG * (2 if self.real else 1)
+        win_max = self._atom_window_max_bytes()
         cap = min(
-            _ATOM_TILE_MAX_NI,
-            max(1, _ATOM_WINDOW_MAX_BYTES // max(
-                1, nrows_blk * np.dtype(fdtype).itemsize)))
+            self._atom_tile_max_ni(),
+            max(1, win_max // max(1, nrows_blk * np.dtype(fdtype).itemsize)))
         if stress:
             csize = np.dtype(as_complex_dtype(self.dtype)).itemsize
             cap = min(
                 cap,
-                max(1, _ATOM_WINDOW_MAX_BYTES // max(1, 3 * max_nG * csize)))
+                max(1, win_max // max(1, 3 * max_nG * csize)))
         return cap
 
     def add(self, a_xG, c_axi=1.0, q=None):
         if self.nI == 0:
             return
-        nx = prod(a_xG.shape[:-1])
+        xshape = a_xG.shape[:-1]
+        nx = prod(xshape)
         if nx == 0:
             return
         if self._use_atom_blocking(nx):
             self._add_atom_blocked(a_xG, c_axi, nx)
             return
 
-        c_xI = self.xp.empty(a_xG.shape[:-1] + (self.nI,), self.dtype)
-
         if isinstance(c_axi, float):
             assert a_xG.ndim == 1
+            c_xI = self._get_c_xI_buf(nx)
             c_xI[:] = c_axi
+        elif self._is_matching_atom_arrays(c_axi, xshape):
+            assert self._my_I_range is not None
+            I_start, I_end = self._my_I_range
+            c_data = c_axi.data.reshape((nx, I_end - I_start))
+            if self.comm.size == 1:
+                if self.real:
+                    c_xI = c_data
+                else:
+                    c_xI = self._get_c_xI_buf(nx)
+                    self.xp.multiply(
+                        c_data, self._get_my_eikR_I(conj=True), c_xI)
+            else:
+                c_xI = self._get_c_xI_buf(nx)
+                c_xI[:] = 0.0
+                if self.real:
+                    c_xI[:, I_start:I_end] = c_data
+                else:
+                    self.xp.multiply(
+                        c_data, self._get_my_eikR_I(conj=True),
+                        c_xI[:, I_start:I_end])
+                self.comm.sum(c_xI)
         else:
+            c_xI = self._get_c_xI_buf(nx)
+            c_xI_view = c_xI.reshape(xshape + (self.nI,))
             if self.comm.size != 1:
                 c_xI[:] = 0.0
             for a, I1, I2 in self.my_indices:
-                c_xI[..., I1:I2] = c_axi[a] * self.eikR_a[a].conj()
+                c_xI_view[..., I1:I2] = c_axi[a] * self.eikR_a[a].conj()
             if self.comm.size != 1:
                 self.comm.sum(c_xI)
 
-        c_xI = c_xI.reshape((nx, self.nI))
         a_xG = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
 
         for G1, G2 in self.block():
@@ -1003,10 +1203,10 @@ class PWLFC:  # (BaseLFC)
 
             with tracectx('gemm'):
                 if self.xp is np:
-                    mmm(1.0 / self.pw.dv, c_xI, 'N', f_GI, 'T',
-                        1.0, a_xG[:, G1:G2])
+                    _cpu_mmm(1.0 / self.pw.dv, c_xI, 'N', f_GI, 'T',
+                             1.0, a_xG[:, G1:G2])
                 else:
-                    gpu_gemm('N', 'T',
+                    _xp_gemm('N', 'T',
                              c_xI, f_GI, a_xG[:, G1:G2],
                              1.0 / self.pw.dv, 1.0)
 
@@ -1019,7 +1219,7 @@ class PWLFC:  # (BaseLFC)
             return
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.dtype).itemsize
-        win_nx = max(1, min(nx, _ATOM_WINDOW_MAX_BYTES // max(
+        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
             1, max_tile_nI * itemsize)))
         c_buf = xp.empty(win_nx * max_tile_nI, dtype=self.dtype)
 
@@ -1063,10 +1263,10 @@ class PWLFC:  # (BaseLFC)
                     g2 = (2 * G2) if self.real else G2
                     with tracectx('gemm'):
                         if xp is np:
-                            mmm(1.0 / self.pw.dv, c_wI, 'N', f_GI, 'T',
-                                1.0, a_wG[:, g1:g2])
+                            _cpu_mmm(1.0 / self.pw.dv, c_wI, 'N', f_GI, 'T',
+                                     1.0, a_wG[:, g1:g2])
                         else:
-                            gpu_gemm('N', 'T', c_wI, f_GI, a_wG[:, g1:g2],
+                            _xp_gemm('N', 'T', c_wI, f_GI, a_wG[:, g1:g2],
                                      1.0 / self.pw.dv, 1.0)
 
     @trace
@@ -1084,8 +1284,22 @@ class PWLFC:  # (BaseLFC)
             return self._integrate_atom_blocked(
                 a_xG, c_axi, add_to, xshape, nx)
 
-        c_xI = xp.zeros(xshape + (self.nI,), self.dtype)
-        b_xI = c_xI.reshape((nx, self.nI))
+        matching = self._is_matching_atom_arrays(c_axi, xshape)
+        direct_real = matching and self.comm.size == 1 and self.real
+        nG_local = self.Y_GL.shape[0]
+        if direct_real:
+            if nG_local == 0:
+                if not add_to:
+                    c_axi.data[:] = 0.0
+                return c_axi
+            b_xI = c_axi.data.reshape((nx, self.nI))
+            x = 1.0 if add_to else 0.0
+        else:
+            b_xI = self._get_c_xI_buf(nx)
+            if nG_local == 0:
+                b_xI[:] = 0.0
+            x = 0.0
+
         a_xG = a_xG.reshape((nx, a_xG.shape[-1]))
 
         alpha = 1.0
@@ -1093,8 +1307,9 @@ class PWLFC:  # (BaseLFC)
             alpha *= 2
             a_xG = a_xG.view(self.dtype)
 
-        x = 0.0
         for G1, G2 in self.block():
+            if G2 <= G1:
+                continue
             f_GI = self._expand_buffered(G1, G2, cc=not self.real)
             saved_row0 = None
             if self.real:
@@ -1106,9 +1321,9 @@ class PWLFC:  # (BaseLFC)
                 G2 *= 2
             try:
                 if xp is np:
-                    mmm(alpha, a_xG[:, G1:G2], 'N', f_GI, 'N', x, b_xI)
+                    _cpu_mmm(alpha, a_xG[:, G1:G2], 'N', f_GI, 'N', x, b_xI)
                 else:
-                    gpu_gemm('N', 'N',
+                    _xp_gemm('N', 'N',
                              a_xG[:, G1:G2], f_GI, b_xI,
                              alpha, x)
             finally:
@@ -1116,14 +1331,35 @@ class PWLFC:  # (BaseLFC)
                     f_GI[0] = saved_row0
             x = 1.0
 
+        if direct_real:
+            return c_axi
+
         self.comm.sum(b_xI)
         with tracectx('Displace integrals', gpu=True):
-            if add_to:
-                for a, I1, I2 in self.my_indices:
-                    c_axi[a] += self.eikR_a[a] * c_xI[..., I1:I2]
+            if matching:
+                assert self._my_I_range is not None
+                I_start, I_end = self._my_I_range
+                c_data = c_axi.data.reshape((nx, I_end - I_start))
+                b_sub = b_xI[:, I_start:I_end]
+                if self.real:
+                    if add_to:
+                        c_data += b_sub
+                    else:
+                        c_data[:] = b_sub
+                else:
+                    eikR_I = self._get_my_eikR_I(conj=False)
+                    if add_to:
+                        c_data += b_sub * eikR_I
+                    else:
+                        xp.multiply(b_sub, eikR_I, c_data)
             else:
-                for a, I1, I2 in self.my_indices:
-                    c_axi[a][:] = self.eikR_a[a] * c_xI[..., I1:I2]
+                c_xI = b_xI.reshape(xshape + (self.nI,))
+                if add_to:
+                    for a, I1, I2 in self.my_indices:
+                        c_axi[a] += self.eikR_a[a] * c_xI[..., I1:I2]
+                else:
+                    for a, I1, I2 in self.my_indices:
+                        c_axi[a][:] = self.eikR_a[a] * c_xI[..., I1:I2]
 
         return c_axi
 
@@ -1135,7 +1371,7 @@ class PWLFC:  # (BaseLFC)
             return c_axi
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.dtype).itemsize
-        win_nx = max(1, min(nx, _ATOM_WINDOW_MAX_BYTES // max(
+        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
             1, max_tile_nI * itemsize)))
         b_buf = xp.empty(win_nx * max_tile_nI, dtype=self.dtype)
 
@@ -1171,9 +1407,10 @@ class PWLFC:  # (BaseLFC)
                     g1 = (2 * G1) if self.real else G1
                     g2 = (2 * G2) if self.real else G2
                     if xp is np:
-                        mmm(alpha, a_wG[:, g1:g2], 'N', f_GI, 'N', beta, b_wI)
+                        _cpu_mmm(alpha, a_wG[:, g1:g2], 'N', f_GI, 'N',
+                                 beta, b_wI)
                     else:
-                        gpu_gemm('N', 'N', a_wG[:, g1:g2], f_GI, b_wI,
+                        _xp_gemm('N', 'N', a_wG[:, g1:g2], f_GI, b_wI,
                                  alpha, beta)
                     beta = 1.0
                 if beta == 0.0:
@@ -1219,8 +1456,9 @@ class PWLFC:  # (BaseLFC)
             return self._derivative_atom_blocked(
                 a_xG, c_axiv, xshape, nx)
 
-        c_vxI = xp.zeros((3,) + xshape + (self.nI,), self.dtype)
-        b_vxI = c_vxI.reshape((3 * nx, self.nI))
+        b_vxI = self._get_c_xI_buf(3 * nx)
+        if self.Y_GL.shape[0] == 0:
+            b_vxI[:] = 0.0
         a_xG = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
 
         alpha = 1.0
@@ -1233,12 +1471,13 @@ class PWLFC:  # (BaseLFC)
             a_vxG = self._prepare_deriv_a(a_xG, G1, G2, nx)
             scale = (2 * alpha) if self.real else (-alpha)
             if xp is np:
-                mmm(scale, a_vxG, 'N', f_GI, 'N', x, b_vxI)
+                _cpu_mmm(scale, a_vxG, 'N', f_GI, 'N', x, b_vxI)
             else:
-                gpu_gemm('N', 'N', a_vxG, f_GI, b_vxI, scale, x)
+                _xp_gemm('N', 'N', a_vxG, f_GI, b_vxI, scale, x)
             x = 1.0
 
-        self.comm.sum(c_vxI)
+        self.comm.sum(b_vxI)
+        c_vxI = b_vxI.reshape((3,) + xshape + (self.nI,))
 
         for v in range(3):
             if self.real:
@@ -1259,7 +1498,7 @@ class PWLFC:  # (BaseLFC)
             return c_axiv
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.dtype).itemsize
-        win_nx = max(1, min(nx, _ATOM_WINDOW_MAX_BYTES // max(
+        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
             1, 3 * max_tile_nI * itemsize)))
         b_buf = xp.empty(3 * win_nx * max_tile_nI, dtype=self.dtype)
 
@@ -1289,9 +1528,10 @@ class PWLFC:  # (BaseLFC)
                     f_GI = f_buf[:nrows * nI_t].reshape((nrows, nI_t))
                     self._expand_tile(tile, 0, nG_total, True, f_GI)
                     if xp is np:
-                        mmm(scale, cached_a_vxG, 'N', f_GI, 'N', 0.0, b_vxI)
+                        _cpu_mmm(scale, cached_a_vxG, 'N', f_GI, 'N',
+                                 0.0, b_vxI)
                     else:
-                        gpu_gemm('N', 'N', cached_a_vxG, f_GI, b_vxI,
+                        _xp_gemm('N', 'N', cached_a_vxG, f_GI, b_vxI,
                                  scale, 0.0)
                     beta = 1.0
                 else:
@@ -1304,9 +1544,9 @@ class PWLFC:  # (BaseLFC)
                         self._expand_tile(tile, G1, G2, True, f_GI)
                         a_vxG = self._prepare_deriv_a(a_wG, G1, G2, wnx)
                         if xp is np:
-                            mmm(scale, a_vxG, 'N', f_GI, 'N', beta, b_vxI)
+                            _cpu_mmm(scale, a_vxG, 'N', f_GI, 'N', beta, b_vxI)
                         else:
-                            gpu_gemm('N', 'N', a_vxG, f_GI, b_vxI, scale, beta)
+                            _xp_gemm('N', 'N', a_vxG, f_GI, b_vxI, scale, beta)
                         beta = 1.0
                 if beta == 0.0:
                     b_vxI[:] = 0.0
@@ -1412,7 +1652,13 @@ class PWLFC:  # (BaseLFC)
                           for L in range((lmax + 1)**2)]).transpose(1, 0, 2))
             G_Gv = self.G_plus_k_Gv[G1:G2]
             G_vG = xp.ascontiguousarray(G_Gv.T)
-            emiGR_Ga = self._eval_emiGR(G1, G2)
+            if (xp is np and self.emiGR_Ga is None and
+                    self._can_use_separable_phase()):
+                emi_buf, tmp_buf = self._get_sep_scratch(
+                    nG_blk, len(self.pos_av))
+                emiGR_Ga = self._eval_emiGR(G1, G2, out=emi_buf, tmp=tmp_buf)
+            else:
+                emiGR_Ga = self._eval_emiGR(G1, G2)
 
             f1_IG = f1_buf[:self.nI * nG_blk].reshape((self.nI, nG_blk))
             f2_vIG = f2_buf[:3 * self.nI * nG_blk].reshape(
@@ -1505,7 +1751,7 @@ class PWLFC:  # (BaseLFC)
 
         max_tile_nI = max(t.nI_tile for t in tiles)
         itemsize = np.dtype(self.pw.dtype).itemsize
-        win_nx = max(1, min(nx, _ATOM_WINDOW_MAX_BYTES // max(
+        win_nx = max(1, min(nx, self._atom_window_max_bytes() // max(
             1, 15 * max_tile_nI * itemsize)))
 
         G0_Gv = self.pw.G_plus_k_Gv
@@ -1533,7 +1779,7 @@ class PWLFC:  # (BaseLFC)
             if nG_blk == 0:
                 continue
             need_z = 3 * (lmax + 1)**2 * nG_blk * 8
-            if z_bytes + need_z <= _ATOM_WINDOW_MAX_BYTES:
+            if z_bytes + need_z <= self._atom_window_max_bytes():
                 G_Gv_np = G0_Gv[G1:G2]
                 z_cache[(G1, G2)] = xp.array(
                     np.array([nablarlYL(L, G_Gv_np.T)
@@ -1571,9 +1817,23 @@ class PWLFC:  # (BaseLFC)
                             ]).transpose(1, 0, 2))
                     G_Gv = self.G_plus_k_Gv[G1:G2]
                     G_vG = xp.ascontiguousarray(G_Gv.T)
-                    atom_idx = (tile.atom_indices if self.emiGR_Ga is not None
-                                else tile.atom_indices_xp)
-                    emiGR_Ga = self._eval_emiGR(G1, G2, atom_idx)
+                    if (xp is np and self.emiGR_Ga is None and
+                            self._can_use_separable_phase()):
+                        self._ensure_separable_phases()
+                        if tile.sep_phase_c is None:
+                            tile.sep_phase_c = tuple(
+                                np.ascontiguousarray(p[:, tile.atom_indices])
+                                for p in self._sep_phase_c)
+                        emi_buf, tmp_buf = self._get_sep_scratch(
+                            nG_blk, len(tile.atom_indices))
+                        emiGR_Ga = self._eval_emiGR(
+                            G1, G2, sep_phase_c=tile.sep_phase_c,
+                            out=emi_buf, tmp=tmp_buf)
+                    else:
+                        atom_idx = (tile.atom_indices
+                                    if self.emiGR_Ga is not None
+                                    else tile.atom_indices_xp)
+                        emiGR_Ga = self._eval_emiGR(G1, G2, atom_idx)
 
                     f1_IG = f1_buf[:nI_t * nG_blk].reshape((nI_t, nG_blk))
                     f2_vIG = f2_buf[:3 * nI_t * nG_blk].reshape(

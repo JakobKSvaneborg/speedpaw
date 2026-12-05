@@ -35,9 +35,41 @@ _SUPPORTED_DTYPES = frozenset((
 ))
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=16)
 def _tril_mask(xp, n: int):
     return xp.tri(n, k=-1, dtype=bool)
+
+
+_GPU_TRIL2FULL_REAL = None
+_GPU_TRIL2FULL_COMPLEX = None
+
+
+def _get_gpu_tril2full_kernel(is_complex: bool):
+    global _GPU_TRIL2FULL_REAL, _GPU_TRIL2FULL_COMPLEX
+    if is_complex:
+        if _GPU_TRIL2FULL_COMPLEX is None:
+            _GPU_TRIL2FULL_COMPLEX = cp.ElementwiseKernel(
+                'raw C a_in, int64 M',
+                'C a_out',
+                'const long long r = i / M;'
+                'const long long c = i - r * M;'
+                'if (r < c) {'
+                '  const C v = a_in[c * M + r];'
+                '  a_out = C(v.real(), -v.imag());'
+                '} else {'
+                '  a_out = a_in[i];'
+                '}',
+                'gpaw_tril2full_complex')
+        return _GPU_TRIL2FULL_COMPLEX
+    if _GPU_TRIL2FULL_REAL is None:
+        _GPU_TRIL2FULL_REAL = cp.ElementwiseKernel(
+            'raw T a_in, int64 M',
+            'T a_out',
+            'const long long r = i / M;'
+            'const long long c = i - r * M;'
+            'a_out = (r < c) ? a_in[c * M + r] : a_in[i];',
+            'gpaw_tril2full_real')
+    return _GPU_TRIL2FULL_REAL
 
 
 _global_blacs_context_store: dict[tuple[_Communicator, int, int], int] = {}
@@ -846,8 +878,14 @@ class Matrix(XP):
         dist = self.dist
 
         if dist.all_data_on_rank_zero:
-            if dist.comm.rank == 0:
-                lower = (_tril_mask(self.xp, M) if M <= 512
+            if dist.comm.rank == 0 and M > 0:
+                if (self.xp is cp and not cupy_is_fake and
+                        self.data.flags.c_contiguous):
+                    _get_gpu_tril2full_kernel(
+                        np.issubdtype(self.dtype, np.complexfloating))(
+                        self.data, M, self.data)
+                    return
+                lower = (_tril_mask(self.xp, M) if M <= 1024
                          else self.xp.tri(M, k=-1, dtype=bool))
                 if np.issubdtype(self.dtype, np.floating):
                     self.data.T[lower] = self.data[lower]
@@ -1530,21 +1568,24 @@ class CuPyDistribution(MatrixDistribution):
         options.inplace = False
         options.uplo = 'L'
         eig_M, Ct = diagonalizer.eigh(H, options)
-        Ct_MM = Ct.data.T
 
-        if not Ct_MM.flags.f_contiguous:
-            Ct_MM = cp.ascontiguousarray(Ct.data).T
         if nv < M:
             if nv > 0:
+                ct_sub = Ct.data[:nv]
+                if not ct_sub.flags.c_contiguous:
+                    ct_sub = cp.ascontiguousarray(ct_sub)
                 Ct_sub = Matrix(nv, M, dtype=H.dtype,
                                 dist=(self.comm, 1, 1),
-                                data=cp.ascontiguousarray(Ct.data[:nv]),
+                                data=ct_sub,
                                 xp=cp)
                 C_out = Matrix(M, nv, dtype=H.dtype,
                                dist=(self.comm, 1, 1), xp=cp)
                 self.multiply(1.0, L, 'C', Ct_sub, 'T', 0.0, C_out)
                 H.data[:, :nv] = C_out.data
             return eig_M[:nv]
+        Ct_MM = Ct.data.T
+        if not Ct_MM.flags.f_contiguous:
+            Ct_MM = cp.ascontiguousarray(Ct.data).T
         Ct = H.new(data=Ct_MM.T)
         self.multiply(1.0, L, 'C', Ct, 'T', 0.0, H)
         # H.complex_conjugate()

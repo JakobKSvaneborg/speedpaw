@@ -17,7 +17,10 @@ from gpaw.utilities import as_complex_dtype, as_real_dtype
 
 _PW_CACHE_MAXSIZE = 512
 _GPU_PW_APPLY_VT_KERNEL = None
+_GPU_PW_APPLY_VT_OUT_KERNEL = None
+_GPU_PW_PRECOND_KERNEL = None
 _GPU_SPINOR_POT_KERNEL = None
+_GPU_SPINOR_POT_INPLACE_KERNEL = None
 
 
 def _get_gpu_pw_apply_vt_kernel():
@@ -34,6 +37,38 @@ def _get_gpu_pw_apply_vt_kernel():
     return _GPU_PW_APPLY_VT_KERNEL
 
 
+def _get_gpu_pw_apply_vt_out_kernel():
+    global _GPU_PW_APPLY_VT_OUT_KERNEL
+    if _GPU_PW_APPLY_VT_OUT_KERNEL is None:
+        _GPU_PW_APPLY_VT_OUT_KERNEL = cp.ElementwiseKernel(
+            'C in_psit, raw C tmp_q, raw int32 q_g, raw R e_kin, '
+            'int64 ng, int64 nq, R scale',
+            'C out_psit',
+            'const long long b = i / ng;'
+            'const long long g = i - b * ng;'
+            'out_psit = in_psit * e_kin[g] + tmp_q[b * nq + q_g[g]] * scale;',
+            'gpaw_pw_apply_vt_out')
+    return _GPU_PW_APPLY_VT_OUT_KERNEL
+
+
+def _get_gpu_pw_precond_kernel():
+    global _GPU_PW_PRECOND_KERNEL
+    if _GPU_PW_PRECOND_KERNEL is None:
+        _GPU_PW_PRECOND_KERNEL = cp.ElementwiseKernel(
+            'raw R ekin, raw R g2, C residual, int64 ng',
+            'C out',
+            'const long long b = i / ng;'
+            'const long long g = i - b * ng;'
+            'const R ek = ekin[b];'
+            'const R x = g2[g] / (R(3) * ek);'
+            'const R a = R(27) + x * (R(18) + x * (R(12) + x * R(8)));'
+            'const R xx = x * x;'
+            'out = (R(-4) / (R(3) * ek) * a / (a + R(16) * xx * xx)) * '
+            'residual;',
+            'gpaw_pw_precond')
+    return _GPU_PW_PRECOND_KERNEL
+
+
 def _get_gpu_spinor_pot_kernel():
     global _GPU_SPINOR_POT_KERNEL
     if _GPU_SPINOR_POT_KERNEL is None:
@@ -45,6 +80,26 @@ def _get_gpu_spinor_pot_kernel():
             'out1 = a * (x + iy) + b * (v - z);',
             'gpaw_spinor_apply_vt')
     return _GPU_SPINOR_POT_KERNEL
+
+
+def _get_gpu_spinor_pot_inplace_kernel():
+    global _GPU_SPINOR_POT_INPLACE_KERNEL
+    if _GPU_SPINOR_POT_INPLACE_KERNEL is None:
+        _GPU_SPINOR_POT_INPLACE_KERNEL = cp.ElementwiseKernel(
+            'C a_in, C b_in, raw R v, raw R x, raw R y, raw R z, int64 nr',
+            'C a_out, C b_out',
+            'const long long r = i % nr;'
+            'const R vr = v[r];'
+            'const R xr = x[r];'
+            'const R yr = y[r];'
+            'const R zr = z[r];'
+            'const C a = a_in;'
+            'const C b = b_in;'
+            'const C iy = C(R(0), yr);'
+            'a_out = a * (vr + zr) + b * (xr - iy);'
+            'b_out = a * (xr + iy) + b * (vr - zr);',
+            'gpaw_spinor_apply_vt_inplace')
+    return _GPU_SPINOR_POT_INPLACE_KERNEL
 
 
 def _gpu_free_vram_bytes(xp) -> int:
@@ -135,15 +190,57 @@ class PWHamiltonian(Hamiltonian):
                 vt_R.data.dtype in (np.float64, np.complex128)):
             is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
             vt_arr = np.ascontiguousarray(vt_R.data)
-            if (pw.comm.size == 1 and self.blocksize == 1 and
+            if (pw.comm.size == 1 and
                     psit_nG.data.ndim <= 2 and
                     psit_nG.data.flags.c_contiguous and
                     out_nG.data.flags.c_contiguous):
                 if psit_nG.data.ndim == 1 or psit_nG.data.shape[0] > 0:
                     plan.apply_local_potential(
                         psit_nG.data, out_nG.data, Q_G, e_kin_G, vt_arr,
-                        is_real, batched=False)
+                        is_real, batched=(self.blocksize > 1 and
+                                          psit_nG.data.ndim == 2))
                 return
+
+        use_gpu_fused = (xp is not np and xp is not cpupy and not cupy_is_fake
+                         and Q_G.dtype == xp.int32
+                         and Q_G.flags.c_contiguous
+                         and e_kin_G.flags.c_contiguous)
+        vt_data = vt_R.data
+        if np.isrealobj(vt_data):
+            tmp_rdtype = as_real_dtype(tmp_R.dtype)
+            if vt_data.dtype != tmp_rdtype:
+                vt_data = vt_data.astype(tmp_rdtype, copy=False)
+
+        if (pw.comm.size == 1 and
+                psit_nG.data.flags.c_contiguous and
+                out_nG.data.flags.c_contiguous):
+            psit_2d = psit_nG._arrays()
+            out_2d = out_nG._arrays()
+            nbands = psit_2d.shape[0]
+            for n1 in range(0, nbands, self.blocksize):
+                n2 = min(n1 + self.blocksize, nbands)
+                ny = n2 - n1
+                tmp_yR = tmp_R[:ny]
+                tmp_yQ = tmp_Q[:ny]
+                in_yG = psit_2d[n1:n2]
+                out_yG = out_2d[n1:n2]
+                plan.ifft_sphere(in_yG, pw_local)
+                tmp_yR *= vt_data
+                plan.fft(ny)
+                scale = ny / tmp_yR.size
+                if (use_gpu_fused and tmp_yQ.flags.c_contiguous
+                        and in_yG.dtype == tmp_yQ.dtype
+                        and in_yG.size > 0):
+                    nG = in_yG.shape[-1]
+                    nQ = tmp_yQ.size // ny
+                    _get_gpu_pw_apply_vt_out_kernel()(
+                        in_yG, tmp_yQ, Q_G, e_kin_G, nG, nQ, scale, out_yG)
+                else:
+                    vtpsit_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+                    vtpsit_yG *= scale
+                    xp.multiply(in_yG, e_kin_G, out_yG)
+                    out_yG += vtpsit_yG
+            return
 
         needed = self.blocksize * pw_local.myshape[0]
         if (self._psit_xG_buf is None or
@@ -158,8 +255,7 @@ class PWHamiltonian(Hamiltonian):
                 psit_nG.data.ndim == 2 and
                 psit_nG.data.dtype == np.complex128 and
                 out_nG.data.dtype == np.complex128 and
-                vt_R.data.dtype in (np.float64, np.complex128) and
-                (pw.comm.size > 1 or out_nG.data.flags.c_contiguous)):
+                vt_R.data.dtype in (np.float64, np.complex128)):
             is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
             vt_arr = np.ascontiguousarray(vt_R.data)
             for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
@@ -172,10 +268,6 @@ class PWHamiltonian(Hamiltonian):
             return
 
         # Apply the potential
-        use_gpu_fused = (xp is not np and xp is not cpupy and not cupy_is_fake
-                         and Q_G.dtype == xp.int32
-                         and Q_G.flags.c_contiguous
-                         and e_kin_G.flags.c_contiguous)
         for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
             ny = len(y)
             if ny == 0:
@@ -186,7 +278,7 @@ class PWHamiltonian(Hamiltonian):
             tmp_yQ = tmp_Q[:ny]
             plan.ifft_sphere(psit_yG.data, pw_local)
 
-            tmp_yR *= vt_R.data
+            tmp_yR *= vt_data
 
             plan.fft(ny)
             scale = ny / tmp_yR.size
@@ -323,16 +415,29 @@ def precondition(psit_nG: PWArray,
       Kresse and Furthmüller, Phys. Rev. B 54, 11169 (1996)
     """
     xp = psit_nG.xp
-    G2_G = xp.asarray(psit_nG.desc.ekin_G * 2)
     if ekin_n is None:
         ekin_n = psit_nG.norm2('kinetic')
 
     if xp is np:
+        G2_G = psit_nG.desc.ekin_G_xp(np, np.float64, scale=2.0)
         for r_G, o_G, ekin in zips(residual_nG.data,
                                    out.data,
                                    ekin_n):
             pw_precond(G2_G, r_G, ekin, o_G)
+    elif (xp is not cpupy and not cupy_is_fake and
+          residual_nG.data.ndim == 2 and
+          residual_nG.data.flags.c_contiguous and
+          out.data.flags.c_contiguous and
+          residual_nG.data.dtype in (np.complex64, np.complex128)):
+        rdtype = as_real_dtype(residual_nG.data.dtype)
+        G2_G = psit_nG.desc.ekin_G_xp(xp, rdtype, scale=2.0)
+        ekin_dev = ekin_n.astype(rdtype, copy=False)
+        if residual_nG.data.size > 0:
+            _get_gpu_pw_precond_kernel()(
+                ekin_dev, G2_G, residual_nG.data,
+                residual_nG.data.shape[-1], out.data)
     else:
+        G2_G = psit_nG.desc.ekin_G_xp(xp, np.float64, scale=2.0)
         out.data[:] = gpu_prec(ekin_n[:, np.newaxis],
                                G2_G[np.newaxis],
                                residual_nG.data)
@@ -464,6 +569,7 @@ class SpinorPWHamiltonian(Hamiltonian):
         if pw.comm.size == 1:
             block_bands = self.blocksize // 2
             nG = pw_local.myshape[0]
+            nR = int(np.prod(self.grid_local.size_c))
             for n1 in range(0, b, block_bands):
                 n2 = min(n1 + block_bands, b)
                 nb = n2 - n1
@@ -471,35 +577,51 @@ class SpinorPWHamiltonian(Hamiltonian):
                 p_yG = psit_nsG.data[n1:n2].reshape((nb2, nG))
                 plan.ifft_sphere(p_yG, pw_local)
 
-                ab_yR = self._ab_buf[:nb2]
-                ab_yR[:] = tmp_R[:nb2]
-                a_yR = ab_yR[0::2]
-                b_yR = ab_yR[1::2]
-
                 tmp_yR = tmp_R[:nb2]
-                if use_gpu_spinor:
-                    _get_gpu_spinor_pot_kernel()(
-                        a_yR, b_yR, v, x, y, z,
+                if use_gpu_spinor and tmp_yR.flags.c_contiguous:
+                    _get_gpu_spinor_pot_inplace_kernel()(
+                        tmp_yR[0::2], tmp_yR[1::2], v, x, y, z, nR,
                         tmp_yR[0::2], tmp_yR[1::2])
                 else:
-                    xp.multiply(a_yR, vpz, tmp_yR[0::2])
-                    tmp_yR[0::2] += b_yR * xmiy
-                    xp.multiply(a_yR, xpiy, tmp_yR[1::2])
-                    tmp_yR[1::2] += b_yR * vmz
+                    ab_yR = self._ab_buf[:nb2]
+                    ab_yR[:] = tmp_yR
+                    a_yR = ab_yR[0::2]
+                    b_yR = ab_yR[1::2]
+                    if use_gpu_spinor:
+                        _get_gpu_spinor_pot_kernel()(
+                            a_yR, b_yR, v, x, y, z,
+                            tmp_yR[0::2], tmp_yR[1::2])
+                    else:
+                        xp.multiply(a_yR, vpz, tmp_yR[0::2])
+                        tmp_yR[0::2] += b_yR * xmiy
+                        xp.multiply(a_yR, xpiy, tmp_yR[1::2])
+                        tmp_yR[1::2] += b_yR * vmz
 
                 plan.fft(nb2)
-                vt_yG = tmp_Q[:nb2].reshape((nb, 2, -1))[:, :, Q_G]
-                vt_yG *= nb2 / tmp_yR.size
-
-                if self.qspiral_v is None:
-                    xp.multiply(ekin0_G, psit_nsG.data[n1:n2],
-                                out_nsG.data[n1:n2])
+                scale = nb2 / tmp_yR.size
+                if (use_gpu_spinor and self.qspiral_v is None and
+                        Q_G.dtype == xp.int32 and
+                        tmp_Q[:nb2].flags.c_contiguous and
+                        psit_nsG.data[n1:n2].flags.c_contiguous and
+                        out_nsG.data[n1:n2].flags.c_contiguous and
+                        p_yG.size > 0):
+                    nQ = tmp_Q[:nb2].size // nb2
+                    _get_gpu_pw_apply_vt_out_kernel()(
+                        p_yG, tmp_Q[:nb2], Q_G, ekin0_G, nG, nQ, scale,
+                        out_nsG.data[n1:n2].reshape((nb2, nG)))
                 else:
-                    xp.multiply(ekin0_G, psit_nsG.data[n1:n2, 0],
-                                out_nsG.data[n1:n2, 0])
-                    xp.multiply(ekin1_G, psit_nsG.data[n1:n2, 1],
-                                out_nsG.data[n1:n2, 1])
-                out_nsG.data[n1:n2] += vt_yG
+                    vt_yG = tmp_Q[:nb2].reshape((nb, 2, -1))[:, :, Q_G]
+                    vt_yG *= scale
+
+                    if self.qspiral_v is None:
+                        xp.multiply(ekin0_G, psit_nsG.data[n1:n2],
+                                    out_nsG.data[n1:n2])
+                    else:
+                        xp.multiply(ekin0_G, psit_nsG.data[n1:n2, 0],
+                                    out_nsG.data[n1:n2, 0])
+                        xp.multiply(ekin1_G, psit_nsG.data[n1:n2, 1],
+                                    out_nsG.data[n1:n2, 1])
+                    out_nsG.data[n1:n2] += vt_yG
             return out_nsG
 
         block_bands = self.blocksize // 2
