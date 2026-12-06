@@ -6,9 +6,11 @@ import os
 
 import numpy as np
 
+from gpaw.gpu import as_np
+
 
 _STATE_ID_COUNTER = itertools.count(1)
-_DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024
+_DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024
 
 
 def _estimate_local_ranks() -> int:
@@ -37,10 +39,10 @@ class FixedStrideIFFTCache:
 
     where ``sym_rep`` is ``(sym_idx, time_reversal)`` for BZ-mapped blocks
     and ``None`` for the raw IBZ real-space block before symmetry mapping.
-    Sharing a single instance on ``ResponseGroundStateAdapter`` allows
-    ``ChiKS``, ``Chi0Integrand``, and ``G0W0`` (including cutoff
-    extrapolation sweeps) to reuse iFFTs across tiles, k/q-points, and
-    overlapping band ranges.
+    With the default ``stride=1``, unaligned or MPI-partitioned band slices
+    compute and cache only the exact requested bands in batched ``ifft_many``
+    and ``map_pseudo_waves`` calls while preserving raw IBZ reuse across
+    symmetry-related BZ k-points.
     """
 
     def __init__(self, state_id: int, gd, dtype,
@@ -53,12 +55,11 @@ class FixedStrideIFFTCache:
             local_ranks = _estimate_local_ranks()
             max_bytes = min(
                 _DEFAULT_MAX_CACHE_BYTES,
-                (1024 * 1024**2) // max(1, local_ranks))
+                (512 * 1024**2) // max(1, local_ranks))
         self.max_bytes = max(0, int(max_bytes))
 
-        grid_bytes = max(1, int(np.prod(gd.N_c)) * self.dtype.itemsize)
         if stride is None:
-            stride = max(1, min(16, (16 * 1024 * 1024) // grid_bytes))
+            stride = 1
         self.stride = max(1, int(stride))
 
         self._cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
@@ -80,19 +81,31 @@ class FixedStrideIFFTCache:
         self._ibz_key_map.clear()
         self._bytes = 0
 
+    def _evict_key(self, ev_key: tuple) -> None:
+        ev_arr = self._cache.pop(ev_key)
+        self._bytes -= int(ev_arr.nbytes)
+        ibz_tag = (ev_key[0], ev_key[1], ev_key[2], ev_key[4])
+        if self._ibz_key_map.get(ibz_tag) == ev_key:
+            self._ibz_key_map.pop(ibz_tag, None)
+
     def _put(self, key: tuple, arr: np.ndarray) -> bool:
         nbytes = int(arr.nbytes)
-        if nbytes <= 0 or nbytes > self.max_bytes:
+        if self.max_bytes <= 0 or nbytes <= 0 or nbytes > self.max_bytes:
             return False
         if key in self._cache:
             old = self._cache.pop(key)
             self._bytes -= int(old.nbytes)
+        if self._bytes + nbytes > self.max_bytes and key[3] is not None:
+            # Prefer evicting BZ-mapped entries before raw IBZ entries so
+            # downstream symmetry-related BZ k-points still reuse iFFTs.
+            bz_keys = [k for k in self._cache if k[3] is not None]
+            for ev_key in bz_keys:
+                if self._bytes + nbytes <= self.max_bytes:
+                    break
+                self._evict_key(ev_key)
         while self._cache and self._bytes + nbytes > self.max_bytes:
-            ev_key, ev_arr = self._cache.popitem(last=False)
-            self._bytes -= int(ev_arr.nbytes)
-            ibz_tag = (ev_key[0], ev_key[1], ev_key[2], ev_key[4])
-            if self._ibz_key_map.get(ibz_tag) == ev_key:
-                self._ibz_key_map.pop(ibz_tag, None)
+            ev_key = next(iter(self._cache))
+            self._evict_key(ev_key)
         self._cache[key] = arr
         self._bytes += nbytes
         return True
@@ -105,14 +118,115 @@ class FixedStrideIFFTCache:
         return (tuple(int(v) for v in ibz2bz.U_cc.ravel()),
                 bool(ibz2bz.time_reversal))
 
+    @classmethod
+    def _resolve_kpoint(cls, gs, K: int):
+        ik = int(gs.kd.bz2ibz_k[K])
+        ibz2bz = gs.ibz2bz[K]
+        sym_rep = cls._sym_rep(ibz2bz)
+        is_identity = bool(
+            getattr(ibz2bz, '_is_identity', False)
+            and not ibz2bz.time_reversal)
+        return ik, ibz2bz, sym_rep, is_identity
+
+    @staticmethod
+    def _contiguous_runs(sorted_bands: list[int]):
+        if not sorted_bands:
+            return
+        r0 = sorted_bands[0]
+        r1 = r0 + 1
+        for b in sorted_bands[1:]:
+            if b == r1:
+                r1 += 1
+            else:
+                yield (r0, r1)
+                r0 = b
+                r1 = b + 1
+        yield (r0, r1)
+
+    def _store_band(self, key: tuple, arr: np.ndarray) -> bool:
+        entry = (arr if (arr.base is None and arr.flags.c_contiguous)
+                 else arr.copy())
+        return self._put(key, entry)
+
+    def _fetch_missing_bands(self, gs, spin: int, ik: int,
+                             ibz2bz, sym_rep, is_identity: bool,
+                             miss_bands: list[int]) -> np.ndarray:
+        """Compute BZ-mapped real-space arrays for missing bands in batch."""
+        n_miss = len(miss_bands)
+        ibz_cached: dict[int, np.ndarray] = {}
+        need_ifft: list[int] = []
+        for b in miss_bands:
+            ibz_tag = (self.state_id, spin, ik, b)
+            ibz_key = self._ibz_key_map.get(ibz_tag)
+            entry = self._cache.get(ibz_key) if ibz_key is not None else None
+            if entry is not None:
+                self._cache.move_to_end(ibz_key)
+                ibz_cached[b] = entry
+            else:
+                need_ifft.append(b)
+
+        kpt = gs.kpt_ks[ik][spin]
+        fresh_ibz: dict[int, np.ndarray] = {}
+        ut_ibz_miss: np.ndarray | None = None
+
+        if (len(need_ifft) == n_miss
+                and need_ifft[-1] - need_ifft[0] + 1 == n_miss):
+            ut_ibz_miss = gs.pd.ifft_many(
+                as_np(kpt.psit_nG[need_ifft[0]:need_ifft[-1] + 1]), ik)
+            self.ifft_calls += 1
+        else:
+            for r0, r1 in self._contiguous_runs(need_ifft):
+                ut_run = gs.pd.ifft_many(as_np(kpt.psit_nG[r0:r1]), ik)
+                self.ifft_calls += 1
+                is_single_run = (r1 - r0 == 1)
+                for off, b in enumerate(range(r0, r1)):
+                    fresh_ibz[b] = (ut_run if is_single_run
+                                    else ut_run[off:off + 1])
+            ut_ibz_miss = gs.gd.empty(n_miss, gs.dtype)
+            for idx, b in enumerate(miss_bands):
+                if b in ibz_cached:
+                    ut_ibz_miss[idx] = ibz_cached[b][0]
+                else:
+                    ut_ibz_miss[idx] = fresh_ibz[b][0]
+
+        if is_identity:
+            ut_bz_miss = ut_ibz_miss
+            for idx, b in enumerate(miss_bands):
+                bz_key = (self.state_id, spin, ik, sym_rep, b)
+                arr_b = ut_bz_miss if n_miss == 1 else ut_bz_miss[idx:idx + 1]
+                if self._store_band(bz_key, arr_b):
+                    self._ibz_key_map[(self.state_id, spin, ik, b)] = bz_key
+            return ut_bz_miss
+
+        # Cache raw IBZ entries before BZ entries so IBZ survival is
+        # prioritized.
+        if fresh_ibz:
+            for b in need_ifft:
+                ibz_key = (self.state_id, spin, ik, None, b)
+                if self._store_band(ibz_key, fresh_ibz[b]):
+                    self._ibz_key_map[(self.state_id, spin, ik, b)] = ibz_key
+        else:
+            for idx, b in enumerate(need_ifft):
+                ibz_key = (self.state_id, spin, ik, None, b)
+                arr_b = (ut_ibz_miss if n_miss == 1
+                         else ut_ibz_miss[idx:idx + 1])
+                if self._store_band(ibz_key, arr_b):
+                    self._ibz_key_map[(self.state_id, spin, ik, b)] = ibz_key
+
+        ut_bz_miss = ibz2bz.map_pseudo_waves(ut_ibz_miss)
+        self.map_calls += 1
+        for idx, b in enumerate(miss_bands):
+            bz_key = (self.state_id, spin, ik, sym_rep, b)
+            arr_b = ut_bz_miss if n_miss == 1 else ut_bz_miss[idx:idx + 1]
+            self._store_band(bz_key, arr_b)
+        return ut_bz_miss
+
     def get_block(self, gs, spin: int, K: int, block_idx: int) -> np.ndarray:
         """Return BZ-mapped real-space waves for a fixed-stride block."""
         spin = int(spin)
         K = int(K)
         block_idx = int(block_idx)
-        ik = int(gs.kd.bz2ibz_k[K])
-        ibz2bz = gs.ibz2bz[K]
-        sym_rep = self._sym_rep(ibz2bz)
+        ik, ibz2bz, sym_rep, is_identity = self._resolve_kpoint(gs, K)
         key = (self.state_id, spin, ik, sym_rep, block_idx)
 
         entry = self._cache.get(key)
@@ -125,9 +239,6 @@ class FixedStrideIFFTCache:
         ibz_tag = (self.state_id, spin, ik, block_idx)
         ibz_key = self._ibz_key_map.get(ibz_tag)
         ut_ibz = self._cache.get(ibz_key) if ibz_key is not None else None
-        is_identity = bool(
-            getattr(ibz2bz, '_is_identity', False)
-            and not ibz2bz.time_reversal)
 
         if ut_ibz is not None:
             self._cache.move_to_end(ibz_key)
@@ -138,7 +249,7 @@ class FixedStrideIFFTCache:
             b1 = min((block_idx + 1) * self.stride, nbands_tot)
             if b1 <= b0:
                 return gs.gd.empty(0, gs.dtype)
-            ut_ibz = gs.pd.ifft_many(kpt.psit_nG[b0:b1], ik)
+            ut_ibz = gs.pd.ifft_many(as_np(kpt.psit_nG[b0:b1]), ik)
             self.ifft_calls += 1
             if not is_identity:
                 ibz_store_key = (self.state_id, spin, ik, None, block_idx)
@@ -162,6 +273,47 @@ class FixedStrideIFFTCache:
         nb = int(nb)
         if nb <= na:
             return gs.gd.empty(0, gs.dtype)
+
+        if self.stride == 1:
+            spin = int(spin)
+            K = int(K)
+            ik, ibz2bz, sym_rep, is_identity = self._resolve_kpoint(gs, K)
+            n = nb - na
+            hits_by_band: dict[int, np.ndarray] = {}
+            miss_bands: list[int] = []
+            for b in range(na, nb):
+                key = (self.state_id, spin, ik, sym_rep, b)
+                entry = self._cache.get(key)
+                if entry is not None:
+                    self._cache.move_to_end(key)
+                    hits_by_band[b] = entry
+                else:
+                    miss_bands.append(b)
+
+            n_hit = n - len(miss_bands)
+            self.hits += n_hit
+            self.misses += len(miss_bands)
+
+            if not miss_bands:
+                if n == 1:
+                    return hits_by_band[na]
+                out = gs.gd.empty(n, gs.dtype)
+                for idx, b in enumerate(range(na, nb)):
+                    out[idx] = hits_by_band[b][0]
+                return out
+
+            ut_bz_miss = self._fetch_missing_bands(
+                gs, spin, ik, ibz2bz, sym_rep, is_identity, miss_bands)
+            if len(miss_bands) == n:
+                return ut_bz_miss
+
+            out = gs.gd.empty(n, gs.dtype)
+            for b, entry in hits_by_band.items():
+                out[b - na] = entry[0]
+            for m_idx, b in enumerate(miss_bands):
+                out[b - na] = ut_bz_miss[m_idx]
+            return out
+
         b_start = na // self.stride
         b_stop = (nb - 1) // self.stride
         if b_start == b_stop:
@@ -195,6 +347,36 @@ class FixedStrideIFFTCache:
                 int(bands_arr[0]), int(bands_arr[-1]) + 1)
 
         out = gs.gd.empty(n, gs.dtype)
+        if self.stride == 1:
+            K = int(K)
+            ik, ibz2bz, sym_rep, is_identity = self._resolve_kpoint(gs, K)
+            for spin_val in np.unique(spins_arr):
+                spin = int(spin_val)
+                spos = np.flatnonzero(spins_arr == spin_val)
+                sbands = bands_arr[spos]
+                ubands = [int(b) for b in np.unique(sbands)]
+                bz_map: dict[int, np.ndarray] = {}
+                miss_bands: list[int] = []
+                for b in ubands:
+                    key = (self.state_id, spin, ik, sym_rep, b)
+                    entry = self._cache.get(key)
+                    if entry is not None:
+                        self._cache.move_to_end(key)
+                        bz_map[b] = entry[0]
+                    else:
+                        miss_bands.append(b)
+                self.hits += len(ubands) - len(miss_bands)
+                self.misses += len(miss_bands)
+                if miss_bands:
+                    ut_bz_miss = self._fetch_missing_bands(
+                        gs, spin, ik, ibz2bz, sym_rep, is_identity,
+                        miss_bands)
+                    for m_idx, b in enumerate(miss_bands):
+                        bz_map[b] = ut_bz_miss[m_idx]
+                for p, b in zip(spos, sbands):
+                    out[p] = bz_map[int(b)]
+            return out
+
         bidx_arr = bands_arr // self.stride
         for spin_val in np.unique(spins_arr):
             smask = (spins_arr == spin_val)
@@ -243,7 +425,7 @@ class FixedStrideIFFTCache:
         with kpf.context.timer('Load projections'):
             if nb - na > 0:
                 proj = kpt.projections.new(nbands=nb - na, bcomm=None)
-                proj.array[:] = kpt.projections.array[na:nb]
+                proj.array[:] = as_np(kpt.projections.array[na:nb])
                 proj = gs.ibz2bz[K].map_projections(proj)
                 P_ani = [P_ni for _, P_ni in proj.items()]
             else:

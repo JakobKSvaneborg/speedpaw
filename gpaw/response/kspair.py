@@ -5,6 +5,7 @@ import numbers
 
 import numpy as np
 
+from gpaw.gpu import as_np
 from gpaw.old.projections import Projections, serial_comm
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.pw_parallelization import Blocks1D
@@ -50,7 +51,7 @@ class _StreamingPsiTHG:
             psit_nG = self._gs.kpt_u[myu].psit_nG
             myn = myn_rn[h_idx[pos] - h_start]
             if len(myn) == 1:
-                out[pos[0]] = psit_nG[int(myn[0])]
+                out[pos[0]] = as_np(psit_nG[int(myn[0])])
                 continue
             order = (None if np.all(np.diff(myn) >= 0)
                      else np.argsort(myn, kind='mergesort'))
@@ -63,10 +64,10 @@ class _StreamingPsiTHG:
                 b0 = int(myn_sorted[r0])
                 b1 = int(myn_sorted[r1 - 1]) + 1
                 if r1 - r0 == b1 - b0:
-                    out[pos_sorted[r0:r1]] = psit_nG[b0:b1]
+                    out[pos_sorted[r0:r1]] = as_np(psit_nG[b0:b1])
                 else:
                     # Deduplicated / repeated band indices within a run
-                    block = np.asarray(psit_nG[b0:b1])
+                    block = as_np(psit_nG[b0:b1])
                     out[pos_sorted[r0:r1]] = block[myn_sorted[r0:r1] - b0]
         return out
 
@@ -728,10 +729,10 @@ class KohnShamKPointPairExtractor:
                 and len(myn_eh) > 0
                 and myn_eh[-1] - myn_eh[0] + 1 == len(myn_eh)
                 and (len(myn_eh) == 1 or np.all(np.diff(myn_eh) == 1))):
-            P_ehI = kpt.projections.array[
-                int(myn_eh[0]):int(myn_eh[-1]) + 1]
+            P_ehI = as_np(
+                kpt.projections.array[int(myn_eh[0]):int(myn_eh[-1]) + 1])
         else:
-            P_ehI = kpt.projections.array[myn_eh]
+            P_ehI = as_np(kpt.projections.array[myn_eh])
 
         return eps_eh, f_eh, P_ehI
 
@@ -745,7 +746,7 @@ class KohnShamKPointPairExtractor:
         for eh_reh, rh_reh, psit_rhG in zip(eh_r2reh, rh_r2reh, psit_r2rhG):
             if eh_reh:
                 for eh, rh in zip(eh_reh, rh_reh):
-                    psit_rhG[rh] = kpt.psit_nG[myn_eh[eh]]
+                    psit_rhG[rh] = as_np(kpt.psit_nG[myn_eh[eh]])
 
     @timer('Distributing kptdata')
     def distribute_extracted_data(self, eps_r1rh, f_r1rh, P_r1rhI, psit_r1rhG,
@@ -876,14 +877,14 @@ class KohnShamKPointPairExtractor:
                 eps_h[h_rn] = kpt.eps_n[myn_rn]
                 f_h[h_rn] = kpt.f_n[myn_rn] / kpt.weight
                 if band_slice is not None:
-                    Ph.array[h_rn] = kpt.projections.array[band_slice]
+                    Ph.array[h_rn] = as_np(kpt.projections.array[band_slice])
                 else:
-                    Ph.array[h_rn] = kpt.projections.array[myn_rn]
+                    Ph.array[h_rn] = as_np(kpt.projections.array[myn_rn])
             if not stream_wfs and len(myn_rn) > 0:
                 with self.context.timer('Extracting wave function from wfs'):
                     psit_nG = kpt.psit_nG
                     if band_slice is not None:
-                        psit_hG[h_rn] = psit_nG[band_slice]
+                        psit_hG[h_rn] = as_np(psit_nG[band_slice])
                     else:
                         breaks = np.flatnonzero(np.diff(myn_rn) != 1) + 1
                         starts = np.concatenate(([0], breaks))
@@ -891,7 +892,7 @@ class KohnShamKPointPairExtractor:
                         for r0, r1 in zip(starts, stops):
                             b0 = int(myn_rn[r0])
                             b1 = int(myn_rn[r1 - 1]) + 1
-                            psit_hG[h_rn[r0:r1]] = psit_nG[b0:b1]
+                            psit_hG[h_rn[r0:r1]] = as_np(psit_nG[b0:b1])
 
         return K, ik, eps_h, f_h, Ph, psit_hG, h_myt
 

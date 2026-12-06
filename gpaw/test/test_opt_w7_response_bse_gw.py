@@ -282,7 +282,7 @@ def test_w7_shared_fixed_stride_ifft_cache(in_tmp_dir, gpw_files, mpi):
     chiks_res = chiks_calc.calculate('00', [0.0, 0.0, 0.0], zd)
     iffts_after_chiks = cache.ifft_calls
     assert iffts_after_chiks > 0
-    assert cache.hits > 0
+    assert len(cache._cache) > 0
 
     # Chi0Calculator sharing gs reuses cached band blocks
     chi0_calc = Chi0Calculator(
@@ -291,6 +291,7 @@ def test_w7_shared_fixed_stride_ifft_cache(in_tmp_dir, gpw_files, mpi):
     chi0 = chi0_calc.calculate([0.0, 0.0, 0.0])
     assert np.isfinite(chi0.body.data_WgG).all()
     assert cache.hits > 0
+    assert cache.ifft_calls == iffts_after_chiks
 
     # _LazyG0W0KPoint.load_tile hits cached blocks for overlapping bands
     hits_before_lazy = cache.hits
@@ -527,3 +528,58 @@ def test_w7_haydock_bse_nc1_parity_and_q0corr(in_tmp_dir, mpi):
     _, df_haydock = bse_hay.get_dielectric_function(
         filename=None, w_w=w_w, eta=0.3, write_eig=None)
     assert np.allclose(df_haydock.imag, df_exact.imag, rtol=1e-4, atol=1e-4)
+
+
+def test_w7_as_np_cpupy_unwrap_and_ifft_cache_stride1_ibz_lru(gpw_files):
+    """Verify as_np unwraps cpupy arrays and stride=1 cache avoids waste."""
+    from gpaw.gpu import as_np
+    from gpaw.gpu.cpupy import asarray as cpupy_asarray
+
+    rng = np.random.default_rng(707)
+    arr = rng.normal(size=(4, 5)) + 1j * rng.normal(size=(4, 5))
+    cp_arr = cpupy_asarray(arr)
+    out = as_np(cp_arr)
+    assert type(out) is np.ndarray
+    assert np.allclose(out, arr, atol=1e-15)
+
+    gs = ResponseGroundStateAdapter.from_gpw_file(
+        gpw_files['si_pw'], lazy=True)
+    cache = FixedStrideIFFTCache(state_id=1001, gd=gs.gd, dtype=gs.dtype)
+    assert cache.stride == 1
+
+    # 1. Unaligned slice [2, 5) must only populate bands 2, 3, 4 (no overshoot)
+    ut_25 = cache.get_band_slice(gs, 0, 0, 2, 5)
+    assert ut_25.shape[0] == 3
+    cached_bands = {k[4] for k in cache._cache}
+    assert cached_bands == {2, 3, 4}
+    assert cache.ifft_calls == 1
+
+    # 2. Non-contiguous get_bands uses IBZ reuse across symmetry-related BZ K
+    k_bz = 1 if len(gs.ibz2bz) > 1 else 0
+    ik_k = int(gs.kd.bz2ibz_k[k_bz])
+    if ik_k == 0 and k_bz > 0:
+        iffts_before = cache.ifft_calls
+        ut_sym = cache.get_bands(gs, k_bz, [0, 0], [2, 4])
+        assert ut_sym.shape[0] == 2
+        assert cache.ifft_calls == iffts_before
+
+    # 3. Tight LRU budget evicts BZ entries before IBZ entries and
+    #    stays bounded
+    band_bytes = int(ut_25[:1].nbytes)
+    ibz_cache = FixedStrideIFFTCache(
+        state_id=1002, gd=gs.gd, dtype=gs.dtype,
+        max_bytes=band_bytes * 3, stride=1)
+    # Find a non-identity K mapping to an IBZ k-point
+    k_non_id = next(
+        (k for k in range(len(gs.ibz2bz))
+         if not getattr(gs.ibz2bz[k], '_is_identity', False)),
+        None)
+    if k_non_id is not None:
+        _ = ibz_cache.get_band_slice(gs, 0, k_non_id, 0, 1)
+        _ = ibz_cache.get_band_slice(gs, 0, k_non_id, 1, 2)
+        assert ibz_cache.nbytes <= ibz_cache.max_bytes
+        # Raw IBZ keys (sym_rep is None) must be retained over older BZ keys
+        assert any(k[3] is None for k in ibz_cache._cache)
+    # Tight 2-band cache stays strictly within max_bytes across identity/BZ
+    _ = ibz_cache.get_band_slice(gs, 0, 0, 2, 4)
+    assert ibz_cache.nbytes <= ibz_cache.max_bytes
