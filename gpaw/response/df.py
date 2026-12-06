@@ -868,7 +868,8 @@ class DielectricFunction(DielectricFunctionCalculator):
             Shift unoccupied bands
         """
         world = normalize_communicator(world)
-        gs, context = get_gs_and_context(calc, txt, world, timer=None)
+        gs, context = get_gs_and_context(
+            calc, txt, world, timer=None, lazy=True)
         wd = get_frequency_descriptor(frequencies, gs=gs, nbands=nbands)
 
         if integrationmode is None:

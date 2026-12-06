@@ -67,6 +67,15 @@ class DielectricFunctionCalculator:
         else:
             return self.xckernel.calculate(self.qpd)
 
+    def _is_imag_or_static(self, w: int) -> bool:
+        W = self.wblocks.a + w
+        return (
+            self.mode == 'GW'
+            and self._freqs is not None
+            and W < len(self._freqs)
+            and abs(float(np.real(self._freqs[W]))) < 1e-12
+        )
+
     def get_epsinv_wGG(self, only_correlation=True):
         """
         Calculates inverse dielectric matrix for all frequencies.
@@ -75,11 +84,115 @@ class DielectricFunctionCalculator:
         # ranks first so frequency-idle ranks can skip dense (nG, nG) buffers.
         if self.mode != 'GW':
             _ = self.fxc_GG
-        chi0_wGG = self.chi0.body.array_with_distribution('wGG')
+        chi0_wGG = getattr(self.chi0.body, '_pre_sym_wGG', None)
+        if chi0_wGG is None:
+            chi0_wGG = self.chi0.body.array_with_distribution('wGG')
         nG = self.qpd.ngmax
-        if self.wblocks.nlocal == 0:
+        nlocal = self.wblocks.nlocal
+        if nlocal == 0:
             return np.empty((0, nG, nG), dtype=complex)
-        epsinv_wGG = np.empty((self.wblocks.nlocal, nG, nG), dtype=complex)
+        epsinv_wGG = np.empty((nlocal, nG, nG), dtype=complex)
+
+        if self.mode == 'GW' and nG >= 2 and not self.optical_limit:
+            sqrtV_G = self.sqrtV_G
+            wchunk = max(
+                1, min(nlocal, (32 * 1024 * 1024) // max(1, nG * nG * 16)))
+            diag = np.arange(nG)
+            eps_buf = np.empty((wchunk, nG, nG), dtype=complex)
+            for w0 in range(0, nlocal, wchunk):
+                w1 = min(w0 + wchunk, nlocal)
+                wc = w1 - w0
+                eps_sub = eps_buf[:wc]
+                np.multiply(
+                    chi0_wGG[w0:w1], -sqrtV_G[np.newaxis, :, np.newaxis],
+                    out=eps_sub)
+                eps_sub *= sqrtV_G[np.newaxis, np.newaxis, :]
+                eps_sub[:, diag, diag] += 1.0
+                hpd_idx = [
+                    i for i in range(wc) if self._is_imag_or_static(w0 + i)]
+                if not hpd_idx:
+                    epsinv_wGG[w0:w1] = np.linalg.inv(eps_sub)
+                else:
+                    hpd_set = set(hpd_idx)
+                    gen_idx = [i for i in range(wc) if i not in hpd_set]
+                    for i in hpd_idx:
+                        epsinv_wGG[w0 + i] = _invert_eps_GG(
+                            eps_sub[i], is_imag_or_static=True)
+                    if gen_idx:
+                        epsinv_wGG[w0 + np.asarray(gen_idx)] = np.linalg.inv(
+                            eps_sub[gen_idx])
+                if only_correlation:
+                    epsinv_wGG[w0:w1, diag, diag] -= 1.0
+            return epsinv_wGG
+
+        if (self.mode == 'GW'
+                and self.optical_limit
+                and nG >= 2
+                and self.coulomb.truncation is None
+                and hasattr(self.gamma_int, 'qf_qv')
+                and len(self.gamma_int.qf_qv) > 1):
+            sqrtV0_1 = self.sqrtV_G[1:]
+            mG = nG - 1
+            wchunk = max(
+                1, min(nlocal, (32 * 1024 * 1024) // max(1, mG * mG * 16)))
+            diag_m = np.arange(mG)
+            diag_n = np.arange(nG)
+            B_buf = np.empty((wchunk, mG, mG), dtype=complex)
+            Binv_buf = np.empty((wchunk, mG, mG), dtype=complex)
+            qf_qv = self.gamma_int.qf_qv
+            qweights = self.gamma_int.qweights
+            sqrtV_qG = self.gamma_int.sqrtV_qG
+            sqrtV_q0 = sqrtV_qG[:, 0]
+            sqrtV_q0_sq = sqrtV_q0 * sqrtV_q0
+            scale_qG = sqrtV_q0[:, np.newaxis] * sqrtV_qG[:, 1:]
+            for w0 in range(0, nlocal, wchunk):
+                w1 = min(w0 + wchunk, nlocal)
+                wc = w1 - w0
+                B_sub = B_buf[:wc]
+                np.multiply(
+                    chi0_wGG[w0:w1, 1:, 1:],
+                    -sqrtV0_1[np.newaxis, :, np.newaxis],
+                    out=B_sub)
+                B_sub *= sqrtV0_1[np.newaxis, np.newaxis, :]
+                B_sub[:, diag_m, diag_m] += 1.0
+                hpd_idx = [
+                    i for i in range(wc) if self._is_imag_or_static(w0 + i)]
+                if not hpd_idx:
+                    Binv_sub = np.linalg.inv(B_sub)
+                else:
+                    Binv_sub = Binv_buf[:wc]
+                    hpd_set = set(hpd_idx)
+                    gen_idx = [i for i in range(wc) if i not in hpd_set]
+                    for i in hpd_idx:
+                        Binv_sub[i] = _invert_eps_GG(
+                            B_sub[i], is_imag_or_static=True)
+                    if gen_idx:
+                        Binv_sub[gen_idx] = np.linalg.inv(B_sub[gen_idx])
+                for i in range(wc):
+                    W = self.wblocks.a + w0 + i
+                    Binv_GG = Binv_sub[i]
+                    chi0_vv = self.chi0.chi0_Wvv[W]
+                    chi0_xvG = self.chi0.chi0_WxvG[W]
+                    out_01_qG = qf_qv @ chi0_xvG[0][:, 1:]
+                    out_10_qG = qf_qv @ chi0_xvG[1][:, 1:]
+                    out_00_q = np.einsum('qv,vw,qw->q', qf_qv, chi0_vv, qf_qv)
+                    a_q = 1.0 - out_00_q * sqrtV_q0_sq
+                    v_qG = -(out_01_qG * scale_qG)
+                    u_Gq = -(out_10_qG * scale_qG).T
+                    Z_Gq = Binv_GG @ u_Gq
+                    W_qG = v_qG @ Binv_GG
+                    s_q = a_q - np.einsum('qg,gq->q', v_qG, Z_Gq)
+                    ws_q = qweights / s_q
+                    out_GG = epsinv_wGG[w0 + i]
+                    out_GG[0, 0] = np.sum(ws_q)
+                    out_GG[0, 1:] = -(ws_q @ W_qG)
+                    out_GG[1:, 0] = -(Z_Gq @ ws_q)
+                    out_GG[1:, 1:] = (
+                        Binv_GG + (Z_Gq * ws_q[np.newaxis, :]) @ W_qG)
+                if only_correlation:
+                    epsinv_wGG[w0:w1, diag_n, diag_n] -= 1.0
+            return epsinv_wGG
+
         work_buf = (np.empty((nG, nG), dtype=complex),
                     np.empty((nG, nG), dtype=complex))
 
@@ -164,16 +277,14 @@ class _DielectricFunctionCalculator:
         return self.chiVV_GG @ self.fxc_GG
 
     def eps_GG_gwp(self):
-        gwp_inv_GG = np.linalg.inv(self.I_GG - self._chiVVfxc_GG() +
-                                   self.chiVV_GG)
-        return self.I_GG - gwp_inv_GG @ self.chiVV_GG
+        A_GG = self.I_GG - self._chiVVfxc_GG() + self.chiVV_GG
+        return self.I_GG - np.linalg.solve(A_GG, self.chiVV_GG)
 
     def eps_GG_gws(self):
         # Note how the signs are different wrt. gwp.
         # Nobody knows why.
-        gws_inv_GG = np.linalg.inv(self.I_GG + self._chiVVfxc_GG() -
-                                   self.chiVV_GG)
-        return gws_inv_GG @ (self.I_GG - self.chiVV_GG)
+        A_GG = self.I_GG + self._chiVVfxc_GG() - self.chiVV_GG
+        return np.linalg.solve(A_GG, self.I_GG - self.chiVV_GG)
 
     def eps_GG_plain(self):
         eps_GG = -self.chiVV_GG

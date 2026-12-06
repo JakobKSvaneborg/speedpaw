@@ -5,6 +5,7 @@
 #include "gpaw_complex.h"
 #include <cassert>
 #include <cstddef>
+#include <cstdlib>
 
 #define assert_compatible_dtype(arr, ctype) \
     assert(PyArray_ITEMSIZE(arr) == sizeof(ctype));
@@ -518,6 +519,35 @@ PyObject * FFTWDestroy(PyObject *self, PyObject *args)
         fftw_destroy_plan(plan);
     }
     Py_RETURN_NONE;
+}
+
+
+PyObject * FFTWExportWisdom(PyObject *self, PyObject *args)
+{
+    if (!PyArg_ParseTuple(args, "")) {
+        return NULL;
+    }
+    char* wisdom = fftw_export_wisdom_to_string();
+    if (wisdom == NULL) {
+        return PyUnicode_FromString("");
+    }
+    PyObject* res = PyUnicode_FromString(wisdom);
+    std::free(wisdom);
+    return res;
+}
+
+
+PyObject * FFTWImportWisdom(PyObject *self, PyObject *args)
+{
+    const char* wisdom;
+    if (!PyArg_ParseTuple(args, "s", &wisdom)) {
+        return NULL;
+    }
+    int ok = fftw_import_wisdom_from_string(wisdom);
+    if (ok) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
 }
 
 #endif // GPAW_WITH_FFTW

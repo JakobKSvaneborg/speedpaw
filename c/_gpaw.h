@@ -26,6 +26,9 @@
 #include <cstddef>
 
 PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args);
+PyObject* gather_fft_scaled(PyObject *self, PyObject *args);
+PyObject* map_pseudo_waves_gather(PyObject *self, PyObject *args);
+PyObject* symmetrize_wGG_batch(PyObject *self, PyObject *args);
 PyObject* pawexxvv(PyObject* self, PyObject* args);
 PyObject* symmetrize(PyObject *self, PyObject *args);
 PyObject* symmetrize_ft(PyObject *self, PyObject *args);
@@ -124,6 +127,8 @@ PyObject* pyelpa_deallocate(PyObject *self, PyObject *args);
 PyObject * FFTWPlan(PyObject *self, PyObject *args);
 PyObject * FFTWExecute(PyObject *self, PyObject *args);
 PyObject * FFTWDestroy(PyObject *self, PyObject *args);
+PyObject * FFTWExportWisdom(PyObject *self, PyObject *args);
+PyObject * FFTWImportWisdom(PyObject *self, PyObject *args);
 #endif
 
 // Threading
@@ -168,6 +173,9 @@ PyObject* calculate_forces_H2O(PyObject *self, PyObject *args);
 static PyMethodDef functions[] = {
     {"pawexxvv", pawexxvv, METH_VARARGS, 0},
     {"evaluate_mpa_poly", evaluate_mpa_poly, METH_VARARGS, 0},
+    {"gather_fft_scaled", gather_fft_scaled, METH_VARARGS, 0},
+    {"map_pseudo_waves_gather", map_pseudo_waves_gather, METH_VARARGS, 0},
+    {"symmetrize_wGG_batch", symmetrize_wGG_batch, METH_VARARGS, 0},
     {"symmetrize", symmetrize, METH_VARARGS, 0},
     {"symmetrize_ft", symmetrize_ft, METH_VARARGS, 0},
     {"symmetrize_wavefunction", symmetrize_wavefunction, METH_VARARGS, 0},
@@ -272,6 +280,8 @@ static PyMethodDef functions[] = {
     {"FFTWPlan", FFTWPlan, METH_VARARGS, 0},
     {"FFTWExecute", FFTWExecute, METH_VARARGS, 0},
     {"FFTWDestroy", FFTWDestroy, METH_VARARGS, 0},
+    {"FFTWExportWisdom", FFTWExportWisdom, METH_VARARGS, 0},
+    {"FFTWImportWisdom", FFTWImportWisdom, METH_VARARGS, 0},
 #endif
 #ifdef GPAW_WITH_LIBVDWXC
     {"libvdwxc_create", libvdwxc_create, METH_VARARGS, 0},
