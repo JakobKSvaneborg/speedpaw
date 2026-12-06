@@ -448,7 +448,10 @@ class ActualPairDensityCalculator:
             bn_sub = pos_end - pos
             if blockbands > 0:
                 ut_nvR = self.ut_sKnvR[kpt1.s][kpt1.K][n_sub - c0]
-                p_dtype = np.result_type(ut_nvR.dtype, kpt2.ut_nR.dtype)
+                p_dtype = np.result_type(
+                    ut_nvR.dtype, kpt2.ut_nR.dtype,
+                    *(P.dtype for P in kpt1.P_ani[:1]),
+                    *(P.dtype for P in kpt2.P_ani[:1]))
                 sub_local = -gd.integrate(ut_nvR, kpt2.ut_nR).transpose(
                     0, 2, 1)
                 nt_nm = gd.integrate(kpt1.ut_nR[n_sub - kpt1.na], kpt2.ut_nR)
@@ -607,7 +610,10 @@ class ActualPairDensityCalculator:
         blockbands = kpt2.nb - kpt2.na
         n0_mv = np.zeros((kpt2.blocksize, 3), dtype=complex)
         if blockbands > 0:
-            p_dtype = np.result_type(ut_vR.dtype, kpt2.ut_nR.dtype)
+            p_dtype = np.result_type(
+                ut_vR.dtype, kpt2.ut_nR.dtype,
+                *(P.dtype for P in kpt1.P_ani[:1]),
+                *(P.dtype for P in kpt2.P_ani[:1]))
             n0_paw = np.ascontiguousarray(
                 -self.gs.gd.integrate(ut_vR, kpt2.ut_nR).T, dtype=p_dtype)
             nt_m = self.gs.gd.integrate(kpt1.ut_nR[n - kpt1.na], kpt2.ut_nR)
@@ -685,7 +691,9 @@ class ActualPairDensityCalculator:
                 degchunks_cn.append(inds_n)
 
         # Calculate matrix elements by diagonalizing each block
-        p_dtype = kpt.ut_nR.dtype
+        p_dtype = np.result_type(
+            kpt.ut_nR.dtype,
+            *(P.dtype for P in kpt.P_ani[:1]))
         for ind_n in degchunks_cn:
             deg = len(ind_n)
             ut_nvR = self.gs.gd.zeros((deg, 3), p_dtype)

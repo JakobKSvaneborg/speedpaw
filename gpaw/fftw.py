@@ -28,22 +28,42 @@ _MAX_PLAN_CACHE = 16
 _MAX_STRONG_PLAN_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_PLAN_BYTES = 128 * 1024 * 1024
 _MAX_CUFFT_PLAN_CACHE = 64
+_MAX_CUFFT_PLAN_CACHE_BYTES = 256 * 1024 * 1024
 _plan_cache: OrderedDict[tuple, FFTPlans] = OrderedDict()
 _plan_cache_bytes = 0
 _weak_plan_cache: weakref.WeakValueDictionary[tuple, FFTPlans] = (
     weakref.WeakValueDictionary())
-_cufft_plan_cache: OrderedDict[tuple, object] = OrderedDict()
+_cufft_plan_cache: OrderedDict[tuple, tuple[object, int]] = OrderedDict()
+_cufft_plan_cache_bytes = 0
 _plan_cache_lock = threading.Lock()
+
+
+def _estimate_cufft_plan_bytes(plan, shape, nbatch: int, dtype) -> int:
+    try:
+        ws = getattr(plan, 'work_area', None)
+        if ws is not None:
+            size = getattr(ws, 'size', None)
+            if size is not None:
+                return int(size)
+            mem = getattr(ws, 'mem', None)
+            if mem is not None and hasattr(mem, 'size'):
+                return int(mem.size)
+    except Exception:
+        pass
+    itemsize = np.dtype(as_complex_dtype(dtype)).itemsize
+    npts = int(shape[0]) * int(shape[1]) * int(shape[2])
+    return int(nbatch) * npts * itemsize
 
 
 def clear_plan_cache() -> None:
     """Clear cached CPU/GPU FFT plan references."""
-    global _plan_cache_bytes
+    global _plan_cache_bytes, _cufft_plan_cache_bytes
     with _plan_cache_lock:
         _plan_cache.clear()
         _weak_plan_cache.clear()
         _cufft_plan_cache.clear()
         _plan_cache_bytes = 0
+        _cufft_plan_cache_bytes = 0
 
 
 def have_fftw() -> bool:
@@ -495,6 +515,7 @@ class CuPyFFTPlans(FFTPlans):
                     self._fast_ifft_plans[nbatch] = plan
             return plan
 
+        global _cufft_plan_cache_bytes
         shape = self._size_tuple
         is_real = np.issubdtype(tmp_R.dtype, np.floating)
         try:
@@ -510,18 +531,36 @@ class CuPyFFTPlans(FFTPlans):
                     dev, shape, shape, 1, npts, shape, 1, npts,
                     fft_type, nbatch, None)
                 with _plan_cache_lock:
-                    plan = _cufft_plan_cache.get(global_key)
-                    if plan is not None:
+                    cached = _cufft_plan_cache.get(global_key)
+                    if cached is not None:
                         _cufft_plan_cache.move_to_end(global_key)
+                        plan = cached[0]
+                    else:
+                        plan = None
                 if plan is None:
                     plan = cufft.PlanNd(
                         shape, shape, 1, npts,
                         shape, 1, npts,
                         fft_type, nbatch, 'C', -1, None)
-                    with _plan_cache_lock:
-                        _cufft_plan_cache[global_key] = plan
-                        if len(_cufft_plan_cache) > _MAX_CUFFT_PLAN_CACHE:
-                            _cufft_plan_cache.popitem(last=False)
+                    est_bytes = _estimate_cufft_plan_bytes(
+                        plan, shape, nbatch, tmp_R.dtype)
+                    if est_bytes <= _MAX_CUFFT_PLAN_CACHE_BYTES:
+                        with _plan_cache_lock:
+                            prev = _cufft_plan_cache.pop(global_key, None)
+                            if prev is not None:
+                                _cufft_plan_cache_bytes = max(
+                                    0, _cufft_plan_cache_bytes - prev[1])
+                            _cufft_plan_cache[global_key] = (plan, est_bytes)
+                            _cufft_plan_cache_bytes += est_bytes
+                            while (_cufft_plan_cache and (
+                                    len(_cufft_plan_cache)
+                                    > _MAX_CUFFT_PLAN_CACHE
+                                    or _cufft_plan_cache_bytes
+                                    > _MAX_CUFFT_PLAN_CACHE_BYTES)):
+                                _, (_, evicted_b) = _cufft_plan_cache.popitem(
+                                    last=False)
+                                _cufft_plan_cache_bytes = max(
+                                    0, _cufft_plan_cache_bytes - evicted_b)
             else:
                 itemsize = tmp_R.dtype.itemsize
                 if (not tmp_Q.flags.c_contiguous or
@@ -554,18 +593,36 @@ class CuPyFFTPlans(FFTPlans):
                     dev, shape, in_embed, 1, in_dist, out_embed, 1, out_dist,
                     fft_type, nbatch, shape[2])
                 with _plan_cache_lock:
-                    plan = _cufft_plan_cache.get(global_key)
-                    if plan is not None:
+                    cached = _cufft_plan_cache.get(global_key)
+                    if cached is not None:
                         _cufft_plan_cache.move_to_end(global_key)
+                        plan = cached[0]
+                    else:
+                        plan = None
                 if plan is None:
                     plan = cufft.PlanNd(
                         shape, in_embed, 1, in_dist,
                         out_embed, 1, out_dist,
                         fft_type, nbatch, 'C', -1, shape[2])
-                    with _plan_cache_lock:
-                        _cufft_plan_cache[global_key] = plan
-                        if len(_cufft_plan_cache) > _MAX_CUFFT_PLAN_CACHE:
-                            _cufft_plan_cache.popitem(last=False)
+                    est_bytes = _estimate_cufft_plan_bytes(
+                        plan, shape, nbatch, tmp_R.dtype)
+                    if est_bytes <= _MAX_CUFFT_PLAN_CACHE_BYTES:
+                        with _plan_cache_lock:
+                            prev = _cufft_plan_cache.pop(global_key, None)
+                            if prev is not None:
+                                _cufft_plan_cache_bytes = max(
+                                    0, _cufft_plan_cache_bytes - prev[1])
+                            _cufft_plan_cache[global_key] = (plan, est_bytes)
+                            _cufft_plan_cache_bytes += est_bytes
+                            while (_cufft_plan_cache and (
+                                    len(_cufft_plan_cache)
+                                    > _MAX_CUFFT_PLAN_CACHE
+                                    or _cufft_plan_cache_bytes
+                                    > _MAX_CUFFT_PLAN_CACHE_BYTES)):
+                                _, (_, evicted_b) = _cufft_plan_cache.popitem(
+                                    last=False)
+                                _cufft_plan_cache_bytes = max(
+                                    0, _cufft_plan_cache_bytes - evicted_b)
         except Exception:
             self._use_cufft_plan = False
             return None

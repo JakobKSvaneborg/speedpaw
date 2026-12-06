@@ -1353,8 +1353,6 @@ class BasisFunctions(LocalizedFunctionsCollection):
         if self.gamma and self.dtype == float:
             return False
         n_x = len(getattr(self, 'sdisp_xc', ()))
-        if n_x <= 0 or payload_bytes <= 0:
-            return False
         key = (id(self.lfc), self.Mstart, self.Mstop, n_x, id(kpt_comm))
         compat = self._kpt_split_compat.get(key)
         if compat is None:
@@ -1370,11 +1368,12 @@ class BasisFunctions(LocalizedFunctionsCollection):
             kpt_comm.min(smin)
             kpt_comm.max(smax)
             compat = (bool(np.array_equal(smin, smax)) and
-                      int(len(self.G_B)) > 0)
+                      int(len(self.G_B)) > 0 and n_x > 0)
             self._kpt_split_compat[key] = compat
         if not compat:
             return False
-        return payload_bytes <= _MAX_KPT_SPLIT_BYTES
+        return kpt_comm.min_scalar(
+            int(0 < payload_bytes <= _MAX_KPT_SPLIT_BYTES)) == 1
 
     def create_displacement_arrays(self, sdisp_Wc=None):
         if sdisp_Wc is None:

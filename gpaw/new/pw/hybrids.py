@@ -364,6 +364,16 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
         comm = CuPyMPI(comm)
     symmetries = ibzwfs.ibz.symmetries
 
+    if cache is not None:
+        geom_sig = (
+            relpos_ac.tobytes(),
+            grid.cell_cv.tobytes(),
+            tuple(id(s) for s in setups),
+        )
+        if cache.get('_geom_sig') != geom_sig:
+            cache.clear()
+            cache['_geom_sig'] = geom_sig
+
     route_key = None
     cached_route = None
     if cache is not None and nocc > 0:

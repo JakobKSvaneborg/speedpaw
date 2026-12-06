@@ -11,6 +11,7 @@
 #include <mpi.h>
 #include "mympi.h"
 
+#include <stdint.h>
 #include <structmember.h>
 #ifdef __bgp__
 #include <mpix.h>
@@ -1674,6 +1675,8 @@ static PyObject * mpi_alltoallv(MPIObject *self, PyObject *args)
     Py_RETURN_NONE;
   }
 
+  // Collective contract: when fast_32bit=1 is requested, all ranks in
+  // self->comm must agree that local counts and offsets fit in 32-bit INT_MAX.
   int global_mode = local_mode;
   if (fast_32bit) {
     if (local_mode != 0) {
@@ -1694,21 +1697,29 @@ static PyObject * mpi_alltoallv(MPIObject *self, PyObject *args)
   char *sbuf = has_send ? Array_BYTES(send_obj) : &dummy_s;
   char *rbuf = has_recv ? Array_BYTES(recv_obj) : &dummy_r;
 
-  // Guard against aliased/overlapping send and receive buffers (UB in MPI_Alltoallv).
+  // Guard against aliased/overlapping send and receive buffers in the same
+  // memory space (UB in MPI_Alltoallv). Compare integer addresses to avoid
+  // relational pointer UB on unrelated allocations.
   char *tmp_sbuf = NULL;
   if (has_send && has_recv &&
-      sbuf < rbuf + recv_nbytes && rbuf < sbuf + send_nbytes) {
-    if (!PyArray_Check(send_obj) || !PyArray_Check(recv_obj)) {
-      PyErr_SetString(PyExc_ValueError,
-                      "alltoallv: overlapping send and recv device buffers are not supported.");
-      return NULL;
+      PyArray_Check(send_obj) == PyArray_Check(recv_obj)) {
+    uintptr_t s_beg = (uintptr_t)sbuf;
+    uintptr_t s_end = s_beg + send_nbytes;
+    uintptr_t r_beg = (uintptr_t)rbuf;
+    uintptr_t r_end = r_beg + recv_nbytes;
+    if (s_beg < r_end && r_beg < s_end) {
+      if (!PyArray_Check(send_obj) || !PyArray_Check(recv_obj)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "alltoallv: overlapping send and recv device buffers are not supported.");
+        return NULL;
+      }
+      tmp_sbuf = (char*)malloc(send_nbytes);
+      if (tmp_sbuf == NULL) {
+        return PyErr_NoMemory();
+      }
+      memcpy(tmp_sbuf, sbuf, send_nbytes);
+      sbuf = tmp_sbuf;
     }
-    tmp_sbuf = (char*)malloc(send_nbytes);
-    if (tmp_sbuf == NULL) {
-      return PyErr_NoMemory();
-    }
-    memcpy(tmp_sbuf, sbuf, send_nbytes);
-    sbuf = tmp_sbuf;
   }
 
   int mpi_ret = MPI_SUCCESS;

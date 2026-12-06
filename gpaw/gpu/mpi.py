@@ -129,7 +129,7 @@ def _copy_local_array(src, dst) -> None:
               src.shape[1:] == dst.shape):
             dst[...] = src[0]
         else:
-            dst.ravel()[...] = src.ravel()
+            dst[...] = src.reshape(dst.shape)
         return
     if src_is_np:
         arr = cp.asarray(src)
@@ -306,18 +306,42 @@ class CuPyMPI:
         if self.size == 1:
             sc = int(ssizes[0])
             rc = int(rsizes[0])
-            if sc != rc:
+            if sc < 0 or sc != rc:
                 raise ValueError(
                     f'alltoallv: mismatched counts {sc} != {rc}')
             if sc == 0:
                 return
+            if not fro.flags.c_contiguous or not to.flags.c_contiguous:
+                raise ValueError(
+                    'alltoallv: send and recv buffers must be C-contiguous')
             sd = int(soffsets[0])
             rd = int(roffsets[0])
+            if (sd < 0 or rd < 0 or
+                    sd + sc > fro.size or rd + rc > to.size):
+                raise ValueError(
+                    'alltoallv: offset/count out of buffer bounds')
             src = fro.ravel()[sd:sd + sc]
             dst = to.ravel()[rd:rd + rc]
-            if fro is to:
-                if sd != rd:
-                    dst[...] = src.copy()
+            overlaps = False
+            if isinstance(src, np.ndarray) and isinstance(dst, np.ndarray):
+                overlaps = bool(np.shares_memory(src, dst))
+            elif (not isinstance(src, np.ndarray) and
+                  not isinstance(dst, np.ndarray)):
+                s_ptr = int(src.data.ptr)
+                d_ptr = int(dst.data.ptr)
+                s_end = s_ptr + int(src.nbytes)
+                d_end = d_ptr + int(dst.nbytes)
+                overlaps = (s_ptr < d_end and d_ptr < s_end)
+            if overlaps:
+                if (isinstance(src, np.ndarray) ==
+                        isinstance(dst, np.ndarray) and
+                        src.dtype == dst.dtype and
+                        ((isinstance(src, np.ndarray) and
+                          src.ctypes.data == dst.ctypes.data) or
+                         (not isinstance(src, np.ndarray) and
+                          int(src.data.ptr) == int(dst.data.ptr)))):
+                    return
+                dst[...] = src.copy()
             else:
                 _copy_local_array(src, dst)
             return

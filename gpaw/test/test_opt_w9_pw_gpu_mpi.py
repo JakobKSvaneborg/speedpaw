@@ -555,3 +555,67 @@ def test_mpi4py_wrapper_size1_fast_paths():
     w.alltoallv(arr, np.array([3]), np.array([1]),
                 dst, np.array([3]), np.array([2]))
     assert np.array_equal(dst[2:5], np.array([1.0, 2.0, 3.0]))
+
+
+def test_size1_alltoallv_overlap_bounds_and_noncontig():
+    """Verify size==1 alltoallv overlap, bounds, and non-contiguous copy."""
+    from gpaw.gpu.mpi import _copy_local_array
+
+    # Overlapping distinct views in CuPyMPI(serial_comm)
+    cm = CuPyMPI(serial_comm)
+    buf = cp.asarray(np.arange(10, dtype=np.float64))
+    cm.alltoallv(buf[:6], [4], [0], buf[2:8], [4], [0])
+    np.testing.assert_allclose(as_np(buf[2:6]), [0.0, 1.0, 2.0, 3.0])
+
+    # Non-contiguous destination in _copy_local_array
+    src = cp.asarray(np.arange(6, dtype=np.float64).reshape((2, 3)))
+    dst_full = cp.zeros((3, 3), dtype=float)
+    _copy_local_array(src, dst_full[:, :2])
+    np.testing.assert_allclose(as_np(dst_full[:, :2]),
+                               np.arange(6.0).reshape((3, 2)))
+
+    # Out-of-bounds and non-contiguous guards
+    with pytest.raises(ValueError):
+        cm.alltoallv(buf, [5], [8], buf, [5], [0])
+    with pytest.raises(ValueError):
+        cm.alltoallv(buf, [2], [0], dst_full[:, :2], [2], [0])
+
+    # Same overlap and bounds safety in MPI4PYWrapper(size==1)
+    class _SerialStub:
+        rank = 0
+        size = 1
+
+    w = MPI4PYWrapper(_SerialStub())
+    hbuf = np.arange(10, dtype=np.float64)
+    w.alltoallv(hbuf[:6], [4], [0], hbuf[2:8], [4], [0])
+    np.testing.assert_allclose(hbuf[2:6], [0.0, 1.0, 2.0, 3.0])
+    with pytest.raises(ValueError):
+        w.alltoallv(hbuf, [4], [7], hbuf, [4], [0])
+
+
+def test_apply_mgga_multidim_distributed_pre_gathered():
+    """Distributed multi-dim apply_mgga with pre-gathered dedtaut_R."""
+    grid_dist = UGDesc.from_cell_and_grid_spacing(
+        [4.0, 4.0, 4.0], 0.5, pbc=True, comm=world)
+    grid_ser = grid_dist.new(comm=serial_comm)
+    pw = PWDesc(ecut=20.0, cell=grid_dist.cell_cv, comm=world)
+    ham = PWHamiltonian(grid_dist, pw.dtype)
+
+    dedtaut_full = grid_ser.empty()
+    dedtaut_full.data[:] = 0.25
+
+    rng = np.random.default_rng(17)
+    psit_2d = pw.empty((2, 2))
+    raw_2d = rng.standard_normal((2, 2, pw.myshape[0]))
+    if np.issubdtype(pw.dtype, np.complexfloating):
+        raw_2d = raw_2d + 1j * rng.standard_normal((2, 2, pw.myshape[0]))
+    psit_2d.data[:] = raw_2d.astype(pw.dtype)
+    vt_2d = pw.zeros((2, 2))
+    ham.apply_mgga(dedtaut_full, psit_2d, vt_2d)
+
+    psit_1d = pw.from_data(np.ascontiguousarray(psit_2d.data).reshape(
+        (4, pw.myshape[0])))
+    vt_1d = pw.zeros(4)
+    ham.apply_mgga(dedtaut_full, psit_1d, vt_1d)
+    np.testing.assert_allclose(
+        vt_2d.data.reshape((4, -1)), vt_1d.data, rtol=1e-12, atol=1e-12)

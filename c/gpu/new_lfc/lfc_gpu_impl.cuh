@@ -131,7 +131,8 @@ static void launch_calculate_potential_matrices_phi_pairs(
     int64_t mu_start,
     int64_t mu_end)
 {
-    if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start)
+    if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start ||
+        out_V_xMN.shape[0] <= 0)
     {
         return;
     }

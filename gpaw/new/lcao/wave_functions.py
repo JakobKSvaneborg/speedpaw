@@ -392,9 +392,13 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     D_xii[3] += D00 - D11
                 return
 
-            P_occ_data = np.empty(
-                (2 * n_occ, self.P_aMi.data.shape[1]), dtype=self.dtype)
-            mmm(1.0, C_occ, 'N', self.P_aMi.data, 'N', 0.0, P_occ_data)
+            if (C_occ.dtype == np.complex128 and
+                    self.P_aMi.data.dtype == np.complex128):
+                P_occ_data = np.empty(
+                    (2 * n_occ, self.P_aMi.data.shape[1]), dtype=self.dtype)
+                mmm(1.0, C_occ, 'N', self.P_aMi.data, 'N', 0.0, P_occ_data)
+            else:
+                P_occ_data = C_occ @ self.P_aMi.data
             P_occ_3d = P_occ_data.reshape(n_occ, 2, -1)
             for D_xii, (_, I1, I2) in zips(
                     D_asii.values(), self.P_aMi.layout.myindices):
@@ -515,7 +519,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         Mloc = Mstop - Mstart
         xp = self.xp
         out_dtype = np.dtype(self.dtype)
-        if Mloc <= 0 or M <= 0:
+        if M <= 0 or (Mloc <= 0 and self.band_comm.size == 1):
             return xp.zeros((4, max(0, Mloc), M), dtype=out_dtype)
 
         f_n = self.weight * self.spin_degeneracy * self.myocc_n
@@ -603,7 +607,10 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         b = (M + P - 1) // P
         std_dist = (Mstart == min(self.band_comm.rank * b, M) and
                     Mstop == min((self.band_comm.rank + 1) * b, M))
-        D_4MM = xp.empty((4, Mloc, M), dtype=out_dtype)
+        all_std_dist = (
+            self.band_comm.min_scalar(int(std_dist)) == 1
+            if P > 1 else std_dist)
+        D_4MM = xp.empty((4, max(0, Mloc), M), dtype=out_dtype)
         if self.domain_comm.rank == 0:
             if n_occ > 0:
                 C_sub = np.ascontiguousarray(as_np(self.C_nM.data[occ_idx]))
@@ -642,7 +649,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             if P == 1:
                 buf = _compute_block(Mstart, Mstop)
                 D_4MM[:] = buf if xp is np else xp.asarray(buf)
-            elif std_dist:
+            elif all_std_dist:
                 for r in range(P):
                     Mr1 = min(r * b, M)
                     Mr2 = min(Mr1 + b, M)
@@ -656,7 +663,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 buf = _compute_block(Mstart, Mstop)
                 self.band_comm.sum(buf)
                 D_4MM[:] = buf if xp is np else xp.asarray(buf)
-        self.domain_comm.broadcast(D_4MM, 0)
+        if D_4MM.size > 0:
+            self.domain_comm.broadcast(D_4MM, 0)
         return D_4MM
 
     def calculate_density_matrix(self,
@@ -751,7 +759,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                         rho_MM.data[:] = buf
                 if transposed:
                     rho_MM.complex_conjugate()
-            self.domain_comm.broadcast(rho_MM.data, 0)
+            if rho_MM.data.size > 0:
+                self.domain_comm.broadcast(rho_MM.data, 0)
             return rho_MM.data
 
         f_n = self.weight * self.spin_degeneracy * self.myocc_n

@@ -462,3 +462,51 @@ def test_w9_hybrids_realspace_acc_and_mpi_collectives(mpi):
     assert np.isfinite(e1)
     assert np.all(np.isfinite(f1))
     np.testing.assert_allclose(f1[0], -f1[1], atol=1e-5)
+
+
+def test_hyb_gga_high_density_overflow_and_w14_boundary():
+    """High-density y > 500 must not NaN, and w_in == 14 matches <= 14."""
+    n1 = np.array([[1.0e5], [1.0e-12]])
+    s1 = np.array([[1.0e4], [0.0], [0.0]])
+    e, v, ds = _hyb_gga_reference(1, 0.25, 0.11, n1, s1)
+    assert np.all(np.isfinite(e))
+    assert np.all(np.isfinite(v))
+    assert np.all(np.isfinite(ds))
+
+    # Construct density giving w = omega / kf <= 14.0 right at boundary 14
+    omega = 0.11
+    kf = omega / 14.0
+    n_eq = (kf**3) / (6.0 * np.pi**2)
+    n2 = np.array([[n_eq, n_eq * (1.0 + 1e-12)],
+                   [n_eq, n_eq * (1.0 + 1e-12)]])
+    s2 = np.full((3, 2), 1.0e-12)
+    e2, v2, ds2 = _hyb_gga_reference(1, 0.25, omega, n2, s2)
+    assert np.isclose(e2[0], e2[1], rtol=1e-9, atol=1e-14)
+    assert np.allclose(v2[:, 0], v2[:, 1], rtol=1e-6, atol=1e-14)
+    assert np.allclose(ds2[:, 0], ds2[:, 1], rtol=1e-6, atol=1e-14)
+
+
+def test_ibz2bz_standalone_cache_invalidates_on_geometry():
+    """Standalone ibz2bz cache must invalidate when relpos_ac changes."""
+    from gpaw.new.pw.hybrids import ibz2bz
+
+    atoms = Atoms('H2', positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]],
+                  cell=[4.0, 4.0, 4.0], pbc=True)
+    atoms.calc = GPAW(mode=dict(name='pw', ecut=120.0), xc='PBE',
+                      symmetry='off', txt=None)
+    atoms.get_potential_energy()
+    dft = atoms.calc.dft
+    shared_cache: dict = {}
+    grid = dft.density.nt_sR.desc.new(comm=None)
+    plan = grid.fft_plans(xp=np)
+    psits1, _ = ibz2bz(dft.ibzwfs, dft.setups, dft.relpos_ac.copy(),
+                       grid, plan, cache=shared_cache)
+    sig1 = shared_cache.get('_geom_sig')
+    relpos2 = dft.relpos_ac.copy()
+    relpos2[1, 2] += 0.05
+    psits2, _ = ibz2bz(dft.ibzwfs, dft.setups, relpos2,
+                       grid, plan, cache=shared_cache)
+    assert shared_cache.get('_geom_sig') != sig1
+    assert dft.ibzwfs.comm.sum_scalar(len(psits1)) > 0
+    if psits1 and psits2:
+        assert not np.allclose(psits1[0].P_ani[1], psits2[0].P_ani[1])

@@ -143,6 +143,26 @@ void LFCGpu::calculate_potential_matrices(
     {
         throw std::invalid_argument("dtype mismatch: vt_G and out_V_xMN must have same dtype");
     }
+    const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
+    const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
+    const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
+    if (vt_G.shape[0] != nx || vt_G.shape[1] != ny || vt_G.shape[2] != nz)
+    {
+        throw std::invalid_argument("vt_G grid shape does not match LFCGpu grid");
+    }
+    if (mu_start < 0 || mu_end < mu_start)
+    {
+        throw std::invalid_argument("Invalid mu_start / mu_end range");
+    }
+    const int64_t mu_loc = mu_end - mu_start;
+    if (out_V_xMN.shape[1] < mu_loc)
+    {
+        throw std::invalid_argument("out_V_xMN orbital row dimension is smaller than mu_end - mu_start");
+    }
+    if (mu_loc > 0 && out_V_xMN.shape[2] < phi_data.max_mu)
+    {
+        throw std::invalid_argument("out_V_xMN orbital column dimension is smaller than max_mu");
+    }
 
     const py::dtype dtype = vt_G.dtype;
     switch (dtype.normalized_num())
@@ -191,6 +211,29 @@ void LFCGpu::construct_density_x(
     if (!nt_cG.dtype.is(rho_cxMM.dtype))
     {
         throw std::invalid_argument("dtype mismatch: nt_cG and rho_cxMM must have same dtype");
+    }
+    const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
+    const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
+    const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
+    const int sd_off = (nt_cG.ndim() == 4) ? 1 : 0;
+    if (nt_cG.shape[sd_off] != nx || nt_cG.shape[sd_off + 1] != ny ||
+        nt_cG.shape[sd_off + 2] != nz)
+    {
+        throw std::invalid_argument("nt_cG grid shape does not match LFCGpu grid");
+    }
+    if (mu_start < 0 || mu_end < mu_start)
+    {
+        throw std::invalid_argument("Invalid mu_start / mu_end range");
+    }
+    const int64_t mu_loc = mu_end - mu_start;
+    const int row_dim = rho_cxMM.ndim() - 2;
+    if (rho_cxMM.shape[row_dim] < mu_loc)
+    {
+        throw std::invalid_argument("rho_cxMM orbital row dimension is smaller than mu_end - mu_start");
+    }
+    if (mu_loc > 0 && rho_cxMM.shape[row_dim + 1] < phi_data.max_mu)
+    {
+        throw std::invalid_argument("rho_cxMM orbital column dimension is smaller than max_mu");
     }
 
     const py::dtype dtype = nt_cG.dtype;

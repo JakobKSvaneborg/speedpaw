@@ -589,3 +589,62 @@ def test_pwacf_separable_phase_memory_cap(monkeypatch):
     lfc_cached.add_to(out_ref, c_ref)
     lfc_stream.add_to(out_stream, c_stream)
     assert np.allclose(out_stream.data, out_ref.data, atol=1e-13)
+
+
+def test_integrators_audit_fixes_and_mpa_zero_denom():
+    """Checks for response integrator bounds/reuse, dict XC, & MPA."""
+    from gpaw.response.integrators import GenericUpdate
+    from gpaw.response.localft import _get_cached_xc
+
+    # 1. Dict XC spec must not crash with unhashable TypeError
+    xc = _get_cached_xc({'name': 'LDA'})
+    assert xc is not None
+
+    # 2. HilbertOpticalLimit with omega_w[0] > 0 (w_m == -1 must be skipped)
+    class _ShiftedWD:
+        def __init__(self, omega_w):
+            self.omega_w = np.asarray(omega_w, dtype=float)
+            self.wmax = len(self.omega_w)
+
+        def get_floor_index(self, o_m):
+            return np.searchsorted(self.omega_w, o_m, side='right') - 1
+
+    omega_w = np.array([1.0, 2.0, 3.0, 4.0])
+    wd = _ShiftedWD(omega_w)
+    deps_m = np.array([0.2, 1.5, 2.5])
+    rng = np.random.default_rng(7)
+    n_mG = (rng.standard_normal((3, 5))
+            + 1j * rng.standard_normal((3, 5)))
+    task_acc = HilbertOpticalLimit()
+    task_run = HilbertOpticalLimit()
+    out_acc = np.zeros((len(omega_w), 2, 3, 5), dtype=complex)
+    out_run = np.zeros_like(out_acc)
+    task_acc.accumulate(wd, n_mG, deps_m, out_acc)
+    task_acc.finish(wd, out_acc)
+    task_run.run(wd, n_mG, deps_m, out_run)
+    np.testing.assert_allclose(out_acc, out_run, atol=1e-14)
+
+    # Target switch auto-flushes first output before buffering second
+    out_b = np.zeros_like(out_acc)
+    task_acc.accumulate(wd, n_mG, deps_m, out_acc)
+    task_acc.accumulate(wd, n_mG, deps_m, out_b)
+    task_acc.finish(wd, out_b)
+    np.testing.assert_allclose(out_acc, 2.0 * out_run, atol=1e-14)
+    np.testing.assert_allclose(out_b, out_run, atol=1e-14)
+
+    # 3. GenericUpdate.run with F-contiguous n_mG
+    wd_c = NonLinearFrequencyDescriptor(0.2, 2.0, 6.0)
+    out_c = np.zeros((wd_c.wmax, 5, 5), dtype=complex)
+    out_f = np.zeros_like(out_c)
+    gu = GenericUpdate(0.1, serial_comm)
+    gu.run(wd_c, np.ascontiguousarray(n_mG), deps_m.copy(), out_c)
+    gu.run(wd_c, np.asfortranarray(n_mG), deps_m.copy(), out_f)
+    np.testing.assert_allclose(out_f, out_c, atol=1e-14)
+
+    # 4. evaluate_mpa_poly exact zero denominator fallback initializes outputs
+    W = np.array([[[1.0 + 0.0j]]])
+    ot = np.array([[[1.0 + 0.0j]]])
+    x = np.zeros((1, 1), dtype=complex)
+    dx = np.zeros((1, 1), dtype=complex)
+    evaluate_mpa_poly(x, dx, 1.0, 0.0, ot, W, 0.0, 1.0, 0)
+    assert np.isnan(x[0, 0].real) and np.isnan(dx[0, 0].real)

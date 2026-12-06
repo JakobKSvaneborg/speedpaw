@@ -1197,7 +1197,7 @@ __device__ __forceinline__ Dual2 wpbeh_f0_dev(double w_in, double s_raw) {
     Dual2 H = d2_div(H_num, H_den);
     Dual2 F = d2_add_s(d2_mul_s(H, 6.4753871), 0.47965830);
 
-    const double eb1 = (w_in < 14.0) ? 1.455915450052607 : 2.0;
+    const double eb1 = (w_in <= 14.0) ? 1.455915450052607 : 2.0;
     const double c_a = 9.0 / (4.0 * A);
     Dual2 s2H = d2_mul(s2, H);
     Dual2 w2 = d2_mul(w, w);
@@ -1481,11 +1481,18 @@ __device__ __forceinline__ void pbe_c_unpol_dev(
     double dt2_dsig = 1.0 / den_t2;
 
     double y = -ec_lda / GAMMA;
-    double ex_m1 = expm1(y);
-    double ex = ex_m1 + 1.0;
-    double A = (fabs(y) > 1.0e-12)
-        ? (BETA / (GAMMA * ex_m1))
-        : (BETA / (GAMMA * y * (1.0 + 0.5 * y)));
+    double A, dA_dy;
+    if (y > 500.0) {
+        A = 0.0;
+        dA_dy = 0.0;
+    } else {
+        double ex_m1 = expm1(y);
+        double ex = ex_m1 + 1.0;
+        A = (fabs(y) > 1.0e-12)
+            ? (BETA / (GAMMA * ex_m1))
+            : (BETA / (GAMMA * y * (1.0 + 0.5 * y)));
+        dA_dy = -(GAMMA / BETA) * A * A * ex;
+    }
     double u = A * t2;
     double H, dH_dt2, dH_dA;
     if (u < 1.0e4) {
@@ -1506,7 +1513,6 @@ __device__ __forceinline__ void pbe_c_unpol_dev(
         dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u));
         dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A * A);
     }
-    double dA_dy = -(GAMMA / BETA) * A * A * ex;
     double dH_drs = dH_dA * dA_dy * (-dec_drs / GAMMA);
     double ec = ec_lda + H;
     double dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * dt2_dn;
@@ -1570,11 +1576,18 @@ __device__ __forceinline__ void pbe_c_pol_dev(
     double dt2_dz = -2.0 * t2 * dphi_dz / phi;
 
     double y = -ec_lda / (GAMMA * phi3);
-    double ex_m1 = expm1(y);
-    double ex = ex_m1 + 1.0;
-    double A = (fabs(y) > 1.0e-12)
-        ? (BETA / (GAMMA * ex_m1))
-        : (BETA / (GAMMA * y * (1.0 + 0.5 * y)));
+    double A, dA_dy;
+    if (y > 500.0) {
+        A = 0.0;
+        dA_dy = 0.0;
+    } else {
+        double ex_m1 = expm1(y);
+        double ex = ex_m1 + 1.0;
+        A = (fabs(y) > 1.0e-12)
+            ? (BETA / (GAMMA * ex_m1))
+            : (BETA / (GAMMA * y * (1.0 + 0.5 * y)));
+        dA_dy = -(GAMMA / BETA) * A * A * ex;
+    }
     double u = A * t2;
     double H, dH_dt2, dH_dA;
     if (u < 1.0e4) {
@@ -1596,7 +1609,6 @@ __device__ __forceinline__ void pbe_c_pol_dev(
         dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u));
         dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A * A);
     }
-    double dA_dy = -(GAMMA / BETA) * A * A * ex;
     double dH_drs = dH_dA * dA_dy * (-dec_drs / (GAMMA * phi3));
     double ec = ec_lda + H;
     double dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * dt2_dn;
@@ -1941,7 +1953,7 @@ def _hyb_gga_reference(mode: int,
         s6 = s4 * s2
         H = (Ha1 * s2 + Ha2 * s4) / (1.0 + Ha3 * s4 + Ha4 * s5 + Ha5 * s6)
         F = 6.4753871 * H + 0.47965830
-        eb1 = 1.455915450052607 if w_in < 14.0 else 2.0
+        eb1 = 1.455915450052607 if w_in <= 14.0 else 2.0
         c_a = 9.0 / (4.0 * A)
         s2H = s2 * H
         aux1 = D + s2H
@@ -2135,9 +2147,14 @@ def _hyb_gga_reference(mode: int,
             den_t2 = (16.0 / math.pi) * kf * rho * rho
             t2 = sig / den_t2
             y = -ec_lda / GAMMA
-            ex_m1 = math.expm1(y)
-            A_c = (BETA / (GAMMA * ex_m1) if abs(y) > 1e-12
-                   else BETA / (GAMMA * y * (1.0 + 0.5 * y)))
+            if y > 500.0:
+                A_c = 0.0
+                dA_dy = 0.0
+            else:
+                ex_m1 = math.expm1(y)
+                A_c = (BETA / (GAMMA * ex_m1) if abs(y) > 1e-12
+                       else BETA / (GAMMA * y * (1.0 + 0.5 * y)))
+                dA_dy = -(GAMMA / BETA) * A_c * A_c * (ex_m1 + 1.0)
             u = A_c * t2
             if u < 1.0e4:
                 nom = 1.0 + u
@@ -2156,7 +2173,6 @@ def _hyb_gga_reference(mode: int,
                 fac = BETA / (d_s * (d_s + arg * d_s))
                 dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u))
                 dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A_c * A_c)
-            dA_dy = -(GAMMA / BETA) * A_c * A_c * (ex_m1 + 1.0)
             dH_drs = dH_dA * dA_dy * (-dec_drs / GAMMA)
             ec = ec_lda + H
             dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * (
@@ -2226,9 +2242,14 @@ def _hyb_gga_reference(mode: int,
             den_t2 = (16.0 / math.pi) * kf * rho * rho * phi2
             t2 = stot / den_t2
             y = -ec_lda / (GAMMA * phi3)
-            ex_m1 = math.expm1(y)
-            A_c = (BETA / (GAMMA * ex_m1) if abs(y) > 1e-12
-                   else BETA / (GAMMA * y * (1.0 + 0.5 * y)))
+            if y > 500.0:
+                A_c = 0.0
+                dA_dy = 0.0
+            else:
+                ex_m1 = math.expm1(y)
+                A_c = (BETA / (GAMMA * ex_m1) if abs(y) > 1e-12
+                       else BETA / (GAMMA * y * (1.0 + 0.5 * y)))
+                dA_dy = -(GAMMA / BETA) * A_c * A_c * (ex_m1 + 1.0)
             u = A_c * t2
             if u < 1.0e4:
                 nom = 1.0 + u
@@ -2248,7 +2269,6 @@ def _hyb_gga_reference(mode: int,
                 fac = BETA * phi3 / (d_s * (d_s + arg * d_s))
                 dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u))
                 dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A_c * A_c)
-            dA_dy = -(GAMMA / BETA) * A_c * A_c * (ex_m1 + 1.0)
             dH_drs = dH_dA * dA_dy * (-dec_drs / (GAMMA * phi3))
             ec = ec_lda + H
             dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * (

@@ -146,10 +146,12 @@ class LCAOEigensolver(Eigensolver):
 
 def make_sure_we_have_lcao_coefs(dft: DFT) -> None:
     """Calculate C_nM if not already there."""
-    for wfs in dft.ibzwfs:
-        assert isinstance(wfs, LCAOWaveFunctions)
-        if isinstance(wfs.C_nM, MatrixWithNoData):
-            break
+    needs_coefs = any(
+        isinstance(wfs.C_nM, MatrixWithNoData) for wfs in dft.ibzwfs)
+    if dft.ibzwfs.kpt_comm.size > 1:
+        needs_coefs = (
+            dft.ibzwfs.kpt_comm.max_scalar(int(needs_coefs)) > 0)
+    if not needs_coefs:
         return
     hamiltonian = dft.scf_loop.hamiltonian
     if isinstance(hamiltonian, LCAOHamiltonian):
@@ -159,4 +161,5 @@ def make_sure_we_have_lcao_coefs(dft: DFT) -> None:
         matrix_calculator = hamiltonian.create_hamiltonian_matrix_calculator(
             dft.potential)
     for wfs in dft.ibzwfs:
+        assert isinstance(wfs, LCAOWaveFunctions)
         dft.scf_loop.eigensolver.iterate1(wfs, None, matrix_calculator)

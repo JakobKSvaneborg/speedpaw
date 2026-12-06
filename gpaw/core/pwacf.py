@@ -13,7 +13,7 @@ from gpaw.core.atom_centered_functions import AtomCenteredFunctions
 from gpaw.core.matrix import Matrix
 from gpaw.core.uniform_grid import UGArray
 from gpaw.ffbt import rescaled_fourier_bessel_transform
-from gpaw.gpu import cupy_is_fake, gpu_gemm
+from gpaw.gpu import as_np, cupy_is_fake, gpu_gemm
 # from gpaw.lfc import BaseLFC
 from gpaw.new import prod, trace, tracectx
 from gpaw.new.c import pwlfc_expand, pwlfc_expand_gpu
@@ -677,7 +677,10 @@ class PWLFC:  # (BaseLFC)
         self._ensure_separable_indices()
         assert self._sep_m_ranges is not None
         assert self._spos_ac is not None
-        spos_sub = self._spos_ac[atom_indices]
+        idx_np = (atom_indices
+                  if isinstance(atom_indices, (slice, int, np.ndarray))
+                  else as_np(atom_indices))
+        spos_sub = self._spos_ac[idx_np]
         cdtype = as_complex_dtype(self.dtype)
         xp = self.xp
         phases = []

@@ -14,7 +14,8 @@ import gpaw.utilities.blas as blas
 from gpaw import debug
 from gpaw.gpu import XP, cupy_is_fake, cupyx, gpu_gemm, is_hip
 from gpaw.gpu import cupy as cp
-from gpaw.gpu.diagonalization import suggest_diagonalizer
+from gpaw.gpu.diagonalization import (_NVIDIA_GPU_EIGH_MIN_M,
+                                      suggest_diagonalizer)
 from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
                           copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
@@ -26,7 +27,6 @@ HAS_SCALAPACK = compiled_with_sl()
 
 _MULTI_GPU_SCALAPACK_MIN_M = 1024
 _MULTI_GPU_SCALAPACK_MIN_RANKS = 4
-_NVIDIA_GPU_EIGH_MIN_M = 24
 _cpx_linalg = None
 
 _SUPPORTED_DTYPES = frozenset((
@@ -1623,7 +1623,7 @@ class CuPyDistribution(MatrixDistribution):
             H.data[:limit] = H.data.T[:limit].copy()
             return
 
-        if (not cupy_is_fake and not is_hip and
+        if (not debug and not cupy_is_fake and not is_hip and
                 self.comm.size == 1 and
                 H.shape[0] >= _NVIDIA_GPU_EIGH_MIN_M):
             eig_all, evecs = cp.linalg.eigh(H.data, 'L')
@@ -1652,7 +1652,8 @@ class CuPyDistribution(MatrixDistribution):
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
 
-        if not cupy_is_fake and not is_hip and M >= _NVIDIA_GPU_EIGH_MIN_M:
+        if (not debug and not cupy_is_fake and not is_hip and
+                M >= _NVIDIA_GPU_EIGH_MIN_M):
             eig_M, evecs = cp.linalg.eigh(H.data, 'L')
             if nv < M:
                 if nv > 0:

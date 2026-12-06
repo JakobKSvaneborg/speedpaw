@@ -1035,7 +1035,8 @@ static const LFCPanelPlan& get_or_build_panel_plan(
     if (NW > 0 && NW1 > 0) {
       pb.seg_meta.reserve((size_t)(batch.seg_end - batch.seg_beg));
       const int n_xg_b = (int)pb.x_groups.size();
-      const bool track_pairs = (n_xg_b > 0 && n_xg_b <= 64);
+      const bool track_pairs = (n_xg_b > 0 && n_xg_b <= 64 &&
+                                pb.batch_G <= INT16_MAX);
       if (track_pairs) {
         pb.pair_g_beg.assign((size_t)n_xg_b * n_xg_b, (int16_t)pb.batch_G);
         pb.pair_g_end.assign((size_t)n_xg_b * n_xg_b, 0);

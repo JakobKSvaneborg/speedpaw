@@ -403,6 +403,16 @@ class PWHamiltonian(Hamiltonian):
                    vt_nG: XArray) -> None:
         pw = psit_nG.desc
         xp = psit_nG.xp
+        if len(psit_nG.mydims) != 1:
+            psit_flat = xp.ascontiguousarray(psit_nG.data).reshape(
+                (-1, pw.myshape[0]))
+            psit_1d = pw.from_data(psit_flat)
+            vt_1d = pw.empty(psit_1d.mydims[0], xp=xp)
+            vt_1d.data[:] = 0.0
+            self.apply_mgga(dedtaut_R, psit_1d, vt_1d)
+            vt_nG.data += vt_1d.data.reshape(vt_nG.data.shape)
+            return
+
         nbands = psit_nG.mydims[0]
         if nbands == 0:
             return
@@ -458,75 +468,50 @@ class PWHamiltonian(Hamiltonian):
                 vt_nG.data[n1:n2] += (-0.5 * scale) * vt_3yG.sum(axis=0)
             return
 
-        if len(psit_nG.mydims) == 1:
-            need_x = mgga_blocksize * nG_local
-            if (self._psit_xG_buf is None or
-                    self._psit_xG_buf.size < need_x or
-                    self._psit_xG_buf.dtype != psit_nG.data.dtype):
-                self._psit_xG_buf = xp.empty(
-                    need_x, dtype=psit_nG.data.dtype)
-            psit_xG = pw_local.from_data(
-                self._psit_xG_buf[:need_x].reshape(
-                    (mgga_blocksize, nG_local)))
+        need_x = mgga_blocksize * nG_local
+        if (self._psit_xG_buf is None or
+                self._psit_xG_buf.size < need_x or
+                self._psit_xG_buf.dtype != psit_nG.data.dtype):
+            self._psit_xG_buf = xp.empty(
+                need_x, dtype=psit_nG.data.dtype)
+        psit_xG = pw_local.from_data(
+            self._psit_xG_buf[:need_x].reshape(
+                (mgga_blocksize, nG_local)))
 
-            need_out = psit_nG.data.size
-            if (self._mgga_out_buf is not None and
-                    self._mgga_out_buf.size >= need_out and
-                    self._mgga_out_buf.dtype == psit_nG.data.dtype):
-                out_buf = self._mgga_out_buf
-            else:
-                out_buf = xp.empty(need_out, dtype=psit_nG.data.dtype)
-                if out_buf.nbytes <= 256 * 1024 * 1024:
-                    self._mgga_out_buf = out_buf
-            mgga_out_nG = psit_nG.new(data=out_buf)
+        need_out = psit_nG.data.size
+        if (self._mgga_out_buf is not None and
+                self._mgga_out_buf.size >= need_out and
+                self._mgga_out_buf.dtype == psit_nG.data.dtype):
+            out_buf = self._mgga_out_buf
+        else:
+            out_buf = xp.empty(need_out, dtype=psit_nG.data.dtype)
+            if out_buf.nbytes <= 256 * 1024 * 1024:
+                self._mgga_out_buf = out_buf
+        mgga_out_nG = psit_nG.new(data=out_buf)
 
-            for y, psit_yG in psit_nG.fullshape_iter_by_dims(
-                    psit_xG, mgga_out_nG):
-                ny = len(y)
-                if ny == 0:
-                    continue
-                ny3 = 3 * ny
-                tmp_3yG = self._mgga_tmp_buf[:ny3 * nG_local].reshape(
-                    (3, ny, nG_local))
-                xp.multiply(psit_yG.data[None, :, :],
-                            iG_vG[:, None, :],
-                            tmp_3yG)
-                mgga_plan.ifft_sphere(
-                    tmp_3yG.reshape((ny3, nG_local)), pw_local)
-                mgga_plan.tmp_R[:ny3] *= dedtaut_data
-                mgga_plan.fft(ny3)
-                scale = ny3 / mgga_plan.tmp_R[:ny3].size
-                vt_3yG = mgga_plan.tmp_Q[:ny3].reshape(
-                    (3, ny, -1))[:, :, Q_G]
-                vt_3yG *= iG_vG[:, None, :]
-                vt_3yG.sum(axis=0, out=psit_yG.data)
-                psit_yG.data *= -0.5 * scale
+        for y, psit_yG in psit_nG.fullshape_iter_by_dims(
+                psit_xG, mgga_out_nG):
+            ny = len(y)
+            if ny == 0:
+                continue
+            ny3 = 3 * ny
+            tmp_3yG = self._mgga_tmp_buf[:ny3 * nG_local].reshape(
+                (3, ny, nG_local))
+            xp.multiply(psit_yG.data[None, :, :],
+                        iG_vG[:, None, :],
+                        tmp_3yG)
+            mgga_plan.ifft_sphere(
+                tmp_3yG.reshape((ny3, nG_local)), pw_local)
+            mgga_plan.tmp_R[:ny3] *= dedtaut_data
+            mgga_plan.fft(ny3)
+            scale = ny3 / mgga_plan.tmp_R[:ny3].size
+            vt_3yG = mgga_plan.tmp_Q[:ny3].reshape(
+                (3, ny, -1))[:, :, Q_G]
+            vt_3yG *= iG_vG[:, None, :]
+            vt_3yG.sum(axis=0, out=psit_yG.data)
+            psit_yG.data *= -0.5 * scale
 
-            vt_nG.data += mgga_out_nG.data
-            return
-
-        # Fallback for unexpected multi-dimensional band layouts
-        Gplusk1_Gv = pw.reciprocal_vectors(xp)
-        iG_dist_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
-        dpsit_3R = dedtaut_R.desc.new(dtype=pw.dtype).empty(3, xp=xp)
-        tmp_3G = pw.empty(3, xp=xp)
-        is_master = dpsit_3R.desc.comm.rank == 0
-        scale = 3.0 / mgga_plan.tmp_R[:3].size
-        for psit_G, vt_G in zips(psit_nG, vt_nG):
-            xp.multiply(psit_G.data[None, :], iG_dist_vG, tmp_3G.data)
-            tmp_3G.ifft(out=dpsit_3R, plan=mgga_plan, periodic=True)
-            dpsit_3R.data *= dedtaut_R.data
-            gathered = dpsit_3R.gather()
-            if is_master:
-                assert gathered is not None
-                mgga_plan.tmp_R[:3] = gathered.data
-                mgga_plan.fft(3)
-                coefs_3G = mgga_plan.tmp_Q[:3].reshape((3, -1))[:, Q_G] * scale
-                tmp_3G.scatter_from(coefs_3G)
-            else:
-                tmp_3G.scatter_from(None)
-            tmp_3G.data *= 0.5 * iG_dist_vG
-            vt_G.data -= tmp_3G.data.sum(axis=0)
+        vt_nG.data += mgga_out_nG.data
 
     def create_preconditioner(self,
                               blocksize: int,

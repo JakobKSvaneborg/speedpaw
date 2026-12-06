@@ -343,11 +343,16 @@ class TiledPointIntegrator(PointIntegrator):
         pair_calc = integrand._chi0calc.pair_calc
 
         pb = ProgressBar(self.context.fd)
-        for _, point in pb.enumerate(mydomain):
-            for _, _, _, _, n_MG, deps_M in integrand.iter_tiles(
-                    point, pair_calc=pair_calc, filter_zero_df=True):
-                task.accumulate(wd, n_MG, deps_M, out_wxx)
-        task.finish(wd, out_wxx)
+        try:
+            for _, point in pb.enumerate(mydomain):
+                for _, _, _, _, n_MG, deps_M in integrand.iter_tiles(
+                        point, pair_calc=pair_calc, filter_zero_df=True):
+                    task.accumulate(wd, n_MG, deps_M, out_wxx)
+            task.finish(wd, out_wxx)
+        except Exception:
+            if hasattr(task, '_reset_buf'):
+                task._reset_buf()
+            raise
 
         self.kncomm.sum(out_wxx)
 

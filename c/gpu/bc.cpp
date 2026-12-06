@@ -591,6 +591,11 @@ static inline void _bc_unpack_gpu_async(const boundary_conditions* bc,
 #endif
     _allocate_buffers(bc, nin);
 
+    if (kernel_stream != bc_paste_stream[s] && !bc_sync_waited_paste[s]) {
+        gpuStreamWaitEvent(kernel_stream, bc_paste_ready_event[s], 0);
+        bc_sync_waited_paste[s] = 1;
+    }
+
 #ifdef PARALLEL
     // Prepare send-buffers
     int send_done[2] = {0, 0};

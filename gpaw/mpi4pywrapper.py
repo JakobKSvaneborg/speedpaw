@@ -97,16 +97,31 @@ class MPI4PYWrapper:
         if self.size == 1:
             sc = int(scounts[0])
             rc = int(rcounts[0])
-            if sc != rc:
+            if sc < 0 or sc != rc:
                 raise ValueError(
                     f'alltoallv: mismatched counts {sc} != {rc}')
             if sc == 0:
                 return
+            if (not sbuffer.flags.c_contiguous or
+                    not rbuffer.flags.c_contiguous):
+                raise ValueError(
+                    'alltoallv: send and recv buffers must be C-contiguous')
             sd = int(sdispls[0])
             rd = int(rdispls[0])
+            if (sd < 0 or rd < 0 or
+                    sd + sc > sbuffer.size or rd + rc > rbuffer.size):
+                raise ValueError(
+                    'alltoallv: offset/count out of buffer bounds')
             src = sbuffer.ravel()[sd:sd + sc]
             dst = rbuffer.ravel()[rd:rd + rc]
-            if sbuffer is rbuffer:
+            if (isinstance(src, np.ndarray) and
+                    isinstance(dst, np.ndarray) and
+                    np.shares_memory(src, dst)):
+                if (src.dtype == dst.dtype and
+                        src.ctypes.data == dst.ctypes.data):
+                    return
+                dst[...] = src.copy()
+            elif sbuffer is rbuffer:
                 if sd != rd:
                     dst[...] = src.copy()
             else:

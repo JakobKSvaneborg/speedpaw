@@ -88,12 +88,20 @@ std::unique_ptr<LFCGpu> LFCBuilderGpu::build(LFCBuilder&& cpu_builder, std::shar
         lfc->phi_data.spline_idx_i = gpu::Tmalloc<int64_t>(num_phi);
         lfc->phi_data.rcut_sq_i = gpu::Tmalloc<double>(num_phi);
 
+        int64_t max_mu = 0;
         std::vector<double> rcut_sq_h(num_phi);
         for (int64_t i = 0; i < num_phi; ++i)
         {
             const double rc = lfc->spline_pool->get_cutoff(phi_data.spline_index_i[i]);
             rcut_sq_h[i] = rc * rc;
+            const int64_t mu_end_i =
+                phi_data.first_mu_i[i] + 2 * static_cast<int64_t>(phi_data.l_i[i]) + 1;
+            if (mu_end_i > max_mu)
+            {
+                max_mu = mu_end_i;
+            }
         }
+        lfc->phi_data.max_mu = max_mu;
 
         gpu::Tmemcpy(lfc->phi_data.l_i, phi_data.l_i.data(), num_phi, gpuMemcpyHostToDevice);
         gpu::Tmemcpy(lfc->phi_data.first_mu_i, phi_data.first_mu_i.data(), num_phi, gpuMemcpyHostToDevice);

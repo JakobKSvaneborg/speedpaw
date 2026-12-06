@@ -17,6 +17,8 @@ __attribute__((optimize("no-fast-math")))
 static inline bool mpa_cdiv(double ar, double ai, double br, double bi,
                             double& qr, double& qi)
 {
+    qr = NAN;
+    qi = NAN;
     double abr = std::abs(br);
     double abi = std::abs(bi);
     if (abr == 0.0 && abi == 0.0)
@@ -499,6 +501,11 @@ static PyObject* aberth_roots_impl(PyObject* args)
 #endif
 
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-fast-math")))
+#elif defined(__clang__)
+#pragma float_control(precise, on, push)
+#endif
 static inline void mpa_batch_inv_real(const double* __restrict__ d_arr,
                                       double* __restrict__ inv_arr,
                                       npy_intp mc)
@@ -516,7 +523,7 @@ static inline void mpa_batch_inv_real(const double* __restrict__ d_arr,
             p01[j] = a;
             p23[j] = b;
             p0123[j] = p;
-            if (!(p > 1e-280 && p < 1e280))
+            if (!(a > 1e-140 && a < 1e140 && b > 1e-140 && b < 1e140))
                 safe = false;
         }
         if (safe)
@@ -546,7 +553,7 @@ static inline void mpa_batch_inv_real(const double* __restrict__ d_arr,
         double p01 = d0 * d1;
         double p23 = d2 * d3;
         double p0123 = p01 * p23;
-        if (p0123 > 1e-280 && p0123 < 1e280)
+        if (p01 > 1e-140 && p01 < 1e140 && p23 > 1e-140 && p23 < 1e140)
         {
             double inv_all = 1.0 / p0123;
             double inv01 = p23 * inv_all;
@@ -567,6 +574,9 @@ static inline void mpa_batch_inv_real(const double* __restrict__ d_arr,
     for (; k < mc; k++)
         inv_arr[k] = 1.0 / d_arr[k];
 }
+#if defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 
 static inline void mpa_accum_pole_chunk(const double* __restrict__ deps_ptr,

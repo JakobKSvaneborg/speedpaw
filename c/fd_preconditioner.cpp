@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>  // for memcpy
 #include <cassert>
@@ -1050,6 +1051,29 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const auto& band_inv_scale = g_precond_f32_ws.band_inv_scale;
     const auto& band_zero = g_precond_f32_ws.band_zero;
 
+    auto disjoint_doubles = [](const double* a, const double* b,
+                               size_t n) -> bool {
+        if (!a || !b || n == 0)
+            return true;
+        uintptr_t a_beg = reinterpret_cast<uintptr_t>(a);
+        uintptr_t a_end = a_beg + n * sizeof(double);
+        uintptr_t b_beg = reinterpret_cast<uintptr_t>(b);
+        uintptr_t b_end = b_beg + n * sizeof(double);
+        return (a_end <= b_beg) || (b_end <= a_beg);
+    };
+    const size_t tot0 = (size_t)nin * n0;
+    const size_t tot1 = (size_t)nin * n1;
+    const size_t tot2 = (size_t)nin * n2;
+    const bool can_fuse_0_safe =
+        disjoint_doubles(q0_base, d0_base, tot0) &&
+        disjoint_doubles(q0_base, res_base, tot0);
+    const bool can_fuse_1_safe =
+        disjoint_doubles(q1_base, d1_base, tot1) &&
+        disjoint_doubles(q1_base, r1_base, tot1);
+    const bool can_fuse_2_safe =
+        disjoint_doubles(q2_base, d2_base, tot2) &&
+        disjoint_doubles(q2_base, r2_base, tot2);
+
     #pragma omp parallel num_threads(safe_threads)
     {
         int nthreads, thread_id;
@@ -1170,8 +1194,7 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 transapply_worker_f(intp1, nb, q1_f, buf0_f, real, ph_f_ptr,
                                     thread_id);
 
-                const bool can_fuse_0 =
-                    (q0_base != d0_base && q0_base != res_base);
+                const bool can_fuse_0 = can_fuse_0_safe;
                 double* const fine_in_base = can_fuse_0 ? q0_base : d0_base;
                 double* const fine_in_p = can_fuse_0 ? q0p : d0p;
                 for (int m = 0; m < nb; m++) {
@@ -1210,9 +1233,9 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             double* GPAW_RESTRICT d2p = d2_base + off2;
             double* GPAW_RESTRICT q2p = q2_base + off2;
 
-            const bool can_fuse_0 = (q0_base != d0_base && q0_base != res_base);
-            const bool can_fuse_1 = (q1_base != d1_base && q1_base != r1_base);
-            const bool can_fuse_2 = (q2_base != d2_base && q2_base != r2_base);
+            const bool can_fuse_0 = can_fuse_0_safe;
+            const bool can_fuse_1 = can_fuse_1_safe;
+            const bool can_fuse_2 = can_fuse_2_safe;
 
             /* Restrict (-residuals) -> r1. If nresiduals is omitted (None),
              * restrict residuals directly and negate on the 8x smaller grid r1. */

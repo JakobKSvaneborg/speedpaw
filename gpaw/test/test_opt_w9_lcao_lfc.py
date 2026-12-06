@@ -386,3 +386,42 @@ def test_gpu_lfc_dispatch_mock(monkeypatch):
         basis._gpu_lfc_built = False
         basis._gpu_x_W = None
         basis._gpu_x_map = None
+
+
+def test_lcao_uneven_kpt_and_empty_m_band_ranks():
+    """No deadlock on uneven kpt_comm or band_comm ranks with Mloc == 0."""
+    from gpaw.new.lcao.eigensolver import make_sure_we_have_lcao_coefs
+
+    # H2 with 'sz(dzp)' has M=2 orbitals, so band_comm=4 gives Mloc=0 on >=2
+    nb = min(world.size, 4)
+    atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.74]],
+                  cell=[5.0, 5.0, 5.0], pbc=True)
+    atoms.calc = GPAW(
+        mode='lcao',
+        basis='sz(dzp)',
+        xc='LDA',
+        h=0.35,
+        kpts={'size': (1, 1, 1)},
+        parallel={'band': nb, 'domain': max(1, world.size // nb), 'kpt': 1},
+        symmetry='off',
+        txt=None,
+    )
+    e = atoms.get_potential_energy()
+    assert np.isfinite(e)
+    # Also test make_sure_we_have_lcao_coefs with populated C_nM on world
+    nk_par = 2 if world.size >= 2 else 1
+    dom_par = max(1, world.size // nk_par)
+    atoms2 = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.74]],
+                   cell=[5.0, 5.0, 5.0], pbc=True)
+    atoms2.calc = GPAW(
+        mode='lcao',
+        basis='sz(dzp)',
+        xc='LDA',
+        h=0.35,
+        kpts={'size': (3, 1, 1)},
+        parallel={'kpt': nk_par, 'domain': dom_par, 'band': 1},
+        symmetry='off',
+        txt=None,
+    )
+    atoms2.get_potential_energy()
+    make_sure_we_have_lcao_coefs(atoms2.calc.dft)

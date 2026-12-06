@@ -92,6 +92,7 @@ struct PhiDataGpu
     int64_t* GPAW_RESTRICT spline_idx_i = nullptr;
     double* GPAW_RESTRICT rcut_sq_i = nullptr;
     int64_t num_phi = 0;
+    int64_t max_mu = 0;
 };
 
 struct GridInfoGpu

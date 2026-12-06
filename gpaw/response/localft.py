@@ -19,7 +19,9 @@ _XC_CACHE: dict[str, object] = {}
 _LIBXC_CACHE: dict[str, LibXC] = {}
 
 
-def _get_cached_xc(name: str):
+def _get_cached_xc(name):
+    if not isinstance(name, str):
+        return XC(name)
     xc = _XC_CACHE.get(name)
     if xc is None:
         xc = XC(name)
@@ -27,7 +29,9 @@ def _get_cached_xc(name: str):
     return xc
 
 
-def _get_cached_libxc(name: str) -> LibXC:
+def _get_cached_libxc(name) -> LibXC:
+    if not isinstance(name, str):
+        return LibXC(name)
     kernel = _LIBXC_CACHE.get(name)
     if kernel is None:
         kernel = LibXC(name)

@@ -81,14 +81,19 @@ class PointIntegrator(Integrator):
         # Sum kpoints
         # Calculate integrations weight
         pb = ProgressBar(self.context.fd)
-        for _, point in pb.enumerate(mydomain):
-            n_MG = integrand.matrix_element(point)
-            if n_MG is None:
-                continue
-            deps_M = integrand.eigenvalues(point)
+        try:
+            for _, point in pb.enumerate(mydomain):
+                n_MG = integrand.matrix_element(point)
+                if n_MG is None:
+                    continue
+                deps_M = integrand.eigenvalues(point)
 
-            task.accumulate(wd, n_MG, deps_M, out_wxx)
-        task.finish(wd, out_wxx)
+                task.accumulate(wd, n_MG, deps_M, out_wxx)
+            task.finish(wd, out_wxx)
+        except Exception:
+            if hasattr(task, '_reset_buf'):
+                task._reset_buf()
+            raise
 
         # We have divided the broadcasted sum from previous update by
         # kncomm.size, and thus here is will be back to its original value.
@@ -154,8 +159,9 @@ class GenericUpdate(IntegralTask):
 
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
         nc_mG = np.ascontiguousarray(n_mG.conj())
-        n_sub = (np.ascontiguousarray(n_mG[:, blocks1d.myslice])
-                 if blocks1d.blockcomm.size > 1 else n_mG)
+        n_sub = np.ascontiguousarray(
+            n_mG[:, blocks1d.myslice]
+            if blocks1d.blockcomm.size > 1 else n_mG)
         nx_mG = np.empty_like(n_sub)
         for omega, chi0_GG in zip(wd.omega_w, chi0_wGG):
             x_m = (1 / (omega + deps1_m) - 1 / (omega - deps2_m))
@@ -180,7 +186,7 @@ class Hermitian(IntegralTask):
             deps_m += self.eshift * np.sign(deps_m)
 
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
-        nc_mG = n_mG.conj()
+        nc_mG = np.ascontiguousarray(n_mG.conj())
         deps2_m = deps_m**2
         abs2deps_m = 2.0 * np.abs(deps_m)
         if blocks1d.blockcomm.size == 1:
@@ -190,7 +196,7 @@ class Hermitian(IntegralTask):
                 np.multiply(nc_mG, x_m[:, np.newaxis], out=nx_mG)
                 rk(-1.0, nx_mG, 1.0, chi0_wGG[w], 'n')
         else:
-            n_sub = n_mG[:, blocks1d.myslice]
+            n_sub = np.ascontiguousarray(n_mG[:, blocks1d.myslice])
             nx_mG = np.empty_like(n_sub)
             for w, omega in enumerate(wd.omega_w):
                 x_m = abs2deps_m / (omega.imag**2 + deps2_m)
@@ -210,10 +216,22 @@ class Hilbert(IntegralTask):
         self._buf_w: list[np.ndarray] = []
         self._buf_bytes = 0
         self._max_buf_bytes = 32 * 1024 * 1024
+        self._buf_target: tuple[object, object] | None = None
+
+    def _reset_buf(self) -> None:
+        self._buf_n.clear()
+        self._buf_o.clear()
+        self._buf_w.clear()
+        self._buf_bytes = 0
+        self._buf_target = None
 
     def accumulate(self, wd, n_mG, deps_m, chi0_wGG):
         if len(deps_m) == 0:
             return
+        if self._buf_target is not None and (
+                self._buf_target[0] is not wd or
+                self._buf_target[1] is not chi0_wGG):
+            self.finish(self._buf_target[0], self._buf_target[1])
         if self.eshift:
             deps_eff = deps_m + self.eshift * np.sign(deps_m)
         else:
@@ -231,6 +249,7 @@ class Hilbert(IntegralTask):
         else:
             n_sub = np.array(n_mG, copy=True)
 
+        self._buf_target = (wd, chi0_wGG)
         self._buf_n.append(n_sub)
         self._buf_o.append(o_m)
         self._buf_w.append(w_m)
@@ -240,6 +259,7 @@ class Hilbert(IntegralTask):
 
     def finish(self, wd, chi0_wGG):
         if not self._buf_n:
+            self._buf_target = None
             return
         if len(self._buf_n) == 1:
             n_all = self._buf_n[0]
@@ -249,10 +269,7 @@ class Hilbert(IntegralTask):
             n_all = np.concatenate(self._buf_n, axis=0)
             o_all = np.concatenate(self._buf_o, axis=0)
             w_all = np.concatenate(self._buf_w, axis=0)
-        self._buf_n.clear()
-        self._buf_o.clear()
-        self._buf_w.clear()
-        self._buf_bytes = 0
+        self._reset_buf()
         self._run_prepared(wd, n_all, o_all, w_all, chi0_wGG)
 
     # @timer('CHI_0 spectral function update (new)')
@@ -450,6 +467,15 @@ class HilbertOpticalLimit(IntegralTask):
         self._buf_p2: list[np.ndarray] = []
         self._buf_bytes = 0
         self._max_buf_bytes = 32 * 1024 * 1024
+        self._buf_target: tuple[object, object] | None = None
+
+    def _reset_buf(self) -> None:
+        self._buf_n.clear()
+        self._buf_w.clear()
+        self._buf_p1.clear()
+        self._buf_p2.clear()
+        self._buf_bytes = 0
+        self._buf_target = None
 
     def _prepare(self, wd, n_mG, deps_m, *, copy_n: bool):
         if len(deps_m) == 0:
@@ -460,7 +486,7 @@ class HilbertOpticalLimit(IntegralTask):
             deps_eff = deps_m
         o_m = np.abs(deps_eff)
         w_m = wd.get_floor_index(o_m)
-        valid = w_m + 1 < wd.wmax
+        valid = (w_m >= 0) & (w_m + 1 < wd.wmax)
         if not np.any(valid):
             return None
         if not np.all(valid):
@@ -493,10 +519,15 @@ class HilbertOpticalLimit(IntegralTask):
         return n_mG, w_m, p1_m, p2_m
 
     def accumulate(self, wd, n_mG, deps_m, chi0_wxvG):
+        if self._buf_target is not None and (
+                self._buf_target[0] is not wd or
+                self._buf_target[1] is not chi0_wxvG):
+            self.finish(self._buf_target[0], self._buf_target[1])
         prep = self._prepare(wd, n_mG, deps_m, copy_n=True)
         if prep is None:
             return
         n_sub, w_m, p1_m, p2_m = prep
+        self._buf_target = (wd, chi0_wxvG)
         self._buf_n.append(n_sub)
         self._buf_w.append(w_m)
         self._buf_p1.append(p1_m)
@@ -507,6 +538,7 @@ class HilbertOpticalLimit(IntegralTask):
 
     def finish(self, wd, chi0_wxvG):
         if not self._buf_n:
+            self._buf_target = None
             return
         if len(self._buf_n) == 1:
             n_all = self._buf_n[0]
@@ -518,11 +550,7 @@ class HilbertOpticalLimit(IntegralTask):
             w_all = np.concatenate(self._buf_w, axis=0)
             p1_all = np.concatenate(self._buf_p1, axis=0)
             p2_all = np.concatenate(self._buf_p2, axis=0)
-        self._buf_n.clear()
-        self._buf_w.clear()
-        self._buf_p1.clear()
-        self._buf_p2.clear()
-        self._buf_bytes = 0
+        self._reset_buf()
         self._run_prepared(n_all, w_all, p1_all, p2_all, chi0_wxvG)
 
     # @timer('CHI_0 optical limit hilbert-update')
@@ -534,7 +562,7 @@ class HilbertOpticalLimit(IntegralTask):
             return
         o_m = np.abs(deps_m)
         w_m = wd.get_floor_index(o_m)
-        valid = w_m + 1 < wd.wmax
+        valid = (w_m >= 0) & (w_m + 1 < wd.wmax)
         if not np.any(valid):
             return
         o_m = o_m[valid]

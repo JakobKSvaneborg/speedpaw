@@ -110,7 +110,24 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
         Mstop = basis.Mstop
         Mloc = Mstop - Mstart
         Mmax = basis.Mmax
-        if Mloc <= 0 or Mmax <= 0:
+        if Mmax <= 0:
+            self.kpt_comm.sum(nt_sR.data)
+            self.kpt_comm.sum(D_asii.data)
+            self.band_comm.sum(nt_sR.data)
+            self.band_comm.sum(D_asii.data)
+            return
+        if Mloc <= 0:
+            # Band-distributed ranks with Mloc == 0 must still join
+            # density-matrix collectives so populated ranks do not deadlock
+            # and all bands contribute.
+            if self.band_comm.size > 1:
+                if is_nc:
+                    for wfs in wfs_list:
+                        wfs.calculate_noncollinear_density_matrices(
+                            Mstart, Mstop)
+                else:
+                    for wfs in wfs_list:
+                        wfs.calculate_density_matrix()
             self.kpt_comm.sum(nt_sR.data)
             self.kpt_comm.sum(D_asii.data)
             self.band_comm.sum(nt_sR.data)
@@ -149,14 +166,15 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
             has_sparse and
             rest_bytes > lfc_mod._MAX_DENSE_VXMM_BYTES)
 
+        ncomp = 4 if is_nc else self.nspins
         if use_sparse:
             row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
                 basis._get_x_sparse_layout(reverse_x=True))
             sparse_total_elems = Mloc * Mmax + sum(
                 nr * nc for nr, nc in sub_shapes[1:] if nr > 0 and nc > 0)
-            payload_bytes = sparse_total_elems * 8
+            payload_bytes = ncomp * sparse_total_elems * 8
         else:
-            payload_bytes = n_x * Mloc * Mmax * 8
+            payload_bytes = ncomp * n_x * Mloc * Mmax * 8
 
         use_kpt_split = (
             all_have_wfs and
