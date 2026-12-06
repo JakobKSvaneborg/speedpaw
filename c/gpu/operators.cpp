@@ -89,7 +89,9 @@ void operator_dealloc_gpu(int force)
         operator_init_count = 1;
     }
     if (operator_init_count == 1) {
-        gpuFree(operator_buf_gpu);
+        if (operator_has_last) {
+            gpuEventSynchronize(operator_event[2]);
+        }
         if (operator_streams) {
             for (int i=0; i < OPERATOR_NSTREAMS; i++) {
                 gpuStreamSynchronize(operator_stream[i]);
@@ -99,6 +101,7 @@ void operator_dealloc_gpu(int force)
                 gpuEventDestroy(operator_event[i]);
             }
         }
+        gpuFree(operator_buf_gpu);
         operator_init_buffers_gpu();
         return;
     }

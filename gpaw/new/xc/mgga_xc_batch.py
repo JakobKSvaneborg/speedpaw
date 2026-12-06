@@ -36,15 +36,19 @@ class MGGAXCCorrection(GGAXCCorrection):
         tkey = (id(xp), np_packed)
         cached_tables = by_xp.get(tkey)
         if cached_tables is None:
-            ae_tau_p_ng_np = xcc.tau_npg.transpose(1, 0, 2).reshape(
-                np_packed, -1)
-            ps_tau_p_ng_np = xcc.taut_npg.transpose(1, 0, 2).reshape(
-                np_packed, -1)
+            ae_tau_p_ng_np = np.ascontiguousarray(
+                xcc.tau_npg.transpose(1, 0, 2).reshape(np_packed, -1))
+            ps_tau_p_ng_np = np.ascontiguousarray(
+                xcc.taut_npg.transpose(1, 0, 2).reshape(np_packed, -1))
+            ae_tau_p_ng = xp.asarray(ae_tau_p_ng_np)
+            ps_tau_p_ng = xp.asarray(ps_tau_p_ng_np)
+            # Zero-copy transpose views halve host/device memory and transfer
+            # cost; BLAS/cuBLAS matmul natively handles transposed operand B.
             cached_tables = (
-                xp.asarray(ae_tau_p_ng_np),
-                xp.asarray(ae_tau_p_ng_np.T.copy()),
-                xp.asarray(ps_tau_p_ng_np),
-                xp.asarray(ps_tau_p_ng_np.T.copy()),
+                ae_tau_p_ng,
+                ae_tau_p_ng.T,
+                ps_tau_p_ng,
+                ps_tau_p_ng.T,
             )
             by_xp[tkey] = cached_tables
         (self.ae_tau_p_ng, self.ae_tau_ng_p,
