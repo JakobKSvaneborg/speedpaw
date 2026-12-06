@@ -134,10 +134,12 @@ class FixedStrideIFFTCache:
         if self.max_bytes <= 0 or nbytes <= 0 or nbytes > self.max_bytes:
             return False
         # Ensure the cached run owns its backing buffer (never pins a larger
-        # uncharged parent allocation).
+        # uncharged parent allocation) and cannot be mutated via returned
+        # read-only views.
         if arr.base is not None or not arr.flags.c_contiguous:
             arr = arr.copy()
             nbytes = int(arr.nbytes)
+        arr.setflags(write=False)
 
         # Detach any overwritten keys from older runs; drop older runs that
         # become completely shadowed so memory stays tightly accounted.
@@ -245,12 +247,7 @@ class FixedStrideIFFTCache:
         # Fast path 1: all missing bands also miss IBZ cache
         if len(need_ifft) == n_miss:
             if is_identity:
-                ut_bz_miss = (
-                    out[:n_miss]
-                    if (out is not None and out.shape[0] >= n_miss
-                        and out.base is None and out.flags.c_contiguous
-                        and out.shape[0] == n_miss)
-                    else gs.gd.empty(n_miss, gs.dtype))
+                ut_bz_miss = gs.gd.empty(n_miss, gs.dtype)
                 pos = 0
                 for r0, r1 in self._contiguous_runs(need_ifft):
                     cnt = r1 - r0
@@ -261,7 +258,7 @@ class FixedStrideIFFTCache:
                     pos += cnt
                 self._put_run(
                     bz_keys, ut_bz_miss, is_bz=True, register_ibz=True)
-                if out is not None and out[:n_miss] is not ut_bz_miss:
+                if out is not None:
                     out[:n_miss] = ut_bz_miss
                     return out[:n_miss]
                 return ut_bz_miss
@@ -348,7 +345,10 @@ class FixedStrideIFFTCache:
         found = self._lookup_band(key)
         if found is not None:
             self.hits += 1
-            return found[2]
+            _, off, arr = found
+            if self.stride == 1:
+                return arr[off:off + 1]
+            return arr
 
         self.misses += 1
         ibz_tag = (self.state_id, spin, ik, block_idx)
@@ -357,7 +357,9 @@ class FixedStrideIFFTCache:
                      if ibz_key is not None else None)
 
         if found_ibz is not None:
-            ut_ibz = found_ibz[2]
+            _, ibz_off, ibz_arr = found_ibz
+            ut_ibz = (ibz_arr[ibz_off:ibz_off + 1]
+                      if self.stride == 1 else ibz_arr)
         else:
             kpt = gs.kpt_ks[ik][spin]
             nbands_tot = len(kpt.eps_n)
@@ -374,7 +376,13 @@ class FixedStrideIFFTCache:
 
         if is_identity:
             ut_bz = ut_ibz
-            self._put_run([key], ut_bz, is_bz=True, register_ibz=True)
+            if found_ibz is not None and self.stride == 1:
+                stored = self._put_run(
+                    [key], ut_bz, is_bz=True, register_ibz=True)
+                if stored:
+                    return self._lookup_band(key)[2]
+            else:
+                self._put_run([key], ut_bz, is_bz=True, register_ibz=True)
         else:
             ut_bz = ibz2bz.map_pseudo_waves(ut_ibz)
             self.map_calls += 1

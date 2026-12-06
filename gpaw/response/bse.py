@@ -555,15 +555,18 @@ class BSEBackend:
         v_kmn = soc.eigenvectors()
         return SpinorData(self.con_m, self.val_m, e_km, f_km, v_kmn, soc_tol)
 
-    def _create_bse_kpt_caches(self):
+    def _create_bse_kpt_caches(self, max_cache_bytes: int | None = None):
         """Create bounded IBZ/BZ wavefunction caches for direct kernel."""
         from gpaw.response.pair import KPoint, KPointPairFactory
 
         local_ranks = _get_local_ranks(self.context.comm)
         self._max_fft_bytes = min(
             32 * 1024**2, (512 * 1024**2) // max(1, local_ranks))
-        max_cache_bytes = min(256 * 1024**2,
-                              (2 * 1024**3) // max(1, local_ranks))
+        if max_cache_bytes is None:
+            max_cache_bytes = min(256 * 1024**2,
+                                  (2 * 1024**3) // max(1, local_ranks))
+        else:
+            max_cache_bytes = max(0, int(max_cache_bytes))
         ibz_ut_cache: OrderedDict[tuple[int, int, int, int],
                                   tuple[np.ndarray, int]] = OrderedDict()
         ibz_bytes = 0
@@ -629,8 +632,11 @@ class BSEBackend:
 
             kpt_obj = KPoint(s, K, n1, n2, n2 - n1, n1, n2,
                              ut_nR, eps_n, f_n, P_ani, k_c)
-            ut_own_bytes = 0 if ut_nR is ut_ik_nR else ut_nR.nbytes
-            kpt_bytes = ut_own_bytes + sum(P.nbytes for P in P_ani)
+            # Charge ut_nR.nbytes unconditionally so IBZ eviction cannot
+            # leave uncharged live arrays in bz_kpt_cache and oversized
+            # entries never bypass max_cache_bytes.
+            ut_own_bytes = int(ut_nR.nbytes)
+            kpt_bytes = ut_own_bytes + sum(int(P.nbytes) for P in P_ani)
             while ibz_bytes + bz_bytes + kpt_bytes > max_cache_bytes:
                 if bz_kpt_cache:
                     _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
@@ -645,6 +651,9 @@ class BSEBackend:
                 bz_bytes += kpt_bytes
             return kpt_obj
 
+        get_kpt._ibz_ut_cache = ibz_ut_cache
+        get_kpt._bz_kpt_cache = bz_kpt_cache
+        get_kpt._max_cache_bytes = max_cache_bytes
         return get_kpt
 
     def _prepare_pair_densities(self, optical, irreducible=False):
@@ -967,10 +976,15 @@ class BSEBackend:
                 can_batch_fft = (
                     pair_calc.blockcomm.size == 1
                     and qpd_q.gd.comm.size == 1
+                    and qpd_q.dtype == np.complex128
                     and getattr(qpd_q, 'blocksize', None) is None
                     and hasattr(qpd_q, '_get_batch_fftplans')
                     and hasattr(qpd_q, 'max_fft_batch_size')
                     and nG > 0)
+                if can_batch_fft:
+                    _mb = qpd_q.max_fft_batch_size()
+                    _pl = qpd_q._get_batch_fftplans(_mb if _mb > 1 else None)
+                    can_batch_fft = bool(_pl.tmp_R.flags.c_contiguous)
                 for b0 in range(0, len(k_items), B_k):
                     k_chunk = k_items[b0:b0 + B_k]
                     cur_k = len(k_chunk)
@@ -1276,7 +1290,9 @@ class BSEBackend:
         can_c_gather = (
             gather_fn is not None
             and tmp_Q_2d.dtype == np.complex128
-            and tmp_Q_2d.flags.c_contiguous)
+            and tmp_Q_2d.dtype.isnative
+            and tmp_Q_2d.flags.c_contiguous
+            and tmp_Q_2d.flags.aligned)
 
         pending = []
         pos = 0
@@ -1291,12 +1307,18 @@ class BSEBackend:
                 else:
                     plans.fft()
             for (out_arr, I_G_arr, n0, n1_c, m0, m1_c, b0, b1) in pending:
+                dst_slice = out_arr[n0:n1_c, m0:m1_c]
                 if (can_c_gather
-                        and out_arr.dtype == np.complex128
-                        and I_G_arr.dtype in (np.int32, np.int64)):
+                        and dst_slice.dtype == np.complex128
+                        and dst_slice.dtype.isnative
+                        and dst_slice.flags.aligned
+                        and I_G_arr.dtype in (np.int32, np.int64)
+                        and I_G_arr.dtype.isnative
+                        and I_G_arr.flags.aligned
+                        and not np.shares_memory(tmp_Q_2d, dst_slice)
+                        and not np.shares_memory(I_G_arr, dst_slice)):
                     gather_fn(
-                        tmp_Q_2d[b0:b1], I_G_arr, dv,
-                        out_arr[n0:n1_c, m0:m1_c])
+                        tmp_Q_2d[b0:b1], I_G_arr, dv, dst_slice)
                 else:
                     out_arr[n0:n1_c, m0:m1_c] = (
                         tmp_Q_2d[b0:b1, I_G_arr].reshape(
@@ -1311,15 +1333,9 @@ class BSEBackend:
                 if n1_len == 0 or n2_len == 0:
                     continue
                 I_G_arr = np.ascontiguousarray(I_G)
-                ut1_conj = getattr(kpt1, '_ut_conj_cache', None)
-                if ut1_conj is None:
-                    ut1_conj = kpt1.ut_nR[:n1_len].conj()
-                    try:
-                        kpt1._ut_conj_cache = ut1_conj
-                    except AttributeError:
-                        pass
-                else:
-                    ut1_conj = ut1_conj[:n1_len]
+                # Keep conjugated wavefunctions transient so cached KPoint
+                # objects never retain uncharged memory.
+                ut1_conj = kpt1.ut_nR[:n1_len].conj()
 
                 if n2_len <= max_batch:
                     n0 = 0
@@ -1416,17 +1432,12 @@ class BSEBackend:
         n_chunk = max(1, max_pairs // n2_len)
 
         with self.context.timer('Calculate pair-densities'):
-            ut1_conj = getattr(kpt1, '_ut_conj_cache', None)
-            if ut1_conj is None:
-                ut1_conj = kpt1.ut_nR[:n1_len].conj()
-                try:
-                    kpt1._ut_conj_cache = ut1_conj
-                except AttributeError:
-                    pass
-            else:
-                ut1_conj = ut1_conj[:n1_len]
+            # Keep conjugated wavefunctions transient so cached KPoint
+            # objects never retain uncharged memory.
+            ut1_conj = kpt1.ut_nR[:n1_len].conj()
             use_direct_fft = (
                 qpd.gd.comm.size == 1
+                and qpd.dtype == np.complex128
                 and getattr(qpd, 'blocksize', None) is None
                 and hasattr(qpd, '_get_batch_fftplans')
                 and hasattr(qpd, 'max_fft_batch_size'))
@@ -1437,18 +1448,31 @@ class BSEBackend:
                 max_batch = qpd.max_fft_batch_size()
                 if max_batch > 1:
                     plans = qpd._get_batch_fftplans(max_batch)
+                else:
+                    plans = qpd._get_batch_fftplans(None)
+                if not plans.tmp_R.flags.c_contiguous:
+                    use_direct_fft = False
+            if use_direct_fft:
+                if max_batch > 1:
                     tmp_R = plans.tmp_R
                     tmp_Q_2d = plans.tmp_Q.reshape(max_batch, -1)
                 else:
-                    plans = qpd._get_batch_fftplans(None)
                     tmp_R = plans.tmp_R[np.newaxis]
                     tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
                 use_c_gather = (
                     gather_fn is not None
                     and tmp_Q_2d.dtype == np.complex128
+                    and tmp_Q_2d.dtype.isnative
                     and tmp_Q_2d.flags.c_contiguous
+                    and tmp_Q_2d.flags.aligned
                     and rho_nnG.dtype == np.complex128
-                    and I_G_arr.dtype in (np.int32, np.int64))
+                    and rho_nnG.dtype.isnative
+                    and rho_nnG.flags.aligned
+                    and I_G_arr.dtype in (np.int32, np.int64)
+                    and I_G_arr.dtype.isnative
+                    and I_G_arr.flags.aligned
+                    and not np.shares_memory(tmp_Q_2d, rho_nnG)
+                    and not np.shares_memory(I_G_arr, rho_nnG))
                 if n2_len <= max_batch:
                     n_chunk_d = max(1, max_batch // n2_len)
                     for n0 in range(0, n1_len, n_chunk_d):

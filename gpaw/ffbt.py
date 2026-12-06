@@ -1,4 +1,3 @@
-from functools import lru_cache
 from math import factorial as fac
 
 import numpy as np
@@ -145,27 +144,6 @@ def ffbt(l, f_g, r_g, k_q):
         assert np.allclose(k_q[1:] - k_q[:-1], dk)
 
     # Perform the transform
-    if not np.iscomplexobj(f_g):
-        f_real = np.asarray(f_g, dtype=np.float64)
-        r_real = np.asarray(r_g, dtype=np.float64)
-        X = np.empty((l + 1, len(r_real)), dtype=np.float64)
-        X[0] = r_real * f_real
-        for m in range(1, l + 1):
-            X[m] = X[m - 1] * r_real
-        # Real-input batched rfft of length 2Q gives the exact first Q
-        # positive-frequency bins of np.fft.fft(..., 2Q) in half the work.
-        F = np.fft.rfft(X, n=2 * Q, axis=-1)[:, :Q]
-        g_q = np.zeros(Q, dtype=np.float64)
-        for m in range(l + 1):
-            c = c_lm[l][m]
-            km = 1.0 if m == 0 else k_q**m
-            if c.imag != 0.0:
-                g_q += km * (-c.imag * F[m].imag)
-            else:
-                g_q += km * (c.real * F[m].real)
-        g_q *= dr
-        return g_q
-
     g_q = np.zeros(Q)
     for m in range(l + 1):
         g_q += (k_q**m *
@@ -264,17 +242,12 @@ class FourierBesselTransformer:
         return prefactor * np.dot(self.r_g**(2 * l + 2), f_g)
 
 
-@lru_cache(maxsize=16)
-def _get_fourier_bessel_transformer(rcut: float, N: int):
-    return FourierBesselTransformer(rcut, N)
-
-
 def rescaled_fourier_bessel_transform(spline, N=2**10):
     """Calculate rescaled Fourier-Bessel transform in spline representation."""
     # Fourier transform the spline, sampling it on a uniform grid
     rcut = 50.0  # Why not spline.get_cutoff() * 2 or similar?
     assert spline.get_cutoff() <= rcut
-    transformer = _get_fourier_bessel_transformer(rcut, int(N))
+    transformer = FourierBesselTransformer(rcut, N)
     f_q = transformer.rescaled_transform(spline)
 
     # Return spline representation of the transform

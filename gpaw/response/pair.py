@@ -255,6 +255,7 @@ class ActualPairDensityCalculator:
             if myblocksize > 0 and nG > 0:
                 use_direct_fft = (
                     qpd.gd.comm.size == 1
+                    and qpd.dtype == np.complex128
                     and getattr(qpd, 'blocksize', None) is None
                     and hasattr(qpd, '_get_batch_fftplans')
                     and hasattr(qpd, 'max_fft_batch_size'))
@@ -272,21 +273,35 @@ class ActualPairDensityCalculator:
                 use_c_gather = (
                     gather_fn is not None
                     and qpd.dtype == np.complex128
-                    and Q_G_arr.dtype in (np.int32, np.int64))
+                    and n_local_nmG.dtype == np.complex128
+                    and n_local_nmG.dtype.isnative
+                    and n_local_nmG.flags.aligned
+                    and Q_G_arr.dtype in (np.int32, np.int64)
+                    and Q_G_arr.dtype.isnative
+                    and Q_G_arr.flags.aligned)
                 if use_direct_fft:
                     max_batch = qpd.max_fft_batch_size()
                     if max_batch > 1:
                         plans = qpd._get_batch_fftplans(max_batch)
+                    else:
+                        plans = qpd._get_batch_fftplans(None)
+                    if not plans.tmp_R.flags.c_contiguous:
+                        use_direct_fft = False
+                if use_direct_fft:
+                    if max_batch > 1:
                         tmp_R = plans.tmp_R
                         tmp_Q_2d = plans.tmp_Q.reshape(max_batch, -1)
                     else:
-                        plans = qpd._get_batch_fftplans(None)
                         tmp_R = plans.tmp_R[np.newaxis]
                         tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
                     use_c_gather = (
                         use_c_gather
                         and tmp_Q_2d.dtype == np.complex128
-                        and tmp_Q_2d.flags.c_contiguous)
+                        and tmp_Q_2d.dtype.isnative
+                        and tmp_Q_2d.flags.c_contiguous
+                        and tmp_Q_2d.flags.aligned
+                        and not np.shares_memory(tmp_Q_2d, n_local_nmG)
+                        and not np.shares_memory(Q_G_arr, n_local_nmG))
                     if myblocksize <= max_batch:
                         n_chunk = max(1, max_batch // myblocksize)
                         for j0 in range(0, Bn, n_chunk):
@@ -558,6 +573,7 @@ class ActualPairDensityCalculator:
         if myblocksize > 0:
             use_direct_fft = (
                 qpd.gd.comm.size == 1
+                and qpd.dtype == np.complex128
                 and getattr(qpd, 'blocksize', None) is None
                 and hasattr(qpd, '_get_batch_fftplans')
                 and hasattr(qpd, 'max_fft_batch_size'))
@@ -565,10 +581,15 @@ class ActualPairDensityCalculator:
                 max_batch = qpd.max_fft_batch_size()
                 if max_batch > 1:
                     plans = qpd._get_batch_fftplans(max_batch)
+                else:
+                    plans = qpd._get_batch_fftplans(None)
+                if not plans.tmp_R.flags.c_contiguous:
+                    use_direct_fft = False
+            if use_direct_fft:
+                if max_batch > 1:
                     tmp_R = plans.tmp_R
                     tmp_Q_2d = plans.tmp_Q.reshape(max_batch, -1)
                 else:
-                    plans = qpd._get_batch_fftplans(None)
                     tmp_R = plans.tmp_R[np.newaxis]
                     tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
                 for m0 in range(0, myblocksize, max_batch):

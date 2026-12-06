@@ -46,7 +46,9 @@ class BodySymmetryOperators:
                 and isinstance(A_wGG, np.ndarray)
                 and A_wGG.ndim == 3
                 and A_wGG.dtype == np.complex128
+                and A_wGG.dtype.isnative
                 and A_wGG.flags.c_contiguous
+                and A_wGG.flags.aligned
                 and A_wGG.flags.writeable):
             batch_fn(A_wGG, self._G_sG_i32, self._sign_s_i32)
             return

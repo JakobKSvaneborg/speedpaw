@@ -70,7 +70,8 @@ def test_fftw_lazy_directions_weak_cache_subplan_and_wisdom(monkeypatch):
         ref_rq = np.fft.rfftn(rlive[:3], axes=(-3, -2, -1))
         assert np.allclose(rplan.tmp_Q[:3], ref_rq, atol=1e-13)
 
-        # 2. Lazy MEASURE preserves pre-filled buffers and matches ESTIMATE
+        # 2. Lazy MEASURE preserves pre-filled buffers (including real padding)
+        # and matches ESTIMATE
         monkeypatch.setattr(fftw.FFTWPlans, '_overwrite_flags', None)
         p_mea = fftw.FFTWPlans((16, 16, 16), complex, flags=fftw.MEASURE)
         p_est = fftw.FFTWPlans((16, 16, 16), complex, flags=fftw.ESTIMATE)
@@ -85,6 +86,22 @@ def test_fftw_lazy_directions_weak_cache_subplan_and_wisdom(monkeypatch):
         p_est.ifft()
         assert np.allclose(p_mea.tmp_R, p_est.tmp_R, atol=1e-13)
         assert np.allclose(p_mea.tmp_R / arr.size, arr, atol=1e-13)
+
+        # Real-grid lazy MEASURE preserves full tmp_Q backing buffer (with pad)
+        rp_mea = fftw.FFTWPlans((16, 16, 16), float, flags=fftw.MEASURE)
+        rp_est = fftw.FFTWPlans((16, 16, 16), float, flags=fftw.ESTIMATE)
+        rarr = rng.normal(size=(16, 16, 16))
+        rp_mea.tmp_R[:] = rarr
+        rp_est.tmp_R[:] = rarr
+        pad_view = rp_mea.tmp_Q.view(float)[..., 16:]
+        pad_sentinel = rng.normal(size=pad_view.shape)
+        pad_view[:] = pad_sentinel
+        rp_mea._ensure_fftplan(preserve_buffers=True)
+        assert np.array_equal(rp_mea.tmp_R, rarr)
+        assert np.array_equal(rp_mea.tmp_Q.view(float)[..., 16:], pad_sentinel)
+        rp_mea.fft()
+        rp_est.fft()
+        assert np.allclose(rp_mea.tmp_Q, rp_est.tmp_Q, atol=1e-13)
 
         # Large / batched grids preserve MEASURE when _overwrite_flags is None
         p_large = fftw.create_plans((32, 32, 32), complex,
@@ -180,6 +197,28 @@ def test_ibz2bz_map_pseudo_waves_out_and_gather_fft_scaled():
     assert np.all(big[:, :, :2] == 0.0)
     assert np.all(big[:, :, 37:] == 0.0)
 
+    # C helpers reject overlapping and byte-swapped arrays cleanly
+    with pytest.raises(ValueError):
+        cgpaw.gather_fft_scaled(src, idx32, dv, src[:, :35])
+    swapped_src = src.byteswap().view(src.dtype.newbyteorder())
+    with pytest.raises(ValueError):
+        cgpaw.gather_fft_scaled(swapped_src, idx32, dv, out_contig)
+
+    m_rot = IBZ2BZMap(
+        ik_c=np.zeros(3), U_cc=U_rot, b_a=np.array([0]),
+        R_aii=[], time_reversal=True, spos_ac=np.zeros((1, 3)),
+        k_c=np.zeros(3))
+    ut_c = rng.normal(size=(3, *N_c)) + 1j * rng.normal(size=(3, *N_c))
+    perm = m_rot._get_grid_permutation(N_c)
+    with pytest.raises(ValueError):
+        cgpaw.map_pseudo_waves_gather(
+            ut_c.reshape(3, -1), perm, ut_c.reshape(3, -1), 1)
+    # Python wrapper falls back cleanly on byte-swapped inputs
+    ut_swap = ut_c.byteswap().view(ut_c.dtype.newbyteorder())
+    assert np.allclose(
+        m_rot.map_pseudo_waves(ut_swap), m_rot.map_pseudo_waves(ut_c),
+        atol=1e-14)
+
 
 @pytest.mark.response
 def test_ifft_cache_run_eviction_and_duplicate_bands(gpw_files):
@@ -195,16 +234,27 @@ def test_ifft_cache_run_eviction_and_duplicate_bands(gpw_files):
     ut_03 = cache.get_band_slice(gs, 0, 0, 0, 3)
     assert cache.nbytes == band_bytes * 3
     assert len(cache._runs) == 1
+    assert not ut_03.flags.writeable
 
-    # Zero-copy slice hit when out is None
+    # Zero-copy slice hit when out is None (must remain read-only)
     ut_13 = cache.get_band_slice(gs, 0, 0, 1, 3)
     assert np.shares_memory(ut_13, ut_03)
+    assert not ut_13.flags.writeable
     assert np.allclose(ut_13, ut_03[1:3], atol=1e-14)
+    with pytest.raises(ValueError):
+        ut_13[0, 0, 0, 0] = 0.0
 
-    # out= writes into caller buffer
+    # Stride-1 get_block() after multi-band caching must slice only block 1!
+    blk1 = cache.get_block(gs, 0, 0, 1)
+    assert blk1.shape[0] == 1
+    assert not blk1.flags.writeable
+    assert np.allclose(blk1[0], ut_03[1], atol=1e-14)
+
+    # out= writes into caller buffer and keeps caller buffer writable
     buf = gs.gd.empty(2, gs.dtype)
     ut_13_out = cache.get_band_slice(gs, 0, 0, 1, 3, out=buf)
     assert np.shares_memory(ut_13_out, buf)
+    assert ut_13_out.flags.writeable
     assert np.allclose(ut_13_out, ut_03[1:3], atol=1e-14)
 
     # Adding a 2-band run evicts the 3-band run atomically (no leftover keys)
@@ -219,6 +269,46 @@ def test_ifft_cache_run_eviction_and_duplicate_bands(gpw_files):
     assert np.allclose(ut_dup[0], ut_dup[2], atol=1e-14)
     assert np.allclose(ut_dup[1], ut_03[1], atol=1e-14)
     assert np.allclose(ut_dup[3], ut_03[2], atol=1e-14)
+
+
+@pytest.mark.response
+def test_bse_kpt_cache_respects_rss_budget(gpw_files):
+    from gpaw.response.pair import KPointPairFactory
+    gpw = gpw_files['si_pw']
+    bse = BSE(
+        gpw, ecut=30, valence_bands=[2, 3], conduction_bands=[4, 5],
+        nbands=8, eshift=0.0, mode='BSE', integrate_gamma='sphere',
+        comm=serial_comm, txt=None)
+    kpf = KPointPairFactory(gs=bse.gs, context=bse.context)
+
+    # Tight 1 MiB budget AND ultra-tight 2-entry budget to exercise both
+    # oversized rejection and IBZ->BZ eviction accounting on identity K-points.
+    probe = kpf.get_k_point(0, 0, 0, 4)
+    entry_bytes = int(probe.ut_nR.nbytes) + sum(
+        int(P.nbytes) for P in probe.P_ani)
+    for cap in (1024 * 1024, max(1, entry_bytes // 2), entry_bytes * 2):
+        get_kpt = bse._create_bse_kpt_caches(max_cache_bytes=cap)
+        for K in range(len(bse.kd.bzk_kc)):
+            for n1, n2 in ((0, 4), (4, 8)):
+                kpt = get_kpt(kpf, 0, K, n1, n2)
+                assert not hasattr(kpt, '_ut_conj_cache')
+
+                # Count actual live unique array bytes held in both caches
+                seen_ids: set[int] = set()
+                live_bytes = 0
+                for arr, _ in get_kpt._ibz_ut_cache.values():
+                    if id(arr) not in seen_ids:
+                        seen_ids.add(id(arr))
+                        live_bytes += int(arr.nbytes)
+                for kobj, _ in get_kpt._bz_kpt_cache.values():
+                    if id(kobj.ut_nR) not in seen_ids:
+                        seen_ids.add(id(kobj.ut_nR))
+                        live_bytes += int(kobj.ut_nR.nbytes)
+                    for P in kobj.P_ani:
+                        if id(P) not in seen_ids:
+                            seen_ids.add(id(P))
+                            live_bytes += int(P.nbytes)
+                assert live_bytes <= cap
 
 
 def test_mpa_contract_hw_vectorized_parity_and_edge_cases():
@@ -331,7 +421,7 @@ def test_symmetrize_wgg_batch_dielectric_solve_and_ffbt():
         symop.get_M_vv(cell, icell_cv=np.linalg.inv(cell).T),
         M_ref, atol=1e-14)
 
-    # 4. ffbt batched rfft vs original complex fft formula
+    # 4. ffbt exactness sanity check
     N = 256
     Q = 512
     dr = 10.0 / N
@@ -345,8 +435,7 @@ def test_symmetrize_wgg_batch_dielectric_solve_and_ffbt():
             ref += (k_q**m
                     * np.fft.fft(c_lm[l][m] * r_g**(m + 1) * f_g, 2 * Q)
                     [:Q].real) * dr
-        assert np.max(np.abs(got - ref)) <= 1e-9 * max(
-            1.0, float(np.max(np.abs(ref))))
+        assert np.allclose(got, ref, rtol=1e-13, atol=1e-13)
     sp = Spline.from_data(1, 5.0, np.exp(-np.linspace(0, 5, 50)**2))
     ksp = rescaled_fourier_bessel_transform(sp, N=256)
     assert np.isfinite(ksp(0.0))

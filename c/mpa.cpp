@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -514,21 +515,11 @@ static inline bool mpa_batch_inv_real_checked(const double* __restrict__ d_arr,
     npy_intp k = 0;
     for (; k + 15 < mc; k += 16)
     {
-        alignas(64) double p01[4], p23[4], p0123[4];
         bool safe = true;
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < 16; j++)
         {
-            double d0 = d_arr[k + j];
-            double d1 = d_arr[k + 4 + j];
-            double d2 = d_arr[k + 8 + j];
-            double d3 = d_arr[k + 12 + j];
-            double a = d0 * d1;
-            double b = d2 * d3;
-            p01[j] = a;
-            p23[j] = b;
-            p0123[j] = a * b;
-            if (!(d0 > 1e-70 && d0 < 1e70 && d1 > 1e-70 && d1 < 1e70 &&
-                  d2 > 1e-70 && d2 < 1e70 && d3 > 1e-70 && d3 < 1e70))
+            double dv = d_arr[k + j];
+            if (!(dv > 1e-70 && dv < 1e70))
                 safe = false;
         }
         if (safe)
@@ -536,13 +527,19 @@ static inline bool mpa_batch_inv_real_checked(const double* __restrict__ d_arr,
             #pragma omp simd
             for (int j = 0; j < 4; j++)
             {
-                double inv_all = 1.0 / p0123[j];
-                double inv01 = p23[j] * inv_all;
-                double inv23 = p01[j] * inv_all;
-                inv_arr[k + j] = d_arr[k + 4 + j] * inv01;
-                inv_arr[k + 4 + j] = d_arr[k + j] * inv01;
-                inv_arr[k + 8 + j] = d_arr[k + 12 + j] * inv23;
-                inv_arr[k + 12 + j] = d_arr[k + 8 + j] * inv23;
+                double d0 = d_arr[k + j];
+                double d1 = d_arr[k + 4 + j];
+                double d2 = d_arr[k + 8 + j];
+                double d3 = d_arr[k + 12 + j];
+                double p01 = d0 * d1;
+                double p23 = d2 * d3;
+                double inv_all = 1.0 / (p01 * p23);
+                double inv01 = p23 * inv_all;
+                double inv23 = p01 * inv_all;
+                inv_arr[k + j] = d1 * inv01;
+                inv_arr[k + 4 + j] = d0 * inv01;
+                inv_arr[k + 8 + j] = d3 * inv23;
+                inv_arr[k + 12 + j] = d2 * inv23;
             }
         }
         else
@@ -562,21 +559,11 @@ static inline bool mpa_batch_inv_real_checked(const double* __restrict__ d_arr,
     }
     for (; k + 7 < mc; k += 8)
     {
-        double p01[2], p23[2], p0123[2];
         bool safe = true;
-        for (int j = 0; j < 2; j++)
+        for (int j = 0; j < 8; j++)
         {
-            double d0 = d_arr[k + j];
-            double d1 = d_arr[k + 2 + j];
-            double d2 = d_arr[k + 4 + j];
-            double d3 = d_arr[k + 6 + j];
-            double a = d0 * d1;
-            double b = d2 * d3;
-            p01[j] = a;
-            p23[j] = b;
-            p0123[j] = a * b;
-            if (!(d0 > 1e-70 && d0 < 1e70 && d1 > 1e-70 && d1 < 1e70 &&
-                  d2 > 1e-70 && d2 < 1e70 && d3 > 1e-70 && d3 < 1e70))
+            double dv = d_arr[k + j];
+            if (!(dv > 1e-70 && dv < 1e70))
                 safe = false;
         }
         if (safe)
@@ -584,13 +571,19 @@ static inline bool mpa_batch_inv_real_checked(const double* __restrict__ d_arr,
             #pragma omp simd
             for (int j = 0; j < 2; j++)
             {
-                double inv_all = 1.0 / p0123[j];
-                double inv01 = p23[j] * inv_all;
-                double inv23 = p01[j] * inv_all;
-                inv_arr[k + j] = d_arr[k + 2 + j] * inv01;
-                inv_arr[k + 2 + j] = d_arr[k + j] * inv01;
-                inv_arr[k + 4 + j] = d_arr[k + 6 + j] * inv23;
-                inv_arr[k + 6 + j] = d_arr[k + 4 + j] * inv23;
+                double d0 = d_arr[k + j];
+                double d1 = d_arr[k + 2 + j];
+                double d2 = d_arr[k + 4 + j];
+                double d3 = d_arr[k + 6 + j];
+                double p01 = d0 * d1;
+                double p23 = d2 * d3;
+                double inv_all = 1.0 / (p01 * p23);
+                double inv01 = p23 * inv_all;
+                double inv23 = p01 * inv_all;
+                inv_arr[k + j] = d1 * inv01;
+                inv_arr[k + 2 + j] = d0 * inv01;
+                inv_arr[k + 4 + j] = d3 * inv23;
+                inv_arr[k + 6 + j] = d2 * inv23;
             }
         }
         else
@@ -1647,6 +1640,44 @@ PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
 }
 
 
+static void array_byte_span(PyArrayObject* arr, uintptr_t& lo, uintptr_t& hi)
+{
+    const int nd = PyArray_NDIM(arr);
+    const npy_intp* dims = PyArray_DIMS(arr);
+    const npy_intp* strides = PyArray_STRIDES(arr);
+    const npy_intp itemsize = PyArray_ITEMSIZE(arr);
+    intptr_t min_off = 0;
+    intptr_t max_off = 0;
+    for (int d = 0; d < nd; d++)
+    {
+        if (dims[d] <= 0)
+        {
+            lo = hi = 0;
+            return;
+        }
+        intptr_t span = (intptr_t)(dims[d] - 1) * (intptr_t)strides[d];
+        if (span < 0)
+            min_off += span;
+        else
+            max_off += span;
+    }
+    uintptr_t base = (uintptr_t)PyArray_DATA(arr);
+    lo = (uintptr_t)((intptr_t)base + min_off);
+    hi = (uintptr_t)((intptr_t)base + max_off + (intptr_t)itemsize);
+}
+
+
+static bool arrays_may_overlap(PyArrayObject* a, PyArrayObject* b)
+{
+    uintptr_t alo, ahi, blo, bhi;
+    array_byte_span(a, alo, ahi);
+    array_byte_span(b, blo, bhi);
+    if (alo == ahi || blo == bhi)
+        return false;
+    return (alo < bhi) && (blo < ahi);
+}
+
+
 PyObject* gather_fft_scaled(PyObject *self, PyObject *args)
 {
     PyArrayObject* src_obj;
@@ -1666,6 +1697,15 @@ PyObject* gather_fft_scaled(PyObject *self, PyObject *args)
     if (!PyArray_ISWRITEABLE(out_obj))
     {
         PyErr_SetString(PyExc_ValueError, "out must be writeable.");
+        return NULL;
+    }
+    if (!PyArray_ISALIGNED(src_obj) || !PyArray_ISALIGNED(idx_obj) ||
+        !PyArray_ISALIGNED(out_obj) ||
+        !PyArray_ISNOTSWAPPED(src_obj) || !PyArray_ISNOTSWAPPED(idx_obj) ||
+        !PyArray_ISNOTSWAPPED(out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Arrays must be aligned and native-endian in gather_fft_scaled.");
         return NULL;
     }
     if (PyArray_TYPE(src_obj) != NPY_COMPLEX128 ||
@@ -1702,6 +1742,13 @@ PyObject* gather_fft_scaled(PyObject *self, PyObject *args)
     if (n0 * n1 != cnt || out_nG != nG)
     {
         PyErr_SetString(PyExc_ValueError, "Dimension mismatch in gather_fft_scaled.");
+        return NULL;
+    }
+    if (arrays_may_overlap(src_obj, out_obj) ||
+        arrays_may_overlap(idx_obj, out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "out must not overlap src or idx in gather_fft_scaled.");
         return NULL;
     }
     if (cnt == 0 || nG == 0)
@@ -1775,6 +1822,15 @@ PyObject* map_pseudo_waves_gather(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "out must be writeable.");
         return NULL;
     }
+    if (!PyArray_ISALIGNED(src_obj) || !PyArray_ISALIGNED(perm_obj) ||
+        !PyArray_ISALIGNED(out_obj) ||
+        !PyArray_ISNOTSWAPPED(src_obj) || !PyArray_ISNOTSWAPPED(perm_obj) ||
+        !PyArray_ISNOTSWAPPED(out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Arrays must be aligned and native-endian in map_pseudo_waves_gather.");
+        return NULL;
+    }
     if (!PyArray_IS_C_CONTIGUOUS(src_obj) ||
         !PyArray_IS_C_CONTIGUOUS(perm_obj) ||
         !PyArray_IS_C_CONTIGUOUS(out_obj))
@@ -1796,9 +1852,11 @@ PyObject* map_pseudo_waves_gather(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Dimension mismatch in map_pseudo_waves_gather.");
         return NULL;
     }
-    if (PyArray_DATA(src_obj) == PyArray_DATA(out_obj))
+    if (arrays_may_overlap(src_obj, out_obj) ||
+        arrays_may_overlap(perm_obj, out_obj))
     {
-        PyErr_SetString(PyExc_ValueError, "src and out must not alias.");
+        PyErr_SetString(PyExc_ValueError,
+                        "out must not overlap src or perm in map_pseudo_waves_gather.");
         return NULL;
     }
     const int stype = PyArray_TYPE(src_obj);
@@ -1891,6 +1949,15 @@ PyObject* symmetrize_wGG_batch(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "A_wGG must be writeable.");
         return NULL;
     }
+    if (!PyArray_ISALIGNED(A_obj) || !PyArray_ISALIGNED(G_obj) ||
+        !PyArray_ISALIGNED(sign_obj) ||
+        !PyArray_ISNOTSWAPPED(A_obj) || !PyArray_ISNOTSWAPPED(G_obj) ||
+        !PyArray_ISNOTSWAPPED(sign_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Arrays must be aligned and native-endian in symmetrize_wGG_batch.");
+        return NULL;
+    }
     if (!PyArray_IS_C_CONTIGUOUS(A_obj) ||
         !PyArray_IS_C_CONTIGUOUS(G_obj) ||
         !PyArray_IS_C_CONTIGUOUS(sign_obj))
@@ -1949,10 +2016,23 @@ PyObject* symmetrize_wGG_batch(PyObject *self, PyObject *args)
     const double inv_nsym = 1.0 / (double)nsym;
 
     #ifdef _OPENMP
-    const bool use_omp = (omp_get_max_threads() > 1 && nw > 1);
+    constexpr size_t MAX_SCRATCH_BYTES = 256ULL * 1024ULL * 1024ULL;
+    const size_t mat_bytes = (size_t)nG2 * sizeof(double_complex);
+    int nthreads = omp_get_max_threads();
+    if ((npy_intp)nthreads > nw)
+        nthreads = (int)nw;
+    if (mat_bytes > 0)
+    {
+        const size_t max_by_mem = MAX_SCRATCH_BYTES / mat_bytes;
+        if (max_by_mem < (size_t)nthreads)
+            nthreads = (int)max_by_mem;
+    }
+    if (nthreads < 1)
+        nthreads = 1;
+    const bool use_omp = (nthreads > 1 && nw > 1);
     #endif
 
-    #pragma omp parallel if(use_omp)
+    #pragma omp parallel if(use_omp) num_threads(nthreads)
     {
         std::vector<double_complex> tmp_buf((size_t)nG2);
         double_complex* tmp_GG = tmp_buf.data();

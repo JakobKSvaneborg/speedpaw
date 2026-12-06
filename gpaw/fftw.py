@@ -336,13 +336,18 @@ class FFTWPlans(FFTPlans):
             with _plan_cache_lock:
                 plan = self._fftplan
                 if plan is None:
-                    saved = None
-                    if preserve_buffers and not (self._flags & ESTIMATE):
-                        saved = self.tmp_R.copy()
-                    plan = cgpaw.FFTWPlan(
-                        self.tmp_R, self.tmp_Q, -1, self._flags)
-                    if saved is not None:
-                        self.tmp_R[:] = saved
+                    # Save full tmp_Q backing buffer (covers both tmp_R and
+                    # real-transform padding) when MEASURE may overwrite it.
+                    saved = (self.tmp_Q.copy()
+                             if (preserve_buffers
+                                 and not (self._flags & ESTIMATE))
+                             else None)
+                    try:
+                        plan = cgpaw.FFTWPlan(
+                            self.tmp_R, self.tmp_Q, -1, self._flags)
+                    finally:
+                        if saved is not None:
+                            self.tmp_Q[:] = saved
                     if not plan:
                         raise RuntimeError(
                             'FFTW failed to create forward plan.')
@@ -355,13 +360,16 @@ class FFTWPlans(FFTPlans):
             with _plan_cache_lock:
                 plan = self._ifftplan
                 if plan is None:
-                    saved = None
-                    if preserve_buffers and not (self._flags & ESTIMATE):
-                        saved = self.tmp_Q.copy()
-                    plan = cgpaw.FFTWPlan(
-                        self.tmp_Q, self.tmp_R, 1, self._flags)
-                    if saved is not None:
-                        self.tmp_Q[:] = saved
+                    saved = (self.tmp_Q.copy()
+                             if (preserve_buffers
+                                 and not (self._flags & ESTIMATE))
+                             else None)
+                    try:
+                        plan = cgpaw.FFTWPlan(
+                            self.tmp_Q, self.tmp_R, 1, self._flags)
+                    finally:
+                        if saved is not None:
+                            self.tmp_Q[:] = saved
                     if not plan:
                         raise RuntimeError(
                             'FFTW failed to create inverse plan.')

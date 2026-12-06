@@ -292,10 +292,18 @@ class IBZ2BZMap:
         if (gather_fn is not None
                 and ut_nR.flags.c_contiguous
                 and utout_nR.flags.c_contiguous
+                and ut_nR.flags.aligned
+                and utout_nR.flags.aligned
+                and i.flags.c_contiguous
+                and i.flags.aligned
+                and ut_nR.dtype.isnative
+                and utout_nR.dtype.isnative
+                and i.dtype.isnative
                 and ut_nR.dtype == utout_nR.dtype
                 and ut_nR.dtype in (np.complex128, np.float64)
-                and i.flags.c_contiguous
-                and i.dtype in (np.int32, np.int64)):
+                and i.dtype in (np.int32, np.int64)
+                and not np.shares_memory(ut_nR, utout_nR)
+                and not np.shares_memory(i, utout_nR)):
             gather_fn(
                 ut_nR.reshape((n, -1)), i, utout_nR.reshape((n, -1)),
                 int(bool(self.time_reversal)))
