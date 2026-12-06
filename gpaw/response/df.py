@@ -116,8 +116,11 @@ class Chi0DysonEquations:
             K_GG = np.diag(K_diag_G)
         else:
             sqrtv_G = v_G**0.5
-            K_GG = Kxc_GG / sqrtv_G / sqrtv_G[:, np.newaxis]
-            K_GG.ravel()[::len(v_G) + 1] += K_diag_G
+            nG = len(v_G)
+            K_GG = np.empty((nG, nG), dtype=complex)
+            np.divide(Kxc_GG, sqrtv_G, out=K_GG)
+            K_GG /= sqrtv_G[:, np.newaxis]
+            K_GG.flat[::nG + 1] += K_diag_G
         return v_G, K_GG
 
     @staticmethod
@@ -214,55 +217,55 @@ class Chi0DysonEquations:
 
         nw_loc = self.wblocks.nlocal
         nG = self.chi0.qpd.ngmax
-        if nw_loc == 0 or nG == 0:
-            vchi0_w = np.empty(nw_loc, dtype=complex)
-            vchi_w = np.empty(nw_loc, dtype=complex)
-            return (self.wblocks.all_gather(vchi0_w),
-                    self.wblocks.all_gather(vchi_w))
-
-        if Kxc_GG is None:
-            v_G, K_diag_G = self._get_coulomb_scaled_kernel_diag(
-                modified=modified)
-            K_GG = None
-        else:
-            v_G, K_GG = self.get_coulomb_scaled_kernel(
-                modified=modified, Kxc_GG=Kxc_GG)
-            K_GG = np.ascontiguousarray(K_GG, dtype=complex)
-            M_GG = np.empty((nG, nG), dtype=complex)
-
-        sqrtv_G = v_G**0.5
-        sqrtv_row = sqrtv_G[np.newaxis, :]
-        sqrtv_col = sqrtv_G[:, np.newaxis]
         vchi0_w = np.empty(nw_loc, dtype=complex)
         vchi_w = np.empty(nw_loc, dtype=complex)
-        rhs = np.empty(nG, dtype=complex)
-        diag_slice = slice(0, nG * nG, nG + 1)
-        use_mmm = (K_GG is not None and nG * nG * nG >= 2_000_000)
-
-        for w, chi0_GG in enumerate(chi0_wGG):
-            # chi0_wGG is a fresh copy, so overwrite in place to avoid extra
-            # (nG, nG) allocations.
-            chi0_GG *= sqrtv_row
-            chi0_GG *= sqrtv_col
-            vchi0_w[w] = chi0_GG[0, 0]
-            rhs[:] = chi0_GG[:, 0]
-            if nG == 1:
-                k00 = K_diag_G[0] if K_GG is None else K_GG[0, 0]
-                vchi_w[w] = rhs[0] / (1.0 - rhs[0] * k00)
-                continue
-            if K_GG is None:
-                chi0_GG *= -K_diag_G[np.newaxis, :]
-                chi0_GG.ravel()[diag_slice] += 1.0
-                vchi_w[w] = np.linalg.solve(chi0_GG, rhs)[0]
+        linalg_err = None
+        if nw_loc > 0 and nG > 0:
+            if Kxc_GG is None:
+                v_G, K_diag_G = self._get_coulomb_scaled_kernel_diag(
+                    modified=modified)
+                K_GG = None
             else:
-                if use_mmm:
-                    mmm(-1.0, np.ascontiguousarray(chi0_GG, dtype=complex),
-                        'N', K_GG, 'N', 0.0, M_GG)
-                else:
-                    np.matmul(chi0_GG, K_GG, out=M_GG)
-                    M_GG *= -1.0
-                M_GG.ravel()[diag_slice] += 1.0
-                vchi_w[w] = np.linalg.solve(M_GG, rhs)[0]
+                v_G, K_GG = self.get_coulomb_scaled_kernel(
+                    modified=modified, Kxc_GG=Kxc_GG)
+                K_GG = np.ascontiguousarray(K_GG, dtype=complex)
+                M_GG = np.empty((nG, nG), dtype=complex)
+
+            sqrtv_G = v_G**0.5
+            sqrtv_row = sqrtv_G[np.newaxis, :]
+            sqrtv_col = sqrtv_G[:, np.newaxis]
+            rhs = np.empty(nG, dtype=complex)
+            diag_slice = slice(0, nG * nG, nG + 1)
+            use_mmm = (K_GG is not None and nG * nG * nG >= 2_000_000)
+
+            try:
+                for w, chi0_GG in enumerate(chi0_wGG):
+                    # chi0_wGG is a fresh copy, so overwrite in place to avoid
+                    # extra (nG, nG) allocations.
+                    chi0_GG *= sqrtv_row
+                    chi0_GG *= sqrtv_col
+                    vchi0_w[w] = chi0_GG[0, 0]
+                    rhs[:] = chi0_GG[:, 0]
+                    if K_GG is None:
+                        chi0_GG *= -K_diag_G[np.newaxis, :]
+                        chi0_GG.ravel()[diag_slice] += 1.0
+                        vchi_w[w] = np.linalg.solve(chi0_GG, rhs)[0]
+                    else:
+                        if use_mmm:
+                            mmm(-1.0,
+                                np.ascontiguousarray(chi0_GG, dtype=complex),
+                                'N', K_GG, 'N', 0.0, M_GG)
+                        else:
+                            np.matmul(chi0_GG, K_GG, out=M_GG)
+                            M_GG *= -1.0
+                        M_GG.ravel()[diag_slice] += 1.0
+                        vchi_w[w] = np.linalg.solve(M_GG, rhs)[0]
+            except np.linalg.LinAlgError as exc:
+                linalg_err = exc
+
+        if self.wblocks.blockcomm.max_scalar(int(linalg_err is not None)):
+            raise (linalg_err if linalg_err is not None
+                   else np.linalg.LinAlgError('Singular matrix'))
 
         return (self.wblocks.all_gather(vchi0_w),
                 self.wblocks.all_gather(vchi_w))
@@ -605,15 +608,20 @@ class CustomizableDielectricFunction(DielectricFunctionData):
         # Invert Ε(q,ω) one frequency at a time to compute Ε_M(q,ω) via a
         # single-RHS linear solve instead of a full matrix inversion.
         eps_w = np.zeros((self.wblocks.nlocal,), complex)
+        linalg_err = None
         if self.wblocks.nlocal > 0:
             nG = self.eps_wGG.shape[1]
-            if nG == 1:
-                eps_w[:] = self.eps_wGG[:, 0, 0]
-            else:
+            if nG > 0:
                 e0 = np.zeros(nG, dtype=complex)
                 e0[0] = 1.0
-                for w, eps_GG in enumerate(self.eps_wGG):
-                    eps_w[w] = 1.0 / np.linalg.solve(eps_GG, e0)[0]
+                try:
+                    for w, eps_GG in enumerate(self.eps_wGG):
+                        eps_w[w] = 1.0 / np.linalg.solve(eps_GG, e0)[0]
+                except np.linalg.LinAlgError as exc:
+                    linalg_err = exc
+        if self.wblocks.blockcomm.max_scalar(int(linalg_err is not None)):
+            raise (linalg_err if linalg_err is not None
+                   else np.linalg.LinAlgError('Singular matrix'))
         eps_W = self.wblocks.all_gather(eps_w)
         return ScalarResponseFunctionSet(self.wd, eps0_W, eps_W)
 

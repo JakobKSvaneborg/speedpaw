@@ -631,3 +631,44 @@ def test_w8_spinpol_scf_parity():
     m = atoms.get_magnetic_moment()
     assert np.isfinite(e)
     assert np.isfinite(m)
+
+
+def test_w8_gershgorin_cancellation_and_cgpaw_trmm_dispatch(monkeypatch):
+    """Audit regression: Gershgorin rounding bound & native cgpaw.trmm_gpu."""
+    from gpaw.new.pwfd import wave_functions as wf_mod
+    import gpaw.cgpaw as cgpaw_mod
+
+    # 1. Sol 12x12 float64 cancellation matrix: min_eig < eps, must not pass
+    nblocks = 12
+    S_bb = np.eye(nblocks, dtype=np.float64)
+    S_bb[4:, 4:] = -8.0 / 7.0
+    np.fill_diagonal(S_bb[4:, 4:], 8.0)
+    eps = np.finfo(np.float64).eps * (nblocks**0.5)
+
+    diag_s_bb = np.diag(S_bb)
+    diag_r = np.real(diag_s_bb)
+    abs_S = np.abs(S_bb)
+    abs_S.ravel()[::nblocks + 1] = 0.0
+    off_sum = abs_S.sum(axis=1)
+    margin = (nblocks + 2) * float(np.finfo(S_bb.dtype).eps) * np.max(
+        np.abs(diag_r) + off_sum)
+    gmin = float(np.min(diag_r - off_sum) - margin)
+    assert gmin < eps
+
+    # 2. Verify _get_gpu_trmm and _gpu_trmm_left use cgpaw.trmm_gpu if present
+    if cupy_is_fake:
+        calls = []
+
+        def _fake_trmm_gpu(m, n, a_ptr, lda, b_ptr, ldb, c_ptr, ldc,
+                           side, uplo, transa, diag, itemsize, stream):
+            calls.append((m, n, side, uplo, transa, diag, itemsize))
+
+        monkeypatch.setattr(wf_mod, 'cupy_is_fake', False)
+        monkeypatch.setattr(cgpaw_mod, 'trmm_gpu', _fake_trmm_gpu,
+                            raising=False)
+        info = wf_mod._get_gpu_trmm(np.float64)
+        assert info is not None and info[0] == 'cgpaw'
+        L = cp.eye(3, dtype=np.float64)
+        B = cp.ones((3, 4), dtype=np.float64)
+        wf_mod._gpu_trmm_left(info, L, B)
+        assert calls == [(4, 3, 'R', 'U', 'N', 'N', 8)]

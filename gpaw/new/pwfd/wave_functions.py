@@ -17,6 +17,7 @@ from gpaw.core.plane_waves import PWArray
 from gpaw.core.uniform_grid import UGArray, UGDesc
 from gpaw.fftw import get_efficient_fft_size
 from gpaw.gpu import XP, as_np, cupy as cp, cupy_is_fake, is_hip
+import gpaw.cgpaw as cgpaw
 from gpaw.mpi import MPIComm, receive, send, serial_comm
 from gpaw.new import prod, trace, zips
 from gpaw.new.potential import Potential
@@ -34,9 +35,13 @@ _HOST_ONE_C128 = np.ones(1, dtype=np.complex128)
 
 
 def _get_gpu_trmm(dtype):
-    """Return (cublas, trmm_fn, one_arr) if GPU cuBLAS trmm is usable."""
+    """Return TRMM dispatcher tuple if native/cuBLAS GPU trmm is usable."""
     if cupy_is_fake or dtype not in (np.float64, np.complex128):
         return None
+    itemsize = 8 if dtype == np.float64 else 16
+    trmm_gpu = getattr(cgpaw, 'trmm_gpu', None)
+    if trmm_gpu is not None:
+        return ('cgpaw', trmm_gpu, itemsize)
     cuda_mod = getattr(cp, 'cuda', None)
     cublas = getattr(cuda_mod, 'cublas', None)
     if cublas is None:
@@ -46,11 +51,11 @@ def _get_gpu_trmm(dtype):
     if trmm_fn is None:
         return None
     one = _HOST_ONE_F64 if dtype == np.float64 else _HOST_ONE_C128
-    return cublas, trmm_fn, one
+    return ('cublas', cublas, trmm_fn, one)
 
 
-def _gpu_trmm_left(cublas, trmm_fn, one, L_mat, B_mat, C_mat=None) -> None:
-    """Compute C_mat = L_mat @ B_mat on GPU via cuBLAS dtrmm/ztrmm.
+def _gpu_trmm_left(trmm_info, L_mat, B_mat, C_mat=None) -> None:
+    """Compute C_mat = L_mat @ B_mat on GPU via native or cuBLAS dtrmm/ztrmm.
 
     L_mat is row-major lower-triangular (nb, nb); B_mat and C_mat are
     row-major (nb, ncols) C-contiguous arrays.  C_mat may alias B_mat
@@ -61,6 +66,23 @@ def _gpu_trmm_left(cublas, trmm_fn, one, L_mat, B_mat, C_mat=None) -> None:
         return
     if C_mat is None:
         C_mat = B_mat
+    if trmm_info[0] == 'cgpaw':
+        _, trmm_gpu, itemsize = trmm_info
+        stream_ptr = None
+        try:
+            stream_ptr = int(cp.cuda.get_current_stream().ptr)
+        except Exception:
+            stream_ptr = None
+        trmm_gpu(
+            ncols, nb,
+            L_mat.data.ptr, nb,
+            B_mat.data.ptr, ncols,
+            C_mat.data.ptr, ncols,
+            'R', 'U', 'N', 'N',
+            itemsize, stream_ptr)
+        return
+
+    _, cublas, trmm_fn, one = trmm_info
     handle = cp.cuda.device.get_cublas_handle()
     orig_mode = cublas.getPointerMode(handle)
     cublas.setPointerMode(handle, cublas.CUBLAS_POINTER_MODE_HOST)
@@ -421,7 +443,6 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                     S.multiply(P_ani, out=P2_ani)
                     P_ani.data[:] = P2_ani.data
             elif gpu_trmm is not None:
-                cublas, trmm_fn, one = gpu_trmm
                 psit_mat = psit_nX.matrix.data
                 if (psit_mat.dtype == S.data.dtype and
                         psit_mat.flags.c_contiguous):
@@ -431,18 +452,18 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                             if (psit2_mat.dtype == psit_mat.dtype and
                                     psit2_mat.shape == psit_mat.shape and
                                     psit2_mat.flags.c_contiguous):
-                                _gpu_trmm_left(cublas, trmm_fn, one,
+                                _gpu_trmm_left(gpu_trmm,
                                                S.data, psit_mat, psit2_mat)
                                 psit_nX.data[:] = psit2_nX.data
                             else:
                                 S.multiply(psit_nX, out=psit2_nX)
                                 psit_nX.data[:] = psit2_nX.data
                         elif not is_hip:
-                            _gpu_trmm_left(cublas, trmm_fn, one,
+                            _gpu_trmm_left(gpu_trmm,
                                            S.data, psit_mat, psit_mat)
                         else:
                             psit2_nX = psit_nX.new()
-                            _gpu_trmm_left(cublas, trmm_fn, one,
+                            _gpu_trmm_left(gpu_trmm,
                                            S.data, psit_mat,
                                            psit2_nX.matrix.data)
                             psit_nX.data[:] = psit2_nX.data
@@ -459,7 +480,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                         if (P2_mat.dtype == P_mat.dtype and
                                 P2_mat.shape == P_mat.shape and
                                 P2_mat.flags.c_contiguous):
-                            _gpu_trmm_left(cublas, trmm_fn, one,
+                            _gpu_trmm_left(gpu_trmm,
                                            S.data, P_mat, P2_mat)
                             P_ani.data[:] = P2_ani.data
                         else:
@@ -646,8 +667,10 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                                   out=H_nn, beta=1.0)
 
         if domain_comm.size > 1:
+            pack_bytes = int(S.data.nbytes) + int(H_nn.data.nbytes)
             if (S.data.shape == H_nn.data.shape and
-                    S.data.dtype == H_nn.data.dtype):
+                    S.data.dtype == H_nn.data.dtype and
+                    pack_bytes <= 64 * 1024 * 1024):
                 if S.data.size > 0:
                     packed = self.xp.empty((2,) + S.data.shape,
                                            dtype=S.data.dtype)

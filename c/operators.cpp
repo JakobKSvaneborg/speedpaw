@@ -75,16 +75,32 @@ struct StencilSplitPlan {
 
 static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
                                                  const boundary_conditions* bc,
-                                                 bool allow_split)
+                                                 bool allow_split,
+                                                 bool real)
 {
   StencilSplitPlan plan;
   if (!allow_split)
+    return plan;
+  bool has_mpi_peers = false;
+  for (int i = 0; i < 3; i++) {
+    for (int d = 0; d < 2; d++) {
+      if (bc->sendproc[i][d] >= 0 || bc->recvproc[i][d] >= 0) {
+        has_mpi_peers = true;
+        break;
+      }
+    }
+    if (has_mpi_peers)
+      break;
+  }
+  if (!real && !has_mpi_peers)
     return plan;
   const int r = bc->padding[0];
   const int n0 = bc->size1[0];
   const int n1 = bc->size1[1];
   const int n2 = bc->size1[2];
   if (r <= 0 || bc->padding[1] != r || bc->padding[2] != r)
+    return plan;
+  if (n0 <= 4 * r || n1 <= 4 * r || n2 <= 4 * r)
     return plan;
   if (n0 < 2 * r + 4 || n1 < 2 * r + 4 || n2 < 2 * r + 4)
     return plan;
@@ -907,7 +923,7 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
       (out + (ptrdiff_t)end * ng <= in + (ptrdiff_t)start * ng ||
        in + (ptrdiff_t)end * ng <= out + (ptrdiff_t)start * ng);
   const StencilSplitPlan plan =
-      build_stencil_split_plan(&self->stencil, bc, no_alias);
+      build_stencil_split_plan(&self->stencil, bc, no_alias, real);
 
   MPI_Request recvreq[6];
   MPI_Request sendreq[6];
@@ -1016,7 +1032,7 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
       (out + (ptrdiff_t)end * ng <= in + (ptrdiff_t)start * ng ||
        in + (ptrdiff_t)end * ng <= out + (ptrdiff_t)start * ng);
   const StencilSplitPlan plan =
-      build_stencil_split_plan(&self->stencil, bc, no_alias);
+      build_stencil_split_plan(&self->stencil, bc, no_alias, real);
 
   MPI_Request recvreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
   MPI_Request sendreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
@@ -1252,6 +1268,19 @@ static PyObject * Operator_apply(OperatorObject *self,
 
   if (nin <= 0)
     Py_RETURN_NONE;
+
+  const size_t full_doubles =
+      (size_t)nin * (size_t)bc->ndouble *
+      (size_t)bc->size1[0] * (size_t)bc->size1[1] * (size_t)bc->size1[2];
+  const char* in_c = (const char*)in;
+  const char* out_c = (const char*)out;
+  const size_t total_bytes = full_doubles * sizeof(double);
+  std::vector<double> in_snapshot;
+  if (in_c != out_c &&
+      !(out_c + total_bytes <= in_c || in_c + total_bytes <= out_c)) {
+    in_snapshot.assign(in, in + full_doubles);
+    in = in_snapshot.data();
+  }
 
   // Chunk size must depend only on domain-invariant inputs so all MPI domain
   // ranks agree on message sizes and tag counts.

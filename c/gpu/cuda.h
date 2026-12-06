@@ -87,9 +87,16 @@
 #define gpublasStatus_t           cublasStatus_t
 #define gpublasHandle_t           cublasHandle_t
 #define gpublasOperation_t        cublasOperation_t
+#define gpublasDiagType_t         cublasDiagType_t
+#define gpublasFillMode_t         cublasFillMode_t
+#define gpublasPointerMode_t      cublasPointerMode_t
+#define gpublasSideMode_t         cublasSideMode_t
 
 #define gpublasCreate             cublasCreate
+#define gpublasGetStream          cublasGetStream
 #define gpublasSetStream          cublasSetStream
+#define gpublasGetPointerMode     cublasGetPointerMode
+#define gpublasSetPointerMode     cublasSetPointerMode
 #define gpublasGetMatrixAsync     cublasGetMatrixAsync
 #define gpublasSetMatrixAsync     cublasSetMatrixAsync
 #define gpublasDsyrk              cublasDsyrk
@@ -98,6 +105,8 @@
 #define gpublasZscal              cublasZscal
 #define gpublasDgemm              cublasDgemm
 #define gpublasZgemm              cublasZgemm
+#define gpublasDtrmm              cublasDtrmm
+#define gpublasZtrmm              cublasZtrmm
 #define gpublasDgemv              cublasDgemv
 #define gpublasZgemv              cublasZgemv
 #define gpublasDaxpy              cublasDaxpy
@@ -114,7 +123,13 @@
 #define GPUBLAS_OP_N                     CUBLAS_OP_N
 #define GPUBLAS_OP_T                     CUBLAS_OP_T
 #define GPUBLAS_OP_C                     CUBLAS_OP_C
+#define GPUBLAS_SIDE_LEFT                CUBLAS_SIDE_LEFT
+#define GPUBLAS_SIDE_RIGHT               CUBLAS_SIDE_RIGHT
+#define GPUBLAS_FILL_MODE_LOWER          CUBLAS_FILL_MODE_LOWER
 #define GPUBLAS_FILL_MODE_UPPER          CUBLAS_FILL_MODE_UPPER
+#define GPUBLAS_DIAG_NON_UNIT            CUBLAS_DIAG_NON_UNIT
+#define GPUBLAS_DIAG_UNIT                CUBLAS_DIAG_UNIT
+#define GPUBLAS_POINTER_MODE_HOST        CUBLAS_POINTER_MODE_HOST
 #define GPUBLAS_STATUS_SUCCESS           CUBLAS_STATUS_SUCCESS
 #define GPUBLAS_STATUS_NOT_INITIALIZED   CUBLAS_STATUS_NOT_INITIALIZED
 #define GPUBLAS_STATUS_ALLOC_FAILED      CUBLAS_STATUS_ALLOC_FAILED

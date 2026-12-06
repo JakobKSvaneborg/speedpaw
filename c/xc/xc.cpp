@@ -8,6 +8,7 @@
 #include "pbe_inline.h"
 #include "extensions.h"
 #include <cstddef>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 #include <cassert>
@@ -459,6 +460,46 @@ static bool check_f64_carray(PyObject* obj, PyArrayObject** out, int ndim,
   return true;
 }
 
+static bool arrays_overlap(PyArrayObject* a, PyArrayObject* b)
+{
+  if (!a || !b)
+    return false;
+  npy_intp sa = PyArray_NBYTES(a);
+  npy_intp sb = PyArray_NBYTES(b);
+  if (sa <= 0 || sb <= 0)
+    return false;
+  uintptr_t a0 = (uintptr_t)PyArray_BYTES(a);
+  uintptr_t a1 = a0 + (uintptr_t)sa;
+  uintptr_t b0 = (uintptr_t)PyArray_BYTES(b);
+  uintptr_t b1 = b0 + (uintptr_t)sb;
+  return (a0 < b1) && (b0 < a1);
+}
+
+static bool reject_writable_overlaps(
+    PyArrayObject* const* outs, int n_outs,
+    PyArrayObject* const* ins, int n_ins,
+    const char* errmsg)
+{
+  for (int i = 0; i < n_outs; i++) {
+    PyArrayObject* o = outs[i];
+    if (!o)
+      continue;
+    for (int j = i + 1; j < n_outs; j++) {
+      if (arrays_overlap(o, outs[j])) {
+        PyErr_SetString(PyExc_ValueError, errmsg);
+        return false;
+      }
+    }
+    for (int j = 0; j < n_ins; j++) {
+      if (arrays_overlap(o, ins[j])) {
+        PyErr_SetString(PyExc_ValueError, errmsg);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 static PyObject* paw_gga_radial_deriv_cpu(PyObject* self, PyObject* args)
 {
   (void)self;
@@ -503,6 +544,13 @@ static PyObject* paw_gga_radial_deriv_cpu(PyObject* self, PyObject* args)
   }
   if (nspins == 0 || natoms == 0 || nL == 0)
     Py_RETURN_NONE;
+  {
+    PyArrayObject* outs[] = {out_arr, deriv_arr};
+    PyArrayObject* ins[] = {saLg_arr, dr_arr, core_arr};
+    if (!reject_writable_overlaps(outs, 2, ins, 3,
+                                  "Overlapping buffers in paw_gga_radial_deriv_cpu."))
+      return NULL;
+  }
 
   const double* GPAW_RESTRICT saLg = DOUBLEP(saLg_arr);
   const double* GPAW_RESTRICT dr = DOUBLEP(dr_arr);
@@ -603,6 +651,13 @@ static PyObject* paw_gga_forward_cpu(PyObject* self, PyObject* args)
   }
   if (natoms == 0 || nN == 0 || nG == 0)
     Py_RETURN_NONE;
+  {
+    PyArrayObject* outs[] = {dens_arr, sig_arr, tau_arr};
+    PyArrayObject* ins[] = {dt_arr, rad_arr, ir2_arr, tauc_arr};
+    if (!reject_writable_overlaps(outs, 3, ins, 4,
+                                  "Overlapping buffers in paw_gga_forward_cpu."))
+      return NULL;
+  }
 
   const double* GPAW_RESTRICT dt = DOUBLEP(dt_arr);
   const double* GPAW_RESTRICT rad = DOUBLEP(rad_arr);
@@ -830,6 +885,14 @@ static PyObject* paw_gga_backward_cpu(PyObject* self, PyObject* args)
   }
   if (natoms == 0)
     Py_RETURN_NONE;
+  {
+    PyArrayObject* outs[] = {ddt_arr, drad_arr, ena_arr, dtau_out_arr};
+    PyArrayObject* ins[] = {enr_arr, pot_arr, dsig_arr, quad_arr, ir2_arr,
+                            rad_arr, dt_arr, dtau_in_arr};
+    if (!reject_writable_overlaps(outs, 4, ins, 8,
+                                  "Shape/alias error in paw_gga_backward_cpu."))
+      return NULL;
+  }
 
   const double* GPAW_RESTRICT enr = DOUBLEP(enr_arr);
   const double* GPAW_RESTRICT pot = DOUBLEP(pot_arr);
@@ -1078,6 +1141,13 @@ static PyObject* paw_radial_deriv_backward_cpu(PyObject* self, PyObject* args)
   }
   if (nspins == 0 || natoms == 0 || nL == 0)
     Py_RETURN_NONE;
+  {
+    PyArrayObject* outs[] = {dsaLg_arr};
+    PyArrayObject* ins[] = {dderiv_arr, src_arr, dr_arr};
+    if (!reject_writable_overlaps(outs, 1, ins, 3,
+                                  "Shape/alias mismatch in paw_radial_deriv_backward_cpu."))
+      return NULL;
+  }
 
   const double* GPAW_RESTRICT dderiv = DOUBLEP(dderiv_arr);
   const double* GPAW_RESTRICT src_arr_p = DOUBLEP(src_arr);

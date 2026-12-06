@@ -632,3 +632,37 @@ def test_w8_apply3_device_energy_accum_parity(dtype, need_potential):
     else:
         assert np.all(as_np(H_xp.data) == 0.0)
         assert np.all(as_np(V2_xp.data) == 0.0)
+
+
+def test_w8_paw_cpp_overlap_rejection_and_fd_shifted_overlap():
+    """Audit regression: overlap guard & FD shifted-band partial overlap."""
+    import _gpaw
+    from gpaw.fd_operators import Laplace
+
+    # 1. C++ PAW-XC kernels must reject overlapping buffers
+    dt = np.ones((8, 1, 2, 4), dtype=float)
+    rad = np.ones((2, 1, 2, 4), dtype=float)
+    ir2 = np.ones(4, dtype=float)
+    # Overlap sig with dens via slice of same underlying storage
+    buf = np.zeros((2, 16), dtype=float)
+    dens_alias = buf[0:1]
+    sig_alias = buf[0:1]
+    with pytest.raises(ValueError, match='Overlapping buffers'):
+        _gpaw.paw_gga_forward_cpu(
+            dt, rad, ir2, dens_alias, sig_alias, 2, 3, None, None)
+
+    # 2. FD Operator.apply shifted-band overlap must match out-of-place
+    if serial_comm.size == 1:
+        gd = GridDescriptor([16, 16, 16], [8.0, 8.0, 8.0],
+                            pbc_c=True, comm=serial_comm)
+        op = Laplace(gd, scale=-0.5, n=3, dtype=float)
+        rng = np.random.default_rng(77)
+        nb = 6
+        base = rng.normal(size=(nb + 1, *gd.n_c))
+        ref_in = base[:-1].copy()
+        ref_out = np.empty_like(ref_in)
+        op.apply(ref_in, ref_out)
+
+        work = base.copy()
+        op.apply(work[:-1], work[1:])
+        np.testing.assert_allclose(work[1:], ref_out, atol=1e-13, rtol=1e-13)

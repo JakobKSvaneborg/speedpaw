@@ -7,7 +7,9 @@ See also the LDA XC batch.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from functools import partial
+import threading
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -33,14 +35,18 @@ _HAS_PAW_GGA_CPU = all(
     ))
 
 _ANG_STACK_CACHE: WeakKeyDictionary = WeakKeyDictionary()
-_GGA_SCRATCH_CACHE: OrderedDict[tuple, tuple[int, dict]] = OrderedDict()
+_GGA_SCRATCH_LOCK = threading.Lock()
+_GGA_SCRATCH_CACHE: OrderedDict[tuple, list[tuple[int, object, dict]]] = (
+    OrderedDict())
 _GGA_SCRATCH_BYTES = 0
 _MAX_GGA_SCRATCH_ENTRIES = 8
 _MAX_GGA_SCRATCH_BYTES = 512 * 1024 * 1024
 
 
 def _matmul_out(xp, a, b, out):
-    if xp is cpupy or cupy_is_fake:
+    if xp is np:
+        np.matmul(a, b, out=out)
+    elif xp is cpupy or cupy_is_fake:
         out[:] = a @ b
     else:
         xp.matmul(a, b, out=out)
@@ -53,19 +59,18 @@ def _transpose(xp, a, axes):
     return xp.transpose(a, axes)
 
 
-def _get_gga_scratch(xp, nspins: int, natoms: int, nangular: int,
-                     nangular_L: int, nradial: int, nradial_q: int,
-                     ncart: int, np_packed: int = 0) -> dict:
-    """Return bounded reusable scratch buffers for PAW GGA/MGGA batches."""
-    global _GGA_SCRATCH_BYTES
+def _gpu_device_id(xp) -> int:
+    if xp is np or xp is cpupy or cupy_is_fake:
+        return -1
+    try:
+        return int(xp.cuda.runtime.getDevice())
+    except Exception:
+        return 0
 
-    key = (nspins, natoms, nangular, nangular_L, nradial, nradial_q,
-           ncart, np_packed > 0, np_packed, id(xp))
-    cached = _GGA_SCRATCH_CACHE.get(key)
-    if cached is not None:
-        _GGA_SCRATCH_CACHE.move_to_end(key)
-        return cached[1]
 
+def _alloc_gga_scratch(xp, nspins: int, natoms: int, nangular: int,
+                       nangular_L: int, nradial: int, nradial_q: int,
+                       ncart: int, np_packed: int) -> tuple[int, dict]:
     nsigma = 1 if nspins == 1 else 3
     nang_rad = natoms * nangular * nradial
     nNV = (1 + ncart) * nangular
@@ -118,14 +123,77 @@ def _get_gga_scratch(xp, nspins: int, natoms: int, nangular: int,
             (nspins, natoms, np_packed), dtype=np.float64)
 
     entry_bytes = sum(int(arr.size) * 8 for arr in scratch.values())
-    if entry_bytes <= _MAX_GGA_SCRATCH_BYTES:
-        _GGA_SCRATCH_CACHE[key] = (entry_bytes, scratch)
-        _GGA_SCRATCH_BYTES += entry_bytes
-        while (len(_GGA_SCRATCH_CACHE) > _MAX_GGA_SCRATCH_ENTRIES or
-               _GGA_SCRATCH_BYTES > _MAX_GGA_SCRATCH_BYTES):
-            _, (old_bytes, _) = _GGA_SCRATCH_CACHE.popitem(last=False)
-            _GGA_SCRATCH_BYTES -= old_bytes
-    return scratch
+    return entry_bytes, scratch
+
+
+@contextmanager
+def _lease_gga_scratch(xp, nspins: int, natoms: int, nangular: int,
+                       nangular_L: int, nradial: int, nradial_q: int,
+                       ncart: int, np_packed: int = 0):
+    """Exclusively lease reusable PAW GGA/MGGA scratch per thread/device."""
+    global _GGA_SCRATCH_BYTES
+
+    dev_id = _gpu_device_id(xp)
+    key = (nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+           ncart, np_packed > 0, np_packed, dev_id, id(xp))
+
+    entry = None
+    with _GGA_SCRATCH_LOCK:
+        bucket = _GGA_SCRATCH_CACHE.get(key)
+        if bucket:
+            if dev_id >= 0:
+                for idx in range(len(bucket) - 1, -1, -1):
+                    ev = bucket[idx][1]
+                    if ev is None or ev.query():
+                        entry = bucket.pop(idx)
+                        _GGA_SCRATCH_BYTES -= entry[0]
+                        if not bucket:
+                            del _GGA_SCRATCH_CACHE[key]
+                        else:
+                            _GGA_SCRATCH_CACHE.move_to_end(key)
+                        break
+            else:
+                entry = bucket.pop()
+                _GGA_SCRATCH_BYTES -= entry[0]
+                if not bucket:
+                    del _GGA_SCRATCH_CACHE[key]
+                else:
+                    _GGA_SCRATCH_CACHE.move_to_end(key)
+
+    if entry is None:
+        entry_bytes, scratch = _alloc_gga_scratch(
+            xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+            ncart, np_packed)
+        ev = (xp.cuda.Event(disable_timing=True)
+              if dev_id >= 0 else None)
+    else:
+        entry_bytes, ev, scratch = entry
+
+    try:
+        yield scratch
+    finally:
+        if ev is not None:
+            try:
+                ev.record()
+            except Exception:
+                ev = None
+        if entry_bytes <= _MAX_GGA_SCRATCH_BYTES:
+            with _GGA_SCRATCH_LOCK:
+                while (_GGA_SCRATCH_BYTES + entry_bytes >
+                       _MAX_GGA_SCRATCH_BYTES or
+                       len(_GGA_SCRATCH_CACHE) >= _MAX_GGA_SCRATCH_ENTRIES):
+                    if not _GGA_SCRATCH_CACHE:
+                        break
+                    old_key, old_bucket = next(
+                        iter(_GGA_SCRATCH_CACHE.items()))
+                    old_entry = old_bucket.pop(0)
+                    _GGA_SCRATCH_BYTES -= old_entry[0]
+                    if not old_bucket:
+                        del _GGA_SCRATCH_CACHE[old_key]
+                _GGA_SCRATCH_CACHE.setdefault(key, []).append(
+                    (entry_bytes, ev, scratch))
+                _GGA_SCRATCH_CACHE.move_to_end(key)
+                _GGA_SCRATCH_BYTES += entry_bytes
 
 
 def _radial_derivative_into(values, spacing, derivative) -> None:
@@ -212,7 +280,7 @@ class GGAXCCorrection(PAWXCBatch):
     def _eval_grid_impl(self, D_saLq, radial_qg, radial_gq, core_sg, *,
                         tau_p_ng=None, tau_ng_p=None, tauc0_g=None,
                         out_energy_a=None, out_d_D_saLq=None,
-                        out_d_tau_sap=None):
+                        out_d_tau_sap=None, scratch=None):
         xp = self.xp
         nspins, natoms, nangular_L, nradial_q = D_saLq.shape
         nradial = radial_qg.shape[1]
@@ -236,9 +304,16 @@ class GGAXCCorrection(PAWXCBatch):
                 return energy_a, d_D_saLq, d_tau_sap
             return energy_a, d_D_saLq
 
-        scratch = _get_gga_scratch(
-            xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
-            ncart, np_packed)
+        if scratch is None:
+            with _lease_gga_scratch(
+                    xp, nspins, natoms, nangular, nangular_L, nradial,
+                    nradial_q, ncart, np_packed) as leased_scratch:
+                return self._eval_grid_impl(
+                    D_saLq, radial_qg, radial_gq, core_sg,
+                    tau_p_ng=tau_p_ng, tau_ng_p=tau_ng_p, tauc0_g=tauc0_g,
+                    out_energy_a=energy_a, out_d_D_saLq=d_D_saLq,
+                    out_d_tau_sap=out_d_tau_sap, scratch=leased_scratch)
+
         saLg = scratch['saLg']
         saLg_LsAG = scratch['saLg_LsAG']
         derivative_LsAG = scratch['derivative_LsAG']
@@ -454,10 +529,11 @@ class GGAXCCorrection(PAWXCBatch):
         return energy_a, d_D_saLq
 
     def _eval_grid_gga(self, D_saLq, radial_qg, radial_gq, core_sg,
-                       out_energy_a=None, out_d_D_saLq=None):
+                       out_energy_a=None, out_d_D_saLq=None, scratch=None):
         return self._eval_grid_impl(
             D_saLq, radial_qg, radial_gq, core_sg,
-            out_energy_a=out_energy_a, out_d_D_saLq=out_d_D_saLq)
+            out_energy_a=out_energy_a, out_d_D_saLq=out_d_D_saLq,
+            scratch=scratch)
 
     def evaluate(self):
         if self.setup.xc_correction is None:
@@ -469,28 +545,32 @@ class GGAXCCorrection(PAWXCBatch):
         nangular = self.angular_nL.shape[0]
         nradial = self.ae_radial_qg.shape[1]
         ncart = self.angular_gradient_nLv.shape[2]
-        scratch = _get_gga_scratch(
-            xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
-            ncart)
-        D_saLq = scratch['D_saLq']
-        _matmul_out(
-            xp, self.density_sap, self.basis_p_Lq,
-            D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)))
+        with _lease_gga_scratch(
+                xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+                ncart) as scratch:
+            D_saLq = scratch['D_saLq']
+            _matmul_out(
+                xp, self.density_sap, self.basis_p_Lq,
+                D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)))
 
-        ae_energy_a, d_D_ae = self._eval_grid_gga(
-            D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
-            out_energy_a=scratch['energy_ae'], out_d_D_saLq=scratch['d_D_ae'])
-        ps_energy_a, d_D_ps = self._eval_grid_gga(
-            D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
-            self.nct0_sg,
-            out_energy_a=scratch['energy_ps'], out_d_D_saLq=scratch['d_D_ps'])
+            ae_energy_a, d_D_ae = self._eval_grid_gga(
+                D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
+                out_energy_a=scratch['energy_ae'],
+                out_d_D_saLq=scratch['d_D_ae'],
+                scratch=scratch)
+            ps_energy_a, d_D_ps = self._eval_grid_gga(
+                D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
+                self.nct0_sg,
+                out_energy_a=scratch['energy_ps'],
+                out_d_D_saLq=scratch['d_D_ps'],
+                scratch=scratch)
 
-        energy_a = ae_energy_a - ps_energy_a - self.reference_energy
-        d_D_ae -= d_D_ps
-        _matmul_out(
-            xp, d_D_ae.reshape((nspins, natoms, nangular_L * nradial_q)),
-            self.basis_Lq_p, self.gradient_sap)
-        return energy_a, self.gradient_sap
+            energy_a = ae_energy_a - ps_energy_a - self.reference_energy
+            d_D_ae -= d_D_ps
+            _matmul_out(
+                xp, d_D_ae.reshape((nspins, natoms, nangular_L * nradial_q)),
+                self.basis_Lq_p, self.gradient_sap)
+            return energy_a, self.gradient_sap
 
 
 class PBEXCCorrection(GGAXCCorrection):

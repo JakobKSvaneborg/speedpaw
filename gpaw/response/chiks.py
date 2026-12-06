@@ -426,7 +426,7 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
         tc_max = min(T_loc, max_active)
         xf_tchunk = max(
-            16, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
+            1, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
         ws = self._get_tiled_workspace(
             same_calc, nblocks, nG, nZ, ng, self.gs.gd.N_c,
             tc_max, fft_chunk, xf_tchunk, B_h)

@@ -699,7 +699,7 @@ def add_force_contributions_ibz(ibzwfs,
         not (getattr(basis, 'gamma', True) and
              getattr(basis, 'dtype', float) == float) and
         len(sdisp_xc) > 0 and
-        max(0, len(sdisp_xc) - 1) * Mloc * Mmax * 8 <=
+        2 * len(sdisp_xc) * Mloc * Mmax * 8 <=
         lfc_mod._MAX_DENSE_VXMM_BYTES)
     row_bytes = max(1, Mloc * Mmax * 8)
     chunk_x = max(1, (16 * 1024 * 1024) // row_bytes)
@@ -709,7 +709,8 @@ def add_force_contributions_ibz(ibzwfs,
             vt_cpu_by_s[s] = np.ascontiguousarray(
                 as_np(potential.vt_sR[s].data))
         vt_cpu = vt_cpu_by_s[s]
-        batch_pot = can_pot_x and (len(spin_wfs) > 1 or Mmax <= 320)
+        batch_pot = can_pot_x and (
+            len(spin_wfs) > 1 or Mloc * Mmax <= 320 * 320)
         if batch_pot and Mloc > 0 and Mmax > 0:
             n_x = len(sdisp_xc)
             C_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
@@ -770,12 +771,19 @@ def add_force_contributions_ibz(ibzwfs,
                     vt_cpu, C_xMM, C_xMM)
                 del C_xMM
             else:
-                rho_pos_xMM = C_xMM - S_xMM
-                S_xMM += C_xMM  # S_xMM is now rho_neg = C + S
-                del C_xMM
+                n_x = len(sdisp_xc)
+                tmp_diff = np.empty((min(chunk_x, n_x), Mloc, Mmax),
+                                    dtype=float)
+                for x0 in range(0, n_x, chunk_x):
+                    x1 = min(x0 + chunk_x, n_x)
+                    t_sl = tmp_diff[:x1 - x0]
+                    np.subtract(C_xMM[x0:x1], S_xMM[x0:x1], out=t_sl)
+                    S_xMM[x0:x1] += C_xMM[x0:x1]  # now rho_neg = C + S
+                    C_xMM[x0:x1] = t_sl            # now rho_pos = C - S
+                del tmp_diff
                 F_av += basis.calculate_force_contribution_x(
-                    vt_cpu, rho_pos_xMM, S_xMM)
-                del rho_pos_xMM, S_xMM
+                    vt_cpu, C_xMM, S_xMM)
+                del C_xMM, S_xMM
 
 
 def add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range):

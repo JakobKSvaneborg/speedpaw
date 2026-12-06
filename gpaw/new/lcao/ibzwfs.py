@@ -108,7 +108,7 @@ class LCAOIBZWaveFunctions(IBZWaveFunctions):
         sdisp_xc = basis.sdisp_xc
         n_x = len(sdisp_xc)
         rest_bytes = max(0, n_x - 1) * Mloc * Mmax * 8
-        use_single_q_dispatch = (Mmax > 320 or
+        use_single_q_dispatch = (Mloc * Mmax > 320 * 320 or
                                  rest_bytes > lfc_mod._MAX_DENSE_VXMM_BYTES)
         needs_x_spin = any(
             len(sw) > 1 or not use_single_q_dispatch

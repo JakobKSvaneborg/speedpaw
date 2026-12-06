@@ -208,9 +208,16 @@ __host__ __device__ static __inline__ XXXhipDoubleComplex XXXhipConj(XXXhipDoubl
 #define gpublasStatus_t           hipblasStatus_t
 #define gpublasHandle_t           hipblasHandle_t
 #define gpublasOperation_t        hipblasOperation_t
+#define gpublasDiagType_t         hipblasDiagType_t
+#define gpublasFillMode_t         hipblasFillMode_t
+#define gpublasPointerMode_t      hipblasPointerMode_t
+#define gpublasSideMode_t         hipblasSideMode_t
 
 #define gpublasCreate             hipblasCreate
+#define gpublasGetStream          hipblasGetStream
 #define gpublasSetStream          hipblasSetStream
+#define gpublasGetPointerMode     hipblasGetPointerMode
+#define gpublasSetPointerMode     hipblasSetPointerMode
 #define gpublasGetMatrixAsync     hipblasGetMatrixAsync
 #define gpublasSetMatrixAsync     hipblasSetMatrixAsync
 #define gpublasDsyrk              hipblasDsyrk
@@ -219,6 +226,8 @@ __host__ __device__ static __inline__ XXXhipDoubleComplex XXXhipConj(XXXhipDoubl
 #define gpublasZscal              hipblasZscal
 #define gpublasDgemm              hipblasDgemm
 #define gpublasZgemm              hipblasZgemm
+#define gpublasDtrmm              hipblasDtrmm
+#define gpublasZtrmm              hipblasZtrmm
 #define gpublasDgemv              hipblasDgemv
 #define gpublasZgemv              hipblasZgemv
 #define gpublasDaxpy              hipblasDaxpy
@@ -234,7 +243,13 @@ __host__ __device__ static __inline__ XXXhipDoubleComplex XXXhipConj(XXXhipDoubl
 #define GPUBLAS_OP_N                     HIPBLAS_OP_N
 #define GPUBLAS_OP_T                     HIPBLAS_OP_T
 #define GPUBLAS_OP_C                     HIPBLAS_OP_C
+#define GPUBLAS_SIDE_LEFT                HIPBLAS_SIDE_LEFT
+#define GPUBLAS_SIDE_RIGHT               HIPBLAS_SIDE_RIGHT
+#define GPUBLAS_FILL_MODE_LOWER          HIPBLAS_FILL_MODE_LOWER
 #define GPUBLAS_FILL_MODE_UPPER          HIPBLAS_FILL_MODE_UPPER
+#define GPUBLAS_DIAG_NON_UNIT            HIPBLAS_DIAG_NON_UNIT
+#define GPUBLAS_DIAG_UNIT                HIPBLAS_DIAG_UNIT
+#define GPUBLAS_POINTER_MODE_HOST        HIPBLAS_POINTER_MODE_HOST
 #define GPUBLAS_STATUS_SUCCESS           HIPBLAS_STATUS_SUCCESS
 #define GPUBLAS_STATUS_NOT_INITIALIZED   HIPBLAS_STATUS_NOT_INITIALIZED
 #define GPUBLAS_STATUS_ALLOC_FAILED      HIPBLAS_STATUS_ALLOC_FAILED

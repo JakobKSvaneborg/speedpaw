@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 import numpy as np
 
 from gpaw.gpu import as_np, cpupy, cupy as cp, cupy_is_fake
-from gpaw.new.xc.gga_xc_batch import (GGAXCCorrection, _get_gga_scratch,
+from gpaw.new.xc.gga_xc_batch import (GGAXCCorrection, _lease_gga_scratch,
                                       _matmul_out)
 
 _TAU_TABLE_CACHE: WeakKeyDictionary = WeakKeyDictionary()
@@ -79,12 +79,12 @@ class MGGAXCCorrection(GGAXCCorrection):
     def _eval_grid_mgga(self, D_saLq, radial_qg, radial_gq, core_sg,
                         tau_p_ng, tau_ng_p, tauc0_g,
                         out_energy_a=None, out_d_D_saLq=None,
-                        out_d_tau_sap=None):
+                        out_d_tau_sap=None, scratch=None):
         return self._eval_grid_impl(
             D_saLq, radial_qg, radial_gq, core_sg,
             tau_p_ng=tau_p_ng, tau_ng_p=tau_ng_p, tauc0_g=tauc0_g,
             out_energy_a=out_energy_a, out_d_D_saLq=out_d_D_saLq,
-            out_d_tau_sap=out_d_tau_sap)
+            out_d_tau_sap=out_d_tau_sap, scratch=scratch)
 
     def evaluate(self):
         if self.setup.xc_correction is None:
@@ -96,35 +96,38 @@ class MGGAXCCorrection(GGAXCCorrection):
         nangular = self.angular_nL.shape[0]
         nradial = self.ae_radial_qg.shape[1]
         ncart = self.angular_gradient_nLv.shape[2]
-        scratch = _get_gga_scratch(
-            xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
-            ncart, np_packed)
-        D_saLq = scratch['D_saLq']
-        _matmul_out(
-            xp, self.density_sap, self.basis_p_Lq,
-            D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)))
+        with _lease_gga_scratch(
+                xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+                ncart, np_packed) as scratch:
+            D_saLq = scratch['D_saLq']
+            _matmul_out(
+                xp, self.density_sap, self.basis_p_Lq,
+                D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)))
 
-        ae_energy_a, d_D_ae, d_tau_ae = self._eval_grid_mgga(
-            D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
-            self.ae_tau_p_ng, self.ae_tau_ng_p, self.tauc0_g,
-            out_energy_a=scratch['energy_ae'],
-            out_d_D_saLq=scratch['d_D_ae'],
-            out_d_tau_sap=scratch['d_tau_ae'])
-        ps_energy_a, d_D_ps, d_tau_ps = self._eval_grid_mgga(
-            D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
-            self.nct0_sg, self.ps_tau_p_ng, self.ps_tau_ng_p, self.tauct0_g,
-            out_energy_a=scratch['energy_ps'],
-            out_d_D_saLq=scratch['d_D_ps'],
-            out_d_tau_sap=scratch['d_tau_ps'])
+            ae_energy_a, d_D_ae, d_tau_ae = self._eval_grid_mgga(
+                D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
+                self.ae_tau_p_ng, self.ae_tau_ng_p, self.tauc0_g,
+                out_energy_a=scratch['energy_ae'],
+                out_d_D_saLq=scratch['d_D_ae'],
+                out_d_tau_sap=scratch['d_tau_ae'],
+                scratch=scratch)
+            ps_energy_a, d_D_ps, d_tau_ps = self._eval_grid_mgga(
+                D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
+                self.nct0_sg, self.ps_tau_p_ng, self.ps_tau_ng_p,
+                self.tauct0_g,
+                out_energy_a=scratch['energy_ps'],
+                out_d_D_saLq=scratch['d_D_ps'],
+                out_d_tau_sap=scratch['d_tau_ps'],
+                scratch=scratch)
 
-        energy_a = ae_energy_a - ps_energy_a - self.reference_energy
-        d_D_ae -= d_D_ps
-        d_tau_ae -= d_tau_ps
-        _matmul_out(
-            xp, d_D_ae.reshape((nspins, natoms, nangular_L * nradial_q)),
-            self.basis_Lq_p, self.gradient_sap)
-        self.gradient_sap += d_tau_ae
-        return energy_a, self.gradient_sap
+            energy_a = ae_energy_a - ps_energy_a - self.reference_energy
+            d_D_ae -= d_D_ps
+            d_tau_ae -= d_tau_ps
+            _matmul_out(
+                xp, d_D_ae.reshape((nspins, natoms, nangular_L * nradial_q)),
+                self.basis_Lq_p, self.gradient_sap)
+            self.gradient_sap += d_tau_ae
+            return energy_a, self.gradient_sap
 
 
 def _evaluate_mgga_cpu(kernel,

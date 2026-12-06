@@ -208,6 +208,16 @@ struct LFCPlanCache {
   double dA_h_cv[9] = {0.0};
   std::vector<double> dA_pos_Wc;
   std::vector<const SplineObject*> dA_splines;
+  void clear_dA_splines() {
+    if (Py_IsInitialized()) {
+      for (const SplineObject* sp : dA_splines)
+        Py_XDECREF((PyObject*)sp);
+    }
+    dA_splines.clear();
+  }
+  ~LFCPlanCache() {
+    clear_dA_splines();
+  }
 };
 
 static const LFCPlanCache& ensure_vol_plan(LFCObject* lfc)
@@ -5457,7 +5467,12 @@ static bool get_or_build_dA_cache(
   }
   std::memcpy(cache->dA_h_cv, h_cv, 9 * sizeof(double));
   cache->dA_pos_Wc.assign(&pos_Wc[0][0], &pos_Wc[0][0] + (size_t)3 * nW);
-  cache->dA_splines.assign(spline_obj_M, spline_obj_M + req_M);
+  cache->clear_dA_splines();
+  cache->dA_splines.reserve(req_M);
+  for (int M = 0; M < req_M; M++) {
+    Py_INCREF((PyObject*)spline_obj_M[M]);
+    cache->dA_splines.push_back(spline_obj_M[M]);
+  }
   cache->dA_bytes = bytes;
   cache->dA_valid = true;
   cache->force_seen = true;
@@ -6954,11 +6969,15 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
     return NULL;
   }
 
+  if (Mstart < 0 || Mstop < Mstart) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Invalid Mstart/Mstop bounds in calculate_potential_matrix_force_contribution_x.");
+    return NULL;
+  }
   int n_x_out = (int)PyArray_DIMS(rho_pos_obj)[0];
   int Mloc = Mstop - Mstart;
   npy_intp nM = PyArray_DIMS(rho_pos_obj)[2];
-  if (Mstart < 0 || Mstop < Mstart ||
-      PyArray_DIMS(rho_pos_obj)[1] != Mloc ||
+  if (PyArray_DIMS(rho_pos_obj)[1] != Mloc ||
       PyArray_DIMS(rho_neg_obj)[0] != n_x_out ||
       PyArray_DIMS(rho_neg_obj)[1] != Mloc ||
       PyArray_DIMS(rho_neg_obj)[2] != nM ||
@@ -6989,6 +7008,19 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
       PyArray_SIZE(spline_obj_M_obj) < req_M) {
     PyErr_SetString(PyExc_ValueError,
                     "Array bounds too small in calculate_potential_matrix_force_contribution_x.");
+    return NULL;
+  }
+  const long* n_c_chk = (const long*)PyArray_DATA(n_c_obj);
+  if (n_c_chk[0] <= 0 || n_c_chk[1] <= 0 || n_c_chk[2] <= 0) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Grid extents n_c must be positive in calculate_potential_matrix_force_contribution_x.");
+    return NULL;
+  }
+  npy_intp ngrid_tot =
+      (npy_intp)n_c_chk[0] * (npy_intp)n_c_chk[1] * (npy_intp)n_c_chk[2];
+  if (PyArray_SIZE(vt_G_obj) < ngrid_tot) {
+    PyErr_SetString(PyExc_ValueError,
+                    "vt_G size smaller than grid extent product in calculate_potential_matrix_force_contribution_x.");
     return NULL;
   }
   PyObject** sp_objs = (PyObject**)PyArray_DATA(spline_obj_M_obj);
@@ -7042,9 +7074,10 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
 
   const double* dA_ptr = nullptr;
   const size_t* dA_off_ptr = nullptr;
+  bool allow_build_dA = (lfc->plan_cache && lfc->plan_cache->force_seen);
   bool have_dA = get_or_build_dA_cache(
       lfc, spline_obj_M, pos_Wc, h_cv, n_c, beg_c, (int)req_M,
-      /*allow_build=*/false, dA_ptr, dA_off_ptr);
+      allow_build_dA, dA_ptr, dA_off_ptr);
   const ptrdiff_t nc12 = (ptrdiff_t)n_c[2] * n_c[1];
 
   struct ForceXWS {

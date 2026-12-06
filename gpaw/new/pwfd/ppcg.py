@@ -713,11 +713,16 @@ class PPCG(PWFDEigensolver):
                                    nblocks**0.5)
                             diag_s_bb = xp.diag(S_bb)
                             diag_r = xp.real(diag_s_bb)
-                            off_sum = (xp.abs(S_bb).sum(axis=1) -
-                                       xp.abs(diag_s_bb))
-                            gersh_min = xp.min(diag_r - off_sum)
+                            abs_S = xp.abs(S_bb)
+                            abs_S.ravel()[::nblocks + 1] = 0.0
+                            off_sum = abs_S.sum(axis=1)
+                            finfo_eps = float(np.finfo(S_bb.dtype).eps)
+                            margin = (
+                                (nblocks + 2) * finfo_eps *
+                                xp.max(xp.abs(diag_r) + off_sum))
+                            gersh_min = xp.min(diag_r - off_sum) - margin
                             gmin = float(as_np(gersh_min))
-                            if np.isfinite(gmin) and gmin >= 1.5 * eps:
+                            if np.isfinite(gmin) and gmin >= eps:
                                 pos_def = True
                             else:
                                 try:

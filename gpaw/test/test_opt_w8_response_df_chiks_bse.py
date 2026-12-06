@@ -383,3 +383,46 @@ def test_w8_haydock_bse_distributed_no_output_allgather(
         w_w=w_w, eta=0.25, optical=True, write_eig=None)
     assert np.allclose(vchi_sp_hm, vchi_sp_h1, rtol=1e-11, atol=1e-11)
     assert np.allclose(vchi_sp_hm, vchi_sp_d, rtol=1e-4, atol=1e-4)
+
+
+def test_w8_df_real_and_fortran_kxc_and_singular_1pw(gpw_files, mpi):
+    """Audit regression: real/Fortran Kxc_GG promotion and 1-PW LinAlgError."""
+    from gpaw.response.df import (
+        Chi0DysonEquations, CustomizableDielectricFunction, DielectricFunction)
+
+    df = DielectricFunction(
+        gpw_files['si_pw'], frequencies=[0.5, 2.0],
+        ecut=40, nbands=6, hilbert=False, eta=0.2,
+        world=mpi.comm, txt=None)
+    # 1. Real LR0.25 kernel must promote cleanly to C-contiguous complex K_GG
+    dyson_eqs = df.get_chi0_dyson_eqs(xc='LR0.25')
+    nG = dyson_eqs.chi0.qpd.ngmax
+    Kxc_real = np.eye(nG, dtype=float) * 0.25
+    v_G, K_real = dyson_eqs.get_coulomb_scaled_kernel(Kxc_GG=Kxc_real)
+    assert K_real.dtype == complex
+    assert K_real.flags.c_contiguous
+    np.testing.assert_allclose(np.diag(K_real), 1.0 + 0.25 / v_G)
+
+    # 2. Fortran-order complex Kxc_GG must keep Hartree diagonal 1.0
+    Kxc_f = np.asfortranarray(np.eye(nG, dtype=complex) * 0.1)
+    _, K_fort = dyson_eqs.get_coulomb_scaled_kernel(Kxc_GG=Kxc_f)
+    assert K_fort.flags.c_contiguous
+    np.testing.assert_allclose(np.diag(K_fort), 1.0 + 0.1 / v_G)
+
+    # 3. 1x1 singular matrices must still raise LinAlgError
+    wb = dyson_eqs.wblocks
+    cdf = CustomizableDielectricFunction(
+        cd=dyson_eqs.cd,
+        qpd=dyson_eqs.chi0.qpd,
+        wd=dyson_eqs.chi0.wd,
+        coulomb=dyson_eqs.coulomb,
+        bare_coulomb=dyson_eqs.bare_coulomb,
+        eps_wGG=np.zeros((wb.nlocal, 1, 1), dtype=complex),
+        wblocks=wb,
+    )
+    with pytest.raises(np.linalg.LinAlgError):
+        cdf.macroscopic_customized_dielectric_function()
+    chi0_wGG = np.ones((1, 1, 1), dtype=complex)
+    K_diag = np.ones(1, dtype=complex)
+    with pytest.raises(np.linalg.LinAlgError):
+        Chi0DysonEquations.invert_dyson_like_equation(chi0_wGG, K_diag)

@@ -1144,6 +1144,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
         sdisp_Wc = super()._update(spos_ac)
         self._x_sparse_cache = {}
         self._h_cv_c = None
+        self._cspline_M_arr = None
 
         if not self.gamma or self.dtype == complex:
             x_W, sdisp_xc = self.create_displacement_arrays(sdisp_Wc)

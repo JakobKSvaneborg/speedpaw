@@ -624,18 +624,18 @@ extern "C" __global__ void gpaw_paw_add_core_radial_deriv_f64(
         double* __restrict__ deriv_LsAG,
         int nspins, int natoms, int nL, int nG)
 {
-    int row = blockIdx.x;
-    int nSA = nspins * natoms;
-    int nrows = nSA * nL;
+    long long row = (long long)blockIdx.x;
+    long long nSA = (long long)nspins * natoms;
+    long long nrows = nSA * nL;
     if (row >= nrows || nG < 2)
         return;
 
-    int l = row / nSA;
-    int sa = row - l * nSA;
-    int s = sa / natoms;
-    const double* v_in = saLg_sALG + (long long)(sa * nL + l) * nG;
-    double* v_out = saLg_LsAG + (long long)row * nG;
-    double* d = deriv_LsAG + (long long)row * nG;
+    long long l = row / nSA;
+    long long sa = row - l * nSA;
+    long long s = sa / natoms;
+    const double* v_in = saLg_sALG + (sa * nL + l) * nG;
+    double* v_out = saLg_LsAG + row * nG;
+    double* d = deriv_LsAG + row * nG;
 
     if (l == 0 && core_sg != nullptr) {
         const double* c = core_sg + (long long)s * nG;
@@ -737,10 +737,11 @@ extern "C" __global__ void gpaw_paw_gga_backward_prep_f64(
         double* __restrict__ ena,
         const double* __restrict__ dtau_in,
         double* __restrict__ dtau_out,
-        int nspins, int natoms, int nN, int nC, int nG, int has_tau)
+        int nspins, int natoms, int nN, int nC, int nG, int has_tau,
+        int atom_offset)
 {
     __shared__ double sdata[256];
-    int a = blockIdx.y;
+    long long a = (long long)atom_offset + blockIdx.y;
     if (a >= natoms)
         return;
 
@@ -884,6 +885,13 @@ def _get_paw_gga_gpu_kernels(xp):
     return kernels
 
 
+def _validate_int32_dims(**dims: int) -> None:
+    max_i32 = 2_147_483_647
+    for name, val in dims.items():
+        if val < 0 or val > max_i32:
+            raise ValueError(f'{name}={val} exceeds int32 range.')
+
+
 def paw_gga_add_core_radial_deriv_gpu(saLg_sALG, core_sg, dr_g,
                                       saLg_LsAG, deriv_LsAG, xp):
     """Fused GPU core addition, (L,S,A,G) layout, and radial derivative."""
@@ -891,6 +899,7 @@ def paw_gga_add_core_radial_deriv_gpu(saLg_sALG, core_sg, dr_g,
     nrows = nspins * natoms * nL
     if nrows == 0 or nG < 2:
         return
+    _validate_int32_dims(nspins=nspins, natoms=natoms, nL=nL, nG=nG)
     k_deriv, _, _, _ = _get_paw_gga_gpu_kernels(xp)
     threads = 256
     k_deriv(
@@ -908,6 +917,8 @@ def paw_gga_forward_sigma_gpu(dt_NVsAG, rad_NsAG, inv_r2_g,
     total = natoms * nangular * nG
     if total == 0:
         return
+    _validate_int32_dims(
+        nspins=nspins, natoms=natoms, nangular=nangular, ncart=ncart, nG=nG)
     _, k_fwd, _, _ = _get_paw_gga_gpu_kernels(xp)
     threads = 256
     blocks = (total + threads - 1) // threads
@@ -933,6 +944,8 @@ def paw_gga_backward_prep_gpu(energy_r, potential_sx, sigma_deriv_xr,
     energy_a.fill(0.0)
     if natoms == 0 or nangular == 0 or nG == 0:
         return
+    _validate_int32_dims(
+        nspins=nspins, natoms=natoms, nangular=nangular, ncart=ncart, nG=nG)
     _, _, k_bwd, _ = _get_paw_gga_gpu_kernels(xp)
     threads = 256
     nNG = nangular * nG
@@ -940,15 +953,19 @@ def paw_gga_backward_prep_gpu(energy_r, potential_sx, sigma_deriv_xr,
     has_tau = 1 if (tau_deriv_sx is not None and d_tau_sang is not None) else 0
     dtau_in_ptr = tau_deriv_sx.ravel() if has_tau else potential_sx.ravel()
     dtau_out_ptr = d_tau_sang.ravel() if has_tau else d_rad_NsAG.ravel()
-    k_bwd(
-        (blocks_x, natoms), (threads,),
-        (energy_r.ravel(), potential_sx.ravel(), sigma_deriv_xr.ravel(),
-         quadrature_ng.ravel(), inv_r2_g.ravel(), rad_NsAG.ravel(),
-         dt_NVsAG.ravel(), d_dt_NVsAG.ravel(),
-         d_rad_NsAG.ravel(), energy_a.ravel(),
-         dtau_in_ptr, dtau_out_ptr,
-         np.int32(nspins), np.int32(natoms), np.int32(nangular),
-         np.int32(ncart), np.int32(nG), np.int32(has_tau)))
+    max_grid_y = 65535
+    for atom_off in range(0, natoms, max_grid_y):
+        batch_atoms = min(max_grid_y, natoms - atom_off)
+        k_bwd(
+            (blocks_x, batch_atoms), (threads,),
+            (energy_r.ravel(), potential_sx.ravel(), sigma_deriv_xr.ravel(),
+             quadrature_ng.ravel(), inv_r2_g.ravel(), rad_NsAG.ravel(),
+             dt_NVsAG.ravel(), d_dt_NVsAG.ravel(),
+             d_rad_NsAG.ravel(), energy_a.ravel(),
+             dtau_in_ptr, dtau_out_ptr,
+             np.int32(nspins), np.int32(natoms), np.int32(nangular),
+             np.int32(ncart), np.int32(nG), np.int32(has_tau),
+             np.int32(atom_off)))
 
 
 def paw_radial_deriv_backward_gpu(d_deriv_LsAG, d_saLg_LsAG, dr_g,
@@ -958,6 +975,7 @@ def paw_radial_deriv_backward_gpu(d_deriv_LsAG, d_saLg_LsAG, dr_g,
     total = nspins * natoms * nL * nG
     if total == 0 or nG < 2:
         return
+    _validate_int32_dims(nspins=nspins, natoms=natoms, nL=nL, nG=nG)
     _, _, _, k_rback = _get_paw_gga_gpu_kernels(xp)
     threads = 256
     blocks = (total + threads - 1) // threads
