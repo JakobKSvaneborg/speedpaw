@@ -18,7 +18,7 @@ from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution)
 from gpaw.core.pwacf import PWAtomCenteredFunctions
-from gpaw.gpu import as_np, gpu_gemm
+from gpaw.gpu import as_np, cupy_is_fake, gpu_gemm
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import serial_comm
 from gpaw.new.c import GPU_AWARE_MPI
@@ -36,6 +36,187 @@ if TYPE_CHECKING:
     from gpaw.dft import DFT
 
 _SPECIES_PAW_MIN_ATOMS = 6
+
+_HYBRID_GPU_RAW_MODULE_SRC = r'''
+extern "C" {
+
+__global__ void pair_mul_conj_c128(
+    const double* __restrict__ ut2,
+    const double* __restrict__ ut1,
+    double* __restrict__ out,
+    int ny, int NR)
+{
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (r < NR && n < ny) {
+        long long o = ((long long)n * NR + r) * 2;
+        long long u = (long long)r * 2;
+        double ar = ut2[o];
+        double ai = ut2[o + 1];
+        double br = ut1[u];
+        double bi = ut1[u + 1];
+        out[o] = ar * br + ai * bi;
+        out[o + 1] = ai * br - ar * bi;
+    }
+}
+
+__global__ void pair_mul_f64(
+    const double* __restrict__ ut2,
+    const double* __restrict__ ut1,
+    double* __restrict__ out,
+    int ny, int NR)
+{
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (r < NR && n < ny) {
+        long long o = (long long)n * NR + r;
+        out[o] = ut2[o] * ut1[r];
+    }
+}
+
+__global__ void gather_add_coulomb_c128(
+    double* __restrict__ rhot,
+    const double* __restrict__ tmpQ,
+    const int* __restrict__ Q_G,
+    const double* __restrict__ v_G,
+    double inv_NR, int ny, int NG, int NQ)
+{
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (g < NG && n < ny) {
+        long long qo = ((long long)n * NQ + (long long)Q_G[g]) * 2;
+        long long ro = ((long long)n * NG + g) * 2;
+        double vg = v_G[g];
+        rhot[ro] = (rhot[ro] + inv_NR * tmpQ[qo]) * vg;
+        rhot[ro + 1] = (rhot[ro + 1] + inv_NR * tmpQ[qo + 1]) * vg;
+    }
+}
+
+__global__ void gather_add_coulomb_energy_c128(
+    double* __restrict__ rhot,
+    const double* __restrict__ tmpQ,
+    const int* __restrict__ Q_G,
+    const double* __restrict__ v_G,
+    double* __restrict__ e_partial,
+    double inv_NR, int ny, int NG, int NQ, int is_real)
+{
+    __shared__ double sdata[256];
+    int tid = threadIdx.x;
+    int n = blockIdx.y;
+    long long start = (long long)blockIdx.x * blockDim.x + tid;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    double acc = 0.0;
+    for (long long g = start; g < (long long)NG; g += stride) {
+        long long qo = ((long long)n * NQ + (long long)Q_G[g]) * 2;
+        long long ro = ((long long)n * NG + g) * 2;
+        double rx = rhot[ro] + inv_NR * tmpQ[qo];
+        double ry = rhot[ro + 1] + inv_NR * tmpQ[qo + 1];
+        double vg = v_G[g];
+        double vx = rx * vg;
+        double vy = ry * vg;
+        rhot[ro] = vx;
+        rhot[ro + 1] = vy;
+        double term = rx * vx + ry * vy;
+        if (is_real) {
+            term *= 2.0;
+            if (g == 0) {
+                term -= (rx * vx - ry * vy);
+            }
+        }
+        acc += term;
+    }
+    sdata[tid] = acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        e_partial[(long long)n * gridDim.x + blockIdx.x] = sdata[0];
+    }
+}
+
+__global__ void mul_acc_c128(
+    double* __restrict__ acc,
+    const double* __restrict__ tmpR,
+    const double* __restrict__ ut1,
+    double scale_x, int ny, int NR)
+{
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (r < NR && n < ny) {
+        long long o = ((long long)n * NR + r) * 2;
+        long long u = (long long)r * 2;
+        double ar = tmpR[o];
+        double ai = tmpR[o + 1];
+        double br = ut1[u];
+        double bi = ut1[u + 1];
+        acc[o] += scale_x * (ar * br - ai * bi);
+        acc[o + 1] += scale_x * (ar * bi + ai * br);
+    }
+}
+
+__global__ void mul_acc_f64(
+    double* __restrict__ acc,
+    const double* __restrict__ tmpR,
+    const double* __restrict__ ut1,
+    double scale_x, int ny, int NR)
+{
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (r < NR && n < ny) {
+        long long o = (long long)n * NR + r;
+        acc[o] += scale_x * tmpR[o] * ut1[r];
+    }
+}
+
+__global__ void gather_add_pw_c128(
+    double* __restrict__ dst,
+    const double* __restrict__ tmpQ,
+    const int* __restrict__ Q_G,
+    double scale, int ny, int NG, int NQ)
+{
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (g < NG && n < ny) {
+        long long qo = ((long long)n * NQ + (long long)Q_G[g]) * 2;
+        long long doff = ((long long)n * NG + g) * 2;
+        dst[doff] += scale * tmpQ[qo];
+        dst[doff + 1] += scale * tmpQ[qo + 1];
+    }
+}
+
+}
+'''
+
+_HYBRID_GPU_KERNELS_CACHE: dict[int, dict | None] = {}
+
+
+def _get_hybrid_gpu_kernels(xp) -> dict | None:
+    if xp is np or cupy_is_fake or not hasattr(xp, 'RawModule'):
+        return None
+    key = id(xp)
+    if key in _HYBRID_GPU_KERNELS_CACHE:
+        return _HYBRID_GPU_KERNELS_CACHE[key]
+    try:
+        mod = xp.RawModule(code=_HYBRID_GPU_RAW_MODULE_SRC)
+        kernels = {
+            'pair_mul_conj_c128': mod.get_function('pair_mul_conj_c128'),
+            'pair_mul_f64': mod.get_function('pair_mul_f64'),
+            'gather_add_coulomb_c128': mod.get_function(
+                'gather_add_coulomb_c128'),
+            'gather_add_coulomb_energy_c128': mod.get_function(
+                'gather_add_coulomb_energy_c128'),
+            'mul_acc_c128': mod.get_function('mul_acc_c128'),
+            'mul_acc_f64': mod.get_function('mul_acc_f64'),
+            'gather_add_pw_c128': mod.get_function('gather_add_pw_c128'),
+        }
+    except Exception:
+        kernels = None
+    _HYBRID_GPU_KERNELS_CACHE[key] = kernels
+    return kernels
 
 
 def _xp_mmm(xp, alpha, a, opa, b, opb, beta, c) -> None:
@@ -239,6 +420,35 @@ def _array_sig(arr) -> tuple:
 _MAX_SPECIES_Q1_CACHE_BYTES = 64 * 1024 * 1024
 
 
+def _get_direct_q1_cached(psit1: Psit, a: int, Q1_niL, xp):
+    """Return cached ``(Q1_xp, Q1_H_xp)`` for direct PAW atom *a*."""
+    cache = getattr(psit1, '_species_q1_cache', None)
+    if cache is None:
+        cache = {}
+        psit1._species_q1_cache = cache
+    key = ('direct', a, xp is np, _array_sig(Q1_niL))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    Q1_xp = (xp.asarray(Q1_niL)
+             if (xp is not np and isinstance(Q1_niL, np.ndarray))
+             else Q1_niL)
+    if np.issubdtype(Q1_xp.dtype, np.complexfloating):
+        Q1_H_xp = xp.ascontiguousarray(xp.moveaxis(Q1_xp, 1, 2).conj())
+    else:
+        Q1_H_xp = xp.ascontiguousarray(xp.moveaxis(Q1_xp, 1, 2))
+    item_bytes = int(Q1_xp.nbytes) + int(Q1_H_xp.nbytes)
+    if item_bytes <= _MAX_SPECIES_Q1_CACHE_BYTES:
+        total_bytes = sum(
+            (int(v[0].nbytes) + int(v[1].nbytes)) if isinstance(v, tuple)
+            else int(v.nbytes)
+            for v in cache.values())
+        if total_bytes + item_bytes > _MAX_SPECIES_Q1_CACHE_BYTES:
+            cache.clear()
+        cache[key] = (Q1_xp, Q1_H_xp)
+    return Q1_xp, Q1_H_xp
+
+
 def _get_species_q1_fwd_4d(
         psit1: Psit,
         atoms_g: list[int],
@@ -288,7 +498,10 @@ def _get_species_q1_fwd_4d(
                 Q1_raw_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
         item_nbytes = int(Q1_raw_4d.nbytes)
         if item_nbytes <= _MAX_SPECIES_Q1_CACHE_BYTES:
-            total_bytes = sum(int(v.nbytes) for v in cache.values())
+            total_bytes = sum(
+                (int(v[0].nbytes) + int(v[1].nbytes)) if isinstance(v, tuple)
+                else int(v.nbytes)
+                for v in cache.values())
             if total_bytes + item_nbytes > _MAX_SPECIES_Q1_CACHE_BYTES:
                 cache.clear()
             cache[raw_key] = Q1_raw_4d
@@ -604,6 +817,7 @@ class PWHybridHamiltonian(PWHamiltonian):
             tuple[float, ...], tuple[dict[int, int], list]] = {}
         self._pw_sym_cache: dict[tuple, tuple] = {}
         self._coulomb_xp_cache: dict[tuple, object] = {}
+        self._pw_indices_cache: dict[tuple, tuple] = {}
         self._species_paw_cache: dict[tuple, list] = {}
         self._ibz2bz_cache: dict = {}
 
@@ -626,6 +840,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._ace_ops.clear()
         self._pw_sym_cache.clear()
         self._coulomb_xp_cache.clear()
+        self._pw_indices_cache.clear()
         self._species_paw_cache.clear()
         self._ibz2bz_cache.clear()
         self._serial_atom_layout = AtomArraysLayout(
@@ -670,6 +885,29 @@ class PWHybridHamiltonian(PWHamiltonian):
                 self._coulomb_xp_cache.clear()
             self._coulomb_xp_cache[key] = v_xp
         return v_xp
+
+    def _get_pw_indices(self, pw: PWDesc, grid_shape: tuple[int, ...], xp):
+        key = (
+            tuple(np.round(pw.kpt_c, 12)),
+            float(pw.ecut),
+            pw.dtype,
+            tuple(int(n) for n in grid_shape),
+            tuple(float(c) for c in pw.cell_cv.ravel()),
+            xp is np,
+            id(xp),
+        )
+        cached = self._pw_indices_cache.get(key)
+        if cached is not None:
+            return cached
+        Q_G = pw.indices(grid_shape, gpu=(xp is not np))
+        if xp is not np and not cupy_is_fake:
+            Q_G_i32 = xp.ascontiguousarray(Q_G, dtype=np.int32)
+        else:
+            Q_G_i32 = None
+        if len(self._pw_indices_cache) > 256:
+            self._pw_indices_cache.clear()
+        self._pw_indices_cache[key] = (Q_G, Q_G_i32)
+        return Q_G, Q_G_i32
 
     def _get_ghat(self, pw: PWDesc):
         key = (tuple(np.round(pw.kpt_c, 12)), float(pw.ecut), pw.dtype)
@@ -739,7 +977,7 @@ class PWHybridHamiltonian(PWHamiltonian):
             M_pw_inv = xp.linalg.inv(M_pw)
         except Exception:
             return False
-        if not bool(xp.all(xp.isfinite(M_pw_inv))):
+        if not bool(as_np(xp.isfinite(M_pw_inv).all())):
             return False
         M_diag_safe = np.maximum(M_diag_np, 1e-12)
         eye3 = np.eye(3, dtype=int)
@@ -755,11 +993,11 @@ class PWHybridHamiltonian(PWHamiltonian):
             if is_real:
                 pr_f = psit_rot.view(float)
                 O_mn = 2.0 * (pr_f @ p_f.T) - pr_f[:, :1] @ p_f[:, :1].T
-                proj_norm2 = as_np(xp.sum((O_mn @ M_pw_inv) * O_mn, axis=1))
+                proj_norm2 = as_np(((O_mn @ M_pw_inv) * O_mn).sum(axis=1))
             else:
                 O_mn = psit_rot.conj() @ psit_all_data.T
                 proj_norm2 = np.real(
-                    as_np(xp.sum((O_mn @ M_pw_inv) * O_mn.conj(), axis=1)))
+                    as_np(((O_mn @ M_pw_inv) * O_mn.conj()).sum(axis=1)))
             if (not np.all(np.isfinite(proj_norm2)) or
                     float(np.max(
                         np.abs(M_diag_np - proj_norm2) / M_diag_safe))
@@ -788,7 +1026,7 @@ class PWHybridHamiltonian(PWHamiltonian):
             M_pw_inv = xp.linalg.inv(M_pw)
         except Exception:
             return W_all_data
-        if not bool(xp.all(xp.isfinite(M_pw_inv))):
+        if not bool(as_np(xp.isfinite(M_pw_inv).all())):
             return W_all_data
         M_pw_inv_conj = M_pw_inv if is_real else M_pw_inv.conj()
         M_diag_safe = np.maximum(M_diag_np, 1e-12)
@@ -812,14 +1050,14 @@ class PWHybridHamiltonian(PWHamiltonian):
                 pr_f = psit_rot.view(float)
                 O_mn = 2.0 * (pr_f @ p_f.T) - pr_f[:, :1] @ p_f[:, :1].T
                 C_eff = M_pw_inv @ O_mn
-                proj_norm2 = as_np(xp.sum((O_mn @ M_pw_inv) * O_mn, axis=1))
+                proj_norm2 = as_np(((O_mn @ M_pw_inv) * O_mn).sum(axis=1))
             else:
                 O_mn = psit_rot.conj() @ psit_all_data.T
                 C_eff = (M_pw_inv_conj @ O_mn
                          if complex_conjugate else M_pw_inv @ O_mn)
                 proj_norm2 = np.real(
-                    as_np(xp.sum((O_mn @ M_pw_inv) * O_mn.conj(), axis=1)))
-            if (not bool(xp.all(xp.isfinite(C_eff))) or
+                    as_np(((O_mn @ M_pw_inv) * O_mn.conj()).sum(axis=1)))
+            if (not bool(as_np(xp.isfinite(C_eff).all())) or
                     not np.all(np.isfinite(proj_norm2)) or
                     float(np.max(
                         np.abs(M_diag_np - proj_norm2) / M_diag_safe))
@@ -1430,6 +1668,10 @@ class PWHybridHamiltonian(PWHamiltonian):
         psit2_nG.ifft(out=ut2_nR, plan=batch_plan, periodic=False)
 
         e = 0.0
+        e_dev = (xp.zeros((), dtype=np.float64)
+                 if (calculate_energy and xp is not np) else None)
+        f2_n_xp = (xp.asarray(f2_n, dtype=float)
+                   if calculate_energy else None)
         pw2 = psit2_nG.desc
         use_r_acc = bool(
             need_potential and F1_av is None and len(psit2_nG) > 0)
@@ -1451,15 +1693,26 @@ class PWHybridHamiltonian(PWHamiltonian):
                     calculate_energy, F1_av, w,
                     need_potential=need_potential,
                     weight_k1=float(w_k1),
-                    acc_nR=acc_nR)
+                    acc_nR=acc_nR,
+                    f2_n_xp=f2_n_xp,
+                    e_dev=e_dev)
 
         if acc_nR is not None:
             B = batch_plan.blocksize or 1
             has_bs = batch_plan.blocksize is not None
             tmp_R = batch_plan.tmp_R
             tmp_Q = batch_plan.tmp_Q
-            Q2_G = pw2.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
+            Q2_G, Q2_G_i32 = self._get_pw_indices(pw2, tmp_Q.shape[-3:], xp)
+            gpu_kernels = _get_hybrid_gpu_kernels(xp)
             N2 = len(ut2_nR)
+            NG2 = Htpsit2_nG.data.shape[-1]
+            NQ = int(np.prod(tmp_Q.shape[-3:]))
+            use_gpu_gather_add = (
+                gpu_kernels is not None and Q2_G_i32 is not None and NG2 > 0
+                and Htpsit2_nG.data.dtype == np.complex128
+                and tmp_Q.dtype == np.complex128
+                and Htpsit2_nG.data.flags.c_contiguous
+                and tmp_Q.flags.c_contiguous)
             for b1 in range(0, N2, B):
                 b2 = min(b1 + B, N2)
                 ny = b2 - b1
@@ -1467,10 +1720,20 @@ class PWHybridHamiltonian(PWHamiltonian):
                 tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
                 tmp_yR[:] = acc_nR[b1:b2]
                 batch_plan.fft(ny if has_bs else None)
-                Htpsit2_nG.data[b1:b2] += tmp_yQ.reshape((ny, -1))[:, Q2_G]
+                if use_gpu_gather_add:
+                    grid = ((NG2 + 255) // 256, ny)
+                    gpu_kernels['gather_add_pw_c128'](
+                        grid, (256,),
+                        (Htpsit2_nG.data[b1:b2], tmp_yQ, Q2_G_i32,
+                         1.0, ny, NG2, NQ))
+                else:
+                    Htpsit2_nG.data[b1:b2] += (
+                        tmp_yQ.reshape((ny, -1))[:, Q2_G])
 
         if not calculate_energy:
             return 0.0
+        if e_dev is not None:
+            e += float(e_dev)
         e *= -self.exx_fraction / self.nbzk
         return self.comm.sum_scalar(e) if reduce_energy else e
 
@@ -1538,7 +1801,9 @@ class PWHybridHamiltonian(PWHamiltonian):
                 w: float,
                 need_potential: bool = True,
                 weight_k1: float = 1.0,
-                acc_nR=None) -> float:
+                acc_nR=None,
+                f2_n_xp=None,
+                e_dev=None) -> float:
         xp = ut2_nR.xp
         v_G_xp = xp.asarray(v_G) if (xp is not np and isinstance(
             v_G, np.ndarray)) else v_G
@@ -1563,15 +1828,68 @@ class PWHybridHamiltonian(PWHamiltonian):
         eikR_a = ghat_aLG._lfc.eikR_a
         pw2 = Htpsit2_nG.desc
         NR = int(np.prod(tmp_R.shape[-3:]))
+        NQ = int(np.prod(grid_shape))
         NG = pw.myshape[0]
-        tmp_yG_buf = (xp.empty((min(B, N2), NG), complex)
-                      if (calculate_energy and NG > 0) else None)
-        f2_n_xp = (xp.asarray(f2_n, dtype=float)
-                   if (calculate_energy and NG > 0) else None)
+        gpu_kernels = _get_hybrid_gpu_kernels(xp)
         f2_is_np = isinstance(f2_n, np.ndarray)
-        Q_G = pw.indices(grid_shape, gpu=(xp is not np))
-        Q2_G = (None if acc_nR is not None
-                else pw2.indices(grid_shape, gpu=(xp is not np)))
+        if calculate_energy and NG > 0 and f2_n_xp is None:
+            f2_n_xp = xp.asarray(f2_n, dtype=float)
+        Q_G, Q_G_i32 = self._get_pw_indices(pw, grid_shape, xp)
+        if acc_nR is not None:
+            Q2_G, Q2_G_i32 = None, None
+        else:
+            Q2_G, Q2_G_i32 = self._get_pw_indices(pw2, grid_shape, xp)
+
+        # Determine whether fused GPU RawModule kernels can run on this tile:
+        use_gpu_pair = (
+            gpu_kernels is not None and NR > 0
+            and ut2_nR.data.flags.c_contiguous
+            and ut1_nR.data.flags.c_contiguous
+            and tmp_R.flags.c_contiguous
+            and tmp_R.dtype == ut2_nR.data.dtype == ut1_nR.data.dtype
+            and tmp_R.dtype == (np.float64 if self.real else np.complex128))
+        use_gpu_gather = (
+            gpu_kernels is not None and Q_G_i32 is not None and NG > 0
+            and rhot2_nG.data.dtype == np.complex128
+            and tmp_Q.dtype == np.complex128
+            and v_G_xp.dtype == np.float64
+            and rhot2_nG.data.flags.c_contiguous
+            and tmp_Q.flags.c_contiguous
+            and v_G_xp.flags.c_contiguous)
+        use_gpu_acc = (
+            acc_nR is not None and gpu_kernels is not None and NR > 0
+            and acc_nR.flags.c_contiguous and tmp_R.flags.c_contiguous
+            and ut1_nR.data.flags.c_contiguous
+            and acc_nR.dtype == tmp_R.dtype == ut1_nR.data.dtype
+            and acc_nR.dtype == (np.float64 if self.real else np.complex128))
+        NG2 = Htpsit2_nG.data.shape[-1]
+        use_gpu_gather_pw2 = (
+            acc_nR is None and gpu_kernels is not None
+            and Q2_G_i32 is not None and NG2 > 0
+            and Htpsit2_nG.data.dtype == np.complex128
+            and tmp_Q.dtype == np.complex128
+            and Htpsit2_nG.data.flags.c_contiguous
+            and tmp_Q.flags.c_contiguous)
+
+        tile_max = min(B, N2)
+        if use_gpu_gather and calculate_energy:
+            e_nchunks = max(1, min(32, (NG + 255) // 256))
+            e_partial_buf = xp.empty((tile_max, e_nchunks), dtype=np.float64)
+            tmp_yG_buf = None
+        else:
+            e_nchunks = 0
+            e_partial_buf = None
+            tmp_yG_buf = (xp.empty((tile_max, NG), complex)
+                          if (calculate_energy and NG > 0 and xp is not np)
+                          else None)
+
+        if xp is np:
+            a_yG_buf = (np.empty((tile_max, NG), complex)
+                        if NG > 0 else None)
+            ut1_work_buf = np.empty_like(ut1_nR.data[0])
+        else:
+            a_yG_buf = None
+            ut1_work_buf = None
 
         # Use species-batched PAW for medium/large cells; direct loop avoids
         # kernel/buffer overhead on small cells (< _SPECIES_PAW_MIN_ATOMS).
@@ -1622,27 +1940,24 @@ class PWHybridHamiltonian(PWHamiltonian):
                 1, max(N2 * total_q_cols, total_q1_elems) * itemsize)
             B1 = max(1, min(N1_act, (32 * 1024 * 1024) // bytes_per_n1))
         else:
-            eikR_is_np = isinstance(eikR_a, np.ndarray)
+            eikR_host = as_np(eikR_a)
             direct_atoms = []
             for a, Q1_niL in Q1_aniL.items():
-                Q1_xp = (xp.asarray(Q1_niL)
-                         if (xp is not np and isinstance(Q1_niL, np.ndarray))
-                         else Q1_niL)
-                if eikR_is_np:
-                    phase = (float(eikR_a[a].real) if q_is_real
-                             else complex(eikR_a[a]))
-                    phase_conj = phase if q_is_real else phase.conjugate()
-                else:
-                    phase = eikR_a[a].real if q_is_real else eikR_a[a]
-                    phase_conj = phase if q_is_real else phase.conj()
-                direct_atoms.append((a, Q1_xp, phase, phase_conj))
+                Q1_xp, Q1_H_xp = _get_direct_q1_cached(psit1, a, Q1_niL, xp)
+                phase = (float(eikR_host[a].real) if q_is_real
+                         else complex(eikR_host[a]))
+                phase_conj = phase if q_is_real else phase.conjugate()
+                direct_atoms.append((a, Q1_xp, Q1_H_xp, phase, phase_conj))
             B1 = N1_act
         has_bs = batch_plan.blocksize is not None
 
         e = 0.0
-        e_dev = (xp.zeros((), dtype=np.float64)
-                 if (calculate_energy and xp is not np and NG > 0) else None)
+        owns_e_dev = (e_dev is None and calculate_energy
+                      and xp is not np and NG > 0)
+        if owns_e_dev:
+            e_dev = xp.zeros((), dtype=np.float64)
         weight_dv = float(weight_k1) * pw.dv
+        inv_NR = 1.0 / NR
         for c0 in range(0, N1_act, B1):
             c1 = min(c0 + B1, N1_act)
             nc = c1 - c0
@@ -1685,43 +2000,106 @@ class PWHybridHamiltonian(PWHamiltonian):
                         else:
                             Q_anL.data[:, q_cols] = Q_fwd_flat[slot]
                 else:
-                    for a, Q1_xp, _phase, phase_conj in direct_atoms:
-                        Q_anL[a] = P2_ani[a] @ Q1_xp[n1] * phase_conj
+                    for a, Q1_xp, _Q1_H_xp, _phase, phase_conj in direct_atoms:
+                        Q_anL[a] = (P2_ani[a] @ Q1_xp[n1]) * phase_conj
                 _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot2_nG.data,
                               pw.dv, self.real, xp, beta=0.0)
-                ut1_conj = ut1_R if self.real else ut1_R.conj()
+                if not use_gpu_pair:
+                    if xp is np:
+                        ut1_conj = (ut1_R if self.real
+                                    else np.conj(ut1_R, out=ut1_work_buf))
+                    else:
+                        ut1_conj = ut1_R if self.real else ut1_R.conj()
                 scale_e = float(f1) * weight_dv
                 for b1 in range(0, N2, B):
                     b2 = min(b1 + B, N2)
                     ny = b2 - b1
                     tmp_yR = tmp_R[:ny] if has_bs else tmp_R[np.newaxis]
                     tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
-                    tmp_yR[:] = ut2_nR.data[b1:b2]
-                    tmp_yR *= ut1_conj
-                    batch_plan.fft(ny if has_bs else None)
-                    a_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
-                    rhot_yG = rhot2_nG.data[b1:b2]
-                    rhot_yG += (1.0 / NR) * a_yG
-                    if (not calculate_energy or NG == 0 or
-                            (f2_is_np and not np.any(f2_n[b1:b2]))):
-                        rhot_yG *= v_G_xp
+                    if use_gpu_pair:
+                        grid_r = ((NR + 255) // 256, ny)
+                        kern_name = ('pair_mul_f64' if self.real
+                                     else 'pair_mul_conj_c128')
+                        gpu_kernels[kern_name](
+                            grid_r, (256,),
+                            (ut2_nR.data[b1:b2], ut1_R, tmp_yR, ny, NR))
+                    elif xp is np:
+                        np.multiply(
+                            ut2_nR.data[b1:b2], ut1_conj, out=tmp_yR)
                     else:
-                        assert tmp_yG_buf is not None and f2_n_xp is not None
-                        tmp_yG = tmp_yG_buf[:ny]
-                        tmp_yG[:] = rhot_yG
-                        rhot_yG *= v_G_xp
-                        e12_y = (
-                            tmp_yG.view(float).reshape((ny, 1, 2 * NG))
-                            @ rhot_yG.view(float).reshape((ny, 2 * NG, 1))
-                        )[:, 0, 0]
-                        if self.real:
-                            e12_y *= 2.0
-                            e12_y -= (tmp_yG[:, 0] * rhot_yG[:, 0]).real
-                        e_tile = e12_y @ f2_n_xp[b1:b2]
-                        if e_dev is None:
-                            e += float(e_tile) * scale_e
+                        tmp_yR[:] = ut2_nR.data[b1:b2]
+                        tmp_yR *= ut1_conj
+                    batch_plan.fft(ny if has_bs else None)
+                    rhot_yG = rhot2_nG.data[b1:b2]
+                    do_energy = not (
+                        not calculate_energy or NG == 0 or
+                        (f2_is_np and not np.any(f2_n[b1:b2])))
+                    if use_gpu_gather:
+                        if not do_energy:
+                            grid_g = ((NG + 255) // 256, ny)
+                            gpu_kernels['gather_add_coulomb_c128'](
+                                grid_g, (256,),
+                                (rhot_yG, tmp_yQ, Q_G_i32, v_G_xp,
+                                 inv_NR, ny, NG, NQ))
                         else:
-                            e_dev += e_tile * scale_e
+                            assert (e_partial_buf is not None
+                                    and f2_n_xp is not None)
+                            ep = e_partial_buf[:ny]
+                            gpu_kernels['gather_add_coulomb_energy_c128'](
+                                (e_nchunks, ny), (256,),
+                                (rhot_yG, tmp_yQ, Q_G_i32, v_G_xp, ep,
+                                 inv_NR, ny, NG, NQ, int(self.real)))
+                            e12_y = (ep[:, 0] if e_nchunks == 1
+                                     else ep.sum(axis=1))
+                            e_tile = e12_y @ f2_n_xp[b1:b2]
+                            if e_dev is None:
+                                e += float(e_tile) * scale_e
+                            else:
+                                e_dev += e_tile * scale_e
+                    elif xp is np and a_yG_buf is not None:
+                        a_yG = a_yG_buf[:ny]
+                        np.take(tmp_yQ.reshape((ny, -1)), Q_G, axis=1,
+                                out=a_yG)
+                        a_yG *= inv_NR
+                        rhot_yG += a_yG
+                        if not do_energy:
+                            rhot_yG *= v_G_xp
+                        else:
+                            assert f2_n_xp is not None
+                            np.multiply(rhot_yG, v_G_xp, out=a_yG)
+                            e12_y = (
+                                rhot_yG.view(float).reshape((ny, 1, 2 * NG))
+                                @ a_yG.view(float).reshape((ny, 2 * NG, 1))
+                            )[:, 0, 0]
+                            if self.real:
+                                e12_y *= 2.0
+                                e12_y -= (rhot_yG[:, 0] * a_yG[:, 0]).real
+                            rhot_yG[:] = a_yG
+                            e_tile = e12_y @ f2_n_xp[b1:b2]
+                            e += float(e_tile) * scale_e
+                    else:
+                        a_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
+                        rhot_yG += inv_NR * a_yG
+                        if not do_energy:
+                            rhot_yG *= v_G_xp
+                        else:
+                            assert (tmp_yG_buf is not None
+                                    and f2_n_xp is not None)
+                            tmp_yG = tmp_yG_buf[:ny]
+                            tmp_yG[:] = rhot_yG
+                            rhot_yG *= v_G_xp
+                            e12_y = (
+                                tmp_yG.view(float).reshape((ny, 1, 2 * NG))
+                                @ rhot_yG.view(float).reshape((ny, 2 * NG, 1))
+                            )[:, 0, 0]
+                            if self.real:
+                                e12_y *= 2.0
+                                e12_y -= (tmp_yG[:, 0] * rhot_yG[:, 0]).real
+                            e_tile = e12_y @ f2_n_xp[b1:b2]
+                            if e_dev is None:
+                                e += float(e_tile) * scale_e
+                            else:
+                                e_dev += e_tile * scale_e
                 if not need_potential:
                     continue
                 if F1_av is not None:
@@ -1736,7 +2114,12 @@ class PWHybridHamiltonian(PWHamiltonian):
                 x = float(self.exx_fraction * f1 * weight_k1 / self.nbzk)
                 scale_x = float(-x / NR)
                 if acc_nR is not None:
-                    ut1_scaled = scale_x * ut1_R
+                    if not use_gpu_acc:
+                        if xp is np:
+                            ut1_scaled = np.multiply(
+                                ut1_R, scale_x, out=ut1_work_buf)
+                        else:
+                            ut1_scaled = scale_x * ut1_R
                     for b1 in range(0, N2, B):
                         b2 = min(b1 + B, N2)
                         ny = b2 - b1
@@ -1745,8 +2128,17 @@ class PWHybridHamiltonian(PWHamiltonian):
                             rhot2_nG.data[b1:b2]
                             if has_bs else rhot2_nG.data[b1],
                             pw)
-                        tmp_yR *= ut1_scaled
-                        acc_nR[b1:b2] += tmp_yR
+                        if use_gpu_acc:
+                            grid_r = ((NR + 255) // 256, ny)
+                            kern_name = ('mul_acc_f64' if self.real
+                                         else 'mul_acc_c128')
+                            gpu_kernels[kern_name](
+                                grid_r, (256,),
+                                (acc_nR[b1:b2], tmp_yR, ut1_R,
+                                 scale_x, ny, NR))
+                        else:
+                            tmp_yR *= ut1_scaled
+                            acc_nR[b1:b2] += tmp_yR
                 else:
                     for b1 in range(0, N2, B):
                         b2 = min(b1 + B, N2)
@@ -1759,8 +2151,15 @@ class PWHybridHamiltonian(PWHamiltonian):
                             pw)
                         tmp_yR *= ut1_R
                         batch_plan.fft(ny if has_bs else None)
-                        v2_yG = tmp_yQ.reshape((ny, -1))[:, Q2_G]
-                        Htpsit2_nG.data[b1:b2] += scale_x * v2_yG
+                        if use_gpu_gather_pw2:
+                            grid_g2 = ((NG2 + 255) // 256, ny)
+                            gpu_kernels['gather_add_pw_c128'](
+                                grid_g2, (256,),
+                                (Htpsit2_nG.data[b1:b2], tmp_yQ, Q2_G_i32,
+                                 scale_x, ny, NG2, NQ))
+                        else:
+                            v2_yG = tmp_yQ.reshape((ny, -1))[:, Q2_G]
+                            Htpsit2_nG.data[b1:b2] += scale_x * v2_yG
                 if use_species_paw:
                     for (_S, _ni, _nL, q_contig, q_slice, q_cols,
                          _Q1_eff_g, _V2_g, Q_bwd_chunk_g) in bwd_chunks:
@@ -1768,8 +2167,8 @@ class PWHybridHamiltonian(PWHamiltonian):
                                   if q_contig else Q_anL.data[:, q_cols])
                         Q_bwd_chunk_g[slot] = x * q_part
                 else:
-                    for a, Q1_xp, phase, _phase_conj in direct_atoms:
-                        V2_ani[a] -= x * Q_anL[a] @ Q1_xp[n1].T.conj() * phase
+                    for a, _Q1_xp, Q1_H_xp, phase, _phase_conj in direct_atoms:
+                        V2_ani[a] -= (x * phase) * (Q_anL[a] @ Q1_H_xp[n1])
 
             if use_species_paw and bwd_paw:
                 for (S, ni, nL, _qc, _qs, _qcols,
@@ -1795,7 +2194,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                     V2_ani.data[:, p_slice] += v_add
                 else:
                     V2_ani.data[:, p_cols] += v_add
-        if e_dev is not None:
+        if owns_e_dev and e_dev is not None:
             e = float(e_dev)
         return e
 
