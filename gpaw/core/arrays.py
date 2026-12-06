@@ -624,8 +624,8 @@ def _parallel_me(psit1_nX: XArray,
     n_r = [min(r * B, nbands) for r in range(comm.size + 1)]
 
     xp = psit1_nX.xp
-    buf1_nX = psit1_nX.desc.empty(B, xp=xp)
-    buf2_nX = psit1_nX.desc.empty(B, xp=xp)
+    buf1_nX = psit1_nX.desc.empty((B,) + psit1_nX.dims[1:], xp=xp)
+    buf2_nX = psit1_nX.desc.empty((B,) + psit1_nX.dims[1:], xp=xp)
     psit_nX = psit2_nX
 
     for shift in range(comm.size):
@@ -638,7 +638,7 @@ def _parallel_me(psit1_nX: XArray,
             n1 = n_r[rrank]
             n2 = n_r[rrank + 1]
             mynb = n2 - n1
-            if mynb > 0:
+            if buf1_nX.data[:mynb].size > 0:
                 rrequest = comm.receive(buf1_nX.data[:mynb], rrank, 11, False)
             if psit2_nX.data.size > 0:
                 srequest = comm.send(psit2_nX.data, srank, 11, False)
@@ -677,8 +677,8 @@ def _parallel_me_sym(psit1_nX: XArray,
 
     xp = psit1_nX.xp
     psit2_nX = psit1_nX
-    buf1_nX = psit1_nX.desc.empty(B, xp=xp)
-    buf2_nX = psit1_nX.desc.empty(B, xp=xp)
+    buf1_nX = psit1_nX.desc.empty((B,) + psit1_nX.dims[1:], xp=xp)
+    buf2_nX = psit1_nX.desc.empty((B,) + psit1_nX.dims[1:], xp=xp)
     half = comm.size // 2
 
     for shift in range(half + 1):
@@ -690,7 +690,8 @@ def _parallel_me_sym(psit1_nX: XArray,
             rrank = (comm.rank - shift - 1) % comm.size
             skip = comm.size % 2 == 0 and shift == half - 1
             rmynb = mynbands_r[rrank]
-            if not (skip and comm.rank < half) and rmynb > 0:
+            if (not (skip and comm.rank < half) and
+                    buf1_nX.data[:rmynb].size > 0):
                 rrequest = comm.receive(buf1_nX.data[:rmynb], rrank, 11, False)
             if not (skip and comm.rank >= half) and psit1_nX.data.size > 0:
                 srequest = comm.send(psit1_nX.data, srank, 11, False)

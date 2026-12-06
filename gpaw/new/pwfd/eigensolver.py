@@ -72,6 +72,11 @@ class PWFDEigensolver(Eigensolver):
 
         self.domain_band_comm = domain_band_comm
 
+        self.linear_ht = (
+            type(hamiltonian).apply_orbital_dependent is
+            Hamiltonian.apply_orbital_dependent and
+            bool(getattr(hamiltonian, 'band_local', True)))
+
         # Maximal memory to be used for the eigensolver
         # should be infinite if hamiltonian is not band-local (hybrids)
         self.max_buffer_mem = (
@@ -211,6 +216,21 @@ class PWFDEigensolver(Eigensolver):
             wfs_error = float(wfs_error) * ibzwfs.spin_degeneracy
 
         return eig_error, wfs_error, energies
+
+    def _is_linear_ht(self, Ht) -> bool:
+        """Return True iff Ht wraps a linear, band-local Hamiltonian.apply."""
+        if not self.linear_ht:
+            return False
+        fn = Ht
+        while isinstance(fn, partial):
+            fn = fn.func
+        ham = getattr(fn, '__self__', None)
+        if ham is not None and hasattr(ham, 'apply_orbital_dependent'):
+            return (
+                type(ham).apply_orbital_dependent is
+                Hamiltonian.apply_orbital_dependent and
+                bool(getattr(ham, 'band_local', True)))
+        return False
 
     def iterate1(self, wfs, Ht, dH, dS_aii, weight_n):
         raise NotImplementedError
