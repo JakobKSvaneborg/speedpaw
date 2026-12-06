@@ -1,13 +1,18 @@
-"""Exact double-precision GPU CuPy RawKernel XC evaluators.
+"""Exact double-precision GPU CuPy RawKernel/RawModule XC evaluators.
 
-Currently implements exact spin-unpolarized SCAN (``MGGA_X_SCAN`` +
-``MGGA_C_SCAN`` with ``disable_fhc=True``, ``nspins=1``) matching LibXC 7.0 to
-``< 1e-11`` across all density/gradient/kinetic-energy regimes.
+Implements:
+- Exact spin-unpolarized SCAN (``MGGA_X_SCAN`` + ``MGGA_C_SCAN`` with
+  ``disable_fhc=True``, ``nspins=1``) matching LibXC 7.0 across all
+  density/gradient/kinetic-energy regimes.
+- Exact spin-unpolarized and spin-polarized hybrid semilocal GGA kernels
+  (``HYB_GGA_XC_HSE06``, ``HYB_GGA_XC_HSE03``, ``HYB_GGA_XC_PBEH``) matching
+  LibXC 7.0 across all density, gradient, and spin-polarization regimes.
+- Fused PAW GGA/MGGA radial/angular prep and adjoint kernels compiled in a
+  single ``RawModule`` (1 NVRTC compilation instead of 4).
 
-Functionals whose LibXC implementation relies on non-elementary piecewise
-rational fits (e.g. ``HSE06``) or whose extreme spin-polarization
-``1 - |zeta|`` cancellation breaks ``< 1e-11`` parity (e.g. spin-polarized
-``SCAN`` at ``n_min / n_max < 1e-5``) intentionally fall back cleanly to LibXC.
+Functionals whose extreme spin-polarization ``1 - |zeta|`` cancellation breaks
+``< 1e-11`` parity (e.g. spin-polarized ``SCAN`` at ``n_min / n_max < 1e-5``)
+intentionally fall back cleanly to LibXC.
 """
 from __future__ import annotations
 
@@ -15,13 +20,32 @@ import math
 
 import numpy as np
 
+import gpaw.cgpaw as cgpaw
 from gpaw.xc.libxc import LibXC
 
 _SCAN_X_ID = 263
 _SCAN_C_ID = 267
 _SCAN_NSPINS1_ARGS = (-1, _SCAN_X_ID, _SCAN_C_ID, 1)
 
+_HSE06_ID = (cgpaw.lxcXCFuncNum('HYB_GGA_XC_HSE06')
+             if hasattr(cgpaw, 'lxcXCFuncNum') else 428)
+_HSE03_ID = (cgpaw.lxcXCFuncNum('HYB_GGA_XC_HSE03')
+             if hasattr(cgpaw, 'lxcXCFuncNum') else 427)
+_PBEH_ID = (cgpaw.lxcXCFuncNum('HYB_GGA_XC_PBEH')
+            if hasattr(cgpaw, 'lxcXCFuncNum') else 406)
+
+# (xc_id, -1, -1) -> (mode: 0=PBEH, 1=HSE/WPBEH, beta, omega_pbe)
+_HYB_GGA_SPECS: dict[tuple[int, int, int], tuple[int, float, float]] = {}
+if _HSE06_ID is not None:
+    _HYB_GGA_SPECS[(int(_HSE06_ID), -1, -1)] = (1, 0.25, 0.11)
+if _HSE03_ID is not None:
+    _HYB_GGA_SPECS[(int(_HSE03_ID), -1, -1)] = (
+        1, 0.25, 0.18898815748423098)
+if _PBEH_ID is not None:
+    _HYB_GGA_SPECS[(int(_PBEH_ID), -1, -1)] = (0, 0.25, 0.0)
+
 _GPU_SCAN_KERNELS: dict[int, object] = {}
+_GPU_HYB_GGA_KERNELS: dict[int, tuple[object, object]] = {}
 
 
 def is_gpu_scan_supported(xc, nspins: int) -> bool:
@@ -871,16 +895,25 @@ def _get_paw_gga_gpu_kernels(xp):
     key = id(xp)
     kernels = _PAW_GGA_GPU_KERNELS.get(key)
     if kernels is None:
-        kernels = (
-            xp.RawKernel(_PAW_GGA_CUDA_SRC,
-                         'gpaw_paw_add_core_radial_deriv_f64'),
-            xp.RawKernel(_PAW_GGA_CUDA_SRC,
-                         'gpaw_paw_gga_forward_sigma_f64'),
-            xp.RawKernel(_PAW_GGA_CUDA_SRC,
-                         'gpaw_paw_gga_backward_prep_f64'),
-            xp.RawKernel(_PAW_GGA_CUDA_SRC,
-                         'gpaw_paw_radial_deriv_backward_f64'),
-        )
+        if hasattr(xp, 'RawModule'):
+            mod = xp.RawModule(code=_PAW_GGA_CUDA_SRC)
+            kernels = (
+                mod.get_function('gpaw_paw_add_core_radial_deriv_f64'),
+                mod.get_function('gpaw_paw_gga_forward_sigma_f64'),
+                mod.get_function('gpaw_paw_gga_backward_prep_f64'),
+                mod.get_function('gpaw_paw_radial_deriv_backward_f64'),
+            )
+        else:
+            kernels = (
+                xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                             'gpaw_paw_add_core_radial_deriv_f64'),
+                xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                             'gpaw_paw_gga_forward_sigma_f64'),
+                xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                             'gpaw_paw_gga_backward_prep_f64'),
+                xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                             'gpaw_paw_radial_deriv_backward_f64'),
+            )
         _PAW_GGA_GPU_KERNELS[key] = kernels
     return kernels
 
@@ -984,3 +1017,1255 @@ def paw_radial_deriv_backward_gpu(d_deriv_LsAG, d_saLg_LsAG, dr_g,
         (d_deriv_LsAG.ravel(), d_saLg_LsAG.ravel(), dr_g.ravel(),
          d_saLg_sALG.ravel(),
          np.int32(nspins), np.int32(natoms), np.int32(nL), np.int32(nG)))
+
+
+def _get_hyb_gga_spec(xc, nspins: int) -> tuple[int, float, float] | None:
+    if int(nspins) not in (1, 2):
+        return None
+    kernel = getattr(xc, 'kernel', None)
+    if not isinstance(kernel, LibXC):
+        return None
+    if getattr(kernel, 'omega', None) is not None:
+        return None
+    cargs = getattr(kernel, '_creation_args', None)
+    if cargs is None or len(cargs) < 3:
+        return None
+    return _HYB_GGA_SPECS.get((int(cargs[0]), int(cargs[1]), int(cargs[2])))
+
+
+def is_gpu_hyb_gga_supported(xc, nspins: int) -> bool:
+    """Return True iff *xc* is a supported hybrid semilocal GGA for GPU."""
+    return _get_hyb_gga_spec(xc, nspins) is not None
+
+
+_HYB_GGA_CUDA_SRC = r"""
+#ifndef M_PI
+#define M_PI 3.14159265358979323846264338327950288
+#endif
+
+struct Dual2 {
+    double v;
+    double dw;
+    double ds;
+};
+
+__device__ __forceinline__ Dual2 d2_const(double x) {
+    Dual2 r = {x, 0.0, 0.0};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_add(Dual2 a, Dual2 b) {
+    Dual2 r = {a.v + b.v, a.dw + b.dw, a.ds + b.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_add_s(Dual2 a, double b) {
+    Dual2 r = {a.v + b, a.dw, a.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_sub(Dual2 a, Dual2 b) {
+    Dual2 r = {a.v - b.v, a.dw - b.dw, a.ds - b.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_neg(Dual2 a) {
+    Dual2 r = {-a.v, -a.dw, -a.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_mul(Dual2 a, Dual2 b) {
+    Dual2 r = {
+        a.v * b.v,
+        a.dw * b.v + a.v * b.dw,
+        a.ds * b.v + a.v * b.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_mul_s(Dual2 a, double b) {
+    Dual2 r = {a.v * b, a.dw * b, a.ds * b};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_div(Dual2 a, Dual2 b) {
+    double inv = 1.0 / b.v;
+    double inv2 = inv * inv;
+    Dual2 r = {
+        a.v * inv,
+        (a.dw * b.v - a.v * b.dw) * inv2,
+        (a.ds * b.v - a.v * b.ds) * inv2};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_sdiv(double a, Dual2 b) {
+    double inv = 1.0 / b.v;
+    double c = -a * inv * inv;
+    Dual2 r = {a * inv, c * b.dw, c * b.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_sqrt(Dual2 a) {
+    double sq = sqrt(a.v);
+    double c = 0.5 / sq;
+    Dual2 r = {sq, c * a.dw, c * a.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_log(Dual2 a) {
+    double c = 1.0 / a.v;
+    Dual2 r = {log(a.v), c * a.dw, c * a.ds};
+    return r;
+}
+__device__ __forceinline__ Dual2 d2_erfcx(Dual2 a) {
+    double val = erfcx(a.v);
+    double deriv = 2.0 * a.v * val - 2.0 / sqrt(M_PI);
+    Dual2 r = {val, deriv * a.dw, deriv * a.ds};
+    return r;
+}
+
+__device__ __forceinline__ double e1_scaled_dev(double x) {
+    if (x <= 1.5) {
+        const double gamma = 0.577215664901532860606512090082402431;
+        double term = 1.0;
+        double s = 0.0;
+        for (int k = 1; k < 25; ++k) {
+            term *= -x / (double)k;
+            s += term / (double)k;
+            if (fabs(term) < 1.0e-17 * (fabs(s) + 1.0))
+                break;
+        }
+        return exp(x) * (-gamma - log(x) - s);
+    }
+    double b = x + 1.0;
+    double c = 1.0e300;
+    double d = 1.0 / b;
+    double h = d;
+    for (int i = 1; i < 100; ++i) {
+        double a = -(double)i * (double)i;
+        b += 2.0;
+        d = a * d + b;
+        if (fabs(d) < 1.0e-300) d = 1.0e-300;
+        c = b + a / c;
+        if (fabs(c) < 1.0e-300) c = 1.0e-300;
+        d = 1.0 / d;
+        double delta = d * c;
+        h *= delta;
+        if (fabs(delta - 1.0) < 1.0e-16)
+            break;
+    }
+    return h;
+}
+
+__device__ __forceinline__ Dual2 d2_e1_scaled(Dual2 a) {
+    double val = e1_scaled_dev(a.v);
+    double deriv = val - 1.0 / a.v;
+    Dual2 r = {val, deriv * a.dw, deriv * a.ds};
+    return r;
+}
+
+__device__ __forceinline__ Dual2 wpbeh_f0_dev(double w_in, double s_raw) {
+    const double smax = 8.572844;
+    double s_val, ds_dsraw;
+    if (s_raw < 1.0) {
+        s_val = s_raw;
+        ds_dsraw = 1.0;
+    } else if (s_raw > 15.0) {
+        s_val = smax;
+        ds_dsraw = 0.0;
+    } else {
+        double ex = exp(s_raw - smax);
+        s_val = s_raw - log1p(ex);
+        ds_dsraw = 1.0 / (1.0 + ex);
+    }
+    if (s_val < 1.0e-15) {
+        s_val = 1.0e-15;
+        ds_dsraw = 0.0;
+    }
+    Dual2 s = {s_val, 0.0, ds_dsraw};
+    Dual2 w = {w_in, 1.0, 0.0};
+
+    const double A = 1.0161144;
+    const double B = -0.37170836;
+    const double C = -0.077215461;
+    const double D = 0.57786348;
+    const double E = -0.051955731;
+    const double Ha1 = 0.00979681;
+    const double Ha2 = 0.0410834;
+    const double Ha3 = 0.187440;
+    const double Ha4 = 0.00120824;
+    const double Ha5 = 0.0347188;
+
+    Dual2 s2 = d2_mul(s, s);
+    Dual2 s4 = d2_mul(s2, s2);
+    Dual2 s5 = d2_mul(s4, s);
+    Dual2 s6 = d2_mul(s4, s2);
+    Dual2 H_num = d2_add(d2_mul_s(s2, Ha1), d2_mul_s(s4, Ha2));
+    Dual2 H_den = d2_add_s(
+        d2_add(d2_add(d2_mul_s(s4, Ha3), d2_mul_s(s5, Ha4)),
+               d2_mul_s(s6, Ha5)),
+        1.0);
+    Dual2 H = d2_div(H_num, H_den);
+    Dual2 F = d2_add_s(d2_mul_s(H, 6.4753871), 0.47965830);
+
+    const double eb1 = (w_in < 14.0) ? 1.455915450052607 : 2.0;
+    const double c_a = 9.0 / (4.0 * A);
+    Dual2 s2H = d2_mul(s2, H);
+    Dual2 w2 = d2_mul(w, w);
+    Dual2 aux1 = d2_add_s(s2H, D);
+    Dual2 aux2 = d2_mul_s(s2H, c_a);
+    Dual2 aux3 = d2_add(aux1, w2);
+    Dual2 aux4 = d2_add(s2H, d2_mul_s(w2, eb1));
+    Dual2 aux5 = d2_mul_s(aux4, c_a);
+    Dual2 aux6 = d2_add_s(aux4, D);
+
+    Dual2 aux1_2 = d2_mul(aux1, aux1);
+    Dual2 aux1_3 = d2_mul(aux1_2, aux1);
+    Dual2 Fs2 = d2_mul(F, s2);
+
+    Dual2 EG;
+    if (s_val > 0.08) {
+        const double sq_pi = sqrt(M_PI);
+        Dual2 aux1_72 = d2_mul(aux1_3, d2_sqrt(aux1));
+        Dual2 poly = d2_add_s(
+            d2_add(
+                d2_add(
+                    d2_mul_s(d2_mul(d2_add_s(Fs2, 1.0), aux1), 6.0 * C),
+                    d2_mul_s(aux1_2, 4.0 * B)),
+                d2_mul_s(aux1_3, 8.0 * A)),
+            15.0 * E);
+        Dual2 Ga = d2_sub(
+            d2_div(d2_mul_s(poly, sq_pi), d2_mul_s(aux1_72, 16.0)),
+            d2_mul_s(d2_erfcx(d2_sqrt(aux2)), 0.75 * M_PI * sqrt(A)));
+        Dual2 Gb = d2_div(d2_mul_s(s2, 15.0 * sq_pi), d2_mul_s(aux1_72, 16.0));
+        EG = d2_neg(d2_div(d2_add_s(Ga, 0.75 * M_PI), Gb));
+    } else {
+        EG = d2_add_s(
+            d2_add(d2_mul_s(s2, -0.07117647788), d2_mul_s(s4, 0.08534541323)),
+            -0.02628417880);
+    }
+
+    Dual2 s2EG = d2_mul(s2, EG);
+    Dual2 CF_s2 = d2_mul_s(Fs2, C);
+    Dual2 t2_num = d2_add_s(
+        d2_add(
+            d2_add(d2_mul_s(aux1_2, B), d2_mul_s(aux1, C)),
+            d2_add(d2_mul(aux1, CF_s2), d2_mul_s(s2EG, 2.0))),
+        2.0 * E);
+    Dual2 t2 = d2_div(t2_num, d2_mul_s(aux1_3, 2.0));
+
+    if (w_in == 0.0) {
+        double x = aux5.v;
+        double e1_v, comb_v;
+        if (x <= 1.5) {
+            const double gamma = 0.577215664901532860606512090082402431;
+            double term = 1.0;
+            double ss = 0.0;
+            for (int k = 1; k < 25; ++k) {
+                term *= -x / (double)k;
+                ss += term / (double)k;
+                if (fabs(term) < 1.0e-17 * (fabs(ss) + 1.0))
+                    break;
+            }
+            double ex = exp(x);
+            double exm1 = expm1(x);
+            comb_v = ex * (-gamma - log(c_a) - ss) - exm1 * log(aux4.v);
+            e1_v = ex * (-gamma - log(x) - ss);
+        } else {
+            e1_v = e1_scaled_dev(x);
+            comb_v = e1_v + log(aux4.v);
+        }
+        Dual2 comb = {comb_v, 0.0, c_a * e1_v * aux4.ds};
+        Dual2 t1_tot = d2_mul_s(d2_sub(comb, d2_log(aux6)), 0.5 * A);
+        return d2_mul_s(d2_add(t1_tot, t2), -8.0 / 9.0);
+    }
+
+    Dual2 aux3_2 = d2_mul(aux3, aux3);
+    Dual2 aux3_52 = d2_mul(aux3_2, d2_sqrt(aux3));
+    Dual2 t3_num = d2_add_s(
+        d2_add(
+            d2_add(d2_mul_s(aux3_2, 4.0 * B), d2_mul_s(aux3, 6.0 * C)),
+            d2_add(d2_mul_s(d2_mul(aux3, CF_s2), 6.0), d2_mul_s(s2EG, 15.0))),
+        15.0 * E);
+    Dual2 t3 = d2_neg(d2_div(d2_mul(w, t3_num),
+                             d2_mul_s(d2_mul(aux1, aux3_52), 8.0)));
+
+    Dual2 w3 = d2_mul(w2, w);
+    Dual2 w5 = d2_mul(w3, w2);
+    Dual2 t4_num = d2_add_s(
+        d2_add(d2_mul_s(aux3, C),
+               d2_add(d2_mul(aux3, CF_s2), d2_mul_s(s2EG, 5.0))),
+        5.0 * E);
+    Dual2 t4 = d2_neg(d2_div(d2_mul(w3, t4_num),
+                             d2_mul_s(d2_mul(aux1_2, aux3_52), 2.0)));
+    Dual2 t5 = d2_neg(d2_div(d2_mul(w5, d2_add_s(s2EG, E)),
+                             d2_mul(aux1_3, aux3_52)));
+
+    Dual2 t1_tot;
+    if (w_in > 14.0) {
+        t1_tot = d2_mul_s(
+            d2_sub(d2_sub(d2_log(aux6), d2_e1_scaled(aux5)), d2_log(aux4)),
+            -0.5 * A);
+    } else {
+        const double ea1 = -1.128223946706117;
+        const double ea2 =  1.452736265762971;
+        const double ea3 = -1.243162299390327;
+        const double ea4 =  0.971824836115601;
+        const double ea5 = -0.568861079687373;
+        const double ea6 =  0.246880514820192;
+        const double ea7 = -0.065032363850763;
+        const double ea8 =  0.008401793031216;
+        const double sqA = sqrt(A);
+        const double A2 = A * A;
+        const double A3 = A2 * A;
+        const double sq_pi = sqrt(M_PI);
+
+        Dual2 w4 = d2_mul(w2, w2);
+        Dual2 w6 = d2_mul(w4, w2);
+        Dual2 w7 = d2_mul(w6, w);
+        Dual2 w8 = d2_mul(w4, w4);
+
+        Dual2 np1 = d2_add(
+            d2_add(d2_mul_s(w, -1.5 * ea1 * sqA),
+                   d2_mul_s(w3, 27.0 * ea3 / (8.0 * sqA))),
+            d2_add(d2_mul_s(w5, -243.0 * ea5 / (32.0 * A * sqA)),
+                   d2_mul_s(w7, 2187.0 * ea7 / (128.0 * A2 * sqA))));
+        Dual2 np2 = d2_add_s(
+            d2_add(
+                d2_add(d2_mul_s(w2, 9.0 * ea2 / 4.0),
+                       d2_mul_s(w4, -81.0 * ea4 / (16.0 * A))),
+                d2_add(d2_mul_s(w6, 729.0 * ea6 / (64.0 * A2)),
+                       d2_mul_s(w8, -6561.0 * ea8 / (256.0 * A3)))),
+            -A);
+        Dual2 t1 = d2_mul_s(
+            d2_sub(d2_mul_s(d2_mul(np1, d2_erfcx(d2_sqrt(aux5))), M_PI),
+                   d2_mul(np2, d2_e1_scaled(aux5))),
+            0.5);
+        Dual2 t10 = d2_mul_s(d2_log(d2_div(aux4, aux6)), 0.5 * A);
+
+        Dual2 a6_12 = d2_sqrt(aux6);
+        Dual2 a6_2 = d2_mul(aux6, aux6);
+        Dual2 a6_3 = d2_mul(a6_2, aux6);
+        Dual2 a6_4 = d2_mul(a6_2, a6_2);
+        Dual2 a6_32 = d2_mul(aux6, a6_12);
+        Dual2 a6_52 = d2_mul(a6_2, a6_12);
+        Dual2 a6_72 = d2_mul(a6_3, a6_12);
+
+        Dual2 a4_12 = d2_sqrt(aux4);
+        Dual2 a4_2 = d2_mul(aux4, aux4);
+        Dual2 a4_3 = d2_mul(a4_2, aux4);
+        Dual2 a4_32 = d2_mul(aux4, a4_12);
+        Dual2 a4_52 = d2_mul(a4_2, a4_12);
+
+        Dual2 f2 = d2_sdiv(0.5 * ea1 * sq_pi * A, a6_12);
+        Dual2 f3 = d2_sdiv(0.5 * ea2 * A, aux6);
+        Dual2 f4 = d2_mul_s(
+            d2_add(d2_sdiv(-9.0 / 8.0, a4_12), d2_sdiv(0.25 * A, a6_32)),
+            ea3 * sq_pi);
+        Dual2 f5 = d2_mul_s(
+            d2_add(d2_sdiv(-144.0, aux4), d2_sdiv(64.0 * A, a6_2)),
+            ea4 / 128.0);
+        Dual2 f6_num = d2_add(
+            d2_mul_s(d2_mul(a6_52, d2_add_s(d2_mul_s(aux4, 9.0), -2.0 * A)),
+                     3.0),
+            d2_mul_s(a4_32, 4.0 * A2));
+        Dual2 f6 = d2_div(
+            d2_mul_s(f6_num, ea5 * 3.0 * sq_pi),
+            d2_mul_s(d2_mul(a6_52, a4_32), 32.0 * A));
+        Dual2 f7 = d2_mul_s(
+            d2_add(d2_sdiv(32.0 * A, a6_3),
+                   d2_div(d2_add_s(d2_mul_s(s2H, 81.0 / A), -36.0), a4_2)),
+            ea6 / 32.0);
+        Dual2 f8_inner = d2_add_s(
+            d2_add(d2_mul_s(a4_2, 27.0), d2_mul_s(aux4, -6.0 * A)),
+            4.0 * A2);
+        Dual2 f8_num = d2_add(
+            d2_mul_s(a4_52, -40.0 * A3),
+            d2_mul_s(d2_mul(a6_72, f8_inner), 9.0));
+        Dual2 f8 = d2_div(
+            d2_mul_s(f8_num, -3.0 * ea7 * sq_pi),
+            d2_mul_s(d2_mul(a6_72, a4_52), 128.0 * A2));
+        Dual2 f9_inner = d2_add_s(
+            d2_add(d2_mul_s(a4_2, -729.0), d2_mul_s(aux4, 324.0 * A)),
+            -288.0 * A2);
+        Dual2 f9_num = d2_add(
+            d2_mul_s(d2_mul(a6_4, aux4), 324.0 * ea6 * eb1 * A),
+            d2_mul_s(d2_add(d2_mul_s(a4_3, 384.0 * A3),
+                            d2_mul(a6_4, f9_inner)),
+                     ea8));
+        Dual2 f9 = d2_div(f9_num, d2_mul_s(d2_mul(a6_4, a4_3), 128.0 * A2));
+
+        Dual2 t2t9 = d2_add(
+            d2_add(d2_add(d2_mul(f2, w), d2_mul(f3, w2)),
+                   d2_add(d2_mul(f4, w3), d2_mul(f5, w4))),
+            d2_add(d2_add(d2_mul(f6, w5), d2_mul(f7, w6)),
+                   d2_add(d2_mul(f8, w7), d2_mul(f9, w8))));
+        t1_tot = d2_add(d2_add(t1, t2t9), t10);
+    }
+
+    Dual2 tot = d2_add(d2_add(d2_add(t1_tot, t2), d2_add(t3, t4)), t5);
+    return d2_mul_s(tot, -8.0 / 9.0);
+}
+
+__device__ __forceinline__ double wpbeh_spin_ex_dev(
+        double n_s, double sig_s, double omega,
+        double* dedn, double* dedsig) {
+    if (n_s <= 1.0e-15) {
+        *dedn = 0.0;
+        *dedsig = 0.0;
+        return 0.0;
+    }
+    double kf = cbrt(3.0 * M_PI * M_PI * (2.0 * n_s));
+    double w = omega / kf;
+    double dw_dns = -(1.0 / 3.0) * w / n_s;
+    double sq_sig = (sig_s > 0.0) ? sqrt(sig_s) : 0.0;
+    double den_s = 2.0 * kf * n_s;
+    double s = sq_sig / den_s;
+    double s_eval = (s < 1.0e-10) ? 1.0e-10 : s;
+    double ds_dns = -(4.0 / 3.0) * s / n_s;
+    Dual2 F = wpbeh_f0_dev(w, s_eval);
+    double cx = -0.75 * cbrt(6.0 / M_PI);
+    double n13 = cbrt(n_s);
+    double ex0 = cx * n_s * n13;
+    *dedn = ((4.0 / 3.0) * cx * n13 * F.v
+             + ex0 * (F.dw * dw_dns + F.ds * ds_dns));
+    *dedsig = ex0 * (F.ds / s_eval) / (2.0 * den_s * den_s);
+    return ex0 * F.v;
+}
+
+__device__ __forceinline__ double pbe_x_spin_dev(
+        double n_s, double sig_s, double* dedn, double* dedsig) {
+    if (n_s <= 1.0e-15) {
+        *dedn = 0.0;
+        *dedsig = 0.0;
+        return 0.0;
+    }
+    double kf = cbrt(3.0 * M_PI * M_PI * (2.0 * n_s));
+    double den = 4.0 * kf * kf * n_s * n_s;
+    double s2 = (sig_s > 0.0) ? (sig_s / den) : 0.0;
+    const double MU = 0.06672455060314922 * (M_PI * M_PI) / 3.0;
+    const double KAPPA = 0.8040;
+    double x = 1.0 + MU * s2 / KAPPA;
+    double Fx = 1.0 + KAPPA - KAPPA / x;
+    double dFx_ds2 = MU / (x * x);
+    double ds2_dn = -(8.0 / 3.0) * s2 / n_s;
+    double ds2_dsig = 1.0 / den;
+    double cx = -0.75 * cbrt(6.0 / M_PI);
+    double n13 = cbrt(n_s);
+    double ex0 = cx * n_s * n13;
+    *dedn = (4.0 / 3.0) * cx * n13 * Fx + ex0 * dFx_ds2 * ds2_dn;
+    *dedsig = ex0 * dFx_ds2 * ds2_dsig;
+    return ex0 * Fx;
+}
+
+__device__ __forceinline__ double pw92_G_dev(
+        double rs, double A, double alpha1,
+        double beta1, double beta2, double beta3, double beta4,
+        double* d_drs) {
+    double rsh = sqrt(rs);
+    double Q0 = -2.0 * A * (1.0 + alpha1 * rs);
+    double dQ0 = -2.0 * A * alpha1;
+    double Q1 = 2.0 * A * rsh * (
+        beta1 + rsh * (beta2 + rsh * (beta3 + beta4 * rsh)));
+    double dQ1 = 2.0 * A * (
+        0.5 * beta1 / rsh + beta2 + 1.5 * beta3 * rsh + 2.0 * beta4 * rs);
+    double Q2 = log(1.0 + 1.0 / Q1);
+    double dQ2 = -dQ1 / (Q1 * (Q1 + 1.0));
+    *d_drs = dQ0 * Q2 + Q0 * dQ2;
+    return Q0 * Q2;
+}
+
+__device__ __forceinline__ void pbe_c_unpol_dev(
+        double rho, double sig,
+        double* e_out, double* v_out, double* ds_out) {
+    double rs = cbrt(3.0 / (4.0 * M_PI * rho));
+    double drs_dn = -(1.0 / 3.0) * rs / rho;
+    const double GAMMA = (1.0 - log(2.0)) / (M_PI * M_PI);
+    const double BETA = 0.06672455060314922;
+    double dec_drs;
+    double ec_lda = pw92_G_dev(
+        rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, &dec_drs);
+    double kf = cbrt(3.0 * M_PI * M_PI * rho);
+    double den_t2 = (16.0 / M_PI) * kf * rho * rho;
+    double t2 = sig / den_t2;
+    double dt2_dn = -(7.0 / 3.0) * t2 / rho;
+    double dt2_dsig = 1.0 / den_t2;
+
+    double y = -ec_lda / GAMMA;
+    double ex_m1 = expm1(y);
+    double ex = ex_m1 + 1.0;
+    double A = (fabs(y) > 1.0e-12)
+        ? (BETA / (GAMMA * ex_m1))
+        : (BETA / (GAMMA * y * (1.0 + 0.5 * y)));
+    double u = A * t2;
+    double H, dH_dt2, dH_dA;
+    if (u < 1.0e4) {
+        double nom = 1.0 + u;
+        double denom = nom + u * u;
+        double arg = (BETA / GAMMA) * t2 * nom / denom;
+        H = GAMMA * log1p(arg);
+        double fac = BETA / (denom * (denom + (BETA / GAMMA) * t2 * nom));
+        dH_dt2 = fac * (1.0 + 2.0 * u);
+        dH_dA = -fac * t2 * t2 * u * (2.0 + u);
+    } else {
+        double inv_u = 1.0 / u;
+        double d_s = 1.0 + inv_u + inv_u * inv_u;
+        double n_s = 1.0 + inv_u;
+        double arg = (BETA / (GAMMA * A)) * n_s / d_s;
+        H = GAMMA * log1p(arg);
+        double fac = BETA / (d_s * (d_s + arg * d_s));
+        dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u));
+        dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A * A);
+    }
+    double dA_dy = -(GAMMA / BETA) * A * A * ex;
+    double dH_drs = dH_dA * dA_dy * (-dec_drs / GAMMA);
+    double ec = ec_lda + H;
+    double dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * dt2_dn;
+    *e_out = rho * ec;
+    *v_out = ec + rho * dec_dn;
+    *ds_out = rho * dH_dt2 * dt2_dsig;
+}
+
+__device__ __forceinline__ void pbe_c_pol_dev(
+        double n_up, double n_dn, double sig_tot,
+        double* e_out, double* v_up_out, double* v_dn_out, double* ds_out) {
+    double rho = n_up + n_dn;
+    double rs = cbrt(3.0 / (4.0 * M_PI * rho));
+    double drs_dn = -(1.0 / 3.0) * rs / rho;
+    const double GAMMA = (1.0 - log(2.0)) / (M_PI * M_PI);
+    const double BETA = 0.06672455060314922;
+    const double ZTHR = 2.220446049250313e-16;
+    const double c_fz = 1.0 / (pow(2.0, 4.0 / 3.0) - 2.0);
+    const double f20 = 4.0 / (9.0 * (cbrt(2.0) - 1.0));
+
+    double dec0, dec1, dac;
+    double ec0 = pw92_G_dev(
+        rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, &dec0);
+    double ec1 = pw92_G_dev(
+        rs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517, &dec1);
+    double ac = -pw92_G_dev(
+        rs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671, &dac);
+    dac = -dac;
+
+    double zp_raw = 2.0 * n_up / rho;
+    double zm_raw = 2.0 * n_dn / rho;
+    double zeta = (n_up - n_dn) / rho;
+    double zp_c = (zp_raw <= ZTHR) ? ZTHR : zp_raw;
+    double dzp_dz = (zp_raw <= ZTHR) ? 0.0 : 1.0;
+    double zm_c = (zm_raw <= ZTHR) ? ZTHR : zm_raw;
+    double dzm_dz = (zm_raw <= ZTHR) ? 0.0 : -1.0;
+
+    double xp = cbrt(zp_c);
+    double xm = cbrt(zm_c);
+    double f = (zp_c * xp + zm_c * xm - 2.0) * c_fz;
+    double df_dz = (4.0 / 3.0) * (xp * dzp_dz + xm * dzm_dz) * c_fz;
+    double z2 = zeta * zeta;
+    double z3 = z2 * zeta;
+    double z4 = z2 * z2;
+    double omz4 = zp_raw * zm_raw * (1.0 + z2);
+    double ec_lda = ec0 + (ac / f20) * f * omz4 + (ec1 - ec0) * f * z4;
+    double dec_drs = dec0 * (1.0 - f * z4) + dec1 * f * z4
+        + (dac / f20) * f * omz4;
+    double dec_dz = df_dz * (z4 * (ec1 - ec0) + omz4 * (ac / f20))
+        + 4.0 * z3 * f * (ec1 - ec0 - ac / f20);
+    double phi = 0.5 * (xp * xp + xm * xm);
+    double dphi_dz = (1.0 / 3.0) * (dzp_dz / xp + dzm_dz / xm);
+    double phi2 = phi * phi;
+    double phi3 = phi2 * phi;
+
+    double kf = cbrt(3.0 * M_PI * M_PI * rho);
+    double den_t2 = (16.0 / M_PI) * kf * rho * rho * phi2;
+    double t2 = sig_tot / den_t2;
+    double dt2_dn = -(7.0 / 3.0) * t2 / rho;
+    double dt2_dsig = 1.0 / den_t2;
+    double dt2_dz = -2.0 * t2 * dphi_dz / phi;
+
+    double y = -ec_lda / (GAMMA * phi3);
+    double ex_m1 = expm1(y);
+    double ex = ex_m1 + 1.0;
+    double A = (fabs(y) > 1.0e-12)
+        ? (BETA / (GAMMA * ex_m1))
+        : (BETA / (GAMMA * y * (1.0 + 0.5 * y)));
+    double u = A * t2;
+    double H, dH_dt2, dH_dA;
+    if (u < 1.0e4) {
+        double nom = 1.0 + u;
+        double denom = nom + u * u;
+        double arg = (BETA / GAMMA) * t2 * nom / denom;
+        H = GAMMA * phi3 * log1p(arg);
+        double fac = (BETA * phi3
+                      / (denom * (denom + (BETA / GAMMA) * t2 * nom)));
+        dH_dt2 = fac * (1.0 + 2.0 * u);
+        dH_dA = -fac * t2 * t2 * u * (2.0 + u);
+    } else {
+        double inv_u = 1.0 / u;
+        double d_s = 1.0 + inv_u + inv_u * inv_u;
+        double n_s = 1.0 + inv_u;
+        double arg = (BETA / (GAMMA * A)) * n_s / d_s;
+        H = GAMMA * phi3 * log1p(arg);
+        double fac = BETA * phi3 / (d_s * (d_s + arg * d_s));
+        dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u));
+        dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A * A);
+    }
+    double dA_dy = -(GAMMA / BETA) * A * A * ex;
+    double dH_drs = dH_dA * dA_dy * (-dec_drs / (GAMMA * phi3));
+    double ec = ec_lda + H;
+    double dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * dt2_dn;
+    double dy_dz = -(dec_dz - 3.0 * ec_lda * dphi_dz / phi) / (GAMMA * phi3);
+    double dH_dz = 3.0 * H * dphi_dz / phi + dH_dt2 * dt2_dz
+        + dH_dA * dA_dy * dy_dz;
+    double dec_dz_tot = dec_dz + dH_dz;
+
+    *e_out = rho * ec;
+    *v_up_out = ec + rho * dec_dn + zm_raw * dec_dz_tot;
+    *v_dn_out = ec + rho * dec_dn - zp_raw * dec_dz_tot;
+    *ds_out = rho * dH_dt2 * dt2_dsig;
+}
+
+extern "C" __global__ void gpaw_xc_hyb_gga_nspins1_f64(
+        const double* __restrict__ n_g,
+        double* __restrict__ dedn_g,
+        double* __restrict__ e_g,
+        const double* __restrict__ sigma_g,
+        double* __restrict__ dedsigma_g,
+        int mode,
+        double beta,
+        double omega_pbe,
+        long long ng)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng)
+        return;
+
+    const double NMIN = 1.0e-10;
+    double rho = n_g[i];
+    if (rho < NMIN)
+        rho = NMIN;
+    double sig = sigma_g[i];
+    if (sig < 0.0)
+        sig = 0.0;
+
+    double ex, vx, dsx;
+    if (mode == 0) {
+        double e0, v0, d0;
+        e0 = pbe_x_spin_dev(0.5 * rho, 0.25 * sig, &v0, &d0);
+        double fac = 1.0 - beta;
+        ex = 2.0 * fac * e0;
+        vx = fac * v0;
+        dsx = 0.5 * fac * d0;
+    } else {
+        double e0, v0, d0, e1, v1, d1;
+        e0 = wpbeh_spin_ex_dev(0.5 * rho, 0.25 * sig, 0.0, &v0, &d0);
+        e1 = wpbeh_spin_ex_dev(0.5 * rho, 0.25 * sig, omega_pbe, &v1, &d1);
+        ex = 2.0 * (e0 - beta * e1);
+        vx = v0 - beta * v1;
+        dsx = 0.5 * (d0 - beta * d1);
+    }
+
+    double ec, vc, dsc;
+    pbe_c_unpol_dev(rho, sig, &ec, &vc, &dsc);
+
+    e_g[i] = ex + ec;
+    dedn_g[i] += vx + vc;
+    dedsigma_g[i] = dsx + dsc;
+}
+
+extern "C" __global__ void gpaw_xc_hyb_gga_nspins2_f64(
+        const double* __restrict__ n_sg,
+        double* __restrict__ dedn_sg,
+        double* __restrict__ e_g,
+        const double* __restrict__ sigma_xg,
+        double* __restrict__ dedsigma_xg,
+        int mode,
+        double beta,
+        double omega_pbe,
+        long long ng)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng)
+        return;
+
+    const double NMIN = 1.0e-10;
+    double na = n_sg[i];
+    double nb = n_sg[ng + i];
+    if (na < NMIN) na = NMIN;
+    if (nb < NMIN) nb = NMIN;
+
+    double saa = sigma_xg[i];
+    double sab = sigma_xg[ng + i];
+    double sbb = sigma_xg[2 * ng + i];
+    if (saa < 0.0) saa = 0.0;
+    if (sbb < 0.0) sbb = 0.0;
+    double stot = saa + 2.0 * sab + sbb;
+    if (stot < 0.0) stot = 0.0;
+
+    double exa, vxa, dsxa, exb, vxb, dsxb;
+    if (mode == 0) {
+        double ea0, va0, da0, eb0, vb0, db0;
+        ea0 = pbe_x_spin_dev(na, saa, &va0, &da0);
+        eb0 = pbe_x_spin_dev(nb, sbb, &vb0, &db0);
+        double fac = 1.0 - beta;
+        exa = fac * ea0; vxa = fac * va0; dsxa = fac * da0;
+        exb = fac * eb0; vxb = fac * vb0; dsxb = fac * db0;
+    } else {
+        double ea0, va0, da0, ea1, va1, da1;
+        double eb0, vb0, db0, eb1, vb1, db1;
+        ea0 = wpbeh_spin_ex_dev(na, saa, 0.0, &va0, &da0);
+        ea1 = wpbeh_spin_ex_dev(na, saa, omega_pbe, &va1, &da1);
+        eb0 = wpbeh_spin_ex_dev(nb, sbb, 0.0, &vb0, &db0);
+        eb1 = wpbeh_spin_ex_dev(nb, sbb, omega_pbe, &vb1, &db1);
+        exa = ea0 - beta * ea1;
+        vxa = va0 - beta * va1;
+        dsxa = da0 - beta * da1;
+        exb = eb0 - beta * eb1;
+        vxb = vb0 - beta * vb1;
+        dsxb = db0 - beta * db1;
+    }
+
+    double ec, vca, vcb, dsc;
+    pbe_c_pol_dev(na, nb, stot, &ec, &vca, &vcb, &dsc);
+
+    e_g[i] = exa + exb + ec;
+    dedn_sg[i] += vxa + vca;
+    dedn_sg[ng + i] += vxb + vcb;
+    dedsigma_xg[i] = dsxa + dsc;
+    dedsigma_xg[ng + i] = 2.0 * dsc;
+    dedsigma_xg[2 * ng + i] = dsxb + dsc;
+}
+"""
+
+
+def _get_gpu_hyb_gga_kernels(xp):
+    key = id(xp)
+    kernels = _GPU_HYB_GGA_KERNELS.get(key)
+    if kernels is None:
+        if hasattr(xp, 'RawModule'):
+            mod = xp.RawModule(code=_HYB_GGA_CUDA_SRC)
+            kernels = (
+                mod.get_function('gpaw_xc_hyb_gga_nspins1_f64'),
+                mod.get_function('gpaw_xc_hyb_gga_nspins2_f64'),
+            )
+        else:
+            kernels = (
+                xp.RawKernel(_HYB_GGA_CUDA_SRC,
+                             'gpaw_xc_hyb_gga_nspins1_f64'),
+                xp.RawKernel(_HYB_GGA_CUDA_SRC,
+                             'gpaw_xc_hyb_gga_nspins2_f64'),
+            )
+        _GPU_HYB_GGA_KERNELS[key] = kernels
+    return kernels
+
+
+def evaluate_hyb_gga_gpu(xc,
+                         e_r,
+                         n_sr,
+                         dedn_sr,
+                         sigma_xr,
+                         dedsigma_xr,
+                         xp) -> bool:
+    """Launch exact GPU hybrid semilocal GGA kernel (HSE06/HSE03/PBE0).
+
+    Returns True if evaluated on GPU, False if unsupported (caller falls back
+    to LibXC).
+    """
+    if not (hasattr(xp, 'RawModule') or hasattr(xp, 'RawKernel')):
+        return False
+    nspins = int(n_sr.shape[0])
+    spec = _get_hyb_gga_spec(xc, nspins)
+    if spec is None:
+        return False
+    arrays = (e_r, n_sr, dedn_sr, sigma_xr, dedsigma_xr)
+    if any(arr.dtype != np.float64 or not arr.flags.c_contiguous
+           for arr in arrays):
+        return False
+    ng = int(e_r.size)
+    nsig = 1 if nspins == 1 else 3
+    if (n_sr.shape != (nspins, *e_r.shape)
+            or dedn_sr.shape != (nspins, *e_r.shape)
+            or sigma_xr.shape != (nsig, *e_r.shape)
+            or dedsigma_xr.shape != (nsig, *e_r.shape)):
+        return False
+    if ng == 0:
+        return True
+    mode, beta, omega_pbe = spec
+    k1, k2 = _get_gpu_hyb_gga_kernels(xp)
+    kern = k1 if nspins == 1 else k2
+    threads = 256
+    blocks = (ng + threads - 1) // threads
+    kern(
+        (blocks,), (threads,),
+        (n_sr.ravel(), dedn_sr.ravel(), e_r.ravel(),
+         sigma_xr.ravel(), dedsigma_xr.ravel(),
+         np.int32(mode), np.float64(beta), np.float64(omega_pbe),
+         np.int64(ng)))
+    return True
+
+
+def _hyb_gga_reference(mode: int,
+                       beta: float,
+                       omega_pbe: float,
+                       n_sg: np.ndarray,
+                       sigma_xg: np.ndarray):
+    """Exact scalar mirror of gpaw_xc_hyb_gga_nspins{1,2}_f64 for CPU tests."""
+    n_arr = np.asarray(n_sg, dtype=np.float64)
+    sig_arr = np.asarray(sigma_xg, dtype=np.float64)
+    nspins = n_arr.shape[0]
+    shape = n_arr.shape[1:]
+    ng = int(np.prod(shape))
+    n_flat = n_arr.reshape((nspins, ng))
+    sig_flat = sig_arr.reshape((1 if nspins == 1 else 3, ng))
+
+    e_out = np.zeros(ng, dtype=np.float64)
+    v_out = np.zeros((nspins, ng), dtype=np.float64)
+    ds_out = np.zeros_like(sig_flat)
+
+    class _D2:
+        __slots__ = ('v', 'dw', 'ds')
+
+        def __init__(self, v, dw=0.0, ds=0.0):
+            self.v = float(v)
+            self.dw = float(dw)
+            self.ds = float(ds)
+
+        def __add__(self, o):
+            if isinstance(o, _D2):
+                return _D2(self.v + o.v, self.dw + o.dw, self.ds + o.ds)
+            return _D2(self.v + o, self.dw, self.ds)
+
+        __radd__ = __add__
+
+        def __sub__(self, o):
+            if isinstance(o, _D2):
+                return _D2(self.v - o.v, self.dw - o.dw, self.ds - o.ds)
+            return _D2(self.v - o, self.dw, self.ds)
+
+        def __rsub__(self, o):
+            return _D2(o - self.v, -self.dw, -self.ds)
+
+        def __neg__(self):
+            return _D2(-self.v, -self.dw, -self.ds)
+
+        def __mul__(self, o):
+            if isinstance(o, _D2):
+                return _D2(self.v * o.v,
+                           self.dw * o.v + self.v * o.dw,
+                           self.ds * o.v + self.v * o.ds)
+            return _D2(self.v * o, self.dw * o, self.ds * o)
+
+        __rmul__ = __mul__
+
+        def __truediv__(self, o):
+            if isinstance(o, _D2):
+                inv = 1.0 / o.v
+                inv2 = inv * inv
+                return _D2(self.v * inv,
+                           (self.dw * o.v - self.v * o.dw) * inv2,
+                           (self.ds * o.v - self.v * o.ds) * inv2)
+            inv = 1.0 / o
+            return _D2(self.v * inv, self.dw * inv, self.ds * inv)
+
+        def __rtruediv__(self, o):
+            inv = 1.0 / self.v
+            c = -o * inv * inv
+            return _D2(o * inv, c * self.dw, c * self.ds)
+
+    def _d_sqrt(a):
+        r = math.sqrt(a.v)
+        c = 0.5 / r
+        return _D2(r, c * a.dw, c * a.ds)
+
+    def _d_log(a):
+        c = 1.0 / a.v
+        return _D2(math.log(a.v), c * a.dw, c * a.ds)
+
+    def _d_erfcx(a):
+        x = a.v
+        if x < 26.0:
+            val = math.exp(x * x) * math.erfc(x)
+        else:
+            inv2 = 1.0 / (2.0 * x * x)
+            val = (1.0 / (math.sqrt(math.pi) * x)) * (
+                1.0 - inv2 * (1.0 - 3.0 * inv2 * (1.0 - 5.0 * inv2)))
+        deriv = 2.0 * x * val - 2.0 / math.sqrt(math.pi)
+        return _D2(val, deriv * a.dw, deriv * a.ds)
+
+    def _e1_scaled(x):
+        if x <= 1.5:
+            gamma = 0.577215664901532860606512090082402431
+            term = 1.0
+            ss = 0.0
+            for k in range(1, 25):
+                term *= -x / k
+                ss += term / k
+                if abs(term) < 1e-17 * (abs(ss) + 1.0):
+                    break
+            return math.exp(x) * (-gamma - math.log(x) - ss)
+        b = x + 1.0
+        c = 1.0e300
+        d = 1.0 / b
+        h = d
+        for ii in range(1, 100):
+            a = -float(ii * ii)
+            b += 2.0
+            d = a * d + b
+            if abs(d) < 1e-300:
+                d = 1e-300
+            c = b + a / c
+            if abs(c) < 1e-300:
+                c = 1e-300
+            d = 1.0 / d
+            delta = d * c
+            h *= delta
+            if abs(delta - 1.0) < 1e-16:
+                break
+        return h
+
+    def _d_e1_scaled(a):
+        val = _e1_scaled(a.v)
+        deriv = val - 1.0 / a.v
+        return _D2(val, deriv * a.dw, deriv * a.ds)
+
+    def _wpbeh_f0(w_in, s_raw):
+        smax = 8.572844
+        if s_raw < 1.0:
+            s_val, ds_dsraw = s_raw, 1.0
+        elif s_raw > 15.0:
+            s_val, ds_dsraw = smax, 0.0
+        else:
+            ex = math.exp(s_raw - smax)
+            s_val = s_raw - math.log1p(ex)
+            ds_dsraw = 1.0 / (1.0 + ex)
+        if s_val < 1e-15:
+            s_val, ds_dsraw = 1e-15, 0.0
+        s = _D2(s_val, 0.0, ds_dsraw)
+        w = _D2(w_in, 1.0, 0.0)
+        A = 1.0161144
+        B = -0.37170836
+        C = -0.077215461
+        D = 0.57786348
+        E = -0.051955731
+        Ha1, Ha2 = 0.00979681, 0.0410834
+        Ha3, Ha4, Ha5 = 0.187440, 0.00120824, 0.0347188
+        s2 = s * s
+        s4 = s2 * s2
+        s5 = s4 * s
+        s6 = s4 * s2
+        H = (Ha1 * s2 + Ha2 * s4) / (1.0 + Ha3 * s4 + Ha4 * s5 + Ha5 * s6)
+        F = 6.4753871 * H + 0.47965830
+        eb1 = 1.455915450052607 if w_in < 14.0 else 2.0
+        c_a = 9.0 / (4.0 * A)
+        s2H = s2 * H
+        aux1 = D + s2H
+        aux2 = c_a * s2H
+        aux3 = aux1 + w * w
+        aux4 = s2H + eb1 * (w * w)
+        aux5 = c_a * aux4
+        aux6 = D + aux4
+        aux1_2 = aux1 * aux1
+        aux1_3 = aux1_2 * aux1
+        if s_val > 0.08:
+            sq_pi = math.sqrt(math.pi)
+            aux1_72 = aux1_3 * _d_sqrt(aux1)
+            Ga = (
+                sq_pi * (15.0 * E + 6.0 * C * (1.0 + F * s2) * aux1
+                         + 4.0 * B * aux1_2 + 8.0 * A * aux1_3)
+                / (16.0 * aux1_72)
+                - (0.75 * math.pi * math.sqrt(A)) * _d_erfcx(_d_sqrt(aux2)))
+            Gb = (15.0 * sq_pi * s2) / (16.0 * aux1_72)
+            EG = -(0.75 * math.pi + Ga) / Gb
+        else:
+            EG = -0.02628417880 - 0.07117647788 * s2 + 0.08534541323 * s4
+        t2 = (aux1_2 * B + aux1 * C + 2.0 * E
+              + aux1 * s2 * C * F + 2.0 * s2 * EG) / (2.0 * aux1_3)
+        if w_in == 0.0:
+            x = aux5.v
+            if x <= 1.5:
+                gamma = 0.577215664901532860606512090082402431
+                term, ss = 1.0, 0.0
+                for k in range(1, 25):
+                    term *= -x / k
+                    ss += term / k
+                    if abs(term) < 1e-17 * (abs(ss) + 1.0):
+                        break
+                ex = math.exp(x)
+                exm1 = math.expm1(x)
+                comb_v = ex * (-gamma - math.log(c_a) - ss) - exm1 * math.log(
+                    aux4.v)
+                e1_v = ex * (-gamma - math.log(x) - ss)
+            else:
+                e1_v = _e1_scaled(x)
+                comb_v = e1_v + math.log(aux4.v)
+            comb = _D2(comb_v, 0.0, c_a * e1_v * aux4.ds)
+            return -(8.0 / 9.0) * (0.5 * A * (comb - _d_log(aux6)) + t2)
+        aux3_2 = aux3 * aux3
+        aux3_52 = aux3_2 * _d_sqrt(aux3)
+        t3 = -w * (4.0 * aux3_2 * B + 6.0 * aux3 * C + 15.0 * E
+                   + 6.0 * aux3 * s2 * C * F + 15.0 * s2 * EG) / (
+                       8.0 * aux1 * aux3_52)
+        w2 = w * w
+        w3 = w2 * w
+        w5 = w3 * w2
+        t4 = -w3 * (aux3 * C + 5.0 * E + aux3 * s2 * C * F + 5.0 * s2 * EG) / (
+            2.0 * aux1_2 * aux3_52)
+        t5 = -w5 * (E + s2 * EG) / (aux1_3 * aux3_52)
+        if w_in > 14.0:
+            t1_tot = -0.5 * A * (-_d_e1_scaled(aux5) + _d_log(aux6)
+                                 - _d_log(aux4))
+        else:
+            ea1, ea2 = -1.128223946706117, 1.452736265762971
+            ea3, ea4 = -1.243162299390327, 0.971824836115601
+            ea5, ea6 = -0.568861079687373, 0.246880514820192
+            ea7, ea8 = -0.065032363850763, 0.008401793031216
+            sqA = math.sqrt(A)
+            A2 = A * A
+            A3 = A2 * A
+            sq_pi = math.sqrt(math.pi)
+            w4 = w2 * w2
+            w6 = w4 * w2
+            w7 = w6 * w
+            w8 = w4 * w4
+            np1 = (-1.5 * ea1 * sqA * w + 27.0 * ea3 * w3 / (8.0 * sqA)
+                   - 243.0 * ea5 * w5 / (32.0 * A * sqA)
+                   + 2187.0 * ea7 * w7 / (128.0 * A2 * sqA))
+            np2 = (-A + 9.0 * ea2 * w2 / 4.0 - 81.0 * ea4 * w4 / (16.0 * A)
+                   + 729.0 * ea6 * w6 / (64.0 * A2)
+                   - 6561.0 * ea8 * w8 / (256.0 * A3))
+            t1 = 0.5 * (np1 * math.pi * _d_erfcx(_d_sqrt(aux5))
+                        - np2 * _d_e1_scaled(aux5))
+            t10 = 0.5 * A * _d_log(aux4 / aux6)
+            a6_12 = _d_sqrt(aux6)
+            a6_2 = aux6 * aux6
+            a6_3 = a6_2 * aux6
+            a6_4 = a6_2 * a6_2
+            a6_32 = aux6 * a6_12
+            a6_52 = a6_2 * a6_12
+            a6_72 = a6_3 * a6_12
+            a4_12 = _d_sqrt(aux4)
+            a4_2 = aux4 * aux4
+            a4_3 = a4_2 * aux4
+            a4_32 = aux4 * a4_12
+            a4_52 = a4_2 * a4_12
+            f2 = 0.5 * ea1 * sq_pi * A / a6_12
+            f3 = 0.5 * ea2 * A / aux6
+            f4 = ea3 * sq_pi * (-9.0 / (8.0 * a4_12) + 0.25 * A / a6_32)
+            f5 = (ea4 / 128.0) * (-144.0 / aux4 + 64.0 * A / a6_2)
+            f6 = ea5 * (3.0 * sq_pi * (
+                3.0 * a6_52 * (9.0 * aux4 - 2.0 * A) + 4.0 * a4_32 * A2)) / (
+                    32.0 * a6_52 * a4_32 * A)
+            f7 = ea6 * (32.0 * A / a6_3
+                        + (-36.0 + 81.0 * s2H / A) / a4_2) / 32.0
+            f8 = ea7 * (-3.0 * sq_pi * (
+                -40.0 * a4_52 * A3
+                + 9.0 * a6_72 * (27.0 * a4_2 - 6.0 * aux4 * A + 4.0 * A2))) / (
+                    128.0 * a6_72 * a4_52 * A2)
+            f9 = (324.0 * ea6 * eb1 * a6_4 * aux4 * A
+                  + ea8 * (384.0 * a4_3 * A3
+                           + a6_4 * (-729.0 * a4_2 + 324.0 * aux4 * A
+                                     - 288.0 * A2))) / (
+                                         128.0 * a6_4 * a4_3 * A2)
+            t2t9 = (f2 * w + f3 * w2 + f4 * w3 + f5 * w4
+                    + f6 * w5 + f7 * w6 + f8 * w7 + f9 * w8)
+            t1_tot = t1 + t2t9 + t10
+        return -(8.0 / 9.0) * (t1_tot + t2 + t3 + t4 + t5)
+
+    def _wpbeh_spin(n_s, sig_s, om):
+        if n_s <= 1e-15:
+            return 0.0, 0.0, 0.0
+        kf = math.cbrt(3.0 * math.pi * math.pi * (2.0 * n_s))
+        w = om / kf
+        dw_dn = -(1.0 / 3.0) * w / n_s
+        sq_s = math.sqrt(sig_s) if sig_s > 0.0 else 0.0
+        den_s = 2.0 * kf * n_s
+        s = sq_s / den_s
+        s_eval = 1.0e-10 if s < 1.0e-10 else s
+        ds_dn = -(4.0 / 3.0) * s / n_s
+        F = _wpbeh_f0(w, s_eval)
+        cx = -0.75 * math.cbrt(6.0 / math.pi)
+        n13 = math.cbrt(n_s)
+        ex0 = cx * n_s * n13
+        return (ex0 * F.v,
+                (4.0 / 3.0) * cx * n13 * F.v
+                + ex0 * (F.dw * dw_dn + F.ds * ds_dn),
+                ex0 * (F.ds / s_eval) / (2.0 * den_s * den_s))
+
+    def _pbe_x_spin(n_s, sig_s):
+        if n_s <= 1e-15:
+            return 0.0, 0.0, 0.0
+        kf = math.cbrt(3.0 * math.pi * math.pi * (2.0 * n_s))
+        den = 4.0 * kf * kf * n_s * n_s
+        s2 = sig_s / den if sig_s > 0.0 else 0.0
+        MU = 0.06672455060314922 * (math.pi * math.pi) / 3.0
+        KAPPA = 0.8040
+        x = 1.0 + MU * s2 / KAPPA
+        Fx = 1.0 + KAPPA - KAPPA / x
+        dFx = MU / (x * x)
+        cx = -0.75 * math.cbrt(6.0 / math.pi)
+        n13 = math.cbrt(n_s)
+        ex0 = cx * n_s * n13
+        return (ex0 * Fx,
+                (4.0 / 3.0) * cx * n13 * Fx
+                + ex0 * dFx * (-(8.0 / 3.0) * s2 / n_s),
+                ex0 * dFx / den)
+
+    def _pw92_G(rs, A, a1, b1, b2, b3, b4):
+        rsh = math.sqrt(rs)
+        Q0 = -2.0 * A * (1.0 + a1 * rs)
+        dQ0 = -2.0 * A * a1
+        Q1 = 2.0 * A * rsh * (b1 + rsh * (b2 + rsh * (b3 + b4 * rsh)))
+        dQ1 = 2.0 * A * (
+            0.5 * b1 / rsh + b2 + 1.5 * b3 * rsh + 2.0 * b4 * rs)
+        Q2 = math.log(1.0 + 1.0 / Q1)
+        dQ2 = -dQ1 / (Q1 * (Q1 + 1.0))
+        return Q0 * Q2, dQ0 * Q2 + Q0 * dQ2
+
+    GAMMA = (1.0 - math.log(2.0)) / (math.pi * math.pi)
+    BETA = 0.06672455060314922
+    ZTHR = 2.220446049250313e-16
+    c_fz = 1.0 / (2.0 ** (4.0 / 3.0) - 2.0)
+    f20 = 4.0 / (9.0 * (math.cbrt(2.0) - 1.0))
+
+    for i in range(ng):
+        if nspins == 1:
+            rho = max(float(n_flat[0, i]), 1e-10)
+            sig = max(float(sig_flat[0, i]), 0.0)
+            if mode == 0:
+                e0, v0, d0 = _pbe_x_spin(0.5 * rho, 0.25 * sig)
+                fac = 1.0 - beta
+                ex, vx, dsx = 2.0 * fac * e0, fac * v0, 0.5 * fac * d0
+            else:
+                e0, v0, d0 = _wpbeh_spin(0.5 * rho, 0.25 * sig, 0.0)
+                e1, v1, d1 = _wpbeh_spin(0.5 * rho, 0.25 * sig, omega_pbe)
+                ex = 2.0 * (e0 - beta * e1)
+                vx = v0 - beta * v1
+                dsx = 0.5 * (d0 - beta * d1)
+            rs = math.cbrt(3.0 / (4.0 * math.pi * rho))
+            drs_dn = -(1.0 / 3.0) * rs / rho
+            ec_lda, dec_drs = _pw92_G(
+                rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+            kf = math.cbrt(3.0 * math.pi * math.pi * rho)
+            den_t2 = (16.0 / math.pi) * kf * rho * rho
+            t2 = sig / den_t2
+            y = -ec_lda / GAMMA
+            ex_m1 = math.expm1(y)
+            A_c = (BETA / (GAMMA * ex_m1) if abs(y) > 1e-12
+                   else BETA / (GAMMA * y * (1.0 + 0.5 * y)))
+            u = A_c * t2
+            if u < 1.0e4:
+                nom = 1.0 + u
+                denom = nom + u * u
+                arg = (BETA / GAMMA) * t2 * nom / denom
+                H = GAMMA * math.log1p(arg)
+                fac = BETA / (denom * (denom + (BETA / GAMMA) * t2 * nom))
+                dH_dt2 = fac * (1.0 + 2.0 * u)
+                dH_dA = -fac * t2 * t2 * u * (2.0 + u)
+            else:
+                inv_u = 1.0 / u
+                d_s = 1.0 + inv_u + inv_u * inv_u
+                n_s = 1.0 + inv_u
+                arg = (BETA / (GAMMA * A_c)) * n_s / d_s
+                H = GAMMA * math.log1p(arg)
+                fac = BETA / (d_s * (d_s + arg * d_s))
+                dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u))
+                dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A_c * A_c)
+            dA_dy = -(GAMMA / BETA) * A_c * A_c * (ex_m1 + 1.0)
+            dH_drs = dH_dA * dA_dy * (-dec_drs / GAMMA)
+            ec = ec_lda + H
+            dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * (
+                -(7.0 / 3.0) * t2 / rho)
+            e_out[i] = ex + rho * ec
+            v_out[0, i] = vx + ec + rho * dec_dn
+            ds_out[0, i] = dsx + rho * dH_dt2 / den_t2
+        else:
+            na = max(float(n_flat[0, i]), 1e-10)
+            nb = max(float(n_flat[1, i]), 1e-10)
+            saa = max(float(sig_flat[0, i]), 0.0)
+            sab = float(sig_flat[1, i])
+            sbb = max(float(sig_flat[2, i]), 0.0)
+            stot = max(saa + 2.0 * sab + sbb, 0.0)
+            if mode == 0:
+                ea0, va0, da0 = _pbe_x_spin(na, saa)
+                eb0, vb0, db0 = _pbe_x_spin(nb, sbb)
+                fac = 1.0 - beta
+                exa, vxa, dsxa = fac * ea0, fac * va0, fac * da0
+                exb, vxb, dsxb = fac * eb0, fac * vb0, fac * db0
+            else:
+                ea0, va0, da0 = _wpbeh_spin(na, saa, 0.0)
+                ea1, va1, da1 = _wpbeh_spin(na, saa, omega_pbe)
+                eb0, vb0, db0 = _wpbeh_spin(nb, sbb, 0.0)
+                eb1, vb1, db1 = _wpbeh_spin(nb, sbb, omega_pbe)
+                exa = ea0 - beta * ea1
+                vxa = va0 - beta * va1
+                dsxa = da0 - beta * da1
+                exb = eb0 - beta * eb1
+                vxb = vb0 - beta * vb1
+                dsxb = db0 - beta * db1
+            rho = na + nb
+            rs = math.cbrt(3.0 / (4.0 * math.pi * rho))
+            drs_dn = -(1.0 / 3.0) * rs / rho
+            ec0, dec0 = _pw92_G(
+                rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+            ec1, dec1 = _pw92_G(
+                rs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+            ac, dac = _pw92_G(
+                rs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+            ac, dac = -ac, -dac
+            zp_raw = 2.0 * na / rho
+            zm_raw = 2.0 * nb / rho
+            zeta = (na - nb) / rho
+            zp_c = ZTHR if zp_raw <= ZTHR else zp_raw
+            dzp_dz = 0.0 if zp_raw <= ZTHR else 1.0
+            zm_c = ZTHR if zm_raw <= ZTHR else zm_raw
+            dzm_dz = 0.0 if zm_raw <= ZTHR else -1.0
+            xp = math.cbrt(zp_c)
+            xm = math.cbrt(zm_c)
+            f = (zp_c * xp + zm_c * xm - 2.0) * c_fz
+            df_dz = (4.0 / 3.0) * (xp * dzp_dz + xm * dzm_dz) * c_fz
+            z2 = zeta * zeta
+            z3 = z2 * zeta
+            z4 = z2 * z2
+            omz4 = zp_raw * zm_raw * (1.0 + z2)
+            ec_lda = ec0 + (ac / f20) * f * omz4 + (ec1 - ec0) * f * z4
+            dec_drs = dec0 * (1.0 - f * z4) + dec1 * f * z4 + (
+                dac / f20) * f * omz4
+            dec_dz = (df_dz * (z4 * (ec1 - ec0) + omz4 * (ac / f20))
+                      + 4.0 * z3 * f * (ec1 - ec0 - ac / f20))
+            phi = 0.5 * (xp * xp + xm * xm)
+            dphi_dz = (1.0 / 3.0) * (dzp_dz / xp + dzm_dz / xm)
+            phi2 = phi * phi
+            phi3 = phi2 * phi
+            kf = math.cbrt(3.0 * math.pi * math.pi * rho)
+            den_t2 = (16.0 / math.pi) * kf * rho * rho * phi2
+            t2 = stot / den_t2
+            y = -ec_lda / (GAMMA * phi3)
+            ex_m1 = math.expm1(y)
+            A_c = (BETA / (GAMMA * ex_m1) if abs(y) > 1e-12
+                   else BETA / (GAMMA * y * (1.0 + 0.5 * y)))
+            u = A_c * t2
+            if u < 1.0e4:
+                nom = 1.0 + u
+                denom = nom + u * u
+                arg = (BETA / GAMMA) * t2 * nom / denom
+                H = GAMMA * phi3 * math.log1p(arg)
+                fac = (BETA * phi3
+                       / (denom * (denom + (BETA / GAMMA) * t2 * nom)))
+                dH_dt2 = fac * (1.0 + 2.0 * u)
+                dH_dA = -fac * t2 * t2 * u * (2.0 + u)
+            else:
+                inv_u = 1.0 / u
+                d_s = 1.0 + inv_u + inv_u * inv_u
+                n_s = 1.0 + inv_u
+                arg = (BETA / (GAMMA * A_c)) * n_s / d_s
+                H = GAMMA * phi3 * math.log1p(arg)
+                fac = BETA * phi3 / (d_s * (d_s + arg * d_s))
+                dH_dt2 = fac * (inv_u * inv_u * (inv_u * inv_u + 2.0 * inv_u))
+                dH_dA = -fac * (1.0 + 2.0 * inv_u) / (A_c * A_c)
+            dA_dy = -(GAMMA / BETA) * A_c * A_c * (ex_m1 + 1.0)
+            dH_drs = dH_dA * dA_dy * (-dec_drs / (GAMMA * phi3))
+            ec = ec_lda + H
+            dec_dn = (dec_drs + dH_drs) * drs_dn + dH_dt2 * (
+                -(7.0 / 3.0) * t2 / rho)
+            dy_dz = -(dec_dz - 3.0 * ec_lda * dphi_dz / phi) / (GAMMA * phi3)
+            dH_dz = (3.0 * H * dphi_dz / phi
+                     + dH_dt2 * (-2.0 * t2 * dphi_dz / phi)
+                     + dH_dA * dA_dy * dy_dz)
+            dec_dz_tot = dec_dz + dH_dz
+            dsc = rho * dH_dt2 / den_t2
+            e_out[i] = exa + exb + rho * ec
+            v_out[0, i] = vxa + ec + rho * dec_dn + zm_raw * dec_dz_tot
+            v_out[1, i] = vxb + ec + rho * dec_dn - zp_raw * dec_dz_tot
+            ds_out[0, i] = dsxa + dsc
+            ds_out[1, i] = 2.0 * dsc
+            ds_out[2, i] = dsxb + dsc
+
+    return (e_out.reshape(shape),
+            v_out.reshape((nspins, *shape)),
+            ds_out.reshape((1 if nspins == 1 else 3, *shape)))

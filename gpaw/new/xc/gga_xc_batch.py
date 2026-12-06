@@ -18,6 +18,8 @@ import _gpaw
 from gpaw.gpu import as_np, cpupy, cupy_is_fake
 from gpaw.new.c import evaluate_pbe_gpu
 from gpaw.new.xc.gpu_xc_kernels import (
+    evaluate_hyb_gga_gpu,
+    is_gpu_hyb_gga_supported,
     paw_gga_add_core_radial_deriv_gpu,
     paw_gga_backward_prep_gpu,
     paw_gga_forward_sigma_gpu,
@@ -275,6 +277,8 @@ class GGAXCCorrection(PAWXCBatch):
             return evaluate_pbe_gpu
         if getattr(kernel, 'gpu_available', False):
             return partial(_evaluate_gga_libxc_gpu, kernel)
+        if is_gpu_hyb_gga_supported(xc, self.density_sap.shape[0]):
+            return partial(_evaluate_gga_hyb_gpu, xc, kernel, self.xp)
         return partial(_evaluate_gga_gpu_via_cpu, kernel)
 
     def _eval_grid_impl(self, D_saLq, radial_qg, radial_gq, core_sg, *,
@@ -606,6 +610,24 @@ def _evaluate_gga_libxc_gpu(kernel,
     """Evaluate a LibXC GGA kernel directly on GPU device arrays."""
     kernel.calculate_gpu(
         energy_x, density_sx, potential_sx,
+        sigma_xr, sigma_derivative_xr)
+
+
+def _evaluate_gga_hyb_gpu(xc,
+                          kernel,
+                          xp,
+                          density_sx,
+                          potential_sx,
+                          energy_x,
+                          sigma_xr,
+                          sigma_derivative_xr):
+    """Evaluate supported hybrid semilocal GGA directly on GPU arrays."""
+    if evaluate_hyb_gga_gpu(
+            xc, energy_x, density_sx, potential_sx,
+            sigma_xr, sigma_derivative_xr, xp):
+        return
+    _evaluate_gga_gpu_via_cpu(
+        kernel, density_sx, potential_sx, energy_x,
         sigma_xr, sigma_derivative_xr)
 
 

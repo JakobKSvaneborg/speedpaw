@@ -9,6 +9,167 @@ from gpaw.core.atom_arrays import AtomArrays
 from gpaw.setup import Setups
 
 
+def _sync_acf_atomdist(acf, atomdist) -> None:
+    """Keep cached ACF atomdist and layout synced with migrated LFC ranks."""
+    if atomdist is not acf._atomdist:
+        acf._atomdist = atomdist
+        if acf._layout is not None:
+            acf._layout = acf._layout.new(atomdist=atomdist)
+
+
+def _evict_cache_entries(phit_cache: dict,
+                         cache_key,
+                         cell_key,
+                         phit_cache_maxsize: int) -> None:
+    stale = [k for k in phit_cache if len(k) >= 3 and k[2] != cell_key]
+    for k in stale:
+        del phit_cache[k]
+    if isinstance(phit_cache, OrderedDict):
+        phit_cache.move_to_end(cache_key)
+        while len(phit_cache) > max(1, phit_cache_maxsize):
+            phit_cache.popitem(last=False)
+    else:
+        while len(phit_cache) > max(1, phit_cache_maxsize):
+            del phit_cache[next(iter(phit_cache))]
+
+
+def _move_wave_functions_fd_cached(oldrelpos_ac: np.ndarray,
+                                   newrelpos_ac: np.ndarray,
+                                   P_ani: AtomArrays,
+                                   psit_nX: XArray,
+                                   setups: Setups,
+                                   phit_cache: dict,
+                                   phit_cache_maxsize: int) -> None:
+    """FD wave-function move using a bounded 2-slot partial-wave LFC cache.
+
+    Retaining both the ``old`` and ``new`` position LFCs per grid/k-point
+    allows spin-up and spin-down blocks to share both LFCs without rebuilding,
+    and allows step ``t + 1`` to reuse step ``t``'s ``new`` LFC as its ``old``
+    LFC while recycling the stale slot in place.
+    """
+    desc = psit_nX.desc
+    atomdist = P_ani.layout.atomdist
+    cell_key = tuple(float(c) for c in desc.cell_cv.ravel())
+    cache_key = (
+        'fd',
+        tuple(float(k) for k in desc.kpt_c),
+        cell_key,
+        tuple(int(n) for n in desc.size_c),
+        tuple(bool(p) for p in desc.pbc_c),
+        desc.dtype,
+        desc.comm.size,
+        desc.comm.rank,
+        tuple(int(n) for n in desc.start_c),
+        tuple(int(n) for n in desc.end_c),
+        tuple(id(s) for s in setups),
+        psit_nX.xp is np,
+        id(psit_nX.xp),
+    )
+
+    slots: list[tuple[np.ndarray, object]] = phit_cache.get(cache_key)
+    if slots is None:
+        slots = []
+        phit_cache[cache_key] = slots
+        _evict_cache_entries(phit_cache, cache_key, cell_key,
+                             phit_cache_maxsize)
+    elif isinstance(phit_cache, OrderedDict):
+        phit_cache.move_to_end(cache_key)
+
+    old_arr = np.asarray(oldrelpos_ac, dtype=float)
+    new_arr = np.asarray(newrelpos_ac, dtype=float)
+    same_pos = bool(np.array_equal(old_arr, new_arr))
+
+    def _create_acf(relpos, adist):
+        return desc.atom_centered_functions(
+            [setup.get_partial_waves_for_atomic_orbitals()
+             for setup in setups],
+            relpos,
+            atomdist=adist,
+            cut=True,
+            xp=psit_nX.xp)
+
+    # 1. Locate or build phit_old at oldrelpos_ac matching atomdist:
+    old_idx = None
+    for idx, (pos, acf) in enumerate(slots):
+        if (np.array_equal(pos, old_arr)
+                and np.array_equal(acf.atomdist.rank_a, atomdist.rank_a)):
+            old_idx = idx
+            break
+
+    if old_idx is not None:
+        phit_old = slots[old_idx][1]
+    elif len(slots) >= 2:
+        # Recycle a slot that does not already match newrelpos_ac:
+        recycle_idx = 0
+        if np.array_equal(slots[0][0], new_arr):
+            recycle_idx = 1
+        recycled = slots[recycle_idx][1]
+        adist_old = recycled.move(old_arr, recycled.atomdist)
+        _sync_acf_atomdist(recycled, adist_old)
+        if not np.array_equal(recycled.atomdist.rank_a, atomdist.rank_a):
+            phit_old = _create_acf(old_arr, atomdist)
+        else:
+            phit_old = recycled
+        slots[recycle_idx] = (old_arr.copy(), phit_old)
+        old_idx = recycle_idx
+    else:
+        phit_old = _create_acf(old_arr, atomdist)
+        slots.append((old_arr.copy(), phit_old))
+        old_idx = len(slots) - 1
+
+    P_anb = phit_old.empty(psit_nX.dims, comm=psit_nX.comm)
+    for a, P_nb in P_anb.items():
+        P_nb[:] = -P_ani[a][..., :P_nb.shape[-1]]
+
+    # Subtract partial wave expansion at old positions:
+    phit_old.add_to(psit_nX, P_anb)
+
+    if np.issubdtype(desc.dtype, np.complexfloating):
+        disp_ac = (new_arr - old_arr).round()
+        phase_a = np.exp(2j * np.pi * disp_ac @ desc.kpt_c)
+        for a, P_nb in P_anb.items():
+            P_nb *= complex(-phase_a[a])
+    else:
+        P_anb.data *= -1.0
+
+    # 2. Locate, recycle, or build phit_new at newrelpos_ac:
+    if same_pos:
+        phit_new = phit_old
+        new_idx = old_idx
+    else:
+        new_idx = None
+        for idx, (pos, _acf) in enumerate(slots):
+            if np.array_equal(pos, new_arr):
+                new_idx = idx
+                break
+        if new_idx is not None:
+            phit_new = slots[new_idx][1]
+        elif len(slots) >= 2:
+            recycle_idx = 1 - old_idx
+            recycled = slots[recycle_idx][1]
+            atomdist2 = recycled.move(new_arr, recycled.atomdist)
+            _sync_acf_atomdist(recycled, atomdist2)
+            phit_new = recycled
+            slots[recycle_idx] = (new_arr.copy(), phit_new)
+            new_idx = recycle_idx
+        else:
+            phit_new = _create_acf(new_arr, None)
+            # Trigger lazy init so atomdist matches sphere ranks immediately:
+            _ = phit_new.atomdist
+            slots.append((new_arr.copy(), phit_new))
+            new_idx = len(slots) - 1
+
+        # Keep [old_slot, new_slot] ordering so new_slot is most recent:
+        if len(slots) == 2 and new_idx == 0:
+            slots[0], slots[1] = slots[1], slots[0]
+
+    # Add partial wave expansion at new positions (handling atom migration):
+    atomdist2 = phit_new.atomdist
+    if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
+        P_anb = P_anb.moved(atomdist2)
+    phit_new.add_to(psit_nX, P_anb)
+
+
 def move_wave_functions(oldrelpos_ac: np.ndarray,
                         newrelpos_ac: np.ndarray,
                         P_ani: AtomArrays,
@@ -31,6 +192,13 @@ def move_wave_functions(oldrelpos_ac: np.ndarray,
     """
     desc = psit_nX.desc
     atomdist = P_ani.layout.atomdist
+
+    if phit_cache is not None and not hasattr(desc, 'ecut') and hasattr(
+            desc, 'size_c'):
+        _move_wave_functions_fd_cached(
+            oldrelpos_ac, newrelpos_ac, P_ani, psit_nX, setups,
+            phit_cache, phit_cache_maxsize)
+        return
 
     # Create or reuse partial-wave ACF object (b denotes bound states):
     phit_abX = None
@@ -61,17 +229,9 @@ def move_wave_functions(oldrelpos_ac: np.ndarray,
             cut=True,
             xp=psit_nX.xp)
         if cache_key is not None:
-            stale = [k for k in phit_cache if len(k) >= 3 and k[2] != cell_key]
-            for k in stale:
-                del phit_cache[k]
             phit_cache[cache_key] = phit_abX
-            if isinstance(phit_cache, OrderedDict):
-                phit_cache.move_to_end(cache_key)
-                while len(phit_cache) > max(1, phit_cache_maxsize):
-                    phit_cache.popitem(last=False)
-            else:
-                while len(phit_cache) > max(1, phit_cache_maxsize):
-                    del phit_cache[next(iter(phit_cache))]
+            _evict_cache_entries(phit_cache, cache_key, cell_key,
+                                 phit_cache_maxsize)
 
     P_anb = phit_abX.empty(psit_nX.dims, comm=psit_nX.comm)
     for a, P_nb in P_anb.items():

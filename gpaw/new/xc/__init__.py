@@ -23,7 +23,9 @@ from gpaw.xc.mgga import MGGA, PurePython2DMGGAKernel
 from gpaw.xc.qna import QNA
 from gpaw.xc.vdw import VDWFunctionalBase
 from gpaw.mpi import serial_comm
-from gpaw.new.xc.gpu_xc_kernels import (evaluate_scan_nspins1_gpu,
+from gpaw.new.xc.gpu_xc_kernels import (evaluate_hyb_gga_gpu,
+                                        evaluate_scan_nspins1_gpu,
+                                        is_gpu_hyb_gga_supported,
                                         is_gpu_scan_supported)
 from gpaw.new.xc.paw_xc_batch import pack_xc_batches, unpack_xc_batches
 
@@ -189,6 +191,12 @@ class Functional:
             kernel = getattr(self.xc, 'kernel', None)
             if getattr(kernel, 'gpu_available', False):
                 kernel.calculate_gpu(*args)
+                return
+            if (len(args) == 5
+                    and is_gpu_hyb_gga_supported(self.xc, args[1].shape[0])
+                    and evaluate_hyb_gga_gpu(
+                        self.xc, args[0], args[1], args[2], args[3], args[4],
+                        self.xp)):
                 return
             if (len(args) == 7
                     and is_gpu_scan_supported(self.xc, args[1].shape[0])

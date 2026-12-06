@@ -155,119 +155,6 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
     ctype32 = 'float32' if is_real else 'complex64'
     ctype64 = 'float64' if is_real else 'complex128'
 
-    scale_neg_cast_pad = xp.RawKernel(
-        f"""
-        extern "C" __global__
-        void gpaw_pc_scale_neg_cast_pad(
-                const {t64}* __restrict__ res,
-                {t32}* __restrict__ pad,
-                const double* __restrict__ band_max,
-                int nb, int n0, int n1, int n2,
-                int p0, int p1, int p2,
-                int off0, int off1, int off2) {{
-            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            long long nxyz = (long long)n0 * n1 * n2;
-            long long total = (long long)nb * nxyz;
-            if (tid >= total) return;
-            int b = (int)(tid / nxyz);
-            long long rem = tid - (long long)b * nxyz;
-            long long n12 = (long long)n1 * n2;
-            int x = (int)(rem / n12);
-            long long rem2 = rem - (long long)x * n12;
-            int y = (int)(rem2 / n2);
-            int z = (int)(rem2 - (long long)y * n2);
-            long long idx = tid;
-            long long pidx = (((long long)b * p0 + (x + off0)) * p1 +
-                              (y + off1)) * p2 + (z + off2);
-            {s_scale_init}
-        }}
-        """,
-        'gpaw_pc_scale_neg_cast_pad',
-    )
-
-    pad_copy_f32 = xp.RawKernel(
-        f"""
-        extern "C" __global__
-        void gpaw_pc_pad_copy_f32(
-                const {t32}* __restrict__ src,
-                {t32}* __restrict__ pad,
-                int nb, int n0, int n1, int n2,
-                int p0, int p1, int p2,
-                int off0, int off1, int off2) {{
-            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            long long nxyz = (long long)n0 * n1 * n2;
-            long long total = (long long)nb * nxyz;
-            if (tid >= total) return;
-            int b = (int)(tid / nxyz);
-            long long rem = tid - (long long)b * nxyz;
-            long long n12 = (long long)n1 * n2;
-            int x = (int)(rem / n12);
-            long long rem2 = rem - (long long)x * n12;
-            int y = (int)(rem2 / n2);
-            int z = (int)(rem2 - (long long)y * n2);
-            long long pidx = (((long long)b * p0 + (x + off0)) * p1 +
-                              (y + off1)) * p2 + (z + off2);
-            pad[pidx] = src[tid];
-        }}
-        """,
-        'gpaw_pc_pad_copy_f32',
-    )
-
-    restrict_f32 = xp.RawKernel(
-        f"""
-        extern "C" __global__
-        void gpaw_pc_restrict_f32(
-                const {t32}* __restrict__ pad,
-                {t32}* __restrict__ out,
-                int nb, int m0, int m1, int m2,
-                int p0, int p1, int p2) {{
-            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            long long mxyz = (long long)m0 * m1 * m2;
-            long long total = (long long)nb * mxyz;
-            if (tid >= total) return;
-            int b = (int)(tid / mxyz);
-            long long rem = tid - (long long)b * mxyz;
-            long long m12 = (long long)m1 * m2;
-            int x = (int)(rem / m12);
-            long long rem2 = rem - (long long)x * m12;
-            int y = (int)(rem2 / m2);
-            int z = (int)(rem2 - (long long)y * m2);
-            long long idx = tid;
-            {restrict_body}
-        }}
-        """,
-        'gpaw_pc_restrict_f32',
-    )
-
-    laplace_f32 = xp.RawKernel(
-        f"""
-        extern "C" __global__
-        void gpaw_pc_laplace_f32(
-                const {t32}* __restrict__ pad,
-                {t32}* __restrict__ out,
-                const float* __restrict__ coefs,
-                const int* __restrict__ offsets,
-                int npts,
-                int nb, int n0, int n1, int n2,
-                int p0, int p1, int p2) {{
-            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            long long nxyz = (long long)n0 * n1 * n2;
-            long long total = (long long)nb * nxyz;
-            if (tid >= total) return;
-            int b = (int)(tid / nxyz);
-            long long rem = tid - (long long)b * nxyz;
-            long long n12 = (long long)n1 * n2;
-            int x = (int)(rem / n12);
-            long long rem2 = rem - (long long)x * n12;
-            int y = (int)(rem2 / n2);
-            int z = (int)(rem2 - (long long)y * n2);
-            long long idx = tid;
-            {laplace_body}
-        }}
-        """,
-        'gpaw_pc_laplace_f32',
-    )
-
     intp_core = f"""
         long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
         long long mxyz = (long long)m0 * m1 * m2;
@@ -307,8 +194,100 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
         }}
     """
 
-    interpolate_f32 = xp.RawKernel(
-        f"""
+    precond_module_src = f"""
+        extern "C" __global__
+        void gpaw_pc_scale_neg_cast_pad(
+                const {t64}* __restrict__ res,
+                {t32}* __restrict__ pad,
+                const double* __restrict__ band_max,
+                int nb, int n0, int n1, int n2,
+                int p0, int p1, int p2,
+                int off0, int off1, int off2) {{
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long nxyz = (long long)n0 * n1 * n2;
+            long long total = (long long)nb * nxyz;
+            if (tid >= total) return;
+            int b = (int)(tid / nxyz);
+            long long rem = tid - (long long)b * nxyz;
+            long long n12 = (long long)n1 * n2;
+            int x = (int)(rem / n12);
+            long long rem2 = rem - (long long)x * n12;
+            int y = (int)(rem2 / n2);
+            int z = (int)(rem2 - (long long)y * n2);
+            long long idx = tid;
+            long long pidx = (((long long)b * p0 + (x + off0)) * p1 +
+                              (y + off1)) * p2 + (z + off2);
+            {s_scale_init}
+        }}
+
+        extern "C" __global__
+        void gpaw_pc_pad_copy_f32(
+                const {t32}* __restrict__ src,
+                {t32}* __restrict__ pad,
+                int nb, int n0, int n1, int n2,
+                int p0, int p1, int p2,
+                int off0, int off1, int off2) {{
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long nxyz = (long long)n0 * n1 * n2;
+            long long total = (long long)nb * nxyz;
+            if (tid >= total) return;
+            int b = (int)(tid / nxyz);
+            long long rem = tid - (long long)b * nxyz;
+            long long n12 = (long long)n1 * n2;
+            int x = (int)(rem / n12);
+            long long rem2 = rem - (long long)x * n12;
+            int y = (int)(rem2 / n2);
+            int z = (int)(rem2 - (long long)y * n2);
+            long long pidx = (((long long)b * p0 + (x + off0)) * p1 +
+                              (y + off1)) * p2 + (z + off2);
+            pad[pidx] = src[tid];
+        }}
+
+        extern "C" __global__
+        void gpaw_pc_restrict_f32(
+                const {t32}* __restrict__ pad,
+                {t32}* __restrict__ out,
+                int nb, int m0, int m1, int m2,
+                int p0, int p1, int p2) {{
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long mxyz = (long long)m0 * m1 * m2;
+            long long total = (long long)nb * mxyz;
+            if (tid >= total) return;
+            int b = (int)(tid / mxyz);
+            long long rem = tid - (long long)b * mxyz;
+            long long m12 = (long long)m1 * m2;
+            int x = (int)(rem / m12);
+            long long rem2 = rem - (long long)x * m12;
+            int y = (int)(rem2 / m2);
+            int z = (int)(rem2 - (long long)y * m2);
+            long long idx = tid;
+            {restrict_body}
+        }}
+
+        extern "C" __global__
+        void gpaw_pc_laplace_f32(
+                const {t32}* __restrict__ pad,
+                {t32}* __restrict__ out,
+                const float* __restrict__ coefs,
+                const int* __restrict__ offsets,
+                int npts,
+                int nb, int n0, int n1, int n2,
+                int p0, int p1, int p2) {{
+            long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            long long nxyz = (long long)n0 * n1 * n2;
+            long long total = (long long)nb * nxyz;
+            if (tid >= total) return;
+            int b = (int)(tid / nxyz);
+            long long rem = tid - (long long)b * nxyz;
+            long long n12 = (long long)n1 * n2;
+            int x = (int)(rem / n12);
+            long long rem2 = rem - (long long)x * n12;
+            int y = (int)(rem2 / n2);
+            int z = (int)(rem2 - (long long)y * n2);
+            long long idx = tid;
+            {laplace_body}
+        }}
+
         extern "C" __global__
         void gpaw_pc_interpolate_f32(
                 const {t32}* __restrict__ pad,
@@ -319,12 +298,7 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
             {intp_core}
             {intp_store_f32}
         }}
-        """,
-        'gpaw_pc_interpolate_f32',
-    )
 
-    interpolate_f32_to_f64 = xp.RawKernel(
-        f"""
         extern "C" __global__
         void gpaw_pc_interpolate_f32_to_f64(
                 const {t32}* __restrict__ pad,
@@ -336,9 +310,30 @@ def _get_gpu_precond_kernels(xp, is_real: bool) -> dict[str, object]:
             {intp_core}
             {s_intp_scale}
         }}
-        """,
-        'gpaw_pc_interpolate_f32_to_f64',
-    )
+    """
+
+    if hasattr(xp, 'RawModule'):
+        mod = xp.RawModule(code=precond_module_src)
+        scale_neg_cast_pad = mod.get_function('gpaw_pc_scale_neg_cast_pad')
+        pad_copy_f32 = mod.get_function('gpaw_pc_pad_copy_f32')
+        restrict_f32 = mod.get_function('gpaw_pc_restrict_f32')
+        laplace_f32 = mod.get_function('gpaw_pc_laplace_f32')
+        interpolate_f32 = mod.get_function('gpaw_pc_interpolate_f32')
+        interpolate_f32_to_f64 = mod.get_function(
+            'gpaw_pc_interpolate_f32_to_f64')
+    else:
+        scale_neg_cast_pad = xp.RawKernel(
+            precond_module_src, 'gpaw_pc_scale_neg_cast_pad')
+        pad_copy_f32 = xp.RawKernel(
+            precond_module_src, 'gpaw_pc_pad_copy_f32')
+        restrict_f32 = xp.RawKernel(
+            precond_module_src, 'gpaw_pc_restrict_f32')
+        laplace_f32 = xp.RawKernel(
+            precond_module_src, 'gpaw_pc_laplace_f32')
+        interpolate_f32 = xp.RawKernel(
+            precond_module_src, 'gpaw_pc_interpolate_f32')
+        interpolate_f32_to_f64 = xp.RawKernel(
+            precond_module_src, 'gpaw_pc_interpolate_f32_to_f64')
 
     k_r1_d1_f64 = xp.ElementwiseKernel(
         'float64 s4',
