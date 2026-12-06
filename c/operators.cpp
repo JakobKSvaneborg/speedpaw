@@ -79,20 +79,7 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
                                                  bool real)
 {
   StencilSplitPlan plan;
-  if (!allow_split)
-    return plan;
-  bool has_mpi_peers = false;
-  for (int i = 0; i < 3; i++) {
-    for (int d = 0; d < 2; d++) {
-      if (bc->sendproc[i][d] >= 0 || bc->recvproc[i][d] >= 0) {
-        has_mpi_peers = true;
-        break;
-      }
-    }
-    if (has_mpi_peers)
-      break;
-  }
-  if (!real && !has_mpi_peers)
+  if (!allow_split || !real)
     return plan;
   const int r = bc->padding[0];
   const int n0 = bc->size1[0];

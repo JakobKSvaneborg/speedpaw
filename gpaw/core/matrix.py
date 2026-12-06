@@ -1154,6 +1154,11 @@ class MatrixDistribution:
             H.data.T[:, :limit] = evecs
 
     def redist(self, other, m1data, m2data):
+        if self.all_data_on_rank_zero and other.all_data_on_rank_zero:
+            if self.comm.rank == 0:
+                m2data[:] = m1data
+            return
+
         if other.all_data_on_rank_zero and self.simple:
             comm = self.comm
             if comm.rank == 0:
@@ -1164,7 +1169,8 @@ class MatrixDistribution:
                     m1 = min(r * m, M)
                     m2 = min(m1 + m, M)
                     comm.receive(m2data[m1:m2], r * self.columns)
-            elif comm.rank % self.columns == 0:
+            elif (comm.rank % self.columns == 0 and
+                  comm.rank < self.rows * self.columns):
                 comm.send(m1data, 0)
             return
 
@@ -1178,7 +1184,8 @@ class MatrixDistribution:
                     m1 = min(r * m, M)
                     m2 = min(m1 + m, M)
                     comm.send(m1data[m1:m2], r * other.columns)
-            elif comm.rank % other.columns == 0:
+            elif (comm.rank % other.columns == 0 and
+                  comm.rank < other.rows * other.columns):
                 comm.receive(m2data, 0)
             return
 

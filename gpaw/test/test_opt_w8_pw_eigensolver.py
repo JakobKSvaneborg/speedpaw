@@ -673,3 +673,35 @@ def test_w8_gershgorin_cancellation_and_cgpaw_trmm_dispatch(monkeypatch):
         B = cp.ones((3, 4), dtype=np.float64)
         wf_mod._gpu_trmm_left(info, L, B)
         assert calls == [(4, 3, 'R', 'U', 'N', 'N', 8)]
+
+
+def test_w8_matrix_redist_no_unmatched_tag0_send():
+    """Verify CuPyDistribution.redist does not leak unmatched tag-0 sends."""
+    from gpaw.core.matrix import Matrix
+
+    m_a = Matrix(6, 6, dist=(world, 1, 1), xp=cp)
+    if world.rank == 0:
+        m_a.data[:] = cp.arange(36, dtype=float).reshape((6, 6))
+    m_b = Matrix(6, 6, dist=(world, 1, world.size, 6, 6), xp=cp)
+
+    m_a.redist(m_b)
+    if world.rank == 0:
+        np.testing.assert_allclose(
+            as_np(m_b.data), np.arange(36, dtype=float).reshape((6, 6)))
+    m_a.data[:] = 0.0
+    m_b.redist(m_a)
+    if world.rank == 0:
+        np.testing.assert_allclose(
+            as_np(m_a.data), np.arange(36, dtype=float).reshape((6, 6)))
+    m_b.scatter_from(m_a.gather())
+
+    if world.size > 1:
+        if world.rank == 1:
+            world.send(np.empty((1, 0), dtype=float), 0, tag=0)
+            world.send(np.array([42.0], dtype=float), 0, tag=0)
+        elif world.rank == 0:
+            z = np.empty((1, 0), dtype=float)
+            world.receive(z, 1, tag=0)
+            v = np.empty(1, dtype=float)
+            world.receive(v, 1, tag=0)
+            assert float(v[0]) == 42.0
