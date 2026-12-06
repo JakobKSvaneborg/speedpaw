@@ -520,3 +520,70 @@ def test_ibz2bz_standalone_cache_invalidates_on_geometry():
     if psits1 and psits2:
         assert not np.allclose(
             as_np(psits1[0].P_ani[1]), as_np(psits2[0].P_ani[1]))
+
+
+def test_w9_fd_move_wfs_cache_byte_budget(mpi):
+    """FD move_wave_functions cache respects byte budget without leaking."""
+    from collections import OrderedDict
+
+    from gpaw.new.pwfd.move_wfs import (_estimate_fd_acf_bytes,
+                                        move_wave_functions)
+
+    atoms = Atoms('H2', positions=[[1.4, 2.0, 2.0], [2.6, 2.0, 2.0]],
+                  cell=[5.0, 5.0, 5.0], pbc=True)
+    setups = [create_setup('H', xc='PBE'), create_setup('H', xc='PBE')]
+    pos0 = atoms.get_scaled_positions()
+    pos1 = pos0.copy()
+    pos1[1, 0] += 0.04
+
+    rng = np.random.default_rng(77)
+    grid0 = UGDesc(cell=atoms.cell, size=(20, 20, 20), pbc=True,
+                   kpt=[0.0, 0.0, 0.0], dtype=complex, comm=mpi.comm)
+    grid1 = UGDesc(cell=atoms.cell, size=(20, 20, 20), pbc=True,
+                   kpt=[0.25, 0.0, 0.0], dtype=complex, comm=mpi.comm)
+    shape = (2,) + tuple(grid0.mysize_c)
+    raw = (rng.normal(size=shape)
+           + 1j * rng.normal(size=shape))
+
+    psi_ref0 = grid0.from_data(raw.copy())
+    psi_tiny = grid0.from_data(raw.copy())
+    pt0 = grid0.atom_centered_functions([s.pt_j for s in setups], pos0)
+    P0 = pt0.integrate(psi_ref0)
+
+    move_wave_functions(pos0, pos1, P0, psi_ref0, setups, phit_cache=None)
+    tiny_cache: OrderedDict = OrderedDict()
+    move_wave_functions(pos0, pos1, P0, psi_tiny, setups,
+                        phit_cache=tiny_cache, phit_cache_maxsize=8,
+                        fd_cache_max_bytes=1)
+    np.testing.assert_allclose(
+        psi_tiny.data, psi_ref0.data, rtol=1e-13, atol=1e-13)
+    if mpi.comm.rank == 0:
+        assert len(tiny_cache) == 0
+
+    # Allow 1 k-point entry (2 slots) in budget, then verify inserting a
+    # second distinct k-point evicts the first entry cleanly.
+    psi_k0 = grid0.from_data(raw.copy())
+    budget_cache: OrderedDict = OrderedDict()
+    move_wave_functions(pos0, pos1, P0, psi_k0, setups,
+                        phit_cache=budget_cache, phit_cache_maxsize=8,
+                        fd_cache_max_bytes=64 * 1024 * 1024)
+    np.testing.assert_allclose(
+        psi_k0.data, psi_ref0.data, rtol=1e-13, atol=1e-13)
+    assert len(budget_cache) == 1
+    first_key, first_slots = next(iter(budget_cache.items()))
+    entry_bytes = sum(_estimate_fd_acf_bytes(acf) for _p, acf in first_slots)
+    assert mpi.comm.sum_scalar(entry_bytes) > 0
+
+    psi_ref1 = grid1.from_data(raw.copy())
+    psi_k1 = grid1.from_data(raw.copy())
+    pt1 = grid1.atom_centered_functions([s.pt_j for s in setups], pos0)
+    P1 = pt1.integrate(psi_ref1)
+    move_wave_functions(pos0, pos1, P1, psi_ref1, setups, phit_cache=None)
+    move_wave_functions(pos0, pos1, P1, psi_k1, setups,
+                        phit_cache=budget_cache, phit_cache_maxsize=8,
+                        fd_cache_max_bytes=int(entry_bytes * 1.5))
+    np.testing.assert_allclose(
+        psi_k1.data, psi_ref1.data, rtol=1e-13, atol=1e-13)
+    if entry_bytes > 0:
+        assert len(budget_cache) == 1
+        assert first_key not in budget_cache
