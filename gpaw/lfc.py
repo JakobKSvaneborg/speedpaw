@@ -1330,10 +1330,11 @@ class BasisFunctions(LocalizedFunctionsCollection):
         if self._gpu_x_W is None:
             self._gpu_x_W = self.xp.asarray(self.x_W, dtype=np.int32)
             x_map = getattr(self, '_x_map', None)
-            if x_map is not None:
+            if x_map is not None and len(x_map) > 0:
                 self._gpu_x_map = self.xp.asarray(x_map, dtype=np.int32)
             else:
-                self._gpu_x_map = self.xp.empty(0, dtype=np.int32)
+                n_x = max(1, len(getattr(self, 'sdisp_xc', ())))
+                self._gpu_x_map = self.xp.arange(n_x, dtype=np.int32)
         return self._gpu_x_W, self._gpu_x_map
 
     def _can_use_gpu_lfc_x(self) -> bool:

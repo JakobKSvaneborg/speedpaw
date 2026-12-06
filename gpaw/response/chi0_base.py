@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
@@ -342,11 +343,16 @@ class TiledPointIntegrator(PointIntegrator):
         integrand.ensure_pawcorr()
         pair_calc = integrand._chi0calc.pair_calc
 
+        _iter_kwargs = (
+            {'filter_zero_df': True}
+            if 'filter_zero_df' in inspect.signature(
+                integrand.iter_tiles).parameters
+            else {})
         pb = ProgressBar(self.context.fd)
         try:
             for _, point in pb.enumerate(mydomain):
                 for _, _, _, _, n_MG, deps_M in integrand.iter_tiles(
-                        point, pair_calc=pair_calc, filter_zero_df=True):
+                        point, pair_calc=pair_calc, **_iter_kwargs):
                     task.accumulate(wd, n_MG, deps_M, out_wxx)
             task.finish(wd, out_wxx)
         except Exception:

@@ -342,8 +342,9 @@ def test_pw_mgga_scf_mpi_parity():
     si_sp.calc = GPAW(mode={'name': 'pw', 'ecut': 200},
                       xc='TPSS',
                       spinpol=True,
+                      kpts=(2, 1, 1),
                       parallel={'domain': world.size},
-                      convergence={'density': 1e-5},
+                      convergence={'density': 1e-6, 'eigenstates': 1e-8},
                       txt=None)
     e_sp = si_sp.get_potential_energy()
     if world.rank == 0:
@@ -352,11 +353,12 @@ def test_pw_mgga_scf_mpi_parity():
         si_sp_s.calc = GPAW(mode={'name': 'pw', 'ecut': 200},
                             xc='TPSS',
                             spinpol=True,
+                            kpts=(2, 1, 1),
                             communicator=serial_comm,
-                            convergence={'density': 1e-5},
+                            convergence={'density': 1e-6, 'eigenstates': 1e-8},
                             txt=None)
         e_sp_ref = si_sp_s.get_potential_energy()
-        assert abs(e_sp - e_sp_ref) < 1e-6
+        assert abs(e_sp - e_sp_ref) < 1e-6, (e_sp, e_sp_ref)
 
 
 def test_ppcg_skips_create_work_buffer_for_pw(monkeypatch):

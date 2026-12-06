@@ -1238,7 +1238,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                 calculate_energy=False, F_av=F_av)
 
         self.comm.sum(F_av)
-        return F_av
+        return D_asii.layout.xp.asarray(F_av)
 
     def _apply1(self,
                 spin: int,

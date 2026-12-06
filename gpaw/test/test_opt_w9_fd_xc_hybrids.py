@@ -233,11 +233,19 @@ def test_w9_mgga_create_kinetic_and_tau_view_memory(mpi):
     batches = getattr(func, 'paw_xc_batches', None)
     assert batches is not None
     assert mpi.comm.sum_scalar(len(batches)) > 0
+
+    def _same_mem(a, b) -> bool:
+        if isinstance(a, np.ndarray):
+            return bool(np.shares_memory(a, b))
+        if hasattr(a, '_data'):
+            return bool(np.shares_memory(a._data, b._data))
+        return int(a.data.ptr) == int(b.data.ptr)
+
     for b in batches:
         assert b.ae_tau_ng_p.shape == b.ae_tau_p_ng.T.shape
         assert b.ps_tau_ng_p.shape == b.ps_tau_p_ng.T.shape
-        assert np.shares_memory(as_np(b.ae_tau_ng_p), as_np(b.ae_tau_p_ng))
-        assert np.shares_memory(as_np(b.ps_tau_ng_p), as_np(b.ps_tau_p_ng))
+        assert _same_mem(b.ae_tau_ng_p, b.ae_tau_p_ng)
+        assert _same_mem(b.ps_tau_ng_p, b.ps_tau_p_ng)
 
 
 @pytest.mark.parametrize('dtype,kpt', [
@@ -496,9 +504,10 @@ def test_ibz2bz_standalone_cache_invalidates_on_geometry():
                       symmetry='off', txt=None)
     atoms.get_potential_energy()
     dft = atoms.calc.dft
+    xp = dft.ibzwfs.xp
     shared_cache: dict = {}
     grid = dft.density.nt_sR.desc.new(comm=None)
-    plan = grid.fft_plans(xp=np)
+    plan = grid.fft_plans(xp=xp)
     psits1, _ = ibz2bz(dft.ibzwfs, dft.setups, dft.relpos_ac.copy(),
                        grid, plan, cache=shared_cache)
     sig1 = shared_cache.get('_geom_sig')
@@ -509,4 +518,5 @@ def test_ibz2bz_standalone_cache_invalidates_on_geometry():
     assert shared_cache.get('_geom_sig') != sig1
     assert dft.ibzwfs.comm.sum_scalar(len(psits1)) > 0
     if psits1 and psits2:
-        assert not np.allclose(psits1[0].P_ani[1], psits2[0].P_ani[1])
+        assert not np.allclose(
+            as_np(psits1[0].P_ani[1]), as_np(psits2[0].P_ani[1]))
