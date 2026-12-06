@@ -27,10 +27,12 @@ EXHAUSTIVE = 8
 _MAX_PLAN_CACHE = 16
 _MAX_STRONG_PLAN_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_PLAN_BYTES = 128 * 1024 * 1024
+_MAX_CUFFT_PLAN_CACHE = 64
 _plan_cache: OrderedDict[tuple, FFTPlans] = OrderedDict()
 _plan_cache_bytes = 0
 _weak_plan_cache: weakref.WeakValueDictionary[tuple, FFTPlans] = (
     weakref.WeakValueDictionary())
+_cufft_plan_cache: OrderedDict[tuple, object] = OrderedDict()
 _plan_cache_lock = threading.Lock()
 
 
@@ -40,6 +42,7 @@ def clear_plan_cache() -> None:
     with _plan_cache_lock:
         _plan_cache.clear()
         _weak_plan_cache.clear()
+        _cufft_plan_cache.clear()
         _plan_cache_bytes = 0
 
 
@@ -441,16 +444,24 @@ class CuPyFFTPlans(FFTPlans):
         self.xp = cp
         self._cupyx = cupyx
         self._cufft_plans: dict[tuple, object] = {}
+        self._fast_fft_plans: dict[int, object] = {}
+        self._fast_ifft_plans: dict[int, object] = {}
         self._use_cufft_plan = (not cupy_is_fake and not is_hip)
         self._cufft = None
+        self._cufft_forward = -1
+        self._cufft_inverse = 1
         if self._use_cufft_plan:
             try:
                 from cupy.cuda import cufft
                 self._cufft = cufft
+                self._cufft_forward = cufft.CUFFT_FORWARD
+                self._cufft_inverse = cufft.CUFFT_INVERSE
             except Exception:
                 self._use_cufft_plan = False
         self._size_tuple = tuple(int(s) for s in self.size_c)
         self._has_positive_size = all(s > 0 for s in self._size_tuple)
+        self._orig_tmp_R = self.tmp_R
+        self._orig_tmp_Q = self.tmp_Q
         self._r_strides = self.tmp_R.strides
         self._q_strides = self.tmp_Q.strides
         self._r_dtype = self.tmp_R.dtype
@@ -465,21 +476,29 @@ class CuPyFFTPlans(FFTPlans):
             self._use_cufft_plan = False
             return None
 
-        if (tmp_R.strides == self._r_strides and
-                tmp_Q.strides == self._q_strides and
-                tmp_R.dtype == self._r_dtype and
-                tmp_Q.dtype == self._q_dtype):
+        default_layout = (
+            tmp_R.strides == self._r_strides and
+            tmp_Q.strides == self._q_strides and
+            tmp_R.dtype == self._r_dtype and
+            tmp_Q.dtype == self._q_dtype)
+        if default_layout:
             key: tuple = (nbatch, direction)
         else:
             key = (nbatch, direction, tmp_R.strides, tmp_Q.strides,
                    tmp_R.dtype, tmp_Q.dtype)
         plan = self._cufft_plans.get(key)
         if plan is not None:
+            if default_layout:
+                if direction == 'fft':
+                    self._fast_fft_plans[nbatch] = plan
+                else:
+                    self._fast_ifft_plans[nbatch] = plan
             return plan
 
         shape = self._size_tuple
         is_real = np.issubdtype(tmp_R.dtype, np.floating)
         try:
+            dev = int(self.xp.cuda.runtime.getDevice())
             if not is_real:
                 if not (tmp_R.flags.c_contiguous and tmp_Q.flags.c_contiguous):
                     return None
@@ -487,10 +506,22 @@ class CuPyFFTPlans(FFTPlans):
                 fft_type = (cufft.CUFFT_Z2Z
                             if tmp_R.dtype == np.complex128
                             else cufft.CUFFT_C2C)
-                plan = cufft.PlanNd(
-                    shape, shape, 1, npts,
-                    shape, 1, npts,
-                    fft_type, nbatch, 'C', -1, None)
+                global_key: tuple = (
+                    dev, shape, shape, 1, npts, shape, 1, npts,
+                    fft_type, nbatch, None)
+                with _plan_cache_lock:
+                    plan = _cufft_plan_cache.get(global_key)
+                    if plan is not None:
+                        _cufft_plan_cache.move_to_end(global_key)
+                if plan is None:
+                    plan = cufft.PlanNd(
+                        shape, shape, 1, npts,
+                        shape, 1, npts,
+                        fft_type, nbatch, 'C', -1, None)
+                    with _plan_cache_lock:
+                        _cufft_plan_cache[global_key] = plan
+                        if len(_cufft_plan_cache) > _MAX_CUFFT_PLAN_CACHE:
+                            _cufft_plan_cache.popitem(last=False)
             else:
                 itemsize = tmp_R.dtype.itemsize
                 if (not tmp_Q.flags.c_contiguous or
@@ -511,23 +542,40 @@ class CuPyFFTPlans(FFTPlans):
                     fft_type = (cufft.CUFFT_D2Z
                                 if tmp_R.dtype == np.float64
                                 else cufft.CUFFT_R2C)
-                    plan = cufft.PlanNd(
-                        shape, r_embed, 1, r_dist,
-                        q_embed, 1, q_dist,
-                        fft_type, nbatch, 'C', -1, shape[2])
+                    in_embed, in_dist = r_embed, r_dist
+                    out_embed, out_dist = q_embed, q_dist
                 else:
                     fft_type = (cufft.CUFFT_Z2D
                                 if tmp_R.dtype == np.float64
                                 else cufft.CUFFT_C2R)
+                    in_embed, in_dist = q_embed, q_dist
+                    out_embed, out_dist = r_embed, r_dist
+                global_key = (
+                    dev, shape, in_embed, 1, in_dist, out_embed, 1, out_dist,
+                    fft_type, nbatch, shape[2])
+                with _plan_cache_lock:
+                    plan = _cufft_plan_cache.get(global_key)
+                    if plan is not None:
+                        _cufft_plan_cache.move_to_end(global_key)
+                if plan is None:
                     plan = cufft.PlanNd(
-                        shape, q_embed, 1, q_dist,
-                        r_embed, 1, r_dist,
+                        shape, in_embed, 1, in_dist,
+                        out_embed, 1, out_dist,
                         fft_type, nbatch, 'C', -1, shape[2])
+                    with _plan_cache_lock:
+                        _cufft_plan_cache[global_key] = plan
+                        if len(_cufft_plan_cache) > _MAX_CUFFT_PLAN_CACHE:
+                            _cufft_plan_cache.popitem(last=False)
         except Exception:
             self._use_cufft_plan = False
             return None
 
         self._cufft_plans[key] = plan
+        if default_layout:
+            if direction == 'fft':
+                self._fast_fft_plans[nbatch] = plan
+            else:
+                self._fast_ifft_plans[nbatch] = plan
         return plan
 
     def fft(self, n: int | None = None):
@@ -539,9 +587,16 @@ class CuPyFFTPlans(FFTPlans):
             nbatch = n
         if nbatch == 0:
             return
+        if (self._use_cufft_plan and
+                self.tmp_R is self._orig_tmp_R and
+                self.tmp_Q is self._orig_tmp_Q):
+            plan = self._fast_fft_plans.get(nbatch)
+            if plan is not None:
+                plan.fft(tmp_R, tmp_Q, self._cufft_forward)
+                return
         plan = self._get_cufft_plan(nbatch, 'fft', tmp_R, tmp_Q)
         if plan is not None:
-            plan.fft(tmp_R, tmp_Q, self._cufft.CUFFT_FORWARD)
+            plan.fft(tmp_R, tmp_Q, self._cufft_forward)
             return
         cupyx = self._cupyx
         if np.issubdtype(tmp_R.dtype, np.floating):
@@ -563,9 +618,16 @@ class CuPyFFTPlans(FFTPlans):
             nbatch = n
         if nbatch == 0:
             return
+        if (self._use_cufft_plan and
+                self.tmp_R is self._orig_tmp_R and
+                self.tmp_Q is self._orig_tmp_Q):
+            plan = self._fast_ifft_plans.get(nbatch)
+            if plan is not None:
+                plan.fft(tmp_Q, tmp_R, self._cufft_inverse)
+                return
         plan = self._get_cufft_plan(nbatch, 'ifft', tmp_R, tmp_Q)
         if plan is not None:
-            plan.fft(tmp_Q, tmp_R, self._cufft.CUFFT_INVERSE)
+            plan.fft(tmp_Q, tmp_R, self._cufft_inverse)
             return
         cupyx = self._cupyx
         if np.issubdtype(tmp_R.dtype, np.floating):

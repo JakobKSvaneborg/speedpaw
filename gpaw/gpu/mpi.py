@@ -111,6 +111,33 @@ def copy_from_host_buffer(array, host_buf: np.ndarray) -> None:
             array[...] = cp.asarray(host_buf)
 
 
+def _copy_local_array(src, dst) -> None:
+    """Copy array data locally on device or host for size-1 communicators."""
+    if src is dst:
+        return
+    if src.size == 0 and dst.size == 0:
+        return
+    src_is_np = isinstance(src, np.ndarray)
+    dst_is_np = isinstance(dst, np.ndarray)
+    if src_is_np == dst_is_np:
+        if src.shape == dst.shape:
+            dst[...] = src
+        elif (dst.ndim == src.ndim + 1 and dst.shape[0] == 1 and
+              dst.shape[1:] == src.shape):
+            dst[0] = src
+        elif (src.ndim == dst.ndim + 1 and src.shape[0] == 1 and
+              src.shape[1:] == dst.shape):
+            dst[...] = src[0]
+        else:
+            dst.ravel()[...] = src.ravel()
+        return
+    if src_is_np:
+        arr = cp.asarray(src)
+    else:
+        arr = src.get()
+    _copy_local_array(arr, dst)
+
+
 class CuPyMPI:
     """Quick'n'dirty wrapper to make things work without a GPU-aware MPI."""
     def __init__(self, comm):
@@ -129,6 +156,10 @@ class CuPyMPI:
         return f'CuPyMPI({self.comm})'
 
     def _reduce_op(self, op_name: str, array, root=-1):
+        if self.size == 1:
+            if isinstance(array, (int, float, complex)):
+                return getattr(self.comm, op_name)(array, root)
+            return
         fn = getattr(self.comm, op_name)
         if isinstance(array, np.ndarray):
             fn(array, root)
@@ -161,6 +192,9 @@ class CuPyMPI:
         self._reduce_op('product', array, root)
 
     def all_gather(self, a, b):
+        if self.size == 1:
+            _copy_local_array(a, b)
+            return
         if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
             self.comm.all_gather(a, b)
             return
@@ -176,6 +210,10 @@ class CuPyMPI:
             copy_from_host_buffer(b, b_host)
 
     def gather(self, a, rank, b=None):
+        if self.size == 1:
+            if rank == self.rank and b is not None:
+                _copy_local_array(a, b)
+            return
         if isinstance(a, np.ndarray) and (
                 b is None or isinstance(b, np.ndarray)):
             self.comm.gather(a, rank, b)
@@ -196,6 +234,9 @@ class CuPyMPI:
             copy_from_host_buffer(b, c)
 
     def scatter(self, fro, to, root=0):
+        if self.size == 1:
+            _copy_local_array(fro, to)
+            return
         if (fro is None or isinstance(fro, np.ndarray)) and isinstance(
                 to, np.ndarray):
             self.comm.scatter(fro, to, root)
@@ -215,6 +256,8 @@ class CuPyMPI:
             copy_from_host_buffer(to, b)
 
     def broadcast(self, a, root):
+        if self.size == 1:
+            return
         if isinstance(a, np.ndarray):
             self.comm.broadcast(a, root)
             return
@@ -258,9 +301,35 @@ class CuPyMPI:
 
     def alltoallv(self,
                   fro, ssizes, soffsets,
-                  to, rsizes, roffsets):
+                  to, rsizes, roffsets,
+                  fast_32bit: int = 0):
+        if self.size == 1:
+            sc = int(ssizes[0])
+            rc = int(rsizes[0])
+            if sc != rc:
+                raise ValueError(
+                    f'alltoallv: mismatched counts {sc} != {rc}')
+            if sc == 0:
+                return
+            sd = int(soffsets[0])
+            rd = int(roffsets[0])
+            src = fro.ravel()[sd:sd + sc]
+            dst = to.ravel()[rd:rd + rc]
+            if fro is to:
+                if sd != rd:
+                    dst[...] = src.copy()
+            else:
+                _copy_local_array(src, dst)
+            return
+        use_fast = (fast_32bit and
+                    getattr(self.comm, 'backend', None) == 'cgpaw')
         if isinstance(fro, np.ndarray) and isinstance(to, np.ndarray):
-            self.comm.alltoallv(fro, ssizes, soffsets, to, rsizes, roffsets)
+            if use_fast:
+                self.comm.alltoallv(fro, ssizes, soffsets,
+                                    to, rsizes, roffsets, 1)
+            else:
+                self.comm.alltoallv(fro, ssizes, soffsets,
+                                    to, rsizes, roffsets)
             return
         if isinstance(fro, np.ndarray):
             fro_host = fro
@@ -271,8 +340,12 @@ class CuPyMPI:
         to_host = (to if isinstance(to, np.ndarray)
                    else get_pinned_staging_buffer(
                        to.shape, to.dtype, slot=1))
-        self.comm.alltoallv(fro_host, ssizes, soffsets,
-                            to_host, rsizes, roffsets)
+        if use_fast:
+            self.comm.alltoallv(fro_host, ssizes, soffsets,
+                                to_host, rsizes, roffsets, 1)
+        else:
+            self.comm.alltoallv(fro_host, ssizes, soffsets,
+                                to_host, rsizes, roffsets)
         if not isinstance(to, np.ndarray):
             copy_from_host_buffer(to, to_host)
 
