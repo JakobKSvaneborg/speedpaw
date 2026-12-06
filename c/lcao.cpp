@@ -243,12 +243,18 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    CHK_ARRAY(G_LLL_obj);
-    CHK_ARRAY(rlY_L_obj);
-    assert(PyArray_Check(x_MM_obj));
-    CHK_ARRAY(Rhat_c_obj);
-    CHK_ARRAY(drlYdR_Lc_obj);
-    assert(PyArray_Check(dxdR_cMM_obj));
+    if (!PyArray_Check(G_LLL_obj) || !PyArray_ISCARRAY_RO(G_LLL_obj) ||
+        PyArray_TYPE(G_LLL_obj) != NPY_DOUBLE || PyArray_NDIM(G_LLL_obj) != 3) {
+        PyErr_SetString(PyExc_TypeError,
+                        "tci_overlap_batch expects contiguous 3D float64 G_LLL.");
+        return NULL;
+    }
+    if (!PyArray_Check(rlY_L_obj) || !PyArray_ISCARRAY_RO(rlY_L_obj) ||
+        PyArray_TYPE(rlY_L_obj) != NPY_DOUBLE || PyArray_NDIM(rlY_L_obj) != 1) {
+        PyErr_SetString(PyExc_TypeError,
+                        "tci_overlap_batch expects contiguous 1D float64 rlY_L.");
+        return NULL;
+    }
 
     npy_intp npairs = PyArray_SIZE(la_obj);
     if (npairs == 0)
@@ -267,18 +273,23 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
     const int *m1_p = (const int *)PyArray_DATA(m1_obj);
     const int *m2_p = (const int *)PyArray_DATA(m2_obj);
     const int *sp_off = (const int *)PyArray_DATA(sp_off_obj);
-    if (sp_off[npairs] > PyList_GET_SIZE(spline_flat)) {
+    const Py_ssize_t n_splines = PyList_GET_SIZE(spline_flat);
+    if (sp_off[0] < 0 || sp_off[npairs] > n_splines) {
         PyErr_SetString(PyExc_ValueError,
-                        "spline_flat shorter than sp_off[npairs] in tci_overlap_batch.");
+                        "Invalid spline offsets in tci_overlap_batch.");
         return NULL;
     }
 
     const double *G_LLL_root = (const double *)PyArray_DATA(G_LLL_obj);
     const double *rlY_L = (const double *)PyArray_DATA(rlY_L_obj);
-    const int itemsize = (int)PyArray_ITEMSIZE(G_LLL_obj);
+    const npy_intp g_dim0 = PyArray_DIMS(G_LLL_obj)[0];
+    const npy_intp g_dim1 = PyArray_DIMS(G_LLL_obj)[1];
+    const npy_intp g_dim2 = PyArray_DIMS(G_LLL_obj)[2];
+    const npy_intp n_rly = PyArray_DIMS(rlY_L_obj)[0];
+    const npy_intp g_itemsize = PyArray_ITEMSIZE(G_LLL_obj);
     const npy_intp *gstrides = PyArray_STRIDES(G_LLL_obj);
-    const ptrdiff_t stride0 = gstrides[0] / itemsize;
-    const ptrdiff_t stride1 = gstrides[1] / itemsize;
+    const ptrdiff_t stride0 = gstrides[0] / g_itemsize;
+    const ptrdiff_t stride1 = gstrides[1] / g_itemsize;
 
     double *x_MM = nullptr;
     ptrdiff_t xstride0 = 0, xstride1 = 1;
@@ -286,20 +297,130 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
     const double *drlYdR_Lc = nullptr;
     double *dxdR_cMM = nullptr;
     ptrdiff_t dstride0 = 0, dstride1 = 0, dstride2 = 1;
+    npy_intp out_M1 = 0, out_M2 = 0;
+    npy_intp n_drly = 0;
 
     if (!is_derivative) {
-        x_MM = (double *)PyArray_DATA(x_MM_obj);
+        if (!PyArray_Check(x_MM_obj) || PyArray_TYPE(x_MM_obj) != NPY_DOUBLE ||
+            PyArray_NDIM(x_MM_obj) != 2 || !PyArray_ISWRITEABLE(x_MM_obj)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "tci_overlap_batch expects writeable 2D float64 x_MM.");
+            return NULL;
+        }
+        const npy_intp x_itemsize = PyArray_ITEMSIZE(x_MM_obj);
         const npy_intp *xstrides = PyArray_STRIDES(x_MM_obj);
-        xstride0 = xstrides[0] / itemsize;
-        xstride1 = xstrides[1] / itemsize;
+        if (xstrides[0] % x_itemsize != 0 || xstrides[1] % x_itemsize != 0) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Unaligned strides for x_MM in tci_overlap_batch.");
+            return NULL;
+        }
+        x_MM = (double *)PyArray_DATA(x_MM_obj);
+        xstride0 = xstrides[0] / x_itemsize;
+        xstride1 = xstrides[1] / x_itemsize;
+        out_M1 = PyArray_DIMS(x_MM_obj)[0];
+        out_M2 = PyArray_DIMS(x_MM_obj)[1];
     } else {
+        if (!PyArray_Check(Rhat_c_obj) || !PyArray_ISCARRAY_RO(Rhat_c_obj) ||
+            PyArray_TYPE(Rhat_c_obj) != NPY_DOUBLE ||
+            PyArray_SIZE(Rhat_c_obj) < 3) {
+            PyErr_SetString(PyExc_TypeError,
+                            "tci_overlap_batch expects contiguous float64 Rhat_c of length >= 3.");
+            return NULL;
+        }
+        if (!PyArray_Check(drlYdR_Lc_obj) ||
+            !PyArray_ISCARRAY_RO(drlYdR_Lc_obj) ||
+            PyArray_TYPE(drlYdR_Lc_obj) != NPY_DOUBLE) {
+            PyErr_SetString(PyExc_TypeError,
+                            "tci_overlap_batch expects contiguous float64 drlYdR_Lc.");
+            return NULL;
+        }
+        const int drly_ndim = PyArray_NDIM(drlYdR_Lc_obj);
+        if (drly_ndim == 1) {
+            if (PyArray_DIMS(drlYdR_Lc_obj)[0] % 3 != 0) {
+                PyErr_SetString(PyExc_ValueError,
+                                "1D drlYdR_Lc length must be a multiple of 3 in tci_overlap_batch.");
+                return NULL;
+            }
+            n_drly = PyArray_DIMS(drlYdR_Lc_obj)[0] / 3;
+        } else if (drly_ndim == 2 && PyArray_DIMS(drlYdR_Lc_obj)[1] == 3) {
+            n_drly = PyArray_DIMS(drlYdR_Lc_obj)[0];
+        } else {
+            PyErr_SetString(PyExc_TypeError,
+                            "tci_overlap_batch expects contiguous (3*L,) or (L, 3) float64 drlYdR_Lc.");
+            return NULL;
+        }
+        if (!PyArray_Check(dxdR_cMM_obj) ||
+            PyArray_TYPE(dxdR_cMM_obj) != NPY_DOUBLE ||
+            PyArray_NDIM(dxdR_cMM_obj) != 3 ||
+            PyArray_DIMS(dxdR_cMM_obj)[0] < 3 ||
+            !PyArray_ISWRITEABLE(dxdR_cMM_obj)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "tci_overlap_batch expects writeable (3, M1, M2) float64 dxdR_cMM.");
+            return NULL;
+        }
+        const npy_intp d_itemsize = PyArray_ITEMSIZE(dxdR_cMM_obj);
+        const npy_intp *dstrides = PyArray_STRIDES(dxdR_cMM_obj);
+        if (dstrides[0] % d_itemsize != 0 || dstrides[1] % d_itemsize != 0 ||
+            dstrides[2] % d_itemsize != 0) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Unaligned strides for dxdR_cMM in tci_overlap_batch.");
+            return NULL;
+        }
         Rhat_c = (const double *)PyArray_DATA(Rhat_c_obj);
         drlYdR_Lc = (const double *)PyArray_DATA(drlYdR_Lc_obj);
         dxdR_cMM = (double *)PyArray_DATA(dxdR_cMM_obj);
-        const npy_intp *dstrides = PyArray_STRIDES(dxdR_cMM_obj);
-        dstride0 = dstrides[0] / itemsize;
-        dstride1 = dstrides[1] / itemsize;
-        dstride2 = dstrides[2] / itemsize;
+        dstride0 = dstrides[0] / d_itemsize;
+        dstride1 = dstrides[1] / d_itemsize;
+        dstride2 = dstrides[2] / d_itemsize;
+        out_M1 = PyArray_DIMS(dxdR_cMM_obj)[1];
+        out_M2 = PyArray_DIMS(dxdR_cMM_obj)[2];
+    }
+
+    // Pre-validate per-pair bounds and spline object types before writing output.
+    for (npy_intp p = 0; p < npairs; p++) {
+        const int la = la_p[p];
+        const int lb = lb_p[p];
+        const int M1 = m1_p[p];
+        const int M2 = m2_p[p];
+        const int sp0 = sp_off[p];
+        const int sp1 = sp_off[p + 1];
+        if (la < 0 || lb < 0 || M1 < 0 || M2 < 0 ||
+            sp0 < 0 || sp1 < sp0 || sp1 > n_splines) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Invalid shell descriptor or non-monotone spline offset in tci_overlap_batch.");
+            return NULL;
+        }
+        const int nm1 = 2 * la + 1;
+        const int nm2 = 2 * lb + 1;
+        if ((npy_intp)(M1 + nm1) > out_M1 || (npy_intp)(M2 + nm2) > out_M2) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Output matrix too small for shell descriptors in tci_overlap_batch.");
+            return NULL;
+        }
+        if ((npy_intp)((la + 1) * (la + 1)) > g_dim0 ||
+            (npy_intp)((lb + 1) * (lb + 1)) > g_dim1) {
+            PyErr_SetString(PyExc_ValueError,
+                            "G_LLL dimensions too small for (la, lb) in tci_overlap_batch.");
+            return NULL;
+        }
+        if (sp1 > sp0) {
+            const int l_max = (la + lb) % 2 + 2 * (sp1 - sp0 - 1);
+            const npy_intp req_L = (npy_intp)(l_max + 1) * (l_max + 1);
+            if (req_L > g_dim2 || req_L > n_rly ||
+                (is_derivative && req_L > n_drly)) {
+                PyErr_SetString(PyExc_ValueError,
+                                "Spherical harmonic / Gaunt array too short in tci_overlap_batch.");
+                return NULL;
+            }
+            for (int isp = sp0; isp < sp1; isp++) {
+                PyObject *sp_item = PyList_GET_ITEM(spline_flat, isp);
+                if (!PyObject_TypeCheck(sp_item, &SplineType)) {
+                    PyErr_SetString(PyExc_TypeError,
+                                    "spline_flat must contain only Spline objects in tci_overlap_batch.");
+                    return NULL;
+                }
+            }
+        }
     }
 
     double srlY_stack[64];

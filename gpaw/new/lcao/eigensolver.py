@@ -234,7 +234,8 @@ class LCAOEigensolver(Eigensolver):
 
         # GPU (or non-complex128) spatial-L block transform
         if dc.rank == 0:
-            L_data = L_M.data.astype(H_MM.dtype, copy=False)
+            L_data = (L_M.data if L_M.data.dtype == H_MM.dtype
+                      else L_M.data.astype(H_MM.dtype))
             LH = L_data.T.conj()
             H_data = H_MM.data
             H00_t = L_data @ H_data[:M, :M] @ LH

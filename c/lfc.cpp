@@ -1150,37 +1150,54 @@ static const LFCPanelPlan& get_or_build_panel_plan(
         old.panels_cached = false;
       }
     }
+    for (size_t i = 0;
+         i < cache->gamma_panel_plans.size() &&
+         cache->total_panel_bytes + est_panel_bytes > LFC_MAX_PANEL_CACHE_BYTES;
+         i++) {
+      LFCGammaPanelPlan& old = cache->gamma_panel_plans[i];
+      if (old.panels_cached) {
+        for (auto& ogb : old.batches) {
+          std::vector<double>().swap(ogb.A_fold);
+          std::vector<double>().swap(ogb.A1_fold);
+        }
+        cache->total_panel_bytes -= old.panel_bytes;
+        old.panel_bytes = 0;
+        old.panels_cached = false;
+      }
+    }
 
-    for (auto& pb : pplan.batches) {
-      if (pb.NW <= 0 || pb.NW1 <= 0)
-        continue;
-      const int K = pb.batch_G;
-      pb.A_batch.assign((size_t)K * pb.NW, 0.0);
-      if (!pb.same_A1)
-        pb.A1_batch.assign((size_t)K * pb.NW1, 0.0);
-      for (const auto& sm : pb.seg_meta) {
-        for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
-          const LFCItemCopyMeta& im = pb.item_meta[idx];
-          for (int g = 0; g < sm.nG; g++) {
-            std::memcpy(
-                pb.A_batch.data() + (size_t)(sm.g_cur + g) * pb.NW + im.c2,
-                im.A_gm + (size_t)g * im.nm,
-                (size_t)im.nm * sizeof(double));
-          }
-          if (!pb.same_A1 && im.r1 >= 0) {
+    if (cache->total_panel_bytes + est_panel_bytes <= LFC_MAX_PANEL_CACHE_BYTES) {
+      for (auto& pb : pplan.batches) {
+        if (pb.NW <= 0 || pb.NW1 <= 0)
+          continue;
+        const int K = pb.batch_G;
+        pb.A_batch.assign((size_t)K * pb.NW, 0.0);
+        if (!pb.same_A1)
+          pb.A1_batch.assign((size_t)K * pb.NW1, 0.0);
+        for (const auto& sm : pb.seg_meta) {
+          for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+            const LFCItemCopyMeta& im = pb.item_meta[idx];
             for (int g = 0; g < sm.nG; g++) {
               std::memcpy(
-                  pb.A1_batch.data() + (size_t)(sm.g_cur + g) * pb.NW1 + im.r1,
-                  im.A_gm + (size_t)g * im.nm + im.m1s,
-                  (size_t)im.nm1p * sizeof(double));
+                  pb.A_batch.data() + (size_t)(sm.g_cur + g) * pb.NW + im.c2,
+                  im.A_gm + (size_t)g * im.nm,
+                  (size_t)im.nm * sizeof(double));
+            }
+            if (!pb.same_A1 && im.r1 >= 0) {
+              for (int g = 0; g < sm.nG; g++) {
+                std::memcpy(
+                    pb.A1_batch.data() + (size_t)(sm.g_cur + g) * pb.NW1 + im.r1,
+                    im.A_gm + (size_t)g * im.nm + im.m1s,
+                    (size_t)im.nm1p * sizeof(double));
+              }
             }
           }
         }
       }
+      pplan.panels_cached = true;
+      pplan.panel_bytes = est_panel_bytes;
+      cache->total_panel_bytes += est_panel_bytes;
     }
-    pplan.panels_cached = true;
-    pplan.panel_bytes = est_panel_bytes;
-    cache->total_panel_bytes += est_panel_bytes;
   }
 
   return pplan;
@@ -1385,7 +1402,6 @@ static const LFCGammaPanelPlan& get_or_build_gamma_panel_plan(
             }
           }
         }
-        std::vector<int>().swap(gb.item_u);
       }
       gplan.panels_cached = true;
       gplan.panel_bytes = est_panel_bytes;

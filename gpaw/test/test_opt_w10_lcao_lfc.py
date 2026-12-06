@@ -343,13 +343,112 @@ def test_w10b_batched_tci_evaluate_and_derivative():
             ref_d = tso.derivative(disp.r, disp.Rhat_c, disp.rlY_lm,
                                    disp.drlYdr_lmc)
             tso._has_batch = True
-
             np.testing.assert_allclose(got_e, ref_e, atol=1e-13, rtol=1e-13)
             np.testing.assert_allclose(got_d, ref_d, atol=1e-13, rtol=1e-13)
 
+    # Also verify error handling for invalid descriptors/spline objects
+    import pytest
+    tso0 = tso_O
+    disp0 = DerivativeAtomicDisplacement(
+        None, 0, 1, np.array([1.0, 0.0, 0.0]), np.zeros(3, int), phases=None)
+    rlY_L = disp0.rlY_lm.toarray(tso0.lmaxspline)
+    x_ro = tso0.zeros()
+    x_ro.setflags(write=False)
+    with pytest.raises(TypeError):
+        cgpaw.tci_overlap_batch(
+            tso0._batch_la, tso0._batch_lb, tso0._batch_m1, tso0._batch_m2,
+            tso0._batch_sp_off, tso0._batch_splines, tso0._G_LLL, disp0.r,
+            rlY_L, x_ro, False, tso0._nil, tso0._nil, tso0._nil)
+
+    bad_off = tso0._batch_sp_off.copy()
+    if len(bad_off) >= 2 and bad_off[1] > bad_off[0]:
+        bad_off[1] = bad_off[0] - 1
+        with pytest.raises(ValueError):
+            cgpaw.tci_overlap_batch(
+                tso0._batch_la, tso0._batch_lb, tso0._batch_m1,
+                tso0._batch_m2, bad_off, tso0._batch_splines, tso0._G_LLL,
+                disp0.r, rlY_L, tso0.zeros(), False,
+                tso0._nil, tso0._nil, tso0._nil)
+
+    bad_splines = list(tso0._batch_splines)
+    bad_splines[0] = object()
+    with pytest.raises(TypeError):
+        cgpaw.tci_overlap_batch(
+            tso0._batch_la, tso0._batch_lb, tso0._batch_m1, tso0._batch_m2,
+            tso0._batch_sp_off, bad_splines, tso0._G_LLL, disp0.r,
+            rlY_L, tso0.zeros(), False, tso0._nil, tso0._nil, tso0._nil)
+
+
+def test_w10b_gamma_panel_cache_eviction():
+    """Revisiting an evicted Gamma panel plan must not segfault or drift."""
+    if world.size > 1:
+        return
+
+    rng = np.random.default_rng(1009)
+    # Size chosen so each clipped plan uses >12 MiB of cached A_fold+A1_fold,
+    # forcing eviction under the 32 MiB LFC_MAX_PANEL_CACHE_BYTES budget across
+    # 3 distinct (Mstart, Mstop) slices while keeping the stub in the 4-slot
+    # gamma_panel_plans LRU cache.
+    cell_cv = np.diag([10.0, 10.0, 10.0])
+    gd = GridDescriptor((56, 56, 48), cell_cv, pbc_c=(True, True, True),
+                        comm=serial_comm)
+    spl = _make_splines(lmax=2, rcut=3.2)
+    n_at = 24
+    spos_ac = rng.random((n_at, 3))
+    bf = BasisFunctions(gd, [spl] * n_at, kd=None, dtype=float)
+    bf.set_positions(spos_ac)
+    Mmax = bf.Mmax
+
+    vt_G = np.ascontiguousarray(rng.standard_normal(tuple(gd.n_c)))
+    A = rng.standard_normal((Mmax, Mmax))
+    rho_full = np.ascontiguousarray(0.5 * (A + A.T))
+
+    # Build 3 distinct clipped row ranges (same B_G/MAX_NW, different Mstart)
+    r0 = (0, Mmax // 3)
+    r1 = (Mmax // 3, 2 * Mmax // 3)
+    r2 = (2 * Mmax // 3, Mmax)
+
+    bf.Mstart, bf.Mstop = r0
+    V0_cached = np.zeros((r0[1] - r0[0], Mmax), dtype=float)
+    bf.calculate_potential_matrix(vt_G, V0_cached, q=0)
+    nt0_cached = np.zeros(tuple(gd.n_c), dtype=float)
+    bf.construct_density(
+        np.ascontiguousarray(rho_full[r0[0]:r0[1]]), nt0_cached, q=0)
+
+    # Evict r0's cached A_fold/A1_fold by building r1 and r2 (>32 MiB total)
+    for r_mid in (r1, r2):
+        bf.Mstart, bf.Mstop = r_mid
+        V_tmp = np.zeros((r_mid[1] - r_mid[0], Mmax), dtype=float)
+        bf.calculate_potential_matrix(vt_G, V_tmp, q=0)
+
+    # Revisit r0 (now evicted -> panels_cached=False, uses gb.item_u fallback)
+    bf.Mstart, bf.Mstop = r0
+    V0_evicted = np.zeros((r0[1] - r0[0], Mmax), dtype=float)
+    bf.calculate_potential_matrix(vt_G, V0_evicted, q=0)
+    nt0_evicted = np.zeros(tuple(gd.n_c), dtype=float)
+    bf.construct_density(
+        np.ascontiguousarray(rho_full[r0[0]:r0[1]]), nt0_evicted, q=0)
+
+    np.testing.assert_allclose(V0_evicted, V0_cached, atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(
+        nt0_evicted, nt0_cached, atol=1e-13, rtol=1e-13)
+
+    # Also verify _get_gpu_conjphase guards q < 0 and phase_qW is None
+    assert bf._get_gpu_conjphase(-1) is None
+    bf_k = BasisFunctions(
+        gd, [spl], kd=KPointDescriptor(np.array([[0.25, 0.0, 0.0]])),
+        dtype=complex)
+    bf_k.set_positions(spos_ac[:1])
+    assert bf_k._get_gpu_conjphase(-1) is None
+    bf_k.phase_qW = None
+    assert bf_k._get_gpu_conjphase(0) is None
+
 
 class _MockXP:
-    """Minimal NumPy-backed xp namespace to test non-np mixer path."""
+    """Minimal cpupy-like xp (no dtype kwarg on ascontiguousarray)."""
+
+    def ascontiguousarray(self, a):
+        return np.ascontiguousarray(a)
 
     def __getattr__(self, name):
         return getattr(np, name)

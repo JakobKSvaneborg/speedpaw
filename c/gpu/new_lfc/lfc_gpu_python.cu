@@ -6,6 +6,7 @@
 #include "new_lfc/lfc_builder.hpp"
 #include "spline_pool_gpu.cuh"
 #include "lfc_gpu_python.hpp"
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -31,9 +32,27 @@ void bind_lfc_gpu(py::module_ m, py::class_<LFCBuilder> builder_cls)
         py::arg("mu_start"), py::arg("mu_end"));
     cls.def("calculate_force_contribution", &LFCGpu::calculate_force_contribution,
         py::arg("vt_G"), py::arg("rhoT_MM"), py::arg("out_F_vM"),
-        py::arg("mu_start"), py::arg("mu_end"));
-    cls.def("lcao_to_grid", &LFCGpu::lcao_to_grid,
-        py::arg("C_nM"), py::arg("psit_nG"), py::arg("conjphase_i"));
+        py::arg("mu_start"), py::arg("mu_end"), py::arg("stream") = 0);
+    cls.def("lcao_to_grid",
+        [](const LFCGpu& self,
+           const gpaw::PyDeviceArray& C_nM,
+           gpaw::PyDeviceArray& psit_nG,
+           py::object conjphase_obj,
+           std::uintptr_t stream)
+        {
+            if (conjphase_obj.is_none())
+            {
+                self.lcao_to_grid(C_nM, psit_nG, nullptr, stream);
+            }
+            else
+            {
+                gpaw::PyDeviceArray conjphase(conjphase_obj);
+                self.lcao_to_grid(C_nM, psit_nG, &conjphase, stream);
+            }
+        },
+        py::arg("C_nM"), py::arg("psit_nG"),
+        py::arg("conjphase_i") = py::none(),
+        py::arg("stream") = 0);
 
 
     // Bind build helper

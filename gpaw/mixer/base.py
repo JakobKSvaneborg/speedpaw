@@ -254,7 +254,9 @@ class BaseMixer:
         if groups:
             D_data = D_asii.data
             if np.issubdtype(D_data.dtype, np.complexfloating):
-                D_real = self.xp.ascontiguousarray(D_data.real, dtype=float)
+                D_r = D_data.real
+                D_real = self.xp.ascontiguousarray(
+                    D_r if D_r.dtype == float else D_r.astype(float))
             else:
                 D_real = D_data
             Q_data = ccc_asL.data

@@ -1136,12 +1136,19 @@ class LCAOWaveFunctions(WaveFunctions, XP):
 
         C_loc = self._redist_C_nM_for_bands(0, nbands, xp=work_xp)
         mynbands, M = C_loc.shape
+        need_copy_buf = has_zerobc or (grid.dtype != pw.dtype)
         max_local_pts = 1
         for d_p in grid.decomp_cp:
             max_local_pts *= (int(np.max(np.diff(d_p)))
                               if len(d_p) > 1 else 0)
         band_bytes = max_local_pts * np.dtype(self.dtype).itemsize
-        b_cap = max(30, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
+        if need_copy_buf:
+            max_fft_pts = 1
+            for d_p in fft_grid.decomp_cp:
+                max_fft_pts *= (int(np.max(np.diff(d_p)))
+                                if len(d_p) > 1 else 0)
+            band_bytes += max_fft_pts * np.dtype(fft_grid.dtype).itemsize
+        b_cap = max(1, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
 
         if self.ncomponents < 4:
             psit_nG = pw.empty(nbands, self.band_comm, xp=work_xp)
@@ -1150,7 +1157,6 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             B = max(min(mynbands, b_cap), 1)
             psit_bR = grid.empty(B, xp=work_xp)
 
-            need_copy_buf = has_zerobc or (grid.dtype != pw.dtype)
             if need_copy_buf:
                 pbc_bR = fft_grid.empty(B, xp=work_xp)
                 if has_zerobc:

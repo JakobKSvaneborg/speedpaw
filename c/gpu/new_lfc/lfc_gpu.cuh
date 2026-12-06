@@ -164,15 +164,17 @@ public:
                                       const gpaw::PyDeviceArray& rhoT_MM,
                                       gpaw::PyDeviceArray& out_F_vM,
                                       int64_t mu_start,
-                                      int64_t mu_end) const;
+                                      int64_t mu_end,
+                                      std::uintptr_t stream = 0) const;
 
     /* LCAO-to-grid deployment on device (real or complex):
     *  C_nM: 2D (nbands, Mmax), psit_nG: 4D (nbands, nx, ny, nz) accumulated in-place,
-    *  conjphase_i: 1D complex (num_phi,) or empty (0,) array.
+    *  conjphase_i: optional 1D complex (num_phi,) device array (nullptr if none).
     */
     void lcao_to_grid(const gpaw::PyDeviceArray& C_nM,
                       gpaw::PyDeviceArray& psit_nG,
-                      const gpaw::PyDeviceArray& conjphase_i) const;
+                      const gpaw::PyDeviceArray* conjphase_i = nullptr,
+                      std::uintptr_t stream = 0) const;
 
 
     // FIXME the _impl function need access to these but ideally these would be kept private.

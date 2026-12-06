@@ -1148,6 +1148,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self._gpu_x_W = None
         self._gpu_x_map = None
         self._gpu_conjphase_q: dict = {}
+        self._gpu_conjphase_bytes: int = 0
 
     @trace
     def set_positions(self, spos_ac):
@@ -1166,6 +1167,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self._gpu_x_W = None
         self._gpu_x_map = None
         self._gpu_conjphase_q = {}
+        self._gpu_conjphase_bytes = 0
         self._h_cv_c = None
         self._cspline_M_arr = None
 
@@ -1339,9 +1341,19 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 self._gpu_x_map = self.xp.arange(n_x, dtype=np.int32)
         return self._gpu_x_W, self._gpu_x_map
 
+    def _gpu_current_stream_ptr(self) -> int:
+        cuda = getattr(self.xp, 'cuda', None)
+        if cuda is not None and hasattr(cuda, 'get_current_stream'):
+            return int(cuda.get_current_stream().ptr)
+        return 0
+
     def _can_use_gpu_lcao_to_grid(self) -> bool:
         """Return True if device LFCGpu supports lcao_to_grid."""
         if self.xp is np or cupy_is_fake:
+            return False
+        lfc_sub = getattr(cgpaw, 'lfc', None)
+        lfc_cls = getattr(lfc_sub, 'LFCGpu', None)
+        if not hasattr(lfc_cls, 'lcao_to_grid'):
             return False
         gpu_lfc = self._get_gpu_lfc()
         if gpu_lfc is None:
@@ -1351,19 +1363,24 @@ class BasisFunctions(LocalizedFunctionsCollection):
         return hasattr(gpu_lfc, 'lcao_to_grid')
 
     def _get_gpu_conjphase(self, q: int):
-        if self.gamma or self.dtype != complex:
-            key = -1
-            arr = self._gpu_conjphase_q.get(key)
-            if arr is None:
-                arr = self.xp.empty(0, dtype=self.dtype)
-                self._gpu_conjphase_q[key] = arr
-            return arr
+        if (self.gamma or self.dtype != complex or q < 0 or
+                self.phase_qW is None):
+            return None
         arr = self._gpu_conjphase_q.get(q)
         if arr is None:
-            arr = self.xp.asarray(
-                np.ascontiguousarray(np.conj(self.phase_qW[q]),
-                                     dtype=self.dtype))
-            self._gpu_conjphase_q[q] = arr
+            phase_w = np.ascontiguousarray(
+                np.conj(self.phase_qW[q]), dtype=self.dtype)
+            if phase_w.size == 0:
+                return None
+            arr = self.xp.asarray(phase_w)
+            nbytes = int(arr.nbytes)
+            max_bytes = 64 * 1024 * 1024
+            if nbytes <= max_bytes:
+                if self._gpu_conjphase_bytes + nbytes > max_bytes:
+                    self._gpu_conjphase_q.clear()
+                    self._gpu_conjphase_bytes = 0
+                self._gpu_conjphase_q[q] = arr
+                self._gpu_conjphase_bytes += nbytes
         return arr
 
     def _can_use_gpu_lfc_x(self) -> bool:
@@ -1934,6 +1951,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
         if (self.xp is not np and not cupy_is_fake and
                 not isinstance(psit_xG, np.ndarray)):
+            if C_xM.size == 0 or psit_xG.size == 0 or len(C_xM) == 0:
+                return
             gpu_lfc = self._get_gpu_lfc()
             if gpu_lfc == 'empty':
                 return
@@ -1945,7 +1964,9 @@ class BasisFunctions(LocalizedFunctionsCollection):
                             else self.xp.ascontiguousarray(
                                 psit_xG, dtype=self.dtype))
                 conjphase_dev = self._get_gpu_conjphase(q)
-                gpu_lfc.lcao_to_grid(C_dev, psit_dev, conjphase_dev)
+                gpu_lfc.lcao_to_grid(
+                    C_dev, psit_dev, conjphase_dev,
+                    self._gpu_current_stream_ptr())
                 if not psit_is_contig:
                     psit_xG[:] = psit_dev
                 return
@@ -2056,13 +2077,15 @@ class BasisFunctions(LocalizedFunctionsCollection):
         if (self.xp is not np and not cupy_is_fake and
                 self.gamma and self.dtype == float and
                 not isinstance(vt_G, np.ndarray)):
+            Mstart = self.Mstart
+            Mstop = self.Mstop
+            if Mstop <= Mstart or vt_G.size == 0 or rhoT_MM.size == 0:
+                return np.zeros((len(self.M_a), 3))
             gpu_lfc = self._get_gpu_lfc()
             if gpu_lfc == 'empty':
                 return np.zeros((len(self.M_a), 3))
             if (gpu_lfc is not None and
                     hasattr(gpu_lfc, 'calculate_force_contribution')):
-                Mstart = self.Mstart
-                Mstop = self.Mstop
                 assert tuple(vt_G.shape) == tuple(int(x) for x in self.gd.n_c)
                 assert self.Mmax == rhoT_MM.shape[1]
                 assert Mstop - Mstart == rhoT_MM.shape[0]
@@ -2071,7 +2094,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                     as_xp(rhoT_MM, self.xp), dtype=float)
                 F_vM_dev = self.xp.zeros((3, Mstop - Mstart), dtype=float)
                 gpu_lfc.calculate_force_contribution(
-                    vt_dev, rhoT_dev, F_vM_dev, int(Mstart), int(Mstop))
+                    vt_dev, rhoT_dev, F_vM_dev, int(Mstart), int(Mstop),
+                    self._gpu_current_stream_ptr())
                 return self._reduce_force_F_vM(as_np(F_vM_dev), Mstart)
         vt_G = np.ascontiguousarray(as_np(vt_G))
         rhoT_MM = np.ascontiguousarray(as_np(rhoT_MM))

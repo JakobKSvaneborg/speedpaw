@@ -226,7 +226,8 @@ static void launch_calculate_force_contribution(
     const gpaw::PyDeviceArray& rhoT_MM,
     gpaw::PyDeviceArray& out_F_vM,
     int64_t mu_start,
-    int64_t mu_end)
+    int64_t mu_end,
+    std::uintptr_t stream)
 {
     if (lfc.block_data.num_blocks == 0 || mu_end <= mu_start)
     {
@@ -246,8 +247,9 @@ static void launch_calculate_force_contribution(
                        lfc.block_data.block_shape.y,
                        lfc.block_data.block_shape.z);
     const dim3 blocks(static_cast<unsigned int>(lfc.block_data.num_blocks));
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
-    gpaw::launch_kernel(calculate_force_contribution_kernel<T>, blocks, threads, 0, nullptr,
+    gpaw::launch_kernel(calculate_force_contribution_kernel<T>, blocks, threads, 0, gpu_stream,
         inputs,
         lfc.spline_pool->get_device_splines(),
         lfc.spline_pool->get_device_deriv_splines(),
@@ -258,7 +260,8 @@ template<typename T>
 static void launch_lcao_to_grid_real(
     const LFCGpu& lfc,
     const gpaw::PyDeviceArray& C_nM,
-    gpaw::PyDeviceArray& psit_nG)
+    gpaw::PyDeviceArray& psit_nG,
+    std::uintptr_t stream)
 {
     const int64_t nbands = C_nM.shape[0];
     if (lfc.block_data.num_blocks == 0 || nbands <= 0)
@@ -282,8 +285,9 @@ static void launch_lcao_to_grid_real(
                        lfc.block_data.block_shape.y,
                        lfc.block_data.block_shape.z);
     const dim3 blocks(static_cast<unsigned int>(lfc.block_data.num_blocks), grid_y);
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
-    gpaw::launch_kernel(lcao_to_grid_real_kernel<T, BT>, blocks, threads, 0, nullptr,
+    gpaw::launch_kernel(lcao_to_grid_real_kernel<T, BT>, blocks, threads, 0, gpu_stream,
         inputs,
         lfc.spline_pool->get_device_splines(),
         lfc.grid, lfc.phi_data, lfc.block_data);
@@ -294,7 +298,8 @@ static void launch_lcao_to_grid_complex(
     const LFCGpu& lfc,
     const gpaw::PyDeviceArray& C_nM,
     gpaw::PyDeviceArray& psit_nG,
-    const gpaw::PyDeviceArray& conjphase_i)
+    const gpaw::PyDeviceArray* conjphase_i,
+    std::uintptr_t stream)
 {
     const int64_t nbands = C_nM.shape[0];
     if (lfc.block_data.num_blocks == 0 || nbands <= 0)
@@ -305,8 +310,8 @@ static void launch_lcao_to_grid_complex(
     LcaoToGridComplexArrays<T> inputs;
     inputs.C_nM = static_cast<const T*>(C_nM.data_ptr);
     inputs.psit_nG = static_cast<T*>(psit_nG.data_ptr);
-    inputs.conjphase_i = (conjphase_i.shape[0] > 0)
-        ? static_cast<const T*>(conjphase_i.data_ptr)
+    inputs.conjphase_i = (conjphase_i != nullptr && conjphase_i->shape[0] > 0)
+        ? static_cast<const T*>(conjphase_i->data_ptr)
         : nullptr;
     inputs.nbands = nbands;
     inputs.ncols = C_nM.shape[1];
@@ -321,8 +326,9 @@ static void launch_lcao_to_grid_complex(
                        lfc.block_data.block_shape.y,
                        lfc.block_data.block_shape.z);
     const dim3 blocks(static_cast<unsigned int>(lfc.block_data.num_blocks), grid_y);
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
-    gpaw::launch_kernel(lcao_to_grid_complex_kernel<T, BT>, blocks, threads, 0, nullptr,
+    gpaw::launch_kernel(lcao_to_grid_complex_kernel<T, BT>, blocks, threads, 0, gpu_stream,
         inputs,
         lfc.spline_pool->get_device_splines(),
         lfc.grid, lfc.phi_data, lfc.block_data);
