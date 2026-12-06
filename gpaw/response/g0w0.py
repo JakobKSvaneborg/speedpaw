@@ -1025,6 +1025,15 @@ class G0W0Calculator:
         B_m = max(1, min(B_m, max_m_wf))
         assert set(Wdict) == set(sigmas)
 
+        needed_nmG = B_n * B_m * nG
+        nmG_raw = getattr(self, '_nmG_work_buf', None)
+        if (nmG_raw is None or nmG_raw.dtype != qpd.dtype
+                or nmG_raw.size < needed_nmG):
+            nmG_raw = np.empty(max(1, needed_nmG), dtype=qpd.dtype)
+            nmG_bytes = needed_nmG * np.dtype(qpd.dtype).itemsize
+            if nmG_bytes <= _MAX_G0W0_TILE_BYTES:
+                self._nmG_work_buf = nmG_raw
+
         for kpt2_tile, m_m_tile, eps2_m, f2_m in _iter_g0w0_m_tiles(
                 kpt2, pair_calc.blockcomm, B_m):
             Bm_cur = len(m_m_tile)
@@ -1034,10 +1043,14 @@ class G0W0Calculator:
                 n1 = min(n0 + B_n, n_left)
                 bn = n1 - n0
                 n_n = np.arange(kpt1.n1 + n0, kpt1.n1 + n1)
+                n_nmG_out = (
+                    nmG_raw[:bn * Bm_cur * nG].reshape((bn, Bm_cur, nG))
+                    if needed_nmG > 0 else None)
 
                 self.context.timer.start('get_nmG')
                 n_nmG = pair_calc.get_pair_density(
-                    qpd, kptpair, n_n, m_m_tile, pawcorr=mypawcorr, block=True)
+                    qpd, kptpair, n_n, m_m_tile, pawcorr=mypawcorr, block=True,
+                    output_buffer=n_nmG_out)
                 self.context.timer.stop('get_nmG')
 
                 if symop.sign == 1:
