@@ -44,13 +44,13 @@ __global__ void pair_mul_conj_c128(
     const double* __restrict__ ut2,
     const double* __restrict__ ut1,
     double* __restrict__ out,
-    int ny, int NR)
+    long long ny, long long NR)
 {
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = blockIdx.y;
+    long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = (long long)blockIdx.y;
     if (r < NR && n < ny) {
-        long long o = ((long long)n * NR + r) * 2;
-        long long u = (long long)r * 2;
+        long long o = (n * NR + r) * 2;
+        long long u = r * 2;
         double ar = ut2[o];
         double ai = ut2[o + 1];
         double br = ut1[u];
@@ -64,13 +64,18 @@ __global__ void pair_mul_f64(
     const double* __restrict__ ut2,
     const double* __restrict__ ut1,
     double* __restrict__ out,
-    int ny, int NR)
+    long long ny, long long n01, long long n2,
+    long long tmp_ldz, long long tmp_bstride)
 {
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = blockIdx.y;
+    long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = (long long)blockIdx.y;
+    long long NR = n01 * n2;
     if (r < NR && n < ny) {
-        long long o = (long long)n * NR + r;
-        out[o] = ut2[o] * ut1[r];
+        long long row = r / n2;
+        long long col = r - row * n2;
+        long long u_off = n * NR + r;
+        long long t_off = n * tmp_bstride + row * tmp_ldz + col;
+        out[t_off] = ut2[u_off] * ut1[r];
     }
 }
 
@@ -79,13 +84,13 @@ __global__ void gather_add_coulomb_c128(
     const double* __restrict__ tmpQ,
     const int* __restrict__ Q_G,
     const double* __restrict__ v_G,
-    double inv_NR, int ny, int NG, int NQ)
+    double inv_NR, long long ny, long long NG, long long NQ)
 {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = blockIdx.y;
+    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = (long long)blockIdx.y;
     if (g < NG && n < ny) {
-        long long qo = ((long long)n * NQ + (long long)Q_G[g]) * 2;
-        long long ro = ((long long)n * NG + g) * 2;
+        long long qo = (n * NQ + (long long)Q_G[g]) * 2;
+        long long ro = (n * NG + g) * 2;
         double vg = v_G[g];
         rhot[ro] = (rhot[ro] + inv_NR * tmpQ[qo]) * vg;
         rhot[ro + 1] = (rhot[ro + 1] + inv_NR * tmpQ[qo + 1]) * vg;
@@ -98,32 +103,34 @@ __global__ void gather_add_coulomb_energy_c128(
     const int* __restrict__ Q_G,
     const double* __restrict__ v_G,
     double* __restrict__ e_partial,
-    double inv_NR, int ny, int NG, int NQ, int is_real)
+    double inv_NR, long long ny, long long NG, long long NQ, long long is_real)
 {
     __shared__ double sdata[256];
     int tid = threadIdx.x;
-    int n = blockIdx.y;
+    long long n = (long long)blockIdx.y;
     long long start = (long long)blockIdx.x * blockDim.x + tid;
     long long stride = (long long)gridDim.x * blockDim.x;
     double acc = 0.0;
-    for (long long g = start; g < (long long)NG; g += stride) {
-        long long qo = ((long long)n * NQ + (long long)Q_G[g]) * 2;
-        long long ro = ((long long)n * NG + g) * 2;
-        double rx = rhot[ro] + inv_NR * tmpQ[qo];
-        double ry = rhot[ro + 1] + inv_NR * tmpQ[qo + 1];
-        double vg = v_G[g];
-        double vx = rx * vg;
-        double vy = ry * vg;
-        rhot[ro] = vx;
-        rhot[ro + 1] = vy;
-        double term = rx * vx + ry * vy;
-        if (is_real) {
-            term *= 2.0;
-            if (g == 0) {
-                term -= (rx * vx - ry * vy);
+    if (n < ny) {
+        for (long long g = start; g < NG; g += stride) {
+            long long qo = (n * NQ + (long long)Q_G[g]) * 2;
+            long long ro = (n * NG + g) * 2;
+            double rx = rhot[ro] + inv_NR * tmpQ[qo];
+            double ry = rhot[ro + 1] + inv_NR * tmpQ[qo + 1];
+            double vg = v_G[g];
+            double vx = rx * vg;
+            double vy = ry * vg;
+            rhot[ro] = vx;
+            rhot[ro + 1] = vy;
+            double term = rx * vx + ry * vy;
+            if (is_real) {
+                term *= 2.0;
+                if (g == 0) {
+                    term -= (rx * vx - ry * vy);
+                }
             }
+            acc += term;
         }
-        acc += term;
     }
     sdata[tid] = acc;
     __syncthreads();
@@ -133,8 +140,8 @@ __global__ void gather_add_coulomb_energy_c128(
         }
         __syncthreads();
     }
-    if (tid == 0) {
-        e_partial[(long long)n * gridDim.x + blockIdx.x] = sdata[0];
+    if (tid == 0 && n < ny) {
+        e_partial[n * (long long)gridDim.x + (long long)blockIdx.x] = sdata[0];
     }
 }
 
@@ -142,13 +149,13 @@ __global__ void mul_acc_c128(
     double* __restrict__ acc,
     const double* __restrict__ tmpR,
     const double* __restrict__ ut1,
-    double scale_x, int ny, int NR)
+    double scale_x, long long ny, long long NR)
 {
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = blockIdx.y;
+    long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = (long long)blockIdx.y;
     if (r < NR && n < ny) {
-        long long o = ((long long)n * NR + r) * 2;
-        long long u = (long long)r * 2;
+        long long o = (n * NR + r) * 2;
+        long long u = r * 2;
         double ar = tmpR[o];
         double ai = tmpR[o + 1];
         double br = ut1[u];
@@ -162,13 +169,18 @@ __global__ void mul_acc_f64(
     double* __restrict__ acc,
     const double* __restrict__ tmpR,
     const double* __restrict__ ut1,
-    double scale_x, int ny, int NR)
+    double scale_x, long long ny, long long n01, long long n2,
+    long long tmp_ldz, long long tmp_bstride)
 {
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = blockIdx.y;
+    long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = (long long)blockIdx.y;
+    long long NR = n01 * n2;
     if (r < NR && n < ny) {
-        long long o = (long long)n * NR + r;
-        acc[o] += scale_x * tmpR[o] * ut1[r];
+        long long row = r / n2;
+        long long col = r - row * n2;
+        long long u_off = n * NR + r;
+        long long t_off = n * tmp_bstride + row * tmp_ldz + col;
+        acc[u_off] += scale_x * tmpR[t_off] * ut1[r];
     }
 }
 
@@ -176,13 +188,13 @@ __global__ void gather_add_pw_c128(
     double* __restrict__ dst,
     const double* __restrict__ tmpQ,
     const int* __restrict__ Q_G,
-    double scale, int ny, int NG, int NQ)
+    double scale, long long ny, long long NG, long long NQ)
 {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = blockIdx.y;
+    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = (long long)blockIdx.y;
     if (g < NG && n < ny) {
-        long long qo = ((long long)n * NQ + (long long)Q_G[g]) * 2;
-        long long doff = ((long long)n * NG + g) * 2;
+        long long qo = (n * NQ + (long long)Q_G[g]) * 2;
+        long long doff = (n * NG + g) * 2;
         dst[doff] += scale * tmpQ[qo];
         dst[doff + 1] += scale * tmpQ[qo + 1];
     }
@@ -817,7 +829,9 @@ class PWHybridHamiltonian(PWHamiltonian):
             tuple[float, ...], tuple[dict[int, int], list]] = {}
         self._pw_sym_cache: dict[tuple, tuple] = {}
         self._coulomb_xp_cache: dict[tuple, object] = {}
-        self._pw_indices_cache: dict[tuple, tuple] = {}
+        self._pw_indices_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._pw_indices_cache_bytes = 0
+        self._pw_indices_cache_maxbytes = 64 * 1024 * 1024
         self._species_paw_cache: dict[tuple, list] = {}
         self._ibz2bz_cache: dict = {}
 
@@ -841,6 +855,7 @@ class PWHybridHamiltonian(PWHamiltonian):
         self._pw_sym_cache.clear()
         self._coulomb_xp_cache.clear()
         self._pw_indices_cache.clear()
+        self._pw_indices_cache_bytes = 0
         self._species_paw_cache.clear()
         self._ibz2bz_cache.clear()
         self._serial_atom_layout = AtomArraysLayout(
@@ -887,26 +902,41 @@ class PWHybridHamiltonian(PWHamiltonian):
         return v_xp
 
     def _get_pw_indices(self, pw: PWDesc, grid_shape: tuple[int, ...], xp):
+        dev_id = (int(xp.cuda.Device().id)
+                  if (xp is not np and not cupy_is_fake
+                      and hasattr(xp, 'cuda')) else 0)
         key = (
-            tuple(np.round(pw.kpt_c, 12)),
+            np.asarray(pw.kpt_c, dtype=np.float64).tobytes(),
+            np.asarray(pw.cell_cv, dtype=np.float64).tobytes(),
             float(pw.ecut),
-            pw.dtype,
             tuple(int(n) for n in grid_shape),
-            tuple(float(c) for c in pw.cell_cv.ravel()),
+            pw.dtype,
+            int(pw.comm.rank),
+            int(pw.comm.size),
             xp is np,
             id(xp),
+            dev_id,
         )
         cached = self._pw_indices_cache.get(key)
         if cached is not None:
-            return cached
+            self._pw_indices_cache.move_to_end(key)
+            return cached[0], cached[1]
         Q_G = pw.indices(grid_shape, gpu=(xp is not np))
         if xp is not np and not cupy_is_fake:
             Q_G_i32 = xp.ascontiguousarray(Q_G, dtype=np.int32)
         else:
             Q_G_i32 = None
-        if len(self._pw_indices_cache) > 256:
-            self._pw_indices_cache.clear()
-        self._pw_indices_cache[key] = (Q_G, Q_G_i32)
+        entry_bytes = int(getattr(Q_G, 'nbytes', 0)) + (
+            int(getattr(Q_G_i32, 'nbytes', 0)) if Q_G_i32 is not None else 0)
+        if entry_bytes <= self._pw_indices_cache_maxbytes:
+            while (self._pw_indices_cache
+                   and (self._pw_indices_cache_bytes + entry_bytes
+                        > self._pw_indices_cache_maxbytes
+                        or len(self._pw_indices_cache) >= 256)):
+                _old_k, old_v = self._pw_indices_cache.popitem(last=False)
+                self._pw_indices_cache_bytes -= old_v[2]
+            self._pw_indices_cache[key] = (Q_G, Q_G_i32, entry_bytes)
+            self._pw_indices_cache_bytes += entry_bytes
         return Q_G, Q_G_i32
 
     def _get_ghat(self, pw: PWDesc):
@@ -1821,13 +1851,17 @@ class PWHybridHamiltonian(PWHamiltonian):
         Q_anL = ghat_aLG.layout.empty(N2)
         rhot2_nG = pw.empty(N2, xp=xp)
         batch_plan = self._get_batch_plan()
+        has_bs = batch_plan.blocksize is not None
         B = batch_plan.blocksize or 1
         tmp_Q = batch_plan.tmp_Q
         tmp_R = batch_plan.tmp_R
         grid_shape = tmp_Q.shape[-3:]
+        r_shape = tmp_R.shape[-3:]
+        n0_r, n1_r, n2_r = int(r_shape[0]), int(r_shape[1]), int(r_shape[2])
+        n01_r = n0_r * n1_r
         eikR_a = ghat_aLG._lfc.eikR_a
         pw2 = Htpsit2_nG.desc
-        NR = int(np.prod(tmp_R.shape[-3:]))
+        NR = n01_r * n2_r
         NQ = int(np.prod(grid_shape))
         NG = pw.myshape[0]
         gpu_kernels = _get_hybrid_gpu_kernels(xp)
@@ -1840,12 +1874,30 @@ class PWHybridHamiltonian(PWHamiltonian):
         else:
             Q2_G, Q2_G_i32 = self._get_pw_indices(pw2, grid_shape, xp)
 
+        # Support FFT last-axis padded views for real Gamma-point tmp_R
+        # (where tmp_R.flags.c_contiguous is False due to rfftn padding).
+        itemsize_r = tmp_R.dtype.itemsize
+        tmp_r_padded_ok = (
+            tmp_R.ndim >= 3
+            and tmp_R.strides[-1] == itemsize_r
+            and tmp_R.strides[-2] % itemsize_r == 0
+            and tmp_R.strides[-2] // itemsize_r >= n2_r
+            and tmp_R.strides[-3] == n1_r * tmp_R.strides[-2]
+            and (not has_bs or (tmp_R.ndim == 4
+                                and tmp_R.strides[0] % itemsize_r == 0)))
+        tmp_r_ldz = (tmp_R.strides[-2] // itemsize_r) if tmp_r_padded_ok else 0
+        tmp_r_bstride = (
+            (tmp_R.strides[0] // itemsize_r) if has_bs else 0
+        ) if tmp_r_padded_ok else 0
+        tmp_r_layout_ok = (tmp_r_padded_ok if self.real
+                           else bool(tmp_R.flags.c_contiguous))
+
         # Determine whether fused GPU RawModule kernels can run on this tile:
         use_gpu_pair = (
             gpu_kernels is not None and NR > 0
             and ut2_nR.data.flags.c_contiguous
             and ut1_nR.data.flags.c_contiguous
-            and tmp_R.flags.c_contiguous
+            and tmp_r_layout_ok
             and tmp_R.dtype == ut2_nR.data.dtype == ut1_nR.data.dtype
             and tmp_R.dtype == (np.float64 if self.real else np.complex128))
         use_gpu_gather = (
@@ -1858,7 +1910,7 @@ class PWHybridHamiltonian(PWHamiltonian):
             and v_G_xp.flags.c_contiguous)
         use_gpu_acc = (
             acc_nR is not None and gpu_kernels is not None and NR > 0
-            and acc_nR.flags.c_contiguous and tmp_R.flags.c_contiguous
+            and acc_nR.flags.c_contiguous and tmp_r_layout_ok
             and ut1_nR.data.flags.c_contiguous
             and acc_nR.dtype == tmp_R.dtype == ut1_nR.data.dtype
             and acc_nR.dtype == (np.float64 if self.real else np.complex128))
@@ -1949,7 +2001,6 @@ class PWHybridHamiltonian(PWHamiltonian):
                 phase_conj = phase if q_is_real else phase.conjugate()
                 direct_atoms.append((a, Q1_xp, Q1_H_xp, phase, phase_conj))
             B1 = N1_act
-        has_bs = batch_plan.blocksize is not None
 
         e = 0.0
         owns_e_dev = (e_dev is None and calculate_energy
@@ -2018,11 +2069,19 @@ class PWHybridHamiltonian(PWHamiltonian):
                     tmp_yQ = tmp_Q[:ny] if has_bs else tmp_Q[np.newaxis]
                     if use_gpu_pair:
                         grid_r = ((NR + 255) // 256, ny)
-                        kern_name = ('pair_mul_f64' if self.real
-                                     else 'pair_mul_conj_c128')
-                        gpu_kernels[kern_name](
-                            grid_r, (256,),
-                            (ut2_nR.data[b1:b2], ut1_R, tmp_yR, ny, NR))
+                        tmp_arg = tmp_R[:ny] if has_bs else tmp_R
+                        if self.real:
+                            gpu_kernels['pair_mul_f64'](
+                                grid_r, (256,),
+                                (ut2_nR.data[b1:b2], ut1_R, tmp_arg,
+                                 np.int64(ny), np.int64(n01_r),
+                                 np.int64(n2_r), np.int64(tmp_r_ldz),
+                                 np.int64(tmp_r_bstride)))
+                        else:
+                            gpu_kernels['pair_mul_conj_c128'](
+                                grid_r, (256,),
+                                (ut2_nR.data[b1:b2], ut1_R, tmp_arg,
+                                 np.int64(ny), np.int64(NR)))
                     elif xp is np:
                         np.multiply(
                             ut2_nR.data[b1:b2], ut1_conj, out=tmp_yR)
@@ -2035,20 +2094,24 @@ class PWHybridHamiltonian(PWHamiltonian):
                         not calculate_energy or NG == 0 or
                         (f2_is_np and not np.any(f2_n[b1:b2])))
                     if use_gpu_gather:
+                        tmp_q_arg = tmp_Q[:ny] if has_bs else tmp_Q
                         if not do_energy:
                             grid_g = ((NG + 255) // 256, ny)
                             gpu_kernels['gather_add_coulomb_c128'](
                                 grid_g, (256,),
-                                (rhot_yG, tmp_yQ, Q_G_i32, v_G_xp,
-                                 inv_NR, ny, NG, NQ))
+                                (rhot_yG, tmp_q_arg, Q_G_i32, v_G_xp,
+                                 np.float64(inv_NR), np.int64(ny),
+                                 np.int64(NG), np.int64(NQ)))
                         else:
                             assert (e_partial_buf is not None
                                     and f2_n_xp is not None)
                             ep = e_partial_buf[:ny]
                             gpu_kernels['gather_add_coulomb_energy_c128'](
                                 (e_nchunks, ny), (256,),
-                                (rhot_yG, tmp_yQ, Q_G_i32, v_G_xp, ep,
-                                 inv_NR, ny, NG, NQ, int(self.real)))
+                                (rhot_yG, tmp_q_arg, Q_G_i32, v_G_xp, ep,
+                                 np.float64(inv_NR), np.int64(ny),
+                                 np.int64(NG), np.int64(NQ),
+                                 np.int64(1 if self.real else 0)))
                             e12_y = (ep[:, 0] if e_nchunks == 1
                                      else ep.sum(axis=1))
                             e_tile = e12_y @ f2_n_xp[b1:b2]
@@ -2130,12 +2193,21 @@ class PWHybridHamiltonian(PWHamiltonian):
                             pw)
                         if use_gpu_acc:
                             grid_r = ((NR + 255) // 256, ny)
-                            kern_name = ('mul_acc_f64' if self.real
-                                         else 'mul_acc_c128')
-                            gpu_kernels[kern_name](
-                                grid_r, (256,),
-                                (acc_nR[b1:b2], tmp_yR, ut1_R,
-                                 scale_x, ny, NR))
+                            tmp_arg = tmp_R[:ny] if has_bs else tmp_R
+                            if self.real:
+                                gpu_kernels['mul_acc_f64'](
+                                    grid_r, (256,),
+                                    (acc_nR[b1:b2], tmp_arg, ut1_R,
+                                     np.float64(scale_x), np.int64(ny),
+                                     np.int64(n01_r), np.int64(n2_r),
+                                     np.int64(tmp_r_ldz),
+                                     np.int64(tmp_r_bstride)))
+                            else:
+                                gpu_kernels['mul_acc_c128'](
+                                    grid_r, (256,),
+                                    (acc_nR[b1:b2], tmp_arg, ut1_R,
+                                     np.float64(scale_x), np.int64(ny),
+                                     np.int64(NR)))
                         else:
                             tmp_yR *= ut1_scaled
                             acc_nR[b1:b2] += tmp_yR
@@ -2153,10 +2225,12 @@ class PWHybridHamiltonian(PWHamiltonian):
                         batch_plan.fft(ny if has_bs else None)
                         if use_gpu_gather_pw2:
                             grid_g2 = ((NG2 + 255) // 256, ny)
+                            tmp_q_arg = tmp_Q[:ny] if has_bs else tmp_Q
                             gpu_kernels['gather_add_pw_c128'](
                                 grid_g2, (256,),
-                                (Htpsit2_nG.data[b1:b2], tmp_yQ, Q2_G_i32,
-                                 scale_x, ny, NG2, NQ))
+                                (Htpsit2_nG.data[b1:b2], tmp_q_arg, Q2_G_i32,
+                                 np.float64(scale_x), np.int64(ny),
+                                 np.int64(NG2), np.int64(NQ)))
                         else:
                             v2_yG = tmp_yQ.reshape((ny, -1))[:, Q2_G]
                             Htpsit2_nG.data[b1:b2] += scale_x * v2_yG

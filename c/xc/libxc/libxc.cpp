@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -546,9 +547,22 @@ static void block2dataadd(const xcinfo *info, double *outblocklist[], const xcpt
   }
 }
 
+static inline bool libxc_disjoint(const void* a, size_t na,
+                                  const void* b, size_t nb)
+{
+  if (!a || !b || na == 0 || nb == 0)
+    return true;
+  uintptr_t a_beg = reinterpret_cast<uintptr_t>(a);
+  uintptr_t a_end = a_beg + na * sizeof(double);
+  uintptr_t b_beg = reinterpret_cast<uintptr_t>(b);
+  uintptr_t b_end = b_beg + nb * sizeof(double);
+  return (a_end <= b_beg) || (b_end <= a_beg);
+}
+
 static inline void eval_libxc_block(
     XC(func_type)* const functional[2],
     bool spinpolarized,
+    bool allow_direct,
     ptrdiff_t ng,
     ptrdiff_t off,
     int bs,
@@ -593,29 +607,41 @@ static inline void eval_libxc_block(
       tau_in = tau_block;
     }
   } else {
-    const double* GPAW_RESTRICT n_in = n_base + off;
+    const double* n_in = n_base + off;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
     for (int k = 0; k < bs; k++)
       n_block[k] = (n_in[k] < NMIN) ? NMIN : n_in[k];
-    if (need_gga)
-      sigma_in = sigma_base + off;
-    if (need_mgga)
-      tau_in = tau_base + off;
+    if (need_gga) {
+      if (allow_direct) {
+        sigma_in = sigma_base + off;
+      } else {
+        std::memcpy(sigma_block, sigma_base + off, (size_t)bs * sizeof(double));
+        sigma_in = sigma_block;
+      }
+    }
+    if (need_mgga) {
+      if (allow_direct) {
+        tau_in = tau_base + off;
+      } else {
+        std::memcpy(tau_block, tau_base + off, (size_t)bs * sizeof(double));
+        tau_in = tau_block;
+      }
+    }
   }
 
-  double* GPAW_RESTRICT e_out = e_base + off;
-  double* GPAW_RESTRICT dedn_out = dedn_base + off;
-  double* GPAW_RESTRICT dedsigma_out = need_gga ? (dedsigma_base + off) : nullptr;
-  double* GPAW_RESTRICT dedtau_out = need_mgga ? (dedtau_base + off) : nullptr;
+  double* e_out = e_base + off;
+  double* dedn_out = dedn_base + off;
+  double* dedsigma_out = need_gga ? (dedsigma_base + off) : nullptr;
+  double* dedtau_out = need_mgga ? (dedtau_base + off) : nullptr;
 
   for (int i = 0; i < 2; i++) {
     XC(func_type)* func = functional[i];
     if (func == NULL)
       continue;
 
-    const bool direct0 = (i == 0);
+    const bool direct0 = (i == 0) && allow_direct;
     double* e_dst = direct0 ? e_out : e_block;
     double* dedn_dst = dedn_block;
     double* dedsigma_dst = (direct0 && !spinpolarized) ? dedsigma_out : dedsigma_block;
@@ -641,25 +667,48 @@ static inline void eval_libxc_block(
       break;
     }
 
-    if (direct0) {
+    if (i == 0) {
       if (spinpolarized) {
+        if (direct0) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-        for (int k = 0; k < bs; k++)
-          e_out[k] *= (n_block[2 * k] + n_block[2 * k + 1]);
+          for (int k = 0; k < bs; k++)
+            e_out[k] *= (n_block[2 * k] + n_block[2 * k + 1]);
+        } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++)
+            e_out[k] = (n_block[2 * k] + n_block[2 * k + 1]) * e_block[k];
+        }
         scatteradd2(dedn_block, dedn_out, bs, ng);
         if (need_gga)
           scatter3(dedsigma_block, dedsigma_out, bs, ng);
         if (need_mgga)
           scatter2(dedtau_block, dedtau_out, bs, ng);
       } else {
+        if (direct0) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-        for (int k = 0; k < bs; k++) {
-          e_out[k] *= n_block[k];
-          dedn_out[k] += dedn_block[k];
+          for (int k = 0; k < bs; k++) {
+            e_out[k] *= n_block[k];
+            dedn_out[k] += dedn_block[k];
+          }
+        } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++) {
+            e_out[k] = n_block[k] * e_block[k];
+            dedn_out[k] += dedn_block[k];
+          }
+          if (need_gga)
+            std::memcpy(dedsigma_out, dedsigma_block,
+                        (size_t)bs * sizeof(double));
+          if (need_mgga)
+            std::memcpy(dedtau_out, dedtau_block, (size_t)bs * sizeof(double));
         }
       }
     } else {
@@ -737,10 +786,33 @@ lxcXCFunctional_Calculate(lxcXCFunctionalObject *self, PyObject *args)
   double* dedsigma_base = need_gga ? DOUBLEP(py_dedsigma_xg) : nullptr;
   double* dedtau_base = need_mgga ? DOUBLEP(py_dedtau_sg) : nullptr;
 
+  const size_t len_e = (size_t)ng;
+  const size_t len_s = (size_t)self->nspin * (size_t)ng;
+  const size_t len_sig = (size_t)(spinpolarized ? 3 : 1) * (size_t)ng;
+  const bool no_alias =
+      libxc_disjoint(e_base, len_e, n_base, len_s) &&
+      libxc_disjoint(e_base, len_e, sigma_base, len_sig) &&
+      libxc_disjoint(e_base, len_e, tau_base, len_s) &&
+      libxc_disjoint(e_base, len_e, dedn_base, len_s) &&
+      libxc_disjoint(e_base, len_e, dedsigma_base, len_sig) &&
+      libxc_disjoint(e_base, len_e, dedtau_base, len_s) &&
+      libxc_disjoint(dedn_base, len_s, n_base, len_s) &&
+      libxc_disjoint(dedn_base, len_s, sigma_base, len_sig) &&
+      libxc_disjoint(dedn_base, len_s, tau_base, len_s) &&
+      libxc_disjoint(dedn_base, len_s, dedsigma_base, len_sig) &&
+      libxc_disjoint(dedn_base, len_s, dedtau_base, len_s) &&
+      libxc_disjoint(dedsigma_base, len_sig, n_base, len_s) &&
+      libxc_disjoint(dedsigma_base, len_sig, sigma_base, len_sig) &&
+      libxc_disjoint(dedsigma_base, len_sig, tau_base, len_s) &&
+      libxc_disjoint(dedsigma_base, len_sig, dedtau_base, len_s) &&
+      libxc_disjoint(dedtau_base, len_s, n_base, len_s) &&
+      libxc_disjoint(dedtau_base, len_s, sigma_base, len_sig) &&
+      libxc_disjoint(dedtau_base, len_s, tau_base, len_s);
+
   const ptrdiff_t nblocks = (ng + BLOCKSIZE - 1) / BLOCKSIZE;
   int nthreads = 1;
 #ifdef _OPENMP
-  if (!self->on_device && nblocks >= 2) {
+  if (no_alias && !self->on_device && nblocks >= 2) {
     int max_t = omp_get_max_threads();
     if (max_t > 1) {
       int cap = (nblocks < 64) ? (int)nblocks : 64;
@@ -754,7 +826,7 @@ lxcXCFunctional_Calculate(lxcXCFunctionalObject *self, PyObject *args)
     for (ptrdiff_t b = 0; b < nblocks; b++) {
       const ptrdiff_t off = b * BLOCKSIZE;
       const int bs = (int)std::min<ptrdiff_t>(BLOCKSIZE, ng - off);
-      eval_libxc_block(self->functional, spinpolarized, ng, off, bs,
+      eval_libxc_block(self->functional, spinpolarized, no_alias, ng, off, bs,
                        n_base, sigma_base, tau_base,
                        e_base, dedn_base, dedsigma_base, dedtau_base, tls);
     }
@@ -766,7 +838,7 @@ lxcXCFunctional_Calculate(lxcXCFunctionalObject *self, PyObject *args)
       for (ptrdiff_t b = 0; b < nblocks; b++) {
         const ptrdiff_t off = b * BLOCKSIZE;
         const int bs = (int)std::min<ptrdiff_t>(BLOCKSIZE, ng - off);
-        eval_libxc_block(self->functional, spinpolarized, ng, off, bs,
+        eval_libxc_block(self->functional, spinpolarized, true, ng, off, bs,
                          n_base, sigma_base, tau_base,
                          e_base, dedn_base, dedsigma_base, dedtau_base, tls);
       }

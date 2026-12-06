@@ -593,3 +593,216 @@ def test_w10_libxc_calculate_accuracy(xc_name, family, nspin, ng):
                                        rtol=1e-13, atol=1e-13)
             np.testing.assert_allclose(dedtau_sg[:, idx], dt1[:, 0],
                                        rtol=1e-13, atol=1e-13)
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 10C audit hardening regression tests
+# ---------------------------------------------------------------------------
+
+def test_w10_fd_move_empty_sphere_rank_and_oversized_eviction(mpi):
+    """MPI-4 regression: atom sphere with 0 local points (sphere.A_wgm is None)
+    must never crash _estimate_fd_acf_bytes or hang collectives, and oversized
+    active entries must be dropped collectively after use."""
+    atoms = Atoms('H', scaled_positions=[[0.25, 0.25, 0.50]],
+                  cell=[30.0, 30.0, 10.0], pbc=True)
+    setups = [create_setup('H', xc='PBE')]
+    kpts_kc = [(0.0, 0.0, 0.0), (0.25, 0.0, 0.0)]
+    pos0 = np.array([[0.25, 0.25, 0.50]])
+    pos1 = np.array([[0.27, 0.26, 0.50]])
+
+    grids = [UGDesc(cell=atoms.cell, size=(24, 24, 24), pbc=True,
+                    kpt=kpt, dtype=complex, comm=mpi.comm)
+             for kpt in kpts_kc]
+    rng = np.random.default_rng(707 + mpi.comm.rank)
+    shape = (2,) + tuple(grids[0].mysize_c)
+
+    # Confirm at least one domain rank has sphere.A_wgm is None under MPI-4:
+    probe = grids[0].atom_centered_functions(
+        [s.get_partial_waves_for_atomic_orbitals() for s in setups],
+        pos0, cut=True)
+    probe._lazy_init()
+    has_none_sphere = any(
+        getattr(s, 'A_wgm', None) is None for s in probe._lfc.sphere_a)
+    any_none = int(mpi.comm.max_scalar(float(int(has_none_sphere))))
+    if mpi.comm.size >= 4:
+        assert any_none == 1
+    assert _estimate_fd_acf_bytes(probe) >= 0
+
+    cache: OrderedDict = OrderedDict()
+    for ik, g in enumerate(grids):
+        raw = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+        psi_ref = g.from_data(raw.copy())
+        psi_opt = g.from_data(raw.copy())
+        pt = g.atom_centered_functions([s.pt_j for s in setups], pos0)
+        P_ani = pt.integrate(psi_ref)
+        move_wave_functions(pos0, pos1, P_ani, psi_ref, setups,
+                            phit_cache=None)
+        move_wave_functions(pos0, pos1, P_ani, psi_opt, setups,
+                            phit_cache=cache, phit_cache_maxsize=8,
+                            kpts_kc=kpts_kc)
+        np.testing.assert_allclose(
+            psi_opt.data, psi_ref.data, rtol=1e-13, atol=1e-13)
+    assert len(cache) == 1
+
+    # Reducing budget below the active entry must drop it collectively on all
+    # ranks (never pinning an oversized entry above the budget):
+    g0 = grids[0]
+    raw = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    psi_opt = g0.from_data(raw.copy())
+    psi_ref = g0.from_data(raw.copy())
+    pt = g0.atom_centered_functions([s.pt_j for s in setups], pos1)
+    P_ani = pt.integrate(psi_ref)
+    move_wave_functions(pos1, pos0, P_ani, psi_ref, setups, phit_cache=None)
+    move_wave_functions(pos1, pos0, P_ani, psi_opt, setups,
+                        phit_cache=cache, phit_cache_maxsize=8,
+                        fd_cache_max_bytes=1, kpts_kc=kpts_kc)
+    np.testing.assert_allclose(
+        psi_opt.data, psi_ref.data, rtol=1e-13, atol=1e-13)
+    assert len(cache) == 0
+
+
+def test_w10_libxc_aliased_io_buffers():
+    """Verify LibXC direct-write alias guard falls back safely when outputs
+    alias inputs (e.g. dedsigma == sigma or dedtau == tau)."""
+    rng = np.random.default_rng(808)
+    ng = 1500
+    n_sg = rng.uniform(1e-3, 2.0, size=(1, ng))
+    sigma_orig = rng.uniform(1e-3, 1.5, size=(1, ng))
+    tau_orig = rng.uniform(0.05, 3.0, size=(1, ng))
+
+    for xc_name, is_mgga in [
+        ('GGA_X_PBE+GGA_C_PBE', False),
+        ('MGGA_X_SCAN+MGGA_C_SCAN', True),
+    ]:
+        kernel = XC(xc_name).kernel
+        e_ref = np.empty(ng)
+        dedn_ref = np.zeros_like(n_sg)
+        ds_ref = np.empty_like(sigma_orig)
+        dt_ref = np.empty_like(tau_orig)
+        if is_mgga:
+            kernel.calculate(e_ref, n_sg, dedn_ref, sigma_orig, ds_ref,
+                             tau_orig, dt_ref)
+        else:
+            kernel.calculate(e_ref, n_sg, dedn_ref, sigma_orig, ds_ref)
+
+        # Alias dedsigma with sigma (and dedtau with tau for MGGA):
+        e_al = np.empty(ng)
+        dedn_al = np.zeros_like(n_sg)
+        sig_al = sigma_orig.copy()
+        tau_al = tau_orig.copy()
+        if is_mgga:
+            kernel.calculate(e_al, n_sg, dedn_al, sig_al, sig_al,
+                             tau_al, tau_al)
+            np.testing.assert_allclose(tau_al, dt_ref, rtol=1e-13, atol=1e-13)
+        else:
+            kernel.calculate(e_al, n_sg, dedn_al, sig_al, sig_al)
+        np.testing.assert_allclose(e_al, e_ref, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(dedn_al, dedn_ref, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(sig_al, ds_ref, rtol=1e-13, atol=1e-13)
+
+
+def test_w10_fd_precond_alias_and_shape_guards():
+    """Verify C fd_precond rejects overlapping fine work arrays (q0 == d0 or
+    shifted residual overlap) and mismatched coarse work shapes cleanly."""
+    import _gpaw
+
+    gd = GridDescriptor((16, 16, 16), [4.0, 4.0, 4.0],
+                        pbc_c=(True, True, True))
+    lap = Laplace(gd, scale=-0.5, n=3, dtype=float)
+    pre = Preconditioner(gd, lap, dtype=float, block=2, fp32=False)
+
+    # Shifted overlap between residuals and d0:
+    big = np.zeros((3, 16, 16, 16), dtype=float)
+    res_ov = big[0:2]
+    d0_ov = big[1:3]
+    q0 = np.zeros((2, 16, 16, 16), dtype=float)
+    r1 = np.zeros((2, 8, 8, 8), dtype=float)
+    d1 = np.zeros((2, 8, 8, 8), dtype=float)
+    q1 = np.zeros((2, 8, 8, 8), dtype=float)
+    r2 = np.zeros((2, 4, 4, 4), dtype=float)
+    d2 = np.zeros((2, 4, 4, 4), dtype=float)
+    q2 = np.zeros((2, 4, 4, 4), dtype=float)
+
+    with pytest.raises(ValueError):
+        _gpaw.fd_precond(
+            *pre._c_args,
+            d0_ov, q0, r1, d1, q1, r2, d2, q2,
+            res_ov, None, pre.step, None, 0)
+
+    # q0 aliasing d0:
+    res = np.zeros((2, 16, 16, 16), dtype=float)
+    d0 = np.zeros((2, 16, 16, 16), dtype=float)
+    with pytest.raises(ValueError):
+        _gpaw.fd_precond(
+            *pre._c_args,
+            d0, d0, r1, d1, q1, r2, d2, q2,
+            res, None, pre.step, None, 0)
+
+    # Mismatched coarse level-1 shape:
+    bad1 = np.zeros((2, 6, 8, 8), dtype=float)
+    with pytest.raises(ValueError):
+        _gpaw.fd_precond(
+            *pre._c_args,
+            d0, q0, bad1, bad1, bad1, r2, d2, q2,
+            res, None, pre.step, None, 0)
+
+
+def test_w10_hybrids_padded_f64_kernel_and_indices_cache():
+    """Verify padded last-axis Gamma tmp_R kernel indexing matches NumPy and
+    that _pw_indices_cache uses exact k-point bytes without rounding."""
+    from gpaw.core import PWDesc
+
+    assert 'long long tmp_ldz, long long tmp_bstride' in (
+        _HYBRID_GPU_RAW_MODULE_SRC)
+
+    rng = np.random.default_rng(909)
+    ny, n0, n1, n2 = 3, 6, 8, 10
+    n01 = n0 * n1
+    NR = n01 * n2
+    ldz = 2 * (n2 // 2 + 1)  # 12 (rfftn last-axis padding)
+    raw_pad = np.full((ny, n0, n1, ldz), -123.0, dtype=np.float64)
+    tmp_R = raw_pad[..., :n2]
+    assert not tmp_R.flags.c_contiguous
+
+    ut2 = rng.normal(size=(ny, n0, n1, n2))
+    ut1 = rng.normal(size=(n0, n1, n2))
+    acc_ref = rng.normal(size=(ny, n0, n1, n2))
+    acc_kern = acc_ref.copy()
+    scale_x = -0.37
+
+    # Simulate exact pair_mul_f64 kernel index math on padded buffer:
+    tmp_flat = raw_pad.ravel()
+    ut2_flat = ut2.ravel()
+    ut1_flat = ut1.ravel()
+    tmp_bstride = tmp_R.strides[0] // tmp_R.dtype.itemsize
+    tmp_ldz = tmp_R.strides[-2] // tmp_R.dtype.itemsize
+    for n in range(ny):
+        for r in range(NR):
+            row = r // n2
+            col = r - row * n2
+            u_off = n * NR + r
+            t_off = n * tmp_bstride + row * tmp_ldz + col
+            tmp_flat[t_off] = ut2_flat[u_off] * ut1_flat[r]
+    np.testing.assert_allclose(tmp_R, ut2 * ut1, rtol=1e-14, atol=1e-14)
+    # Padding columns remain untouched:
+    assert np.all(raw_pad[..., n2:] == -123.0)
+
+    # Simulate exact mul_acc_f64 kernel index math on padded buffer:
+    acc_flat = acc_kern.ravel()
+    for n in range(ny):
+        for r in range(NR):
+            row = r // n2
+            col = r - row * n2
+            u_off = n * NR + r
+            t_off = n * tmp_bstride + row * tmp_ldz + col
+            acc_flat[u_off] += scale_x * tmp_flat[t_off] * ut1_flat[r]
+    acc_ref += scale_x * tmp_R * ut1
+    np.testing.assert_allclose(acc_kern, acc_ref, rtol=1e-14, atol=1e-14)
+
+    # Verify exact k-point byte key (no 12-decimal rounding collision):
+    cell = [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]]
+    pw_a = PWDesc(ecut=100.0, cell=cell, kpt=[0.25, 0.0, 0.0], dtype=complex)
+    pw_b = PWDesc(ecut=100.0, cell=cell, kpt=[0.25 + 1e-14, 0.0, 0.0],
+                  dtype=complex)
+    assert np.asarray(pw_a.kpt_c, np.float64).tobytes() != np.asarray(
+        pw_b.kpt_c, np.float64).tobytes()

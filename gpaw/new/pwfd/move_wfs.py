@@ -21,13 +21,23 @@ def _estimate_fd_acf_bytes(acf) -> int:
     if lfc is None:
         return 0
     total = 0
-    for sphere in getattr(lfc, 'sphere_a', ()):
-        for arr in getattr(sphere, 'A_wgm', ()):
+    A_Wgm = getattr(lfc, 'A_Wgm', None)
+    if A_Wgm is not None:
+        for arr in A_Wgm:
             total += int(getattr(arr, 'nbytes', 0))
+    else:
+        for sphere in getattr(lfc, 'sphere_a', ()):
+            arrs = getattr(sphere, 'A_wgm', None)
+            if arrs is not None:
+                for arr in arrs:
+                    total += int(getattr(arr, 'nbytes', 0))
     for attr in ('G_B', 'W_B', 'M_W', 'phase_qW'):
         arr = getattr(lfc, attr, None)
         if arr is not None:
             total += int(getattr(arr, 'nbytes', 0))
+    if getattr(acf, 'xp', np) is not np:
+        # Account for mirrored GPU LFC arenas (A_gm, GB1, nGBcum, phase_k).
+        total *= 2
     return total
 
 
@@ -44,29 +54,40 @@ def _fd_cache_total_bytes(phit_cache: dict) -> int:
 def _evict_fd_cache_to_budget(phit_cache: dict,
                               keep_key,
                               max_bytes: int,
-                              comm=None) -> None:
-    """Evict oldest FD cache entries (except *keep_key*) to stay in budget."""
-    if max_bytes <= 0:
+                              comm=None,
+                              all_zero_budget: bool = False) -> None:
+    """Collectively evict oldest FD cache entries to stay within budget.
+
+    Drops *keep_key* as well if it still exceeds *max_bytes* on any rank after
+    all older FD entries have been evicted, so oversized entries cannot remain
+    pinned above the budget.
+    """
+    if all_zero_budget or max_bytes < 0:
         stale = [k for k in phit_cache
-                 if k != keep_key and isinstance(k, tuple) and k
-                 and k[0] == 'fd']
+                 if isinstance(k, tuple) and k and k[0] == 'fd']
         for k in stale:
             del phit_cache[k]
         return
     while True:
         total = _fd_cache_total_bytes(phit_cache)
+        local_over = 1 if total > max_bytes else 0
         if comm is not None and comm.size > 1:
-            total = int(comm.max_scalar(float(total)))
-        if total <= max_bytes:
+            any_over = int(comm.max_scalar(float(local_over)))
+        else:
+            any_over = local_over
+        if not any_over:
             break
         victim = None
         for k in phit_cache:
             if k != keep_key and isinstance(k, tuple) and k and k[0] == 'fd':
                 victim = k
                 break
-        if victim is None:
-            break
-        del phit_cache[victim]
+        if victim is not None:
+            del phit_cache[victim]
+            continue
+        if keep_key in phit_cache:
+            del phit_cache[keep_key]
+        break
 
 
 def _sync_acf_atomdist(acf, atomdist) -> None:
@@ -174,10 +195,17 @@ def _move_wave_functions_fd_cached(
     same_pos = bool(np.array_equal(old_arr, new_arr))
 
     if comm.size > 1:
-        b_min = comm.min_scalar(float(fd_cache_max_bytes))
-        b_max = comm.max_scalar(float(fd_cache_max_bytes))
-        budget_comm = comm if b_min == b_max else None
+        b_min = int(comm.min_scalar(float(fd_cache_max_bytes)))
+        b_max = int(comm.max_scalar(float(fd_cache_max_bytes)))
+        # Uniform positive budget: enforce communicator-wide minimum across all
+        # ranks. Heterogeneous budgets (e.g. per-rank unit test budgets) still
+        # synchronize admission/eviction collectively via comm.max_scalar.
+        eff_max_bytes = b_min if b_min == b_max else int(fd_cache_max_bytes)
+        all_zero_budget = (b_max <= 0) or (b_min < 0)
+        budget_comm = comm
     else:
+        eff_max_bytes = int(fd_cache_max_bytes)
+        all_zero_budget = eff_max_bytes <= 0
         budget_comm = None
 
     def _create_acf(relpos, adist):
@@ -219,17 +247,22 @@ def _move_wave_functions_fd_cached(
             P_anb.data *= -1.0
 
         acf_bytes = _estimate_fd_acf_bytes(phit_old)
+        local_over = 1 if (
+            all_zero_budget or 2 * acf_bytes > eff_max_bytes) else 0
         if budget_comm is not None:
-            acf_bytes_check = int(budget_comm.max_scalar(float(acf_bytes)))
+            any_over = int(budget_comm.max_scalar(float(local_over)))
         else:
-            acf_bytes_check = acf_bytes
-        if 2 * acf_bytes_check > fd_cache_max_bytes:
+            any_over = local_over
+        if any_over:
             if not same_pos:
                 atomdist2 = phit_old.move(new_arr, atomdist)
                 _sync_acf_atomdist(phit_old, atomdist2)
                 if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
                     P_anb = P_anb.moved(atomdist2)
             _add_to_acf(phit_old, psit_nX, P_anb)
+            _evict_fd_cache_to_budget(phit_cache, None, eff_max_bytes,
+                                      comm=budget_comm,
+                                      all_zero_budget=all_zero_budget)
             return
 
         if same_pos:
@@ -249,8 +282,9 @@ def _move_wave_functions_fd_cached(
         phit_cache[cache_key] = new_slots
         _evict_cache_entries(phit_cache, cache_key, cell_key,
                              phit_cache_maxsize)
-        _evict_fd_cache_to_budget(phit_cache, cache_key, fd_cache_max_bytes,
-                                  comm=budget_comm)
+        _evict_fd_cache_to_budget(phit_cache, cache_key, eff_max_bytes,
+                                  comm=budget_comm,
+                                  all_zero_budget=all_zero_budget)
         return
 
     if isinstance(phit_cache, OrderedDict):
@@ -336,8 +370,9 @@ def _move_wave_functions_fd_cached(
     if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
         P_anb = P_anb.moved(atomdist2)
     _add_to_acf(phit_new, psit_nX, P_anb)
-    _evict_fd_cache_to_budget(phit_cache, cache_key, fd_cache_max_bytes,
-                              comm=budget_comm)
+    _evict_fd_cache_to_budget(phit_cache, cache_key, eff_max_bytes,
+                              comm=budget_comm,
+                              all_zero_budget=all_zero_budget)
 
 
 def move_wave_functions(

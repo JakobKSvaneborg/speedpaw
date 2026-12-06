@@ -1088,6 +1088,47 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                         "d0 spatial dimensions do not match kin0 grid.");
         return NULL;
     }
+    auto match3 = [](const int a[3], const int b[3]) -> bool {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    };
+    if (!match3(rest0->bc->size1, kin0->bc->size1) ||
+        !match3(rest0->size_out, kin1->bc->size1) ||
+        !match3(rest1->bc->size1, kin1->bc->size1) ||
+        !match3(rest1->size_out, kin2->bc->size1) ||
+        !match3(intp2->bc->size1, kin2->bc->size1) ||
+        !match3(intp2->size_out, kin1->bc->size1) ||
+        !match3(intp1->bc->size1, kin1->bc->size1) ||
+        !match3(intp1->size_out, kin0->bc->size1)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Transformer and operator grid dimensions do not match.");
+        return NULL;
+    }
+    if ((d1 && (PyArray_DIMS(d1)[1] != kin1->bc->size1[0] ||
+                PyArray_DIMS(d1)[2] != kin1->bc->size1[1] ||
+                PyArray_DIMS(d1)[3] != kin1->bc->size1[2])) ||
+        (r1 && (PyArray_DIMS(r1)[1] != kin1->bc->size1[0] ||
+                PyArray_DIMS(r1)[2] != kin1->bc->size1[1] ||
+                PyArray_DIMS(r1)[3] != kin1->bc->size1[2])) ||
+        (q1 && (PyArray_DIMS(q1)[1] != kin1->bc->size1[0] ||
+                PyArray_DIMS(q1)[2] != kin1->bc->size1[1] ||
+                PyArray_DIMS(q1)[3] != kin1->bc->size1[2]))) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Coarse level-1 work arrays do not match kin1 grid.");
+        return NULL;
+    }
+    if ((d2 && (PyArray_DIMS(d2)[1] != kin2->bc->size1[0] ||
+                PyArray_DIMS(d2)[2] != kin2->bc->size1[1] ||
+                PyArray_DIMS(d2)[3] != kin2->bc->size1[2])) ||
+        (r2 && (PyArray_DIMS(r2)[1] != kin2->bc->size1[0] ||
+                PyArray_DIMS(r2)[2] != kin2->bc->size1[1] ||
+                PyArray_DIMS(r2)[3] != kin2->bc->size1[2])) ||
+        (q2 && (PyArray_DIMS(q2)[1] != kin2->bc->size1[0] ||
+                PyArray_DIMS(q2)[2] != kin2->bc->size1[1] ||
+                PyArray_DIMS(q2)[3] != kin2->bc->size1[2]))) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Coarse level-2 work arrays do not match kin2 grid.");
+        return NULL;
+    }
     size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
     if (d1)
         size1 = (size_t)PyArray_DIMS(d1)[1] * PyArray_DIMS(d1)[2] * PyArray_DIMS(d1)[3];
@@ -1361,6 +1402,15 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const size_t tot0 = (size_t)nin * n0;
     const size_t tot1 = (size_t)nin * n1;
     const size_t tot2 = (size_t)nin * n2;
+    if (!disjoint_ranges(d0_base, tot0, res_base, tot0) ||
+        !disjoint_ranges(d0_base, tot0, nres_base, tot0) ||
+        !disjoint_ranges(q0_base, tot0, d0_base, tot0) ||
+        !disjoint_ranges(q0_base, tot0, res_base, tot0) ||
+        !disjoint_ranges(q0_base, tot0, nres_base, tot0)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Fine work arrays d0/q0 must not overlap residuals or each other.");
+        return NULL;
+    }
     const bool can_fuse_0_safe =
         disjoint_ranges(q0_base, tot0, d0_base, tot0) &&
         disjoint_ranges(q0_base, tot0, res_base, tot0);
@@ -1370,12 +1420,20 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const bool can_fuse_2_safe =
         disjoint_ranges(q2_base, tot2, d2_base, tot2) &&
         disjoint_ranges(q2_base, tot2, r2_base, tot2);
+    const double* rest0_src = nres_base ? nres_base : res_base;
     const bool can_fuse_rest0_safe =
-        disjoint_ranges(r1_base, tot1, d1_base, tot1);
+        disjoint_ranges(r1_base, tot1, d1_base, tot1) &&
+        disjoint_ranges(r1_base, tot1, rest0_src, tot0) &&
+        disjoint_ranges(d1_base, tot1, rest0_src, tot0);
     const bool can_fuse_rest1_safe =
-        disjoint_ranges(r2_base, tot2, d2_base, tot2);
+        disjoint_ranges(r2_base, tot2, d2_base, tot2) &&
+        disjoint_ranges(r2_base, tot2, q1_base, tot1) &&
+        disjoint_ranges(d2_base, tot2, q1_base, tot1);
+    const double* intp2_src_check = can_fuse_2_safe ? q2_base : d2_base;
     const bool can_fuse_intp2_safe =
-        disjoint_ranges(d1_base, tot1, can_fuse_2_safe ? q2_base : d2_base, tot2);
+        disjoint_ranges(d1_base, tot1, intp2_src_check, tot2) &&
+        disjoint_ranges(d1_base, tot1, q1_base, tot1) &&
+        disjoint_ranges(q1_base, tot1, intp2_src_check, tot2);
 
     #pragma omp parallel num_threads(safe_threads)
     {
