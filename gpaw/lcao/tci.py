@@ -191,10 +191,14 @@ class TCICalculator:
         rcut2 = self.phit_rcmax_a[a2]
         maxdist = rcut1 + rcut2
 
-        # Filter out displacements larger than maxdist:
-        R_c_and_offset_a = [obj for obj in R_c_and_offset_a
-                            if np.linalg.norm(obj[0]) < maxdist]
-        if not R_c_and_offset_a:  # There was no overlap after all
+        # Filter out displacements larger than maxdist, keeping computed norms:
+        filtered = []
+        maxdist_sq = maxdist * maxdist
+        for R_c, offset in R_c_and_offset_a:
+            r2 = float(R_c[0] * R_c[0] + R_c[1] * R_c[1] + R_c[2] * R_c[2])
+            if r2 < maxdist_sq:
+                filtered.append((R_c, offset, r2 ** 0.5))
+        if not filtered:  # There was no overlap after all
             return None if P else (None, None)
 
         dtype = self.dtype
@@ -205,8 +209,6 @@ class TCICalculator:
                         else AtomicDisplacement)
         ibzk_qc = self.ibzk_qc if q is None else self.ibzk_qc[q:q + 1]
         nq = len(ibzk_qc)
-        phit_rcmax_a = self.phit_rcmax_a
-        pt_rcmax_a = self.pt_rcmax_a
 
         shape = (nq, 3) if derivative else (nq,)
 
@@ -220,8 +222,7 @@ class TCICalculator:
             T_qmm = T_expansion.zeros(shape, dtype=dtype)
             obj = O_qmm, T_qmm
 
-        for R_c, offset in R_c_and_offset_a:
-            norm = np.linalg.norm(R_c)
+        for R_c, offset, norm in filtered:
             if get_phases is NullPhases:
                 phases = self._null_phases
             elif q is None:
@@ -233,13 +234,11 @@ class TCICalculator:
             else:
                 phases = get_phases(ibzk_qc, offset)
 
-            disp = displacement(None, a1, a2, R_c, offset, phases)
+            disp = displacement(None, a1, a2, R_c, offset, phases, r=norm)
 
             if P:
-                assert norm < pt_rcmax_a[a1] + phit_rcmax_a[a2]
                 disp.evaluate_overlap(P_expansion, P_qim)
             else:
-                assert norm < phit_rcmax_a[a1] + phit_rcmax_a[a2]
                 disp.evaluate_overlap(O_expansion, O_qmm)
                 disp.evaluate_overlap(T_expansion, T_qmm)
 

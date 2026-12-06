@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.linalg import lapack as slapack
 
 from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution, SparseAtomProjectors)
 from gpaw.core.matrix import Matrix, root_invcholesky
-from gpaw.gpu import XP, as_np
+from gpaw.gpu import XP, as_np, cupy_is_fake
 from gpaw.mpi import MPIComm, receive, send, serial_comm
 from gpaw.new import zips
 from gpaw.new.potential import Potential
@@ -17,9 +18,30 @@ from gpaw.utilities.blas import mmm, rk
 from gpaw.utilities import as_real_dtype, compiled_with_sl
 
 
+def _pack_tril(A: np.ndarray) -> np.ndarray:
+    """Pack lower triangle of C-contiguous square (M, M) float64/complex128."""
+    if A.dtype == np.float64:
+        ap, info = slapack.dtrttp(A.T, uplo='U')
+    else:
+        ap, info = slapack.ztrttp(A.T, uplo='U')
+    assert info == 0
+    return ap
+
+
+def _unpack_tril(M: int, ap: np.ndarray) -> np.ndarray:
+    """Unpack lower triangle packed by _pack_tril into C-contiguous (M, M)."""
+    if ap.dtype == np.float64:
+        B_T, info = slapack.dtpttr(M, ap, uplo='U')
+    else:
+        B_T, info = slapack.ztpttr(M, ap, uplo='U')
+    assert info == 0
+    return np.ascontiguousarray(B_T.T)
+
+
 def _accumulate_rho_tril(C_occ: np.ndarray,
                          f_occ: np.ndarray,
-                         rho_MM: Matrix) -> None:
+                         rho_MM: Matrix,
+                         fill_full: bool = True) -> None:
     pos = f_occ > 0.0
     neg = ~pos
     beta = 0.0
@@ -30,7 +52,11 @@ def _accumulate_rho_tril(C_occ: np.ndarray,
     if neg.any():
         C_neg = C_occ[neg] * np.sqrt(-f_occ[neg])[:, None]
         rk(-1.0, C_neg, beta, rho_MM.data, 'n')
-    rho_MM.tril2full()
+        beta = 1.0
+    if beta == 0.0:
+        rho_MM.data[:] = 0.0
+    elif fill_full:
+        rho_MM.tril2full()
 
 
 class LCAOWaveFunctions(WaveFunctions, XP):
@@ -77,6 +103,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                                C_nM.data.itemsize)
 
         self._L_MM = None
+        self._L_spatial_MM = None
 
     def move(self,
              relpos_ac: Array2D,
@@ -85,6 +112,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         self._update_phases(relpos_ac)
         super().move(relpos_ac, atomdist, move_wave_functions)
         self._L_MM = None
+        self._L_spatial_MM = None
 
     def _update_phases(self, relpos_ac):
         """Complex-rotate coefficients compensating discontinuous phase shift.
@@ -112,6 +140,28 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             M2 = M1 + sphere.Mmax
             C_nM[:, M1:M2] *= phase
             M1 = M2
+
+    def _compute_L_spatial_MM(self):
+        if self.S_MM is None:
+            raise RuntimeError(
+                'S_MM is unavailable on collected LCAO wave functions')
+        S_MM = self.S_MM.copy()
+        if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
+            root_invcholesky(S_MM, self.domain_comm)
+            self.domain_comm.broadcast(S_MM.data, 0)
+        else:
+            S_MM.invcholesky()
+        return S_MM
+
+    @property
+    def L_spatial_MM(self):
+        if self._L_spatial_MM is not None:
+            return self._L_spatial_MM
+        if hasattr(self.S_MM, 'store'):
+            return self.S_MM.store.get_L_MM(
+                self.q, False, self._compute_L_spatial_MM, 1)
+        self._L_spatial_MM = self._compute_L_spatial_MM()
+        return self._L_spatial_MM
 
     def _compute_L_MM(self):
         if self.S_MM is None:
@@ -148,18 +198,14 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 S2_MM.redist(L_MM)
             return L_MM
 
-        if self.domain_comm.size > 1 and S_MM.dist.comm.size == 1:
-            root_invcholesky(S_MM, self.domain_comm)
-            self.domain_comm.broadcast(S_MM.data, 0)
-        else:
-            S_MM.invcholesky()
+        L_sp = self.L_spatial_MM
         if self.band_comm.size == 1:
             L_sMsM = Matrix(2 * M, 2 * M, dtype=complex, xp=self.xp)
             L_sMsM.data[:] = 0.0
-            L_sMsM.data[:M, :M] = S_MM.data
-            L_sMsM.data[M:, M:] = S_MM.data
+            L_sMsM.data[:M, :M] = L_sp.data
+            L_sMsM.data[M:, M:] = L_sp.data
         else:
-            S_full = S_MM.gather(broadcast=True)
+            S_full = L_sp.gather(broadcast=True)
             L_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
                             dist=(self.band_comm, self.band_comm.size, 1),
                             xp=self.xp)
@@ -529,46 +575,71 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         if self.band_comm.size == 1 and Mstart == 0 and Mstop == M:
             if xp is np and out_dtype == np.complex128:
                 dc_size = self.domain_comm.size
+                n_tri = M * (M + 1) // 2
+                n_pack = 2 * n_tri + M * M
+
+                def _local_nc_blocks(idx_arr):
+                    r00 = Matrix(M, M, dtype=np.complex128)
+                    r11 = Matrix(M, M, dtype=np.complex128)
+                    r01 = np.zeros((M, M), dtype=np.complex128)
+                    if len(idx_arr) > 0:
+                        C_sub = np.ascontiguousarray(self.C_nM.data[idx_arr])
+                        f_sub = f_n[idx_arr]
+                        C0 = np.ascontiguousarray(C_sub[:, :M])
+                        C1 = np.ascontiguousarray(C_sub[:, M:])
+                        _accumulate_rho_tril(C0, f_sub, r00, fill_full=False)
+                        _accumulate_rho_tril(C1, f_sub, r11, fill_full=False)
+                        C0f_T = np.ascontiguousarray(
+                            (C0 * f_sub[:, None]).T.conj())
+                        mmm(1.0, C0f_T, 'N', C1, 'N', 0.0, r01)
+                    else:
+                        r00.data[:] = 0.0
+                        r11.data[:] = 0.0
+                    return r00, r11, r01
+
                 if dc_size > 1 and n_occ >= dc_size:
                     dc_rank = self.domain_comm.rank
                     b1 = (dc_rank * n_occ) // dc_size
                     b2 = ((dc_rank + 1) * n_occ) // dc_size
                     my_idx = occ_idx[b1:b2]
-                    rho_3MM = np.zeros((3, M, M), dtype=np.complex128)
-                    if len(my_idx) > 0:
-                        C_sub = np.ascontiguousarray(self.C_nM.data[my_idx])
-                        f_sub = f_n[my_idx]
-                        C0 = np.ascontiguousarray(C_sub[:, :M])
-                        C1 = np.ascontiguousarray(C_sub[:, M:])
-                        C0f_T = np.ascontiguousarray(
-                            (C0 * f_sub[:, None]).T.conj())
-                        C1f_T = np.ascontiguousarray(
-                            (C1 * f_sub[:, None]).T.conj())
-                        mmm(1.0, C0f_T, 'N', C0, 'N', 0.0, rho_3MM[0])
-                        mmm(1.0, C1f_T, 'N', C1, 'N', 0.0, rho_3MM[1])
-                        mmm(1.0, C0f_T, 'N', C1, 'N', 0.0, rho_3MM[2])
-                    self.domain_comm.sum(rho_3MM)
-                else:
+                    r00, r11, r01 = _local_nc_blocks(my_idx)
+                    pack_buf = np.empty(n_pack, dtype=np.complex128)
+                    pack_buf[:n_tri] = _pack_tril(r00.data)
+                    pack_buf[n_tri:2 * n_tri] = _pack_tril(r11.data)
+                    pack_buf[2 * n_tri:] = r01.ravel()
+                    self.domain_comm.sum(pack_buf)
+                    r00 = Matrix(M, M, dtype=np.complex128,
+                                 data=_unpack_tril(M, pack_buf[:n_tri]))
+                    r11 = Matrix(
+                        M, M, dtype=np.complex128,
+                        data=_unpack_tril(M, pack_buf[n_tri:2 * n_tri]))
+                    r00.tril2full()
+                    r11.tril2full()
+                    rho00, rho11 = r00.data, r11.data
+                    rho01 = pack_buf[2 * n_tri:].reshape(M, M)
+                elif dc_size > 1:
+                    pack_buf = np.empty(n_pack, dtype=np.complex128)
                     if self.domain_comm.rank == 0:
-                        rho_3MM = np.zeros((3, M, M), dtype=np.complex128)
-                        if n_occ > 0:
-                            C_sub = np.ascontiguousarray(
-                                self.C_nM.data[occ_idx])
-                            f_sub = f_n[occ_idx]
-                            C0 = np.ascontiguousarray(C_sub[:, :M])
-                            C1 = np.ascontiguousarray(C_sub[:, M:])
-                            C0f_T = np.ascontiguousarray(
-                                (C0 * f_sub[:, None]).T.conj())
-                            C1f_T = np.ascontiguousarray(
-                                (C1 * f_sub[:, None]).T.conj())
-                            mmm(1.0, C0f_T, 'N', C0, 'N', 0.0, rho_3MM[0])
-                            mmm(1.0, C1f_T, 'N', C1, 'N', 0.0, rho_3MM[1])
-                            mmm(1.0, C0f_T, 'N', C1, 'N', 0.0, rho_3MM[2])
-                    else:
-                        rho_3MM = np.empty((3, M, M), dtype=np.complex128)
-                    self.domain_comm.broadcast(rho_3MM, 0)
+                        r00, r11, r01 = _local_nc_blocks(occ_idx)
+                        pack_buf[:n_tri] = _pack_tril(r00.data)
+                        pack_buf[n_tri:2 * n_tri] = _pack_tril(r11.data)
+                        pack_buf[2 * n_tri:] = r01.ravel()
+                    self.domain_comm.broadcast(pack_buf, 0)
+                    r00 = Matrix(M, M, dtype=np.complex128,
+                                 data=_unpack_tril(M, pack_buf[:n_tri]))
+                    r11 = Matrix(
+                        M, M, dtype=np.complex128,
+                        data=_unpack_tril(M, pack_buf[n_tri:2 * n_tri]))
+                    r00.tril2full()
+                    r11.tril2full()
+                    rho00, rho11 = r00.data, r11.data
+                    rho01 = pack_buf[2 * n_tri:].reshape(M, M)
+                else:
+                    r00, r11, rho01 = _local_nc_blocks(occ_idx)
+                    r00.tril2full()
+                    r11.tril2full()
+                    rho00, rho11 = r00.data, r11.data
                 D_4MM = np.empty((4, M, M), dtype=np.complex128)
-                rho00, rho11, rho01 = rho_3MM[0], rho_3MM[1], rho_3MM[2]
                 rho10 = rho01.T.conj()
                 np.add(rho00, rho11, out=D_4MM[0])
                 np.add(rho01, rho10, out=D_4MM[1])
@@ -699,9 +770,40 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 b2 = ((dc_rank + 1) * n_occ) // dc_size
                 my_idx = occ_idx[b1:b2]
                 rho_MM = Matrix(M, M, dtype=self.dtype)
-                _accumulate_rho_tril(
-                    self.C_nM.data[my_idx], f_n[my_idx], rho_MM)
-                self.domain_comm.sum(rho_MM.data)
+                if M >= 32:
+                    _accumulate_rho_tril(
+                        self.C_nM.data[my_idx], f_n[my_idx], rho_MM,
+                        fill_full=False)
+                    ap = _pack_tril(rho_MM.data)
+                    self.domain_comm.sum(ap)
+                    rho_MM = Matrix(M, M, dtype=self.dtype,
+                                    data=_unpack_tril(M, ap))
+                    rho_MM.tril2full()
+                else:
+                    _accumulate_rho_tril(
+                        self.C_nM.data[my_idx], f_n[my_idx], rho_MM)
+                    self.domain_comm.sum(rho_MM.data)
+                if transposed:
+                    rho_MM.complex_conjugate()
+                return rho_MM.data
+
+            if dc_size > 1 and M >= 64:
+                n_tri = M * (M + 1) // 2
+                if self.domain_comm.rank == 0:
+                    if n_occ == 0:
+                        ap = np.zeros(n_tri, dtype=self.dtype)
+                    else:
+                        rho_MM = Matrix(M, M, dtype=self.dtype)
+                        _accumulate_rho_tril(
+                            self.C_nM.data[occ_idx], f_n[occ_idx], rho_MM,
+                            fill_full=False)
+                        ap = _pack_tril(rho_MM.data)
+                else:
+                    ap = np.empty(n_tri, dtype=self.dtype)
+                self.domain_comm.broadcast(ap, 0)
+                rho_MM = Matrix(M, M, dtype=self.dtype,
+                                data=_unpack_tril(M, ap))
+                rho_MM.tril2full()
                 if transposed:
                     rho_MM.complex_conjugate()
                 return rho_MM.data
@@ -974,15 +1076,21 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             wfs._P_ani = P_ani
         return wfs
 
-    def _redist_C_nM_for_bands(self, n1: int, n2: int) -> np.ndarray:
+    def _redist_C_nM_for_bands(self, n1: int, n2: int, xp=np):
         M_tot = self.C_nM.shape[1]
         if self.band_comm.size == 1:
             n_src_end = min(n2, self.nbands)
             if n_src_end <= n1:
-                return np.empty((0, M_tot), dtype=self.dtype)
-            return np.ascontiguousarray(as_np(self.C_nM.data[n1:n_src_end]))
+                return xp.empty((0, M_tot), dtype=self.dtype)
+            if xp is np:
+                return np.ascontiguousarray(
+                    as_np(self.C_nM.data[n1:n_src_end]))
+            return xp.ascontiguousarray(
+                xp.asarray(self.C_nM.data[n1:n_src_end]))
         if n1 == 0 and n2 == self.nbands:
-            return np.ascontiguousarray(as_np(self.C_nM.data))
+            if xp is np:
+                return np.ascontiguousarray(as_np(self.C_nM.data))
+            return xp.ascontiguousarray(xp.asarray(self.C_nM.data))
         nb_out = n2 - n1
         C_full = self.C_nM.gather()
         if self.band_comm.rank == 0:
@@ -1000,44 +1108,51 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         r1, r2 = C_dst.dist.my_row_range()
         n_src_total = max(0, min(n2, self.nbands) - n1)
         valid = max(0, min(n_src_total - r1, r2 - r1))
-        return np.ascontiguousarray(C_dst.data[:valid])
+        out = np.ascontiguousarray(C_dst.data[:valid])
+        return out if xp is np else xp.asarray(out)
 
     def to_pw_expansion(self, nbands, pw):
         """Evaluate wave-functions in real-space, then FFT to plane-waves."""
         grid = self.basis.grid.new(kpt=self.kpt_c, dtype=self.dtype)
         pw = pw.new(kpt=self.kpt_c)
+        use_gpu = (
+            self.xp is not np and not cupy_is_fake and
+            hasattr(self.basis, '_can_use_gpu_lcao_to_grid') and
+            self.basis._can_use_gpu_lcao_to_grid())
+        work_xp = self.xp if use_gpu else np
 
         apply_emikr = (np.issubdtype(self.dtype, np.complexfloating) and
                        bool(np.any(self.kpt_c)))
         if apply_emikr:
-            emikr_R = grid.eikr(-self.kpt_c)
+            emikr_R = work_xp.asarray(grid.eikr(-self.kpt_c))
 
         has_zerobc = bool(grid.zerobc_c.any())
         pbc_grid = grid.new(zerobc=False) if has_zerobc else grid
         fft_grid = (pbc_grid.new(dtype=pw.dtype)
                     if pbc_grid.dtype != pw.dtype else pbc_grid)
-        fft_plan = (fft_grid.fft_plans(xp=np)
+        fft_plan = (fft_grid.fft_plans(xp=work_xp)
                     if (fft_grid.comm.size == 1 and fft_grid.comm.rank == 0)
                     else None)
 
-        C_loc = self._redist_C_nM_for_bands(0, nbands)
+        C_loc = self._redist_C_nM_for_bands(0, nbands, xp=work_xp)
         mynbands, M = C_loc.shape
+        max_local_pts = 1
+        for d_p in grid.decomp_cp:
+            max_local_pts *= (int(np.max(np.diff(d_p)))
+                              if len(d_p) > 1 else 0)
+        band_bytes = max_local_pts * np.dtype(self.dtype).itemsize
+        b_cap = max(30, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
+
         if self.ncomponents < 4:
-            psit_nG = pw.empty(nbands, self.band_comm)
+            psit_nG = pw.empty(nbands, self.band_comm, xp=work_xp)
             assert mynbands <= psit_nG.data.shape[0]
 
-            max_local_pts = 1
-            for d_p in grid.decomp_cp:
-                max_local_pts *= (int(np.max(np.diff(d_p)))
-                                  if len(d_p) > 1 else 0)
-            band_bytes = max_local_pts * np.dtype(self.dtype).itemsize
-            b_cap = max(30, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
             B = max(min(mynbands, b_cap), 1)
-            psit_bR = grid.empty(B)
+            psit_bR = grid.empty(B, xp=work_xp)
 
             need_copy_buf = has_zerobc or (grid.dtype != pw.dtype)
             if need_copy_buf:
-                pbc_bR = fft_grid.empty(B)
+                pbc_bR = fft_grid.empty(B, xp=work_xp)
                 if has_zerobc:
                     pbc_bR.data[:] = 0.0
                 *_, gi, gj, gk = psit_bR.data.shape
@@ -1063,46 +1178,60 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     psit_cur.fft(plan=fft_plan, out=psit_nG[n1:n2])
             return psit_nG.to_xp(self.xp)
 
-        psit_nsG = pw.empty((nbands, 2), self.band_comm)
-        psit_sR = grid.empty(2)
-        if has_zerobc or grid.dtype != pw.dtype:
-            pbc_sR = fft_grid.empty(2)
+        psit_nsG = pw.empty((nbands, 2), self.band_comm, xp=work_xp)
+        B = max(min(mynbands, max(1, b_cap // 2)), 1)
+        psit_bsR = grid.empty((B, 2), xp=work_xp)
+        need_copy_buf = has_zerobc or (grid.dtype != pw.dtype)
+        if need_copy_buf:
+            pbc_bsR = fft_grid.empty((B, 2), xp=work_xp)
             if has_zerobc:
-                pbc_sR.data[:] = 0.0
-            *_, gi, gj, gk = psit_sR.data.shape
+                pbc_bsR.data[:] = 0.0
+            *_, gi, gj, gk = psit_bsR.data.shape
         else:
-            pbc_sR = None
+            pbc_bsR = None
         C_nsM = C_loc.reshape((mynbands, 2, M // 2))
-        for psit_sG, C_sM in zip(psit_nsG[:mynbands], C_nsM, strict=False):
-            psit_sR.data[:] = 0.0
-            self.basis.lcao_to_grid(C_sM, psit_sR.data, self.q)
+        for n1 in range(0, mynbands, B):
+            n2 = min(n1 + B, mynbands)
+            nb = n2 - n1
+            psit_cur = psit_bsR[:nb] if nb < B else psit_bsR
+            psit_cur.data[:] = 0.0
+            self.basis.lcao_to_grid(
+                work_xp.ascontiguousarray(C_nsM[n1:n2]),
+                psit_cur.data, self.q, block_size=2 * nb)
             if apply_emikr:
-                psit_sR.data *= emikr_R
-            if pbc_sR is not None:
+                psit_cur.data *= emikr_R
+            if pbc_bsR is not None:
+                pbc_cur = pbc_bsR[:nb] if nb < B else pbc_bsR
                 if has_zerobc:
-                    pbc_sR.data[..., -gi:, -gj:, -gk:] = psit_sR.data
+                    pbc_cur.data[..., -gi:, -gj:, -gk:] = psit_cur.data
                 else:
-                    pbc_sR.data[:] = psit_sR.data
-                pbc_sR.fft(plan=fft_plan, out=psit_sG)
+                    pbc_cur.data[:] = psit_cur.data
+                pbc_cur.fft(plan=fft_plan, out=psit_nsG[n1:n2])
             else:
-                psit_sR.fft(plan=fft_plan, out=psit_sG)
+                psit_cur.fft(plan=fft_plan, out=psit_nsG[n1:n2])
         return psit_nsG.to_xp(self.xp)
 
     def to_uniform_grid(self, n1, n2):
         nbands = n2 - n1
         grid = self.basis.grid.new(kpt=self.kpt_c, dtype=self.dtype)
-        C_loc = self._redist_C_nM_for_bands(n1, n2)
+        use_gpu = (
+            self.xp is not np and not cupy_is_fake and
+            hasattr(self.basis, '_can_use_gpu_lcao_to_grid') and
+            self.basis._can_use_gpu_lcao_to_grid())
+        work_xp = self.xp if use_gpu else np
+        C_loc = self._redist_C_nM_for_bands(n1, n2, xp=work_xp)
         if self.ncomponents == 4:
-            psit_nR = grid.zeros((nbands, 2), self.band_comm)
+            psit_nR = grid.zeros((nbands, 2), self.band_comm, xp=work_xp)
             if len(C_loc) > 0:
                 nb_loc, M2 = C_loc.shape
                 out_view = psit_nR.data[:nb_loc].reshape(
                     (2 * nb_loc, *psit_nR.data.shape[2:]))
                 self.basis.lcao_to_grid(
-                    np.ascontiguousarray(C_loc.reshape((2 * nb_loc, M2 // 2))),
+                    work_xp.ascontiguousarray(
+                        C_loc.reshape((2 * nb_loc, M2 // 2))),
                     out_view, self.q)
             return psit_nR.to_xp(self.xp)
-        psit_nR = grid.zeros(nbands, self.band_comm)
+        psit_nR = grid.zeros(nbands, self.band_comm, xp=work_xp)
         if len(C_loc) > 0:
             self.basis.lcao_to_grid(
                 C_loc, psit_nR.data[:len(C_loc)], self.q)

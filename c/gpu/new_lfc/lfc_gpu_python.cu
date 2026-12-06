@@ -29,6 +29,11 @@ void bind_lfc_gpu(py::module_ m, py::class_<LFCBuilder> builder_cls)
     cls.def("construct_density_x", &LFCGpu::construct_density_x,
         py::arg("nt_cG"), py::arg("rho_cxMM"), py::arg("x_i"), py::arg("x_map"),
         py::arg("mu_start"), py::arg("mu_end"));
+    cls.def("calculate_force_contribution", &LFCGpu::calculate_force_contribution,
+        py::arg("vt_G"), py::arg("rhoT_MM"), py::arg("out_F_vM"),
+        py::arg("mu_start"), py::arg("mu_end"));
+    cls.def("lcao_to_grid", &LFCGpu::lcao_to_grid,
+        py::arg("C_nM"), py::arg("psit_nG"), py::arg("conjphase_i"));
 
 
     // Bind build helper

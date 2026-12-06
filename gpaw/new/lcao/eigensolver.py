@@ -1,6 +1,7 @@
 import numpy as np
+from scipy.linalg import blas as sblas
 
-from gpaw.core.matrix import MatrixWithNoData
+from gpaw.core.matrix import Matrix, MatrixWithNoData, suggest_blocking
 from gpaw.gpu import as_np
 from gpaw.new.calculation import DFT
 from gpaw.new.eigensolver import Eigensolver, calculate_weights
@@ -8,6 +9,26 @@ from gpaw.new.energies import DFTEnergies
 from gpaw.new.lcao.hamiltonian import (
     HamiltonianMatrixCalculator, LCAOHamiltonian)
 from gpaw.new.lcao.wave_functions import LCAOWaveFunctions
+from gpaw.utilities.elpa import LibElpa
+
+
+def _nc_transform_block_cpu(L_c: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Compute L @ B @ L^H for C-contiguous lower-triangular L and square B."""
+    B_c = np.ascontiguousarray(B)
+    # Row-major B <- L @ B via col-major B.T <- B.T @ L.T
+    sblas.ztrmm(1.0, L_c.T, B_c.T, side=1, lower=0, trans_a=0, overwrite_b=1)
+    # Row-major B <- B @ L^H via col-major B.T <- L* @ B.T
+    sblas.ztrmm(1.0, L_c.T, B_c.T, side=0, lower=0, trans_a=2, overwrite_b=1)
+    return B_c
+
+
+def _nc_backtransform_cpu(
+    L_c: np.ndarray, C_tilde_NM: np.ndarray
+) -> np.ndarray:
+    """Compute C_nM = C_tilde @ L* (equivalently C_Mn = L^H @ C_tilde^T)."""
+    W = np.ascontiguousarray(C_tilde_NM.T)  # (M, N) C-contiguous
+    sblas.ztrmm(1.0, L_c.T, W.T, side=1, lower=0, trans_a=2, overwrite_b=1)
+    return W.T
 
 
 class LCAOEigensolver(Eigensolver):
@@ -49,6 +70,12 @@ class LCAOEigensolver(Eigensolver):
                  weight_n: np.ndarray,  # XXX: Unused
                  matrix_calculator: HamiltonianMatrixCalculator):
         H_MM = matrix_calculator.calculate_matrix(wfs)
+        if (wfs.ncomponents == 4 and wfs.band_comm.size == 1 and
+                wfs.S_MM is not None and
+                H_MM.shape[0] == 2 * wfs.S_MM.shape[0] and
+                wfs.S_MM.shape[0] > 0 and wfs.nbands > 0):
+            self._iterate1_noncollinear_spatial(wfs, H_MM)
+            return
         L_MM = wfs.L_MM
         comm = L_MM.dist.comm
         if H_MM.dist.comm.size == comm.size:
@@ -141,6 +168,92 @@ class LCAOEigensolver(Eigensolver):
             wfs.C_nM.data[:] = C_Mn.data.T[n1:n2]
 
         # Make sure wfs.C_nM and (lazy) wfs.P_ani are in sync:
+        wfs._P_ani = None
+
+    def _iterate1_noncollinear_spatial(self,
+                                       wfs: LCAOWaveFunctions,
+                                       H_MM: Matrix) -> None:
+        """Solve non-collinear generalized eigenproblem using spatial L_M.
+
+        Exploits the block-diagonal overlap factor diag(L_M, L_M) to perform
+        L H L^H on the three unique M x M spin blocks (2.67x fewer FLOPs than
+        dense 2M x 2M triangular multiplies) and back-transforms the two
+        M x nbands eigenvector blocks independently.
+        """
+        M = wfs.S_MM.shape[0]
+        N = wfs.nbands
+        L_M = wfs.L_spatial_MM
+        dc = wfs.domain_comm
+
+        if isinstance(wfs.C_nM, MatrixWithNoData):
+            wfs.C_nM = wfs.C_nM.create()
+
+        if wfs.xp is np and H_MM.dtype == np.complex128:
+            L_c = None
+            if dc.rank == 0:
+                L_c = np.ascontiguousarray(L_M.data, dtype=np.complex128)
+                H_data = H_MM.data
+                H00_t = _nc_transform_block_cpu(L_c, H_data[:M, :M])
+                H11_t = _nc_transform_block_cpu(L_c, H_data[M:, M:])
+                H10_t = _nc_transform_block_cpu(L_c, H_data[M:, :M])
+                H_data[:M, :M] = H00_t
+                H_data[M:, M:] = H11_t
+                H_data[M:, :M] = H10_t
+                H_data[:M, M:] = H10_t.T.conj()
+
+            use_elpa = False
+            if dc.size > 1 and LibElpa.have_elpa() and 2 * M >= 512:
+                r, c, b = suggest_blocking(2 * M, dc.size)
+                if r == c and r * c == dc.size:
+                    use_elpa = True
+
+            if use_elpa:
+                H_dist = Matrix(
+                    2 * M, 2 * M, dtype=complex,
+                    dist=(dc, 1, dc.size, 2 * M, 2 * M),
+                    data=H_MM.data if dc.rank == 0 else None)
+                eig_M = H_dist.eigh(scalapack=(dc, r, c, b), limit=N)
+            else:
+                if dc.rank == 0:
+                    eig_M = H_MM.eigh(limit=N)
+                else:
+                    eig_M = np.empty(N, dtype=float)
+                if dc.size > 1:
+                    dc.broadcast(eig_M, 0)
+
+            if dc.rank == 0:
+                wfs.C_nM.data[:, :M] = _nc_backtransform_cpu(
+                    L_c, H_MM.data[:N, :M])
+                wfs.C_nM.data[:, M:] = _nc_backtransform_cpu(
+                    L_c, H_MM.data[:N, M:])
+            if dc.size > 1:
+                dc.broadcast(wfs.C_nM.data, 0)
+            wfs.eig_n = as_np(eig_M[:N])
+            wfs._P_ani = None
+            return
+
+        # GPU (or non-complex128) spatial-L block transform
+        if dc.rank == 0:
+            L_data = L_M.data.astype(H_MM.dtype, copy=False)
+            LH = L_data.T.conj()
+            H_data = H_MM.data
+            H00_t = L_data @ H_data[:M, :M] @ LH
+            H11_t = L_data @ H_data[M:, M:] @ LH
+            H10_t = L_data @ H_data[M:, :M] @ LH
+            H_data[:M, :M] = H00_t
+            H_data[M:, M:] = H11_t
+            H_data[M:, :M] = H10_t
+            H_data[:M, M:] = H10_t.T.conj()
+            eig_M = H_MM.eigh(limit=N)
+            L_conj = L_data.conj()
+            wfs.C_nM.data[:, :M] = H_data[:N, :M] @ L_conj
+            wfs.C_nM.data[:, M:] = H_data[:N, M:] @ L_conj
+        else:
+            eig_M = wfs.xp.empty(N, dtype=float)
+        if dc.size > 1:
+            dc.broadcast(eig_M, 0)
+            dc.broadcast(wfs.C_nM.data, 0)
+        wfs.eig_n = as_np(eig_M[:N])
         wfs._P_ani = None
 
 

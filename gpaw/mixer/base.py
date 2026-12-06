@@ -63,6 +63,7 @@ class BaseMixer:
                                                            relpos_ac,
                                                            atomdist,
                                                            xp=self.xp)
+        self._comp_charge_plan = None
         self._initialize_history_()
 
     def _initialize_history_(self):
@@ -145,6 +146,83 @@ class BaseMixer:
         res_asii += D_asii
         return res_asii
 
+    def _get_comp_charge_plan(self, D_layout: AtomArraysLayout,
+                              density: Density):
+        delta_aiiL = density.delta_aiiL
+        delta0_a = density.delta0_a
+        key = (
+            id(self.atom_layout),
+            id(D_layout),
+            tuple(id(d) for d in delta_aiiL),
+            id(delta0_a),
+            len(delta0_a),
+        )
+        cached = self._comp_charge_plan
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        xp = self.xp
+        ccc_layout = AtomArraysLayout(
+            [delta_iiL.shape[2] for delta_iiL in delta_aiiL],
+            atomdist=self.atom_layout.atomdist,
+            xp=xp)
+
+        # Group local atoms sharing the same PAW setup delta_iiL tensor so
+        # each group runs a single batched FP64 matrix multiplication instead
+        # of per-atom einsum calls.
+        d_ranges = {a: (I1, I2) for a, I1, I2 in D_layout.myindices}
+        grouped: dict[int, list[tuple[int, int, int, int, int]]] = {}
+        delta0_np = np.zeros(ccc_layout.mysize, dtype=float)
+        for a, L1, L2 in ccc_layout.myindices:
+            I1, I2 = d_ranges[a]
+            grouped.setdefault(id(delta_aiiL[a]), []).append(
+                (a, I1, I2, L1, L2))
+            if L2 > L1:
+                delta0_np[L1] = float(delta0_a[a])
+
+        groups = []
+        for entries in grouped.values():
+            a0 = entries[0][0]
+            delta_iiL = delta_aiiL[a0]
+            ni2 = int(delta_iiL.shape[0] * delta_iiL.shape[1])
+            nL = int(delta_iiL.shape[2])
+            delta_2d = xp.ascontiguousarray(
+                xp.asarray(delta_iiL, dtype=float).reshape((ni2, nL)))
+            n_a = len(entries)
+            if n_a == 1:
+                _, I1, I2, L1, L2 = entries[0]
+                groups.append(('contig', I1, I2, L1, L2, 1, ni2, nL, delta_2d))
+            else:
+                # Check if entries form a single contiguous span in both arrays
+                is_contig = all(
+                    entries[k][1] == entries[k - 1][2] and
+                    entries[k][3] == entries[k - 1][4]
+                    for k in range(1, n_a))
+                if is_contig:
+                    I1 = entries[0][1]
+                    I2 = entries[-1][2]
+                    L1 = entries[0][3]
+                    L2 = entries[-1][4]
+                    groups.append(
+                        ('contig', I1, I2, L1, L2, n_a, ni2, nL, delta_2d))
+                else:
+                    d_idx = np.concatenate(
+                        [np.arange(I1, I2, dtype=np.intp)
+                         for _, I1, I2, _, _ in entries])
+                    l_idx = np.concatenate(
+                        [np.arange(L1, L2, dtype=np.intp)
+                         for _, _, _, L1, L2 in entries])
+                    groups.append((
+                        'indexed',
+                        xp.asarray(d_idx),
+                        xp.asarray(l_idx),
+                        0, 0, n_a, ni2, nL, delta_2d))
+
+        delta0_vec = xp.asarray(delta0_np)
+        plan = (ccc_layout, groups, delta0_vec)
+        self._comp_charge_plan = (key, plan)
+        return plan
+
     def add_compensation_charge(self, n_sX: XArray,
                                 D_asii_data: AtomArrays | ArrayND,
                                 density: Density,
@@ -161,12 +239,6 @@ class BaseMixer:
             # Hopefully one day, we will be able to handle this.
             return out
 
-        # Get compensation charge coefficients
-        ccc_asL = AtomArraysLayout(
-            [delta_iiL.shape[2] for delta_iiL in density.delta_aiiL],
-            atomdist=self.atom_layout.atomdist,
-            xp=self.xp).empty(self.ncomponents)
-
         if not isinstance(D_asii_data, AtomArrays):
             D_asii = AtomArrays(layout=self.atom_layout,
                                 dims=self.ncomponents,
@@ -174,15 +246,31 @@ class BaseMixer:
         else:
             D_asii = D_asii_data
 
-        for a, D_sii in D_asii.items():
-            Q_sL = self.xp.einsum('sij, ijL -> sL',
-                                  D_sii.real,
-                                  density.delta_aiiL[a])
-            if add_delta0:
-                # Not important for mixing, and should never be done
-                # for residuals.
-                Q_sL[0][0] += density.delta0_a[a]
-            ccc_asL[a] = Q_sL
+        ccc_layout, groups, delta0_vec = self._get_comp_charge_plan(
+            D_asii.layout, density)
+        ccc_asL = ccc_layout.empty(self.ncomponents)
+
+        ncomp = self.ncomponents
+        if groups:
+            D_data = D_asii.data
+            if np.issubdtype(D_data.dtype, np.complexfloating):
+                D_real = self.xp.ascontiguousarray(D_data.real, dtype=float)
+            else:
+                D_real = D_data
+            Q_data = ccc_asL.data
+            for mode, a1, a2, L1, L2, n_a, ni2, nL, delta_2d in groups:
+                if mode == 'contig':
+                    D_blk = self.xp.ascontiguousarray(
+                        D_real[:, a1:a2]).reshape((ncomp * n_a, ni2))
+                    Q_data[:, L1:L2] = (D_blk @ delta_2d).reshape(
+                        (ncomp, n_a * nL))
+                else:
+                    D_blk = self.xp.ascontiguousarray(
+                        D_real[:, a1]).reshape((ncomp * n_a, ni2))
+                    Q_data[:, a2] = (D_blk @ delta_2d).reshape(
+                        (ncomp, n_a * nL))
+            if add_delta0 and Q_data.shape[1] > 0:
+                Q_data[0] += delta0_vec
 
         # Add compensation charge to output
         self.ghat_aLr.add_to(out, ccc_asL)
@@ -202,6 +290,7 @@ class BaseMixer:
             relpos_ac,
             atomdist,
             xp=self.xp)
+        self._comp_charge_plan = None
         self._initialize_history_()
 
     def reset(self):

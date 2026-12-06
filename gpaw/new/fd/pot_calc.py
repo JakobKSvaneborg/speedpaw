@@ -80,11 +80,21 @@ class FDPotentialCalculator(PotentialCalculator):
     def _interpolate_density(self, nt_sR):
         nt_sr = self.interpolate(nt_sR)
         if not nt_sR.desc.pbc_c.all():
-            Nt1_s = nt_sR.integrate()
-            Nt2_s = nt_sr.integrate()
+            comm = nt_sR.desc.comm
+            if comm is nt_sr.desc.comm and comm.size > 1:
+                Nt1_loc = as_np(nt_sR.integrate(skip_sum=True))
+                Nt2_loc = as_np(nt_sr.integrate(skip_sum=True))
+                buf = np.empty((2, len(Nt1_loc)), dtype=float)
+                buf[0] = Nt1_loc
+                buf[1] = Nt2_loc
+                comm.sum(buf)
+                Nt1_s, Nt2_s = buf[0], buf[1]
+            else:
+                Nt1_s = nt_sR.integrate()
+                Nt2_s = nt_sr.integrate()
             for Nt1, Nt2, nt_r in zips(Nt1_s, Nt2_s, nt_sr):
                 if float(Nt2) > 1e-14:
-                    nt_r.data *= Nt1 / Nt2
+                    nt_r.data *= float(Nt1) / float(Nt2)
         return nt_sr, None, None
 
     @trace
@@ -101,16 +111,30 @@ class FDPotentialCalculator(PotentialCalculator):
 
         charge_r = grid2.empty(xp=self.xp)
         charge_r.data[:] = nt_sr.data[:density.ndensities].sum(axis=0)
-        e_zero = self.vbar_r.integrate(charge_r)
         nt_r = charge_r.copy() if self.extensions else None
 
         ccc_aL = density.calculate_compensation_charge_coefficients()
 
         # Normalize: (LCAO basis functions may extend outside box)
-        comp_charge = (4 * pi)**0.5 * sum(float(ccc_L[0])
-                                          for ccc_L in ccc_aL.values())
-        comp_charge = ccc_aL.layout.atomdist.comm.sum_scalar(comp_charge)
-        pseudo_charge = charge_r.integrate()
+        comp_charge_loc = (4 * pi)**0.5 * sum(float(ccc_L[0])
+                                              for ccc_L in ccc_aL.values())
+        if (grid2.comm is ccc_aL.layout.atomdist.comm and
+                grid2.comm.size > 1):
+            e_zero_loc = float(
+                as_np(self.vbar_r.integrate(charge_r, skip_sum=True)))
+            pseudo_charge_loc = float(
+                as_np(charge_r.integrate(skip_sum=True)))
+            buf = np.array([e_zero_loc, comp_charge_loc, pseudo_charge_loc],
+                           dtype=float)
+            grid2.comm.sum(buf)
+            e_zero = float(buf[0])
+            comp_charge = float(buf[1])
+            pseudo_charge = float(buf[2])
+        else:
+            e_zero = self.vbar_r.integrate(charge_r)
+            comp_charge = ccc_aL.layout.atomdist.comm.sum_scalar(
+                comp_charge_loc)
+            pseudo_charge = charge_r.integrate()
         if abs(pseudo_charge) > 1e-10:
             pc = (-comp_charge
                   - density.charge
