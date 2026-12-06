@@ -395,6 +395,7 @@ def test_w10_hybrids_hse06_gamma_and_multikpt_and_forces():
     si.calc = GPAW(mode={'name': 'pw', 'ecut': 160},
                    xc='HSE06',
                    kpts=(2, 2, 1),
+                   parallel={'gpu': False},
                    convergence=si_conv,
                    txt=None)
     e_si_np = si.get_potential_energy()
@@ -436,9 +437,9 @@ def test_w10_hybrids_hse06_gamma_and_multikpt_and_forces():
             wfs_cp.psit_nX, wfs_cp.P_ani, wfs_cp.spin, out_cp, V_cp,
             wfs_cp.myocc_n, True, wfs_cp.weight)
         assert abs(e2_np - e2_cp) <= 1e-12
-        np.testing.assert_allclose(as_np(out_cp.data), out_np.data,
+        np.testing.assert_allclose(as_np(out_cp.data), as_np(out_np.data),
                                    rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(as_np(V_cp.data), V_np.data,
+        np.testing.assert_allclose(as_np(V_cp.data), as_np(V_np.data),
                                    rtol=1e-12, atol=1e-12)
 
 
