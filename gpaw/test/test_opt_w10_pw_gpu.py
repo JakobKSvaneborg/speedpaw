@@ -761,10 +761,10 @@ def test_w10_gpu_mgga_fused_kernel_dispatch(monkeypatch, dtype):
                 out_arr.dtype, copy=False)
             if name == 'gpaw_pw_mgga_accum':
                 dispatched['accum'] += 1
-                out_arr._data += scaled
+                out_arr += cp.asarray(scaled)
             else:
                 dispatched['overwrite'] += 1
-                out_arr._data[:] = scaled
+                out_arr[:] = cp.asarray(scaled)
 
         return _run
 

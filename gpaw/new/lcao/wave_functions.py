@@ -1182,7 +1182,7 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     pbc_cur.fft(plan=fft_plan, out=psit_nG[n1:n2])
                 else:
                     psit_cur.fft(plan=fft_plan, out=psit_nG[n1:n2])
-            return psit_nG.to_xp(self.xp)
+            return psit_nG if psit_nG.xp is self.xp else psit_nG.to_xp(self.xp)
 
         psit_nsG = pw.empty((nbands, 2), self.band_comm, xp=work_xp)
         B = max(min(mynbands, max(1, b_cap // 2)), 1)
@@ -1215,7 +1215,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                 pbc_cur.fft(plan=fft_plan, out=psit_nsG[n1:n2])
             else:
                 psit_cur.fft(plan=fft_plan, out=psit_nsG[n1:n2])
-        return psit_nsG.to_xp(self.xp)
+        return (psit_nsG if psit_nsG.xp is self.xp
+                else psit_nsG.to_xp(self.xp))
 
     def to_uniform_grid(self, n1, n2):
         nbands = n2 - n1
@@ -1236,9 +1237,9 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                     work_xp.ascontiguousarray(
                         C_loc.reshape((2 * nb_loc, M2 // 2))),
                     out_view, self.q)
-            return psit_nR.to_xp(self.xp)
+            return psit_nR if psit_nR.xp is self.xp else psit_nR.to_xp(self.xp)
         psit_nR = grid.zeros(nbands, self.band_comm, xp=work_xp)
         if len(C_loc) > 0:
             self.basis.lcao_to_grid(
                 C_loc, psit_nR.data[:len(C_loc)], self.q)
-        return psit_nR.to_xp(self.xp)
+        return psit_nR if psit_nR.xp is self.xp else psit_nR.to_xp(self.xp)

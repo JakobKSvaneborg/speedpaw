@@ -483,7 +483,7 @@ PyObject * NewLFCObject(PyObject *obj, PyObject *args)
     return NULL;
 
 #ifdef GPAW_GPU
-  self->use_gpu = use_gpu;
+  self->use_gpu = false;
 #endif
   self->plan_cache = nullptr;
   self->dv = dv;
@@ -570,7 +570,10 @@ PyObject * NewLFCObject(PyObject *obj, PyObject *args)
 
 #ifdef GPAW_GPU
   if (use_gpu) {
-    NewLFCObject_gpu(self, args);
+    if (NewLFCObject_gpu(self, args) == NULL) {
+      Py_DECREF(self);
+      return NULL;
+    }
   }
 #endif
   return (PyObject*)self;

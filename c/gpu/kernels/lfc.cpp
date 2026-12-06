@@ -164,6 +164,7 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
     self->volume_WMi_gpu = NULL;
     self->WMi_gpu = NULL;
     self->WMimax = 0;
+    self->use_gpu = true;
 
     int nimax = self->nimax;
     int max_k = 0;

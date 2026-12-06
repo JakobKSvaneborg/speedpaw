@@ -13,7 +13,7 @@ from gpaw import GPAW
 from gpaw.core import UGDesc
 from gpaw.core.atom_centered_functions import UGAtomCenteredFunctions
 from gpaw.fd_operators import Laplace
-from gpaw.gpu import cpupy
+from gpaw.gpu import as_np, cpupy
 from gpaw.new.pw.hybrids import (_HYBRID_GPU_RAW_MODULE_SRC,
                                  _get_hybrid_gpu_kernels)
 from gpaw.new.pwfd.move_wfs import (_estimate_fd_acf_bytes,
@@ -417,7 +417,7 @@ def test_w10_hybrids_hse06_gamma_and_multikpt_and_forces():
         wfs_np = next(iter(si.calc.dft.ibzwfs))
         wfs_cp = next(iter(si_cp.calc.dft.ibzwfs))
         for w_n, w_c in zip(si.calc.dft.ibzwfs, si_cp.calc.dft.ibzwfs):
-            w_c.psit_nX.data[:] = cpupy.asarray(w_n.psit_nX.data)
+            w_c.psit_nX.data[:] = w_c.psit_nX.xp.asarray(w_n.psit_nX.data)
             w_c._P_ani = None
         ham_np.update_wave_functions(si.calc.dft.ibzwfs)
         ham_cp.update_wave_functions(si_cp.calc.dft.ibzwfs)
@@ -436,9 +436,9 @@ def test_w10_hybrids_hse06_gamma_and_multikpt_and_forces():
             wfs_cp.psit_nX, wfs_cp.P_ani, wfs_cp.spin, out_cp, V_cp,
             wfs_cp.myocc_n, True, wfs_cp.weight)
         assert abs(e2_np - e2_cp) <= 1e-12
-        np.testing.assert_allclose(out_cp.data._data, out_np.data,
+        np.testing.assert_allclose(as_np(out_cp.data), out_np.data,
                                    rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(V_cp.data._data, V_np.data,
+        np.testing.assert_allclose(as_np(V_cp.data), V_np.data,
                                    rtol=1e-12, atol=1e-12)
 
 
