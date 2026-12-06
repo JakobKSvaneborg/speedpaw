@@ -247,8 +247,9 @@ def test_w10_mock_cusolver_checked_async_status(monkeypatch):
                             diag_mod.OrderedDict())
         monkeypatch.setattr(diag_mod, '_cusolver_eye_cache',
                             diag_mod.OrderedDict())
+        monkeypatch.setattr(diag_mod, '_cusolver_dev_cache_bytes', 0)
         monkeypatch.setattr(diag_mod, '_get_gpu_device_stream_key',
-                            lambda: (0, 1))
+                            lambda: (1, 0, 1))
 
         # 1. Successful invcholesky
         S_dev = _FakeArray(S_np.copy())
@@ -267,15 +268,18 @@ def test_w10_mock_cusolver_checked_async_status(monkeypatch):
         assert np.isfinite(S_dev_fail._a).all()
         force_fail['potrf'] = False
 
-        # 3. Successful xsyevd
+        # 3. Successful xsyevd (also accepts lowercase uplo and rejects bad)
         H_dev = _FakeArray(H_np.copy())
-        w_dev, v_dev, ok_eigh = diag_mod.cusolver_eigh_async(H_dev, 'L')
+        w_dev, v_dev, ok_eigh = diag_mod.cusolver_eigh_async(H_dev, 'l')
         assert bool(ok_eigh) is True
         assert calls['xsyevd'] == 1
         ew_ref, _ = sla.eigh(H_np, lower=True)
         assert np.allclose(w_dev._a, ew_ref, atol=1e-12)
         assert np.allclose(H_np @ v_dev._a, v_dev._a * w_dev._a[None, :],
                            atol=1e-11)
+
+        with pytest.raises(ValueError, match='uplo'):
+            diag_mod.cusolver_eigh_async(H_dev, 'X')
 
         # 4. Failed xsyevd (dev_info != 0) with finite data -> ok_dev False
         force_fail['syevd'] = True
@@ -713,3 +717,128 @@ def test_w10_pw_pbe_and_scan_scf_forces_stress():
         f_scan_gpu = a2_gpu.get_forces()
         assert abs(e_scan - e_scan_gpu) <= 1e-8
         assert np.allclose(f_scan, f_scan_gpu, atol=1e-6)
+
+
+@pytest.mark.parametrize('dtype', [np.complex64, np.complex128])
+def test_w10_gpu_mgga_fused_kernel_dispatch(monkeypatch, dtype):
+    """Confirm iG_vG is C-contiguous, fused GPU MGGA kernel is actually
+    dispatched (not bypassed), and kernel signatures bind float64 coef
+    cleanly for both complex64 and complex128 without an unbound R type."""
+    if world.size > 1:
+        return
+
+    import gpaw.new.pw.hamiltonian as ham_mod
+
+    cell = [6.0, 6.0, 6.0]
+    pw_dtype = np.complex64 if dtype == np.complex64 else np.complex128
+    grid = UGDesc(size=[12, 12, 12], cell=cell)
+    pw = PWDesc(ecut=12.0, cell=cell, dtype=pw_dtype, kpt=[0.1, 0.2, 0.3])
+    ham = PWHamiltonian(grid, pw_dtype, xp=cp)
+
+    _, Q_G, iG_vG = ham._get_mgga_pw_data(pw, (12, 12, 12), dtype, cp)
+    assert iG_vG.flags.c_contiguous
+    assert iG_vG.dtype == dtype
+
+    # Capture ElementwiseKernel construction and execute Python equivalent
+    captured_specs: list[tuple[str, str, str, str]] = []
+    dispatched = {'accum': 0, 'overwrite': 0}
+
+    def _fake_ew_kernel(in_params, out_params, operation, name):
+        captured_specs.append((in_params, out_params, operation, name))
+        # Verify no unbound scalar type 'R' in signature
+        assert 'R coef' not in in_params
+        assert 'float64 coef' in in_params
+        assert 'static_cast<typename C::value_type>(coef)' in operation
+
+        def _run(tmp_q, q_g, ig_v, ny, ng, nq, coef, out_arr):
+            tq = as_np(tmp_q).reshape((3, ny, nq))
+            qg = as_np(q_g)
+            ig = as_np(ig_v)
+            acc = (tq[0][:, qg] * ig[0][None, :] +
+                   tq[1][:, qg] * ig[1][None, :] +
+                   tq[2][:, qg] * ig[2][None, :])
+            scaled = (acc * np.asarray(coef, dtype=out_arr.real.dtype)).astype(
+                out_arr.dtype, copy=False)
+            if name == 'gpaw_pw_mgga_accum':
+                dispatched['accum'] += 1
+                out_arr._data += scaled
+            else:
+                dispatched['overwrite'] += 1
+                out_arr._data[:] = scaled
+
+        return _run
+
+    monkeypatch.setattr(ham_mod, '_GPU_PW_MGGA_ACCUM_KERNEL', None)
+    monkeypatch.setattr(ham_mod, '_GPU_PW_MGGA_OVERWRITE_KERNEL', None)
+    monkeypatch.setattr(ham_mod, 'cupy_is_fake', False)
+    monkeypatch.setattr(ham_mod, 'cpupy', object())
+    monkeypatch.setattr(cp, 'ElementwiseKernel', _fake_ew_kernel,
+                        raising=False)
+
+    rng = np.random.default_rng(55)
+    dedtaut = grid.empty(xp=cp)
+    dedtaut.data[:] = cp.asarray(rng.standard_normal(dedtaut.data.shape))
+    psit = pw.empty(3, xp=cp)
+    psit.data[:] = cp.asarray(
+        (rng.standard_normal(psit.data.shape) +
+         1j * rng.standard_normal(psit.data.shape)).astype(dtype))
+    out_fused = pw.zeros(3, xp=cp)
+    ham.apply_mgga(dedtaut, psit, out_fused)
+    assert dispatched['accum'] > 0
+
+    # Compare against CPU reference
+    ham_np = PWHamiltonian(grid, pw_dtype, xp=np)
+    out_np = pw.zeros(3, xp=np)
+    ham_np.apply_mgga(
+        grid.from_data(as_np(dedtaut.data).copy()),
+        pw.from_data(as_np(psit.data).copy()),
+        out_np)
+    tol = 1e-5 if dtype == np.complex64 else 1e-12
+    assert np.allclose(as_np(out_fused.data), out_np.data, atol=tol, rtol=tol)
+
+
+def test_w10_ppcg_single_rank_failure_no_deadlock(monkeypatch):
+    """MPI-4 regression: a rank-local PPCG eigensolve failure on ONE band rank
+    must be reduced collectively so all ranks exit cleanly without hanging."""
+    if world.size < 2:
+        pytest.skip('Requires MPI world.size >= 2')
+
+    atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.74]],
+                  cell=[5.0, 5.0, 5.0], pbc=True)
+    # Use band=2 (and domain=world.size//2) to exercise both comms
+    band_ranks = 2
+    domain_ranks = max(1, world.size // band_ranks)
+    atoms.calc = GPAW(
+        mode=PW(150),
+        xc='PBE',
+        nbands=8,
+        eigensolver={'name': 'ppcg', 'niter': 3, 'min_niter': 1},
+        parallel={'band': band_ranks, 'domain': domain_ranks},
+        maxiter=2,
+        txt=None)
+
+    orig_eigh = Matrix.eigh
+    injected = {'done': False}
+
+    def _inject_rank0_nan(self, S=None, **kwargs):
+        res = orig_eigh(self, S=S, **kwargs)
+        # On rank 0 only, during the first PPCG block generalized eigh,
+        # poison eigenvectors with NaN so only rank 0 triggers
+        # break_after_update = True locally.
+        if (S is not None and world.rank == 0 and
+                not injected['done'] and self.dist.comm.size == 1):
+            injected['done'] = True
+            self.data[:] = np.nan
+        return res
+
+    monkeypatch.setattr(Matrix, 'eigh', _inject_rank0_nan)
+
+    # Must complete without MPI deadlock across all ranks!
+    from gpaw import KohnShamConvergenceError
+    try:
+        atoms.get_potential_energy()
+    except KohnShamConvergenceError:
+        pass
+    world.barrier()
+    if world.rank == 0:
+        assert injected['done'] is True

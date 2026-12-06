@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass
+import threading
 from typing import TYPE_CHECKING
 from warnings import warn
 
@@ -22,20 +23,60 @@ if TYPE_CHECKING:
 _CUSOLVER_DEV_WORK_MAX_BYTES = 64 * 1024 * 1024
 _CUSOLVER_HOST_WORK_MAX_BYTES = 16 * 1024 * 1024
 _CUSOLVER_EYE_MAX_BYTES = 16 * 1024 * 1024
+_CUSOLVER_TOTAL_DEV_MAX_BYTES = 256 * 1024 * 1024
 _CUSOLVER_CACHE_MAX_STREAMS = 8
 _CUSOLVER_EYE_MAX_ENTRIES = 8
 
-_cusolver_stream_cache: OrderedDict[tuple[int, int], dict[str, object]] = (
-    OrderedDict())
-_cusolver_eye_cache: OrderedDict[tuple[int, int, int, np.dtype], object] = (
-    OrderedDict())
+_cusolver_cache_lock = threading.Lock()
+_cusolver_dev_cache_bytes = 0
+_cusolver_stream_cache: OrderedDict[
+    tuple[int, int, int], dict[str, object]] = OrderedDict()
+_cusolver_eye_cache: OrderedDict[
+    tuple[int, int, int, int, np.dtype], object] = OrderedDict()
 _cpx_linalg_mod = None
 _cusolver_mods = None
 
 
-def _get_gpu_device_stream_key() -> tuple[int, int]:
+def _buf_nbytes(buf) -> int:
+    if hasattr(buf, 'nbytes'):
+        return int(buf.nbytes)
+    return int(buf.size) * np.dtype(buf.dtype).itemsize
+
+
+def _entry_dev_bytes(entry: dict[str, object]) -> int:
+    total = 0
+    for k in ('potrf_work', 'syevd_work_dev'):
+        b = entry.get(k)
+        if b is not None:
+            total += _buf_nbytes(b)
+    return total
+
+
+def _evict_cusolver_dev_cache_locked(needed: int,
+                                     keep_stream_key=None) -> None:
+    global _cusolver_dev_cache_bytes
+    while (_cusolver_dev_cache_bytes + needed > _CUSOLVER_TOTAL_DEV_MAX_BYTES
+           and _cusolver_eye_cache):
+        _, old_eye = _cusolver_eye_cache.popitem(last=False)
+        _cusolver_dev_cache_bytes = max(
+            0, _cusolver_dev_cache_bytes - _buf_nbytes(old_eye))
+    if _cusolver_dev_cache_bytes + needed <= _CUSOLVER_TOTAL_DEV_MAX_BYTES:
+        return
+    for old_key in list(_cusolver_stream_cache.keys()):
+        if old_key == keep_stream_key:
+            continue
+        old_entry = _cusolver_stream_cache.pop(old_key)
+        _cusolver_dev_cache_bytes = max(
+            0, _cusolver_dev_cache_bytes - _entry_dev_bytes(old_entry))
+        if (_cusolver_dev_cache_bytes + needed <=
+                _CUSOLVER_TOTAL_DEV_MAX_BYTES):
+            break
+
+
+def _get_gpu_device_stream_key() -> tuple[int, int, int]:
+    tid = threading.get_ident()
     if cupy_is_fake or not hasattr(cp, 'cuda'):
-        return (-1, 0)
+        return (tid, -1, 0)
     try:
         dev = int(cp.cuda.runtime.getDevice())
     except Exception:
@@ -44,60 +85,91 @@ def _get_gpu_device_stream_key() -> tuple[int, int]:
         stream_ptr = int(cp.cuda.get_current_stream().ptr)
     except Exception:
         stream_ptr = 0
-    return (dev, stream_ptr)
+    return (tid, dev, stream_ptr)
 
 
-def _get_cusolver_stream_cache() -> dict[str, object]:
+def _get_cusolver_stream_cache() -> tuple[tuple[int, int, int],
+                                          dict[str, object]]:
+    global _cusolver_dev_cache_bytes
     key = _get_gpu_device_stream_key()
-    entry = _cusolver_stream_cache.get(key)
-    if entry is None:
-        entry = {'dev_info': cp.empty(1, dtype=np.int32)}
-        _cusolver_stream_cache[key] = entry
-        while len(_cusolver_stream_cache) > _CUSOLVER_CACHE_MAX_STREAMS:
-            _cusolver_stream_cache.popitem(last=False)
-    else:
-        _cusolver_stream_cache.move_to_end(key)
-    return entry
+    with _cusolver_cache_lock:
+        entry = _cusolver_stream_cache.get(key)
+        if entry is None:
+            entry = {'dev_info': cp.empty(1, dtype=np.int32)}
+            _cusolver_stream_cache[key] = entry
+            while len(_cusolver_stream_cache) > _CUSOLVER_CACHE_MAX_STREAMS:
+                _, old_entry = _cusolver_stream_cache.popitem(last=False)
+                _cusolver_dev_cache_bytes = max(
+                    0, _cusolver_dev_cache_bytes - _entry_dev_bytes(old_entry))
+        else:
+            _cusolver_stream_cache.move_to_end(key)
+    return key, entry
 
 
-def _get_cusolver_work_dev(cache: dict[str, object], key: str,
+def _get_cusolver_work_dev(stream_key: tuple[int, int, int],
+                           cache: dict[str, object], key: str,
                            nbytes: int):
+    global _cusolver_dev_cache_bytes
     need = max(1, int(nbytes))
-    buf = cache.get(key)
-    if buf is not None and buf.size >= need:
-        return buf[:need]
+    with _cusolver_cache_lock:
+        buf = cache.get(key)
+        if buf is not None and buf.size >= need:
+            return buf[:need]
     new_buf = cp.empty(need, dtype=np.int8)
     if need <= _CUSOLVER_DEV_WORK_MAX_BYTES:
-        cache[key] = new_buf
+        with _cusolver_cache_lock:
+            old_buf = cache.get(key)
+            old_bytes = _buf_nbytes(old_buf) if old_buf is not None else 0
+            delta = need - old_bytes
+            if delta > 0:
+                _evict_cusolver_dev_cache_locked(
+                    delta, keep_stream_key=stream_key)
+            if (_cusolver_dev_cache_bytes + delta <=
+                    _CUSOLVER_TOTAL_DEV_MAX_BYTES):
+                cache[key] = new_buf
+                _cusolver_dev_cache_bytes = max(
+                    0, _cusolver_dev_cache_bytes + delta)
     return new_buf
 
 
 def _get_cusolver_work_host(cache: dict[str, object], key: str,
                             nbytes: int) -> np.ndarray:
     need = max(1, int(nbytes))
-    buf = cache.get(key)
-    if buf is not None and buf.size >= need:
-        return buf[:need]
+    with _cusolver_cache_lock:
+        buf = cache.get(key)
+        if buf is not None and buf.size >= need:
+            return buf[:need]
     new_buf = np.empty(need, dtype=np.int8)
     if need <= _CUSOLVER_HOST_WORK_MAX_BYTES:
-        cache[key] = new_buf
+        with _cusolver_cache_lock:
+            cache[key] = new_buf
     return new_buf
 
 
 def _get_cusolver_eye(m: int, dtype):
+    global _cusolver_dev_cache_bytes
     dt = np.dtype(dtype)
-    if m * m * dt.itemsize > _CUSOLVER_EYE_MAX_BYTES:
+    need_bytes = m * m * dt.itemsize
+    if need_bytes > _CUSOLVER_EYE_MAX_BYTES:
         return cp.eye(m, dtype=dt)
-    dev, stream_ptr = _get_gpu_device_stream_key()
-    key = (dev, stream_ptr, m, dt)
-    eye = _cusolver_eye_cache.get(key)
-    if eye is None:
-        eye = cp.eye(m, dtype=dt)
-        _cusolver_eye_cache[key] = eye
-        while len(_cusolver_eye_cache) > _CUSOLVER_EYE_MAX_ENTRIES:
-            _cusolver_eye_cache.popitem(last=False)
-    else:
-        _cusolver_eye_cache.move_to_end(key)
+    tid, dev, stream_ptr = _get_gpu_device_stream_key()
+    key = (tid, dev, stream_ptr, m, dt)
+    with _cusolver_cache_lock:
+        eye = _cusolver_eye_cache.get(key)
+        if eye is not None:
+            _cusolver_eye_cache.move_to_end(key)
+            return eye
+    eye = cp.eye(m, dtype=dt)
+    with _cusolver_cache_lock:
+        _evict_cusolver_dev_cache_locked(need_bytes)
+        if (_cusolver_dev_cache_bytes + need_bytes <=
+                _CUSOLVER_TOTAL_DEV_MAX_BYTES):
+            _cusolver_eye_cache[key] = eye
+            _cusolver_dev_cache_bytes += need_bytes
+            while len(_cusolver_eye_cache) > _CUSOLVER_EYE_MAX_ENTRIES:
+                _, old_eye = _cusolver_eye_cache.popitem(last=False)
+                _cusolver_dev_cache_bytes = max(
+                    0, _cusolver_dev_cache_bytes - _buf_nbytes(old_eye))
     return eye
 
 
@@ -166,14 +238,14 @@ def cusolver_potrf_checked_async(mat):
         x = cp.array(mat, dtype=dt, order='C', copy=True)
         ok_dev = cp.isfinite(x).all()
         handle = cp_device.get_cusolver_handle()
-        cache = _get_cusolver_stream_cache()
+        stream_key, cache = _get_cusolver_stream_cache()
         dev_info = cache['dev_info']
         # C-contiguous x viewed as Fortran-order is x^T; FILL_MODE_UPPER reads
         # and overwrites the lower triangle of C-order x with L (L @ L^H = x).
         buffersize = int(potrf_bufferSize(
             handle, cublas.CUBLAS_FILL_MODE_UPPER, n, x.data.ptr, n))
         work = _get_cusolver_work_dev(
-            cache, 'potrf_work', max(1, buffersize) * dt.itemsize)
+            stream_key, cache, 'potrf_work', max(1, buffersize) * dt.itemsize)
         potrf(handle, cublas.CUBLAS_FILL_MODE_UPPER, n, x.data.ptr, n,
               work.data.ptr, buffersize, dev_info.data.ptr)
         L_nn = cp.tril(x)
@@ -224,6 +296,9 @@ def cusolver_eigh_async(mat, uplo: str = 'L', overwrite_a: bool = False):
     ``cp.linalg.eigh``), and ``ok_dev`` a 0-d device bool combining
     ``dev_info == 0`` and finiteness checks. Performs zero host sync.
     """
+    uplo_u = uplo.upper()
+    if uplo_u not in ('L', 'U'):
+        raise ValueError(f"uplo must be 'L' or 'U', got {uplo!r}")
     m = mat.shape[0]
     dt = np.dtype(mat.dtype)
     rdt = np.dtype(as_real_dtype(dt))
@@ -241,9 +316,9 @@ def cusolver_eigh_async(mat, uplo: str = 'L', overwrite_a: bool = False):
         v = cp.array(mat, dtype=dt, order='F', copy=not overwrite_a)
         w = cp.empty(m, dtype=rdt)
         handle = cp_device.get_cusolver_handle()
-        cache = _get_cusolver_stream_cache()
+        stream_key, cache = _get_cusolver_stream_cache()
         dev_info = cache['dev_info']
-        uplo_code = (cublas.CUBLAS_FILL_MODE_LOWER if uplo == 'L'
+        uplo_code = (cublas.CUBLAS_FILL_MODE_LOWER if uplo_u == 'L'
                      else cublas.CUBLAS_FILL_MODE_UPPER)
         jobz = cusolver.CUSOLVER_EIG_MODE_VECTOR
         type_v = to_cuda_dtype(dt)
@@ -254,7 +329,7 @@ def cusolver_eigh_async(mat, uplo: str = 'L', overwrite_a: bool = False):
                 handle, params, jobz, uplo_code, m,
                 type_v, v.data.ptr, m, type_w, w.data.ptr, type_v)
             work_dev = _get_cusolver_work_dev(
-                cache, 'syevd_work_dev', int(work_dev_size))
+                stream_key, cache, 'syevd_work_dev', int(work_dev_size))
             work_host = _get_cusolver_work_host(
                 cache, 'syevd_work_host', int(work_host_size))
             cusolver.xsyevd(
@@ -269,7 +344,11 @@ def cusolver_eigh_async(mat, uplo: str = 'L', overwrite_a: bool = False):
                   cp.isfinite(w).all() & cp.isfinite(v).all())
         return w, v, ok_dev
 
-    w, v = cp.linalg.eigh(mat, uplo)
+    if hasattr(cupyx, 'errstate'):
+        with cupyx.errstate(linalg='raise'):
+            w, v = cp.linalg.eigh(mat, uplo_u)
+    else:
+        w, v = cp.linalg.eigh(mat, uplo_u)
     ok_dev = cp.isfinite(w).all() & cp.isfinite(v).all()
     return w, v, ok_dev
 

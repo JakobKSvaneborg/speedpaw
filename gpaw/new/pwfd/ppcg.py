@@ -1108,6 +1108,14 @@ class PPCG(PWFDEigensolver):
             else:
                 wfs.myeig_n[:] = new_eigs_n
             wfs.orthonormalized = False
+            if (self.allow_dynamic_breakout and i < self.niter - 1 and
+                    (band_comm.size > 1 or domain_comm.size > 1)):
+                local_break = 1 if break_after_update else 0
+                if domain_comm.size > 1:
+                    local_break = int(domain_comm.max_scalar(local_break))
+                if band_comm.size > 1:
+                    local_break = int(band_comm.max_scalar(local_break))
+                break_after_update = bool(local_break)
             if (self.allow_dynamic_breakout and break_after_update) or \
                     i >= self.niter - 1:
                 break

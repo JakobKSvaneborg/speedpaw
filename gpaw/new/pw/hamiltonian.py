@@ -31,7 +31,7 @@ def _get_gpu_pw_mgga_accum_kernel():
     if _GPU_PW_MGGA_ACCUM_KERNEL is None:
         _GPU_PW_MGGA_ACCUM_KERNEL = cp.ElementwiseKernel(
             'raw C tmp_q, raw int32 q_g, raw C ig_v, '
-            'int64 ny, int64 ng, int64 nq, R coef',
+            'int64 ny, int64 ng, int64 nq, float64 coef',
             'C out',
             'const long long b = i / ng;'
             'const long long g = i - b * ng;'
@@ -41,7 +41,7 @@ def _get_gpu_pw_mgga_accum_kernel():
             'const C acc = tmp_q[base] * ig_v[g]'
             ' + tmp_q[base + stride] * ig_v[ng + g]'
             ' + tmp_q[base + 2 * stride] * ig_v[2 * ng + g];'
-            'out = out + acc * coef;',
+            'out = out + acc * static_cast<typename C::value_type>(coef);',
             'gpaw_pw_mgga_accum')
     return _GPU_PW_MGGA_ACCUM_KERNEL
 
@@ -51,7 +51,7 @@ def _get_gpu_pw_mgga_overwrite_kernel():
     if _GPU_PW_MGGA_OVERWRITE_KERNEL is None:
         _GPU_PW_MGGA_OVERWRITE_KERNEL = cp.ElementwiseKernel(
             'raw C tmp_q, raw int32 q_g, raw C ig_v, '
-            'int64 ny, int64 ng, int64 nq, R coef',
+            'int64 ny, int64 ng, int64 nq, float64 coef',
             'C out',
             'const long long b = i / ng;'
             'const long long g = i - b * ng;'
@@ -61,7 +61,7 @@ def _get_gpu_pw_mgga_overwrite_kernel():
             'const C acc = tmp_q[base] * ig_v[g]'
             ' + tmp_q[base + stride] * ig_v[ng + g]'
             ' + tmp_q[base + 2 * stride] * ig_v[2 * ng + g];'
-            'out = acc * coef;',
+            'out = acc * static_cast<typename C::value_type>(coef);',
             'gpaw_pw_mgga_overwrite')
     return _GPU_PW_MGGA_OVERWRITE_KERNEL
 
@@ -266,7 +266,8 @@ class PWHamiltonian(Hamiltonian):
             pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
             Q_G = pw_local.indices(q_shape, gpu=(xp is not np))
             Gplusk1_Gv = pw_local.reciprocal_vectors(xp)
-            iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=data_dtype)
+            iG_vG = xp.ascontiguousarray(
+                xp.asarray(1j * Gplusk1_Gv.T, dtype=data_dtype))
             cached = (pw_local, Q_G, iG_vG)
             self._mgga_pw_cache[key] = cached
             if len(self._mgga_pw_cache) > _PW_CACHE_MAXSIZE:
@@ -492,7 +493,7 @@ class PWHamiltonian(Hamiltonian):
         if np.isrealobj(dedtaut_data):
             tmp_rdtype = as_real_dtype(mgga_plan.tmp_R.dtype)
             if dedtaut_data.dtype != tmp_rdtype:
-                dedtaut_data = dedtaut_data.astype(tmp_rdtype, copy=False)
+                dedtaut_data = dedtaut_data.astype(tmp_rdtype)
 
         pw_local, Q_G, iG_vG = self._get_mgga_pw_data(
             pw, mgga_plan.tmp_Q.shape[-3:], psit_nG.data.dtype, xp)
@@ -506,7 +507,7 @@ class PWHamiltonian(Hamiltonian):
 
         use_gpu_mgga_fused = (
             xp is not np and xp is not cpupy and not cupy_is_fake and
-            Q_G.dtype == xp.int32 and
+            Q_G.dtype == np.int32 and
             Q_G.flags.c_contiguous and
             iG_vG.flags.c_contiguous)
 
@@ -532,6 +533,7 @@ class PWHamiltonian(Hamiltonian):
                         tmp_Q_slice.flags.c_contiguous and
                         out_slice.flags.c_contiguous and
                         tmp_Q_slice.dtype == out_slice.dtype and
+                        iG_vG.dtype == out_slice.dtype and
                         out_slice.size > 0):
                     nQ = tmp_Q_slice.size // ny3
                     _get_gpu_pw_mgga_accum_kernel()(
@@ -615,6 +617,7 @@ class PWHamiltonian(Hamiltonian):
                     tmp_Q_slice.flags.c_contiguous and
                     psit_yG.data.flags.c_contiguous and
                     tmp_Q_slice.dtype == psit_yG.data.dtype and
+                    iG_vG.dtype == psit_yG.data.dtype and
                     psit_yG.data.size > 0):
                 nQ = tmp_Q_slice.size // ny3
                 _get_gpu_pw_mgga_overwrite_kernel()(

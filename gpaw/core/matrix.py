@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import threading
 from types import ModuleType
 from typing import Literal, overload
 
@@ -43,13 +44,63 @@ def _tril_mask(xp, n: int):
     return xp.tri(n, k=-1, dtype=bool)
 
 
+_TRIL_TRIU_CACHE_MAX_N = 512
+_PACKED_PINNED_MAX_BYTES = 16 * 1024 * 1024
+_packed_pinned_tls = threading.local()
+
+
+def _get_thread_pinned_staging(shape, dtype, slot: int) -> np.ndarray:
+    """Thread-local bounded pinned host staging buffer (zero cross-thread
+    aliasing)."""
+    dt = np.dtype(dtype)
+    count = 1
+    for s in shape:
+        count *= int(s)
+    nbytes = count * dt.itemsize
+    if nbytes == 0:
+        return np.empty(shape, dtype=dt)
+    if nbytes > _PACKED_PINNED_MAX_BYTES:
+        return np.empty(shape, dtype=dt)
+    slots = getattr(_packed_pinned_tls, 'slots', None)
+    if slots is None:
+        slots = [[None, None, 0, False], [None, None, 0, False]]
+        _packed_pinned_tls.slots = slots
+    entry = slots[slot]
+    use_pinned = not cupy_is_fake and hasattr(cp, 'cuda')
+    if entry[1] is None or entry[2] < nbytes or entry[3] != use_pinned:
+        if use_pinned:
+            try:
+                mem = cp.cuda.alloc_pinned_memory(nbytes)
+                raw = np.frombuffer(mem, dtype=np.uint8, count=nbytes)
+                entry[:] = [mem, raw, nbytes, True]
+            except Exception:
+                raw = np.empty(nbytes, dtype=np.uint8)
+                entry[:] = [None, raw, nbytes, False]
+        else:
+            raw = np.empty(nbytes, dtype=np.uint8)
+            entry[:] = [None, raw, nbytes, False]
+    return entry[1][:nbytes].view(dt).reshape(shape)
+
+
 @lru_cache(maxsize=64)
+def _tril_indices_cpu_cached(n: int):
+    return np.tril_indices(n)
+
+
 def _tril_indices_cpu(n: int):
+    if n <= _TRIL_TRIU_CACHE_MAX_N:
+        return _tril_indices_cpu_cached(n)
     return np.tril_indices(n)
 
 
 @lru_cache(maxsize=64)
+def _triu_indices_cpu_cached(n: int):
+    return np.triu_indices(n, 1)
+
+
 def _triu_indices_cpu(n: int):
+    if n <= _TRIL_TRIU_CACHE_MAX_N:
+        return _triu_indices_cpu_cached(n)
     return np.triu_indices(n, 1)
 
 
@@ -1830,7 +1881,7 @@ def solve_generalized_eigh_packed_cpu(
         pack_dev[0] = H_bb
         pack_dev[1] = S_bb
 
-    hs_host = get_pinned_staging_buffer((2, nblocks, nblocks), dt, slot=0)
+    hs_host = _get_thread_pinned_staging((2, nblocks, nblocks), dt, slot=0)
     copy_to_host_buffer(pack_dev, hs_host)
     h_host = hs_host[0]
     s_host = hs_host[1]
@@ -1921,7 +1972,7 @@ def solve_generalized_eigh_packed_cpu(
     if not ok:
         return eig_b, None, eff_nblocks, False
 
-    c_host = get_pinned_staging_buffer((block, eff_nblocks), out_dt, slot=1)
+    c_host = _get_thread_pinned_staging((block, eff_nblocks), out_dt, slot=1)
     c_host[:] = cmin_raw
     need_c = block * eff_nblocks
     if (cmin_dev_buf is not None and
