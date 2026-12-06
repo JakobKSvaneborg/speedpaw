@@ -135,6 +135,39 @@ struct CalculatePotentialMatrixArrays
     int64_t ncols;
 };
 
+template<typename T>
+struct CalculatePotentialMatricesArrays
+{
+    const T* GPAW_RESTRICT vt_G;
+    T* GPAW_RESTRICT V_xMN;
+    const int32_t* GPAW_RESTRICT x_i;
+    const int32_t* GPAW_RESTRICT x_map;
+    int64_t n_x_out;
+    int64_t n_x_map;
+    int64_t mu_start;
+    int64_t mu_end;
+    int64_t ncols;
+    int64_t xstride;
+};
+
+template<typename T>
+struct ConstructDensityXArrays
+{
+    T* GPAW_RESTRICT nt_cG;
+    const T* GPAW_RESTRICT rho_cxMM;
+    const int32_t* GPAW_RESTRICT x_i;
+    const int32_t* GPAW_RESTRICT x_map;
+    int64_t n_x_out;
+    int64_t n_x_map;
+    int64_t mu_start;
+    int64_t mu_end;
+    int64_t ncols;
+    int64_t xstride;
+    int64_t rho_cstride;
+    int64_t nt_cstride;
+    int32_t ncomp;
+};
+
 // Helpers for computing spherical harmonics
 struct SphericalHarmonicStatics
 {
@@ -266,25 +299,30 @@ namespace LFCKernelUtils
      *                  Only the first (2*l + 1) elements will be written to.
      */
     template<typename T>
-    __device__ void evaluate_phi(int64_t phi_idx, const GpuVec3<T>& xyz, const PhiDataGpu& phi_data,
+    __device__ bool evaluate_phi(int64_t phi_idx, const GpuVec3<T>& xyz, const PhiDataGpu& phi_data,
         const LFCGpuSpline* GPAW_RESTRICT splines, T (&out_phi_m)[SphericalHarmonicStatics::OUT_ARRAY_SIZE])
     {
         const GpuVec3<double>& phi_pos = phi_data.position_iv[phi_idx];
-        const uint8_t l = phi_data.l_i[phi_idx];
-        const int64_t spline_idx = phi_data.spline_idx_i[phi_idx];
 
-        const auto& spline = splines[spline_idx];
-
-        // Find distance from the phi center, then evaluate phi(x)
+        // Find distance from the phi center; early-exit if outside spline cutoff
         const T dx = xyz.x - static_cast<T>(phi_pos.x);
         const T dy = xyz.y - static_cast<T>(phi_pos.y);
         const T dz = xyz.z - static_cast<T>(phi_pos.z);
         const T distance_sq = dx*dx + dy*dy + dz*dz;
-        const T distance = sqrt(distance_sq);
+        if (distance_sq >= static_cast<T>(phi_data.rcut_sq_i[phi_idx]))
+        {
+            return false;
+        }
 
+        const uint8_t l = phi_data.l_i[phi_idx];
+        const int64_t spline_idx = phi_data.spline_idx_i[phi_idx];
+        const auto& spline = splines[spline_idx];
+
+        const T distance = sqrt(distance_sq);
         const T spline_val = spline.evaluate(distance);
 
         SphericalHarmonicStatics::fr_times_Ylm(l, spline_val, dx, dy, dz, distance_sq, out_phi_m);
+        return true;
     }
 };
 
@@ -321,9 +359,11 @@ __global__ void add_to_density_kernel(AddToDensityArrays<T> arrays, const LFCGpu
         for (int64_t j = j_begin; j < j_end; ++j)
         {
             const int64_t phi_idx = blocks.all_blocks_phi_idx_j[j];
+            if (!LFCKernelUtils::evaluate_phi<T>(phi_idx, thread_coords.xyz, phi, splines, phi_m))
+            {
+                continue;
+            }
             const uint8_t l = phi.l_i[phi_idx];
-            LFCKernelUtils::evaluate_phi<T>(phi_idx, thread_coords.xyz, phi, splines, phi_m);
-
             const int64_t first_mu = phi.first_mu_i[phi_idx];
 
             const int32_t num_m = 2*l + 1;
@@ -365,36 +405,46 @@ __global__ void construct_density_kernel(ConstructDensityArrays<T> arrays, const
         const int64_t phi_idx_r = blocks.all_blocks_phi_idx_j[j_r];
         const uint8_t l_r = phi.l_i[phi_idx_r];
         const int64_t first_mu_r = phi.first_mu_i[phi_idx_r];
+        const int32_t m_max = 2*l_r + 1;
+        if (first_mu_r >= arrays.mu_end || first_mu_r + m_max <= arrays.mu_start)
+        {
+            continue;
+        }
         T phi_r_m[SphericalHarmonicStatics::OUT_ARRAY_SIZE];
-        LFCKernelUtils::evaluate_phi<T>(phi_idx_r, thread_coords.xyz, phi, splines, phi_r_m);
+        if (!LFCKernelUtils::evaluate_phi<T>(phi_idx_r, thread_coords.xyz, phi, splines, phi_r_m))
+        {
+            continue;
+        }
 
         // phi_s loop
         for (int64_t j_s = j_begin; j_s < j_end; ++j_s)
         {
             const int64_t phi_idx_s = blocks.all_blocks_phi_idx_j[j_s];
+            T phi_s_n[SphericalHarmonicStatics::OUT_ARRAY_SIZE];
+            if (!LFCKernelUtils::evaluate_phi<T>(phi_idx_s, thread_coords.xyz, phi, splines, phi_s_n))
+            {
+                continue;
+            }
             const uint8_t l_s = phi.l_i[phi_idx_s];
             const int64_t first_mu_s = phi.first_mu_i[phi_idx_s];
-            T phi_s_n[SphericalHarmonicStatics::OUT_ARRAY_SIZE];
-            LFCKernelUtils::evaluate_phi<T>(phi_idx_s, thread_coords.xyz, phi, splines, phi_s_n);
-
-            // TODO can we do just mu <= nu and symmetrize?
+            const int32_t n_max = 2*l_s + 1;
 
             // Compute phi_r(x) * rho_rs * phi_s(x)
-            for (int32_t m = 0; m < 2*l_r + 1; ++m)
+            for (int32_t m = 0; m < m_max; ++m)
             {
                 const int64_t mu = first_mu_r + m;
                 if (mu < arrays.mu_start || mu >= arrays.mu_end)
                 {
                     continue;
                 }
-
-                for (int32_t n = 0; n < 2*l_s + 1; ++n)
+                const T phi_rm = phi_r_m[m];
+                const T* rho_row = arrays.rho_MM + arrays.ncols * (mu - arrays.mu_start) + first_mu_s;
+                T inner = static_cast<T>(0.0);
+                for (int32_t n = 0; n < n_max; ++n)
                 {
-                    const int64_t nu = first_mu_s + n;
-                    // rho_MM only has rows relevant for this rank so must offset the row index
-                    const int64_t rho_idx = arrays.ncols * (mu - arrays.mu_start) + nu;
-                    accumulated_sum += phi_r_m[m] * phi_s_n[n] * arrays.rho_MM[rho_idx];
+                    inner += phi_s_n[n] * rho_row[n];
                 }
+                accumulated_sum += phi_rm * inner;
             }
 
         } // phi_s
@@ -533,10 +583,18 @@ __global__ void calculate_potential_matrix_phi_pairs_kernel(
 
     T phi_r_m[SphericalHarmonicStatics::OUT_ARRAY_SIZE] = {};
     T phi_s_n[SphericalHarmonicStatics::OUT_ARRAY_SIZE] = {};
+    bool active = false;
     if (valid)
     {
-        LFCKernelUtils::evaluate_phi<T>(phi_idx_r, thread_coords.xyz, phi, splines, phi_r_m);
-        LFCKernelUtils::evaluate_phi<T>(phi_idx_s, thread_coords.xyz, phi, splines, phi_s_n);
+        if (LFCKernelUtils::evaluate_phi<T>(phi_idx_r, thread_coords.xyz, phi, splines, phi_r_m) &&
+            LFCKernelUtils::evaluate_phi<T>(phi_idx_s, thread_coords.xyz, phi, splines, phi_s_n))
+        {
+            active = true;
+        }
+    }
+    if (!__syncthreads_or(active))
+    {
+        return;
     }
 
     // Scratch space for the block-wide reductions in the loop below
@@ -550,7 +608,7 @@ __global__ void calculate_potential_matrix_phi_pairs_kernel(
             continue;
         }
 
-        const T phi_rm_vt = phi_r_m[m] * vt_dV;
+        const T phi_rm_vt = active ? (phi_r_m[m] * vt_dV) : static_cast<T>(0);
 
         for (int32_t n = 0; n < 2*l_s + 1; ++n)
         {
@@ -560,7 +618,7 @@ __global__ void calculate_potential_matrix_phi_pairs_kernel(
                 continue;
             }
 
-            const T contrib = phi_rm_vt * phi_s_n[n];
+            const T contrib = active ? (phi_rm_vt * phi_s_n[n]) : static_cast<T>(0);
             const T block_sum = kernel_utils::block_reduce_sum<T>(contrib, reduce_buf);
             if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
             {
@@ -569,4 +627,247 @@ __global__ void calculate_potential_matrix_phi_pairs_kernel(
         }
     }
 
+}
+
+template<typename T>
+__global__ void calculate_potential_matrices_phi_pairs_kernel(
+    CalculatePotentialMatricesArrays<T> arrays,
+    const LFCGpuSpline* GPAW_RESTRICT splines,
+    GridInfoGpu grid,
+    PhiDataGpu phi,
+    BlockDataGpu blocks,
+    PhiPairDataGpu pairs)
+{
+    const int64_t pair_idx = blockIdx.x;
+    if (pair_idx >= pairs.num_pairs)
+    {
+        return;
+    }
+
+    const int64_t block_idx = pairs.block_idx_p[pair_idx];
+    const int64_t phi_idx_r = pairs.phi_idx_r_p[pair_idx];
+    const int64_t phi_idx_s = pairs.phi_idx_s_p[pair_idx];
+
+    const uint8_t l_r = phi.l_i[phi_idx_r];
+    const uint8_t l_s = phi.l_i[phi_idx_s];
+    const int64_t first_mu_r = phi.first_mu_i[phi_idx_r];
+    const int64_t first_mu_s = phi.first_mu_i[phi_idx_s];
+    const int32_t m_max = 2*l_r + 1;
+    const int32_t n_max = 2*l_s + 1;
+
+    const int64_t x_r = static_cast<int64_t>(arrays.x_i[phi_idx_r]);
+    const int64_t x_s = static_cast<int64_t>(arrays.x_i[phi_idx_s]);
+
+    // Direction 1: row = phi_r, col = phi_s, displacement x_s - x_r >= 0
+    int64_t x1 = -1;
+    if (first_mu_r < arrays.mu_end && first_mu_r + m_max > arrays.mu_start)
+    {
+        const int64_t x_raw1 = x_s - x_r;
+        if (x_raw1 >= 0)
+        {
+            if (arrays.n_x_map > 0)
+            {
+                if (x_raw1 < arrays.n_x_map)
+                {
+                    x1 = static_cast<int64_t>(arrays.x_map[x_raw1]);
+                }
+            }
+            else
+            {
+                x1 = x_raw1;
+            }
+            if (x1 < 0 || x1 >= arrays.n_x_out)
+            {
+                x1 = -1;
+            }
+        }
+    }
+
+    // Direction 2: row = phi_s, col = phi_r, displacement x_r - x_s >= 0.
+    // Only when first_mu_r > first_mu_s (when first_mu_r == first_mu_s,
+    // both orderings are already separate entries in phi_pair_data).
+    int64_t x2 = -1;
+    if (first_mu_r > first_mu_s &&
+        first_mu_s < arrays.mu_end && first_mu_s + n_max > arrays.mu_start)
+    {
+        const int64_t x_raw2 = x_r - x_s;
+        if (x_raw2 >= 0)
+        {
+            if (arrays.n_x_map > 0)
+            {
+                if (x_raw2 < arrays.n_x_map)
+                {
+                    x2 = static_cast<int64_t>(arrays.x_map[x_raw2]);
+                }
+            }
+            else
+            {
+                x2 = x_raw2;
+            }
+            if (x2 < 0 || x2 >= arrays.n_x_out)
+            {
+                x2 = -1;
+            }
+        }
+    }
+
+    if (x1 < 0 && x2 < 0)
+    {
+        return;
+    }
+
+    LFCThreadGridData<T> thread_coords;
+    const bool valid = LFCKernelUtils::compute_thread_coords<T>(block_idx, grid, blocks, thread_coords);
+    const T vt_dV = valid ? arrays.vt_G[thread_coords.grid_array_idx] * grid.dV : static_cast<T>(0);
+
+    T phi_r_m[SphericalHarmonicStatics::OUT_ARRAY_SIZE] = {};
+    T phi_s_n[SphericalHarmonicStatics::OUT_ARRAY_SIZE] = {};
+    bool active = false;
+    if (valid)
+    {
+        if (LFCKernelUtils::evaluate_phi<T>(phi_idx_r, thread_coords.xyz, phi, splines, phi_r_m) &&
+            LFCKernelUtils::evaluate_phi<T>(phi_idx_s, thread_coords.xyz, phi, splines, phi_s_n))
+        {
+            active = true;
+        }
+    }
+    if (!__syncthreads_or(active))
+    {
+        return;
+    }
+
+    __shared__ T reduce_buf[kernel_utils::MAX_WARPS_PER_BLOCK];
+
+    for (int32_t m = 0; m < m_max; ++m)
+    {
+        const int64_t mu = first_mu_r + m;
+        const bool do_dir1_m = (x1 >= 0 && mu >= arrays.mu_start && mu < arrays.mu_end);
+        const T phi_rm_vt = active ? (phi_r_m[m] * vt_dV) : static_cast<T>(0);
+
+        for (int32_t n = 0; n < n_max; ++n)
+        {
+            const int64_t nu = first_mu_s + n;
+            const bool do_dir2_n = (x2 >= 0 && nu >= arrays.mu_start && nu < arrays.mu_end);
+            if (!do_dir1_m && !do_dir2_n)
+            {
+                continue;
+            }
+
+            const T contrib = active ? (phi_rm_vt * phi_s_n[n]) : static_cast<T>(0);
+            const T block_sum = kernel_utils::block_reduce_sum<T>(contrib, reduce_buf);
+            if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
+            {
+                if (do_dir1_m)
+                {
+                    atomicAdd(&arrays.V_xMN[x1 * arrays.xstride + arrays.ncols * (mu - arrays.mu_start) + nu], block_sum);
+                }
+                if (do_dir2_n)
+                {
+                    atomicAdd(&arrays.V_xMN[x2 * arrays.xstride + arrays.ncols * (nu - arrays.mu_start) + mu], block_sum);
+                }
+            }
+        }
+    }
+}
+
+template<typename T>
+__global__ void construct_density_x_kernel(
+    ConstructDensityXArrays<T> arrays,
+    const LFCGpuSpline* GPAW_RESTRICT splines,
+    GridInfoGpu grid,
+    PhiDataGpu phi,
+    BlockDataGpu blocks)
+{
+    LFCThreadGridData<T> thread_coords;
+    if (!LFCKernelUtils::compute_thread_coords<T>(blockIdx.x, grid, blocks, thread_coords))
+    {
+        return;
+    }
+    const uint block_idx = blockIdx.x;
+    const int64_t j_begin = blocks.start_j[block_idx];
+    const int64_t j_end = blocks.start_j[block_idx + 1];
+
+    constexpr int32_t CHUNK = 4;
+    for (int32_t c0 = 0; c0 < arrays.ncomp; c0 += CHUNK)
+    {
+        const int32_t nc = (arrays.ncomp - c0 < CHUNK) ? (arrays.ncomp - c0) : CHUNK;
+        T accum[CHUNK] = {static_cast<T>(0), static_cast<T>(0), static_cast<T>(0), static_cast<T>(0)};
+
+        for (int64_t j_r = j_begin; j_r < j_end; ++j_r)
+        {
+            const int64_t phi_idx_r = blocks.all_blocks_phi_idx_j[j_r];
+            const uint8_t l_r = phi.l_i[phi_idx_r];
+            const int64_t first_mu_r = phi.first_mu_i[phi_idx_r];
+            const int32_t m_max = 2*l_r + 1;
+            if (first_mu_r >= arrays.mu_end || first_mu_r + m_max <= arrays.mu_start)
+            {
+                continue;
+            }
+            T phi_r_m[SphericalHarmonicStatics::OUT_ARRAY_SIZE];
+            if (!LFCKernelUtils::evaluate_phi<T>(phi_idx_r, thread_coords.xyz, phi, splines, phi_r_m))
+            {
+                continue;
+            }
+            const int64_t x_r = static_cast<int64_t>(arrays.x_i[phi_idx_r]);
+
+            for (int64_t j_s = j_begin; j_s < j_end; ++j_s)
+            {
+                const int64_t phi_idx_s = blocks.all_blocks_phi_idx_j[j_s];
+                const int64_t x_raw = x_r - static_cast<int64_t>(arrays.x_i[phi_idx_s]);
+                if (x_raw < 0)
+                {
+                    continue;
+                }
+                int64_t x = x_raw;
+                if (arrays.n_x_map > 0)
+                {
+                    if (x_raw >= arrays.n_x_map)
+                    {
+                        continue;
+                    }
+                    x = static_cast<int64_t>(arrays.x_map[x_raw]);
+                }
+                if (x < 0 || x >= arrays.n_x_out)
+                {
+                    continue;
+                }
+                T phi_s_n[SphericalHarmonicStatics::OUT_ARRAY_SIZE];
+                if (!LFCKernelUtils::evaluate_phi<T>(phi_idx_s, thread_coords.xyz, phi, splines, phi_s_n))
+                {
+                    continue;
+                }
+                const uint8_t l_s = phi.l_i[phi_idx_s];
+                const int64_t first_mu_s = phi.first_mu_i[phi_idx_s];
+                const int32_t n_max = 2*l_s + 1;
+                const T factor = (x_raw == 0) ? static_cast<T>(1.0) : static_cast<T>(2.0);
+                const int64_t x_off = x * arrays.xstride;
+
+                for (int32_t m = 0; m < m_max; ++m)
+                {
+                    const int64_t mu = first_mu_r + m;
+                    if (mu < arrays.mu_start || mu >= arrays.mu_end)
+                    {
+                        continue;
+                    }
+                    const T fac_phi_rm = factor * phi_r_m[m];
+                    const int64_t row_off = x_off + arrays.ncols * (mu - arrays.mu_start) + first_mu_s;
+                    for (int32_t ci = 0; ci < nc; ++ci)
+                    {
+                        const T* rho_row = arrays.rho_cxMM + (c0 + ci) * arrays.rho_cstride + row_off;
+                        T inner = static_cast<T>(0);
+                        for (int32_t n = 0; n < n_max; ++n)
+                        {
+                            inner += phi_s_n[n] * rho_row[n];
+                        }
+                        accum[ci] += fac_phi_rm * inner;
+                    }
+                }
+            }
+        }
+
+        for (int32_t ci = 0; ci < nc; ++ci)
+        {
+            arrays.nt_cG[(c0 + ci) * arrays.nt_cstride + thread_coords.grid_array_idx] += accum[ci];
+        }
+    }
 }

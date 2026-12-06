@@ -20,6 +20,7 @@ public:
 
     // Returns a device pointer to array holding the splines
     const GpuSpline* get_device_splines() const { return d_splines; }
+    double get_cutoff(size_t i) const { return h_cutoffs[i]; }
 
 private:
     size_t num = 0;
@@ -27,4 +28,5 @@ private:
 
     // Host-side copies of the GpuSpline structs, used both as a staging buffer and for doing cleanup in the destructor
     std::vector<GpuSpline> h_splines;
+    std::vector<double> h_cutoffs;
 };

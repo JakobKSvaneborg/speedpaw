@@ -23,6 +23,12 @@ void bind_lfc_gpu(py::module_ m, py::class_<LFCBuilder> builder_cls)
         py::arg("nt_G"), py::arg("rho_MM"), py::arg("mu_start"), py::arg("mu_end"));
     cls.def("calculate_potential_matrix", &LFCGpu::calculate_potential_matrix,
         py::arg("vt_G"), py::arg("out_V_MN"), py::arg("mu_start"), py::arg("mu_end"));
+    cls.def("calculate_potential_matrices", &LFCGpu::calculate_potential_matrices,
+        py::arg("vt_G"), py::arg("out_V_xMN"), py::arg("x_i"), py::arg("x_map"),
+        py::arg("mu_start"), py::arg("mu_end"));
+    cls.def("construct_density_x", &LFCGpu::construct_density_x,
+        py::arg("nt_cG"), py::arg("rho_cxMM"), py::arg("x_i"), py::arg("x_map"),
+        py::arg("mu_start"), py::arg("mu_end"));
 
 
     // Bind build helper
