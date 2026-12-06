@@ -174,10 +174,13 @@ class AtomDistribution:
         array([0, 0, 0])
         """
         if natoms is None:
-            natoms = comm.max_scalar(max(atom_indices)) + 1
+            local_max = max(atom_indices) if len(atom_indices) > 0 else -1
+            natoms = (local_max if comm.size == 1
+                      else comm.max_scalar(local_max)) + 1
         rank_a = np.zeros(natoms, int)  # type: ignore
-        rank_a[atom_indices] = comm.rank
-        comm.sum(rank_a)
+        if comm.size > 1:
+            rank_a[atom_indices] = comm.rank
+            comm.sum(rank_a)
         return cls(rank_a, comm)
 
     def __repr__(self):

@@ -121,4 +121,101 @@ static void launch_calculate_potential_matrix(
         lfc.grid, lfc.phi_data, lfc.block_data);
 }
 
+template<typename T>
+static void launch_calculate_potential_matrices_phi_pairs(
+    const LFCGpu& lfc,
+    const gpaw::PyDeviceArray& vt_G,
+    gpaw::PyDeviceArray& out_V_xMN,
+    const gpaw::PyDeviceArray& x_i,
+    const gpaw::PyDeviceArray& x_map,
+    int64_t mu_start,
+    int64_t mu_end)
+{
+    if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start)
+    {
+        return;
+    }
+
+    CalculatePotentialMatricesArrays<T> inputs;
+    inputs.vt_G = static_cast<const T*>(vt_G.data_ptr);
+    inputs.V_xMN = static_cast<T*>(out_V_xMN.data_ptr);
+    inputs.x_i = x_i.data<const int32_t>();
+    inputs.n_x_map = (x_map.ndim() == 1) ? x_map.shape[0] : 0;
+    inputs.x_map = (inputs.n_x_map > 0) ? x_map.data<const int32_t>() : nullptr;
+    inputs.n_x_out = out_V_xMN.shape[0];
+    inputs.mu_start = mu_start;
+    inputs.mu_end = mu_end;
+    inputs.ncols = out_V_xMN.shape[2];
+    inputs.xstride = out_V_xMN.shape[1] * out_V_xMN.shape[2];
+
+    const dim3 threads(lfc.block_data.block_shape.x,
+                       lfc.block_data.block_shape.y,
+                       lfc.block_data.block_shape.z);
+    const dim3 blocks(static_cast<unsigned int>(lfc.phi_pair_data.num_pairs));
+
+    gpaw::launch_kernel(calculate_potential_matrices_phi_pairs_kernel<T>, blocks, threads,
+        0, nullptr,
+        inputs,
+        lfc.spline_pool->get_device_splines(),
+        lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+}
+
+template<typename T>
+static void launch_construct_density_x(
+    const LFCGpu& lfc,
+    gpaw::PyDeviceArray& nt_cG,
+    const gpaw::PyDeviceArray& rho_cxMM,
+    const gpaw::PyDeviceArray& x_i,
+    const gpaw::PyDeviceArray& x_map,
+    int64_t mu_start,
+    int64_t mu_end)
+{
+    if (lfc.block_data.num_blocks == 0 || mu_end <= mu_start)
+    {
+        return;
+    }
+
+    ConstructDensityXArrays<T> inputs;
+    inputs.nt_cG = static_cast<T*>(nt_cG.data_ptr);
+    inputs.rho_cxMM = static_cast<const T*>(rho_cxMM.data_ptr);
+    inputs.x_i = x_i.data<const int32_t>();
+    inputs.n_x_map = (x_map.ndim() == 1) ? x_map.shape[0] : 0;
+    inputs.x_map = (inputs.n_x_map > 0) ? x_map.data<const int32_t>() : nullptr;
+    inputs.mu_start = mu_start;
+    inputs.mu_end = mu_end;
+
+    if (rho_cxMM.ndim() == 3)
+    {
+        inputs.ncomp = 1;
+        inputs.n_x_out = rho_cxMM.shape[0];
+        inputs.ncols = rho_cxMM.shape[2];
+        inputs.xstride = rho_cxMM.shape[1] * rho_cxMM.shape[2];
+        inputs.rho_cstride = inputs.n_x_out * inputs.xstride;
+        inputs.nt_cstride = nt_cG.shape[0] * nt_cG.shape[1] * nt_cG.shape[2];
+    }
+    else
+    {
+        inputs.ncomp = static_cast<int32_t>(rho_cxMM.shape[0]);
+        inputs.n_x_out = rho_cxMM.shape[1];
+        inputs.ncols = rho_cxMM.shape[3];
+        inputs.xstride = rho_cxMM.shape[2] * rho_cxMM.shape[3];
+        inputs.rho_cstride = inputs.n_x_out * inputs.xstride;
+        inputs.nt_cstride = nt_cG.shape[1] * nt_cG.shape[2] * nt_cG.shape[3];
+    }
+    if (inputs.ncomp <= 0 || inputs.n_x_out <= 0)
+    {
+        return;
+    }
+
+    const dim3 threads(lfc.block_data.block_shape.x,
+                       lfc.block_data.block_shape.y,
+                       lfc.block_data.block_shape.z);
+    const dim3 blocks(static_cast<unsigned int>(lfc.block_data.num_blocks));
+
+    gpaw::launch_kernel(construct_density_x_kernel<T>, blocks, threads, 0, nullptr,
+        inputs,
+        lfc.spline_pool->get_device_splines(),
+        lfc.grid, lfc.phi_data, lfc.block_data);
+}
+
 };

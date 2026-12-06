@@ -15,6 +15,7 @@ LFCGpu::~LFCGpu()
     gpu::Tfree(phi_data.first_mu_i);
     gpu::Tfree(phi_data.l_i);
     gpu::Tfree(phi_data.position_iv);
+    gpu::Tfree(phi_data.rcut_sq_i);
 
     // Free BlockDataGpu
     gpu::Tfree(block_data.all_blocks_phi_idx_j);
@@ -109,6 +110,100 @@ void LFCGpu::calculate_potential_matrix(const gpaw::PyDeviceArray& vt_G, gpaw::P
         lfc_gpu_impl::launch_calculate_potential_matrix_phi_pairs<float>(*this, vt_G, out_V_MN, mu_start, mu_end); break;
     case py::dtype::num_of<double>():
         lfc_gpu_impl::launch_calculate_potential_matrix_phi_pairs<double>(*this, vt_G, out_V_MN, mu_start, mu_end); break;
+    default:
+        throw std::runtime_error("Unsupported dtype");
+    }
+}
+
+void LFCGpu::calculate_potential_matrices(
+    const gpaw::PyDeviceArray& vt_G,
+    gpaw::PyDeviceArray& out_V_xMN,
+    const gpaw::PyDeviceArray& x_i,
+    const gpaw::PyDeviceArray& x_map,
+    int64_t mu_start,
+    int64_t mu_end) const
+{
+    if (!vt_G.c_contiguous || vt_G.ndim() != 3)
+    {
+        throw std::invalid_argument("vt_G must be 3D and C-contiguous");
+    }
+    if (!out_V_xMN.c_contiguous || out_V_xMN.ndim() != 3)
+    {
+        throw std::invalid_argument("out_V_xMN must be 3D and C-contiguous");
+    }
+    if (!x_i.c_contiguous || x_i.ndim() != 1 || x_i.shape[0] < phi_data.num_phi)
+    {
+        throw std::invalid_argument("x_i must be 1D C-contiguous int32 with length >= num_phi");
+    }
+    if (!x_map.c_contiguous || x_map.ndim() != 1)
+    {
+        throw std::invalid_argument("x_map must be 1D C-contiguous int32");
+    }
+    if (!vt_G.dtype.is(out_V_xMN.dtype))
+    {
+        throw std::invalid_argument("dtype mismatch: vt_G and out_V_xMN must have same dtype");
+    }
+
+    const py::dtype dtype = vt_G.dtype;
+    switch (dtype.normalized_num())
+    {
+    case py::dtype::num_of<float>():
+        lfc_gpu_impl::launch_calculate_potential_matrices_phi_pairs<float>(
+            *this, vt_G, out_V_xMN, x_i, x_map, mu_start, mu_end);
+        break;
+    case py::dtype::num_of<double>():
+        lfc_gpu_impl::launch_calculate_potential_matrices_phi_pairs<double>(
+            *this, vt_G, out_V_xMN, x_i, x_map, mu_start, mu_end);
+        break;
+    default:
+        throw std::runtime_error("Unsupported dtype");
+    }
+}
+
+void LFCGpu::construct_density_x(
+    gpaw::PyDeviceArray& nt_cG,
+    const gpaw::PyDeviceArray& rho_cxMM,
+    const gpaw::PyDeviceArray& x_i,
+    const gpaw::PyDeviceArray& x_map,
+    int64_t mu_start,
+    int64_t mu_end) const
+{
+    if (!nt_cG.c_contiguous || (nt_cG.ndim() != 3 && nt_cG.ndim() != 4))
+    {
+        throw std::invalid_argument("nt_cG must be 3D or 4D and C-contiguous");
+    }
+    if (!rho_cxMM.c_contiguous || rho_cxMM.ndim() != nt_cG.ndim())
+    {
+        throw std::invalid_argument("rho_cxMM must be C-contiguous with matching ndim (3D or 4D)");
+    }
+    if (nt_cG.ndim() == 4 && nt_cG.shape[0] != rho_cxMM.shape[0])
+    {
+        throw std::invalid_argument("Shape mismatch: 4D nt_cG and rho_cxMM ncomp must match");
+    }
+    if (!x_i.c_contiguous || x_i.ndim() != 1 || x_i.shape[0] < phi_data.num_phi)
+    {
+        throw std::invalid_argument("x_i must be 1D C-contiguous int32 with length >= num_phi");
+    }
+    if (!x_map.c_contiguous || x_map.ndim() != 1)
+    {
+        throw std::invalid_argument("x_map must be 1D C-contiguous int32");
+    }
+    if (!nt_cG.dtype.is(rho_cxMM.dtype))
+    {
+        throw std::invalid_argument("dtype mismatch: nt_cG and rho_cxMM must have same dtype");
+    }
+
+    const py::dtype dtype = nt_cG.dtype;
+    switch (dtype.normalized_num())
+    {
+    case py::dtype::num_of<float>():
+        lfc_gpu_impl::launch_construct_density_x<float>(
+            *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end);
+        break;
+    case py::dtype::num_of<double>():
+        lfc_gpu_impl::launch_construct_density_x<double>(
+            *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end);
+        break;
     default:
         throw std::runtime_error("Unsupported dtype");
     }

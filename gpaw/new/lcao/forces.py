@@ -658,17 +658,30 @@ def add_force_contributions_ibz(ibzwfs,
                                 F_av: Array2D) -> None:
     """Compute local k-point/spin force contributions across ibzwfs."""
     wfs_list = list(ibzwfs)
+    kpt_comm = ibzwfs.kpt_comm
+
+    can_local = 0
+    if wfs_list:
+        wfs0 = wfs_list[0]
+        nao = wfs0.tci_derivatives.nao
+        nq = wfs0.tci_derivatives.manytci.nq
+        setups = wfs0.setups
+        nI = sum(setup.ni for setup in setups)
+        itemsize = 16 if np.issubdtype(
+            wfs0.dtype, np.complexfloating) else 8
+        est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
+        if wfs0.ncomponents < 4 and est_bytes <= _MAX_TCI_CACHE_BYTES:
+            can_local = 1
+
+    if kpt_comm.size > 1:
+        all_can_batch = kpt_comm.min_scalar(can_local) == 1
+    else:
+        all_can_batch = bool(can_local)
+
     if not wfs_list:
         return
 
-    wfs0 = wfs_list[0]
-    nao = wfs0.tci_derivatives.nao
-    nq = wfs0.tci_derivatives.manytci.nq
-    setups = wfs0.setups
-    nI = sum(setup.ni for setup in setups)
-    itemsize = 16 if np.issubdtype(wfs0.dtype, np.complexfloating) else 8
-    est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
-    if wfs0.ncomponents == 4 or est_bytes > _MAX_TCI_CACHE_BYTES:
+    if not can_local:
         for wfs in wfs_list:
             add_force_contributions(wfs, potential, F_av)
         return
@@ -701,16 +714,30 @@ def add_force_contributions_ibz(ibzwfs,
         len(sdisp_xc) > 0 and
         2 * len(sdisp_xc) * Mloc * Mmax * 8 <=
         lfc_mod._MAX_DENSE_VXMM_BYTES)
+    use_kpt_split = (
+        all_can_batch and
+        can_pot_x and
+        Mloc > 0 and Mmax > 0 and
+        kpt_comm.size > 1 and
+        hasattr(basis, '_can_kpt_split') and
+        basis._can_kpt_split(kpt_comm, 2 * len(sdisp_xc) * Mloc * Mmax * 8))
+    batch_offset = kpt_comm.rank if use_kpt_split else 0
+    batch_stride = kpt_comm.size if use_kpt_split else 1
     row_bytes = max(1, Mloc * Mmax * 8)
     chunk_x = max(1, (16 * 1024 * 1024) // row_bytes)
 
-    for s, spin_wfs in wfs_by_spin.items():
+    spin_iter = (range(ibzwfs.nspins) if use_kpt_split
+                 else list(wfs_by_spin.keys()))
+
+    for s in spin_iter:
+        spin_wfs = wfs_by_spin.get(s, ())
         if s not in vt_cpu_by_s:
             vt_cpu_by_s[s] = np.ascontiguousarray(
                 as_np(potential.vt_sR[s].data))
         vt_cpu = vt_cpu_by_s[s]
-        batch_pot = can_pot_x and (
-            len(spin_wfs) > 1 or Mloc * Mmax <= 320 * 320)
+        batch_pot = (use_kpt_split or
+                     (can_pot_x and (len(spin_wfs) > 1 or
+                                     len(sdisp_xc) <= 27)))
         if batch_pot and Mloc > 0 and Mmax > 0:
             n_x = len(sdisp_xc)
             C_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
@@ -765,10 +792,20 @@ def add_force_contributions_ibz(ibzwfs,
                     vt_cpu, rhoT_MM, q)
 
         if batch_pot and Mloc > 0 and Mmax > 0:
+            if use_kpt_split:
+                any_complex = kpt_comm.max_scalar(int(has_complex)) > 0
+                kpt_comm.sum(C_xMM)
+                if any_complex:
+                    kpt_comm.sum(S_xMM)
+                    has_complex = True
+                else:
+                    has_complex = False
             if not has_complex:
                 del S_xMM
                 F_av += basis.calculate_force_contribution_x(
-                    vt_cpu, C_xMM, C_xMM)
+                    vt_cpu, C_xMM, C_xMM,
+                    batch_offset=batch_offset,
+                    batch_stride=batch_stride)
                 del C_xMM
             else:
                 n_x = len(sdisp_xc)
@@ -782,7 +819,9 @@ def add_force_contributions_ibz(ibzwfs,
                     C_xMM[x0:x1] = t_sl            # now rho_pos = C - S
                 del tmp_diff
                 F_av += basis.calculate_force_contribution_x(
-                    vt_cpu, C_xMM, S_xMM)
+                    vt_cpu, C_xMM, S_xMM,
+                    batch_offset=batch_offset,
+                    batch_stride=batch_stride)
                 del C_xMM, S_xMM
 
 
