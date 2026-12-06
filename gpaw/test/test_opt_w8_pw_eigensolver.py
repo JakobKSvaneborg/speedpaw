@@ -384,6 +384,7 @@ def test_w8_gpu_cublas_trmm_orthonormalize_mock(monkeypatch, dtype, kpt,
     monkeypatch.setattr(cp.cuda, 'device', fake_device, raising=False)
     monkeypatch.setattr(wf_mod, 'cupy_is_fake', False)
     monkeypatch.setattr(wf_mod, 'is_hip', False)
+    monkeypatch.setattr(wf_mod, 'cgpaw', SimpleNamespace())
 
     psit2 = wfs_gpu.psit_nX.new() if pass_psit2 else None
     wfs_gpu.orthonormalize(psit2)

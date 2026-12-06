@@ -70,7 +70,8 @@ def test_w8_df_scalar_head_and_diagonal_dyson_parity(
             # Explicit full-inverse check on CustomizableDielectricFunction
             cdf = df.get_literal_dielectric_function()
             eps_ref_w = np.array(
-                [1.0 / np.linalg.inv(eps_GG)[0, 0] for eps_GG in cdf.eps_wGG])
+                [1.0 / np.linalg.inv(eps_GG)[0, 0] for eps_GG in cdf.eps_wGG],
+                dtype=complex)
             eps_ref_W = cdf.wblocks.all_gather(eps_ref_w)
             assert np.allclose(lit_fast, eps_ref_W, rtol=1e-12, atol=1e-12)
             assert np.allclose(lit0_fast, df0_ref, rtol=1e-12, atol=1e-12)

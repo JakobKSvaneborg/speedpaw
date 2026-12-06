@@ -144,7 +144,7 @@ def _lease_gga_scratch(xp, nspins: int, natoms: int, nangular: int,
             if dev_id >= 0:
                 for idx in range(len(bucket) - 1, -1, -1):
                     ev = bucket[idx][1]
-                    if ev is None or ev.query():
+                    if ev is None or ev.done:
                         entry = bucket.pop(idx)
                         _GGA_SCRATCH_BYTES -= entry[0]
                         if not bucket:
