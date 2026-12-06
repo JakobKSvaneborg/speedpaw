@@ -11,8 +11,14 @@
 #endif
 #include "xc/xc_gpaw.h"
 #include "extensions.h"
+#include "gpaw_utils.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -204,11 +210,14 @@ lxcXCFunctional_set_omega(lxcXCFunctionalObject *self, PyObject *args)
 #define MAXARRAYS 20
 #define LIBXCSCRATCHSIZE (BLOCKSIZE*MAXARRAYS)
 
-static double *scratch=NULL;
-
-// we don't use lapl, but libxc needs space for them.
-static double *scratch_lapl=NULL;
-static double *scratch_vlapl=NULL;
+struct LibXCThreadScratch {
+  double buf[LIBXCSCRATCHSIZE];
+  double lapl[2 * BLOCKSIZE];
+  double vlapl[2 * BLOCKSIZE];
+};
+// Zero-initialized POD thread-local storage (no TLS constructor guard overhead;
+// lapl stays zeroed across calls as LibXC never modifies it).
+static thread_local LibXCThreadScratch g_libxc_tls = {};
 
 // special cases for array behaviors:
 // flag to indicate we need to add to existing values for dedn_sg
@@ -234,46 +243,184 @@ typedef struct xcptrlist {
 typedef struct xcinfo {
   int nspin;
   bool spinpolarized;
-  int ng;
+  ptrdiff_t ng;
 } xcinfo;
+
+// Specialized SIMD gather/scatter helpers for spin-polarized packing
+static inline void gather2_nmin(const double* GPAW_RESTRICT src,
+                                double* GPAW_RESTRICT dst,
+                                int np, ptrdiff_t stride)
+{
+  const double* GPAW_RESTRICT s0 = src;
+  const double* GPAW_RESTRICT s1 = src + stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    const double v0 = s0[k];
+    const double v1 = s1[k];
+    dst[2 * k] = (v0 < NMIN) ? NMIN : v0;
+    dst[2 * k + 1] = (v1 < NMIN) ? NMIN : v1;
+  }
+}
+
+static inline void gather2(const double* GPAW_RESTRICT src,
+                           double* GPAW_RESTRICT dst,
+                           int np, ptrdiff_t stride)
+{
+  const double* GPAW_RESTRICT s0 = src;
+  const double* GPAW_RESTRICT s1 = src + stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    dst[2 * k] = s0[k];
+    dst[2 * k + 1] = s1[k];
+  }
+}
+
+static inline void gather3(const double* GPAW_RESTRICT src,
+                           double* GPAW_RESTRICT dst,
+                           int np, ptrdiff_t stride)
+{
+  const double* GPAW_RESTRICT s0 = src;
+  const double* GPAW_RESTRICT s1 = src + stride;
+  const double* GPAW_RESTRICT s2 = src + 2 * stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    dst[3 * k] = s0[k];
+    dst[3 * k + 1] = s1[k];
+    dst[3 * k + 2] = s2[k];
+  }
+}
+
+static inline void scatter2(const double* GPAW_RESTRICT src,
+                            double* GPAW_RESTRICT dst,
+                            int np, ptrdiff_t stride)
+{
+  double* GPAW_RESTRICT d0 = dst;
+  double* GPAW_RESTRICT d1 = dst + stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    d0[k] = src[2 * k];
+    d1[k] = src[2 * k + 1];
+  }
+}
+
+static inline void scatter3(const double* GPAW_RESTRICT src,
+                            double* GPAW_RESTRICT dst,
+                            int np, ptrdiff_t stride)
+{
+  double* GPAW_RESTRICT d0 = dst;
+  double* GPAW_RESTRICT d1 = dst + stride;
+  double* GPAW_RESTRICT d2 = dst + 2 * stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    d0[k] = src[3 * k];
+    d1[k] = src[3 * k + 1];
+    d2[k] = src[3 * k + 2];
+  }
+}
+
+static inline void scatteradd2(const double* GPAW_RESTRICT src,
+                               double* GPAW_RESTRICT dst,
+                               int np, ptrdiff_t stride)
+{
+  double* GPAW_RESTRICT d0 = dst;
+  double* GPAW_RESTRICT d1 = dst + stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    d0[k] += src[2 * k];
+    d1[k] += src[2 * k + 1];
+  }
+}
+
+static inline void scatteradd3(const double* GPAW_RESTRICT src,
+                               double* GPAW_RESTRICT dst,
+                               int np, ptrdiff_t stride)
+{
+  double* GPAW_RESTRICT d0 = dst;
+  double* GPAW_RESTRICT d1 = dst + stride;
+  double* GPAW_RESTRICT d2 = dst + 2 * stride;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+  for (int k = 0; k < np; k++) {
+    d0[k] += src[3 * k];
+    d1[k] += src[3 * k + 1];
+    d2[k] += src[3 * k + 2];
+  }
+}
 
 // these 3 functions make the spin index closest in memory ("gather") or the
 // farthest apart in memory ("scatter").  "scatteradd" adds to previous results.
 
-static void gather(const double* src, double* dst, int np, int stride, int nspins) {
-  const double *dstend = dst+np*nspins;
-  const double *srcend = src+nspins*stride;
+static void gather(const double* src, double* dst, int np, ptrdiff_t stride, int nspins) {
+  if (nspins == 2) {
+    gather2(src, dst, np, stride);
+    return;
+  }
+  if (nspins == 3) {
+    gather3(src, dst, np, stride);
+    return;
+  }
+  const double *dstend = dst + (ptrdiff_t)np * nspins;
+  const double *srcend = src + (ptrdiff_t)nspins * stride;
   do {
     const double *s = src;
     do {
-      *dst++ = *s; s+=stride;
-    } while (s<srcend);
+      *dst++ = *s; s += stride;
+    } while (s < srcend);
     src++; srcend++;
-  } while (dst<dstend);
+  } while (dst < dstend);
 }
 
-static void scatter(const double* src, double* dst, int np, int stride, int nspins) {
-  const double *srcend = src+np*nspins;
-  const double *dstend = dst+nspins*stride;
+static void scatter(const double* src, double* dst, int np, ptrdiff_t stride, int nspins) {
+  if (nspins == 2) {
+    scatter2(src, dst, np, stride);
+    return;
+  }
+  if (nspins == 3) {
+    scatter3(src, dst, np, stride);
+    return;
+  }
+  const double *srcend = src + (ptrdiff_t)np * nspins;
+  const double *dstend = dst + (ptrdiff_t)nspins * stride;
   do {
     double *d = dst;
     do {
-      *d = *src++; d+=stride;
-    } while (d<dstend);
+      *d = *src++; d += stride;
+    } while (d < dstend);
     dst++; dstend++;
-  } while (src<srcend);
+  } while (src < srcend);
 }
 
-static void scatteradd(const double* src, double* dst, int np, int stride, int nspins) {
-  const double *srcend = src+np*nspins;
-  const double *dstend = dst+nspins*stride;
+static void scatteradd(const double* src, double* dst, int np, ptrdiff_t stride, int nspins) {
+  if (nspins == 2) {
+    scatteradd2(src, dst, np, stride);
+    return;
+  }
+  if (nspins == 3) {
+    scatteradd3(src, dst, np, stride);
+    return;
+  }
+  const double *srcend = src + (ptrdiff_t)np * nspins;
+  const double *dstend = dst + (ptrdiff_t)nspins * stride;
   do {
     double *d = dst;
     do {
-      *d += *src++; d+=stride;
-    } while (d<dstend);
+      *d += *src++; d += stride;
+    } while (d < dstend);
     dst++; dstend++;
-  } while (src<srcend);
+  } while (src < srcend);
 }
 
 // set up the pointers into the scratch area, leaving space for each of the arrays
@@ -281,9 +428,11 @@ static void scatteradd(const double* src, double* dst, int np, int stride, int n
 static void setupblockptrs(const xcinfo *info,
 			   const xcptrlist *inlist, const xcptrlist *outlist,
 			   double **inblocklist, double **outblocklist,
+			   double *scratch_buf,
 			   int blocksize) {
+  (void)info;
   // set up the block pointers we are going to use in the "scratch" space
-  double *next = scratch;
+  double *next = scratch_buf;
   for (int i=0; i<inlist->num; i++) {
     inblocklist[i] = next;
     next+=blocksize*inlist->p[i].spinsize;
@@ -294,7 +443,7 @@ static void setupblockptrs(const xcinfo *info,
   }
   // check that we fit in the scratch space
   // if we don't, then we need to increase MAXARRAY
-  assert((next - scratch) <= LIBXCSCRATCHSIZE);
+  assert((next - scratch_buf) <= LIBXCSCRATCHSIZE);
 }
 
 // copy a piece of the full data into the block for processing by libxc
@@ -305,16 +454,25 @@ static void data2block(const xcinfo *info,
 
   // copy data into the block, taking into account special cases
   for (int i=0; i<inlist->num; i++) {
-    double *ptr = inlist->p[i].p; double* block = inblocklist[i];
+    const double *ptr = inlist->p[i].p;
+    double* block = inblocklist[i];
     if (info->spinpolarized) {
-      gather(ptr,block,blocksize,info->ng,inlist->p[i].spinsize);
-      if (inlist->p[i].special&N_SG)
-	for (int i=0; i<blocksize*2; i++) block[i] = (block[i]<NMIN) ? NMIN : block[i];
+      if (inlist->p[i].special&N_SG) {
+        gather2_nmin(ptr, block, blocksize, info->ng);
+      } else {
+        gather(ptr, block, blocksize, info->ng, inlist->p[i].spinsize);
+      }
     } else {
       // don't copy sigma and tau for non-spin-polarized.
       // use input arrays instead to save time. have to
       // copy n_g however, because of the NMIN patch.
-      if (inlist->p[i].special&N_SG) for (int i=0; i<blocksize; i++) block[i] = (ptr[i]<NMIN) ? NMIN : ptr[i];
+      if (inlist->p[i].special&N_SG) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (int k = 0; k < blocksize; k++)
+          block[k] = (ptr[k] < NMIN) ? NMIN : ptr[k];
+      }
     }
   }
 }
@@ -327,16 +485,25 @@ static void block2data(const xcinfo *info, double *outblocklist[], const xcptrli
     double *ptr = outlist->p[i].p; double* block = outblocklist[i];
     if (outlist->p[i].special&E_G) {
       if (info->spinpolarized) {
-	for (int i=0; i<blocksize; i++)
-	  ptr[i]=(n_sg[i*2]+n_sg[i*2+1])*block[i];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+	for (int k=0; k<blocksize; k++)
+	  ptr[k]=(n_sg[k*2]+n_sg[k*2+1])*block[k];
       } else {
-	for (int i=0; i<blocksize; i++) ptr[i]=n_sg[i]*block[i];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+	for (int k=0; k<blocksize; k++) ptr[k]=n_sg[k]*block[k];
       }
     } else if (outlist->p[i].special&DEDN_SG) {
       if (info->spinpolarized) {
 	scatteradd(block,ptr,blocksize,info->ng,outlist->p[i].spinsize); // need to add to pre-existing values
       } else {
-	for (int i=0; i<blocksize; i++) ptr[i]+=block[i]; // need to add to pre-existing values
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+	for (int k=0; k<blocksize; k++) ptr[k]+=block[k]; // need to add to pre-existing values
       }
     } else {
       if (info->spinpolarized) {
@@ -356,16 +523,228 @@ static void block2dataadd(const xcinfo *info, double *outblocklist[], const xcpt
     double *ptr = outlist->p[i].p; double* block = outblocklist[i];
     if (outlist->p[i].special&E_G) {
       if (info->spinpolarized) {
-	for (int i=0; i<blocksize; i++)
-	  ptr[i]+=(n_sg[i*2]+n_sg[i*2+1])*block[i];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+	for (int k=0; k<blocksize; k++)
+	  ptr[k]+=(n_sg[k*2]+n_sg[k*2+1])*block[k];
       } else {
-	for (int i=0; i<blocksize; i++) ptr[i]+=n_sg[i]*block[i];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+	for (int k=0; k<blocksize; k++) ptr[k]+=n_sg[k]*block[k];
       }
     } else {
       if (info->spinpolarized) {
 	scatteradd(block,ptr,blocksize,info->ng,outlist->p[i].spinsize);
       } else {
-	for (int i=0; i<blocksize; i++) ptr[i]+=block[i];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+	for (int k=0; k<blocksize; k++) ptr[k]+=block[k];
+      }
+    }
+  }
+}
+
+static inline bool libxc_disjoint(const void* a, size_t na,
+                                  const void* b, size_t nb)
+{
+  if (!a || !b || na == 0 || nb == 0)
+    return true;
+  uintptr_t a_beg = reinterpret_cast<uintptr_t>(a);
+  uintptr_t a_end = a_beg + na * sizeof(double);
+  uintptr_t b_beg = reinterpret_cast<uintptr_t>(b);
+  uintptr_t b_end = b_beg + nb * sizeof(double);
+  return (a_end <= b_beg) || (b_end <= a_beg);
+}
+
+static inline void eval_libxc_block(
+    XC(func_type)* const functional[2],
+    bool spinpolarized,
+    bool allow_direct,
+    ptrdiff_t ng,
+    ptrdiff_t off,
+    int bs,
+    const double* n_base,
+    const double* sigma_base,
+    const double* tau_base,
+    double* e_base,
+    double* dedn_base,
+    double* dedsigma_base,
+    double* dedtau_base,
+    LibXCThreadScratch& tls)
+{
+  const int family0 = functional[0]->info->family;
+  const bool need_gga = (family0 == XC_FAMILY_MGGA ||
+                         family0 == XC_FAMILY_HYB_GGA ||
+                         family0 == XC_FAMILY_GGA);
+  const bool need_mgga = (family0 == XC_FAMILY_MGGA);
+
+  // Partition thread-local scratch buffer:
+  // n_block[2*bs], sigma_block[3*bs], tau_block[2*bs],
+  // e_block[bs], dedn_block[2*bs], dedsigma_block[3*bs], dedtau_block[2*bs]
+  double* next = tls.buf;
+  double* n_block = next;          next += (size_t)bs * 2;
+  double* sigma_block = next;      next += (size_t)bs * 3;
+  double* tau_block = next;        next += (size_t)bs * 2;
+  double* e_block = next;          next += (size_t)bs;
+  double* dedn_block = next;       next += (size_t)bs * 2;
+  double* dedsigma_block = next;   next += (size_t)bs * 3;
+  double* dedtau_block = next;     next += (size_t)bs * 2;
+  assert((next - tls.buf) <= LIBXCSCRATCHSIZE);
+
+  const double* sigma_in = nullptr;
+  const double* tau_in = nullptr;
+  if (spinpolarized) {
+    gather2_nmin(n_base + off, n_block, bs, ng);
+    if (need_gga) {
+      gather3(sigma_base + off, sigma_block, bs, ng);
+      sigma_in = sigma_block;
+    }
+    if (need_mgga) {
+      gather2(tau_base + off, tau_block, bs, ng);
+      tau_in = tau_block;
+    }
+  } else {
+    const double* n_in = n_base + off;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+    for (int k = 0; k < bs; k++)
+      n_block[k] = (n_in[k] < NMIN) ? NMIN : n_in[k];
+    if (need_gga) {
+      if (allow_direct) {
+        sigma_in = sigma_base + off;
+      } else {
+        std::memcpy(sigma_block, sigma_base + off, (size_t)bs * sizeof(double));
+        sigma_in = sigma_block;
+      }
+    }
+    if (need_mgga) {
+      if (allow_direct) {
+        tau_in = tau_base + off;
+      } else {
+        std::memcpy(tau_block, tau_base + off, (size_t)bs * sizeof(double));
+        tau_in = tau_block;
+      }
+    }
+  }
+
+  double* e_out = e_base + off;
+  double* dedn_out = dedn_base + off;
+  double* dedsigma_out = need_gga ? (dedsigma_base + off) : nullptr;
+  double* dedtau_out = need_mgga ? (dedtau_base + off) : nullptr;
+
+  for (int i = 0; i < 2; i++) {
+    XC(func_type)* func = functional[i];
+    if (func == NULL)
+      continue;
+
+    const bool direct0 = (i == 0) && allow_direct;
+    double* e_dst = direct0 ? e_out : e_block;
+    double* dedn_dst = dedn_block;
+    double* dedsigma_dst = (direct0 && !spinpolarized) ? dedsigma_out : dedsigma_block;
+    double* dedtau_dst = (direct0 && !spinpolarized) ? dedtau_out : dedtau_block;
+
+    int noutcopy = 0;
+    switch (func->info->family) {
+    case XC_FAMILY_LDA:
+      xc_lda_exc_vxc(func, bs, n_block, e_dst, dedn_dst);
+      noutcopy = 2;
+      break;
+    case XC_FAMILY_HYB_GGA:
+    case XC_FAMILY_GGA:
+      xc_gga_exc_vxc(func, bs, n_block, sigma_in, e_dst,
+                     dedn_dst, dedsigma_dst);
+      noutcopy = 3;
+      break;
+    case XC_FAMILY_MGGA:
+      xc_mgga_exc_vxc(func, bs, n_block, sigma_in, tls.lapl,
+                      tau_in, e_dst, dedn_dst, dedsigma_dst, tls.vlapl,
+                      dedtau_dst);
+      noutcopy = 4;
+      break;
+    }
+
+    if (i == 0) {
+      if (spinpolarized) {
+        if (direct0) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++)
+            e_out[k] *= (n_block[2 * k] + n_block[2 * k + 1]);
+        } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++)
+            e_out[k] = (n_block[2 * k] + n_block[2 * k + 1]) * e_block[k];
+        }
+        scatteradd2(dedn_block, dedn_out, bs, ng);
+        if (need_gga)
+          scatter3(dedsigma_block, dedsigma_out, bs, ng);
+        if (need_mgga)
+          scatter2(dedtau_block, dedtau_out, bs, ng);
+      } else {
+        if (direct0) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++) {
+            e_out[k] *= n_block[k];
+            dedn_out[k] += dedn_block[k];
+          }
+        } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++) {
+            e_out[k] = n_block[k] * e_block[k];
+            dedn_out[k] += dedn_block[k];
+          }
+          if (need_gga)
+            std::memcpy(dedsigma_out, dedsigma_block,
+                        (size_t)bs * sizeof(double));
+          if (need_mgga)
+            std::memcpy(dedtau_out, dedtau_block, (size_t)bs * sizeof(double));
+        }
+      }
+    } else {
+      if (spinpolarized) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (int k = 0; k < bs; k++)
+          e_out[k] += (n_block[2 * k] + n_block[2 * k + 1]) * e_block[k];
+        scatteradd2(dedn_block, dedn_out, bs, ng);
+        if (noutcopy >= 3)
+          scatteradd3(dedsigma_block, dedsigma_out, bs, ng);
+        if (noutcopy >= 4)
+          scatteradd2(dedtau_block, dedtau_out, bs, ng);
+      } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (int k = 0; k < bs; k++) {
+          e_out[k] += n_block[k] * e_block[k];
+          dedn_out[k] += dedn_block[k];
+        }
+        if (noutcopy >= 3) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++)
+            dedsigma_out[k] += dedsigma_block[k];
+        }
+        if (noutcopy >= 4) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (int k = 0; k < bs; k++)
+            dedtau_out[k] += dedtau_block[k];
+        }
       }
     }
   }
@@ -388,116 +767,83 @@ lxcXCFunctional_Calculate(lxcXCFunctionalObject *self, PyObject *args)
 			&py_tau_sg, &py_dedtau_sg))
     return NULL;
 
-  xcinfo info;
-  info.nspin = self->nspin;
-  info.spinpolarized = (info.nspin==2);
-  info.ng = PyArray_DIMS(py_e_g)[0];
+  const bool spinpolarized = (self->nspin == 2);
+  const ptrdiff_t ng = (ptrdiff_t)PyArray_DIMS(py_e_g)[0];
+  if (ng <= 0)
+    Py_RETURN_NONE;
 
-  xcptrlist inlist,outlist;
-  inlist.num=0;
-  outlist.num=0;
+  const int family0 = self->functional[0]->info->family;
+  const bool need_gga = (family0 == XC_FAMILY_MGGA ||
+                         family0 == XC_FAMILY_HYB_GGA ||
+                         family0 == XC_FAMILY_GGA);
+  const bool need_mgga = (family0 == XC_FAMILY_MGGA);
 
-  int blocksize = BLOCKSIZE;
-  int remaining = info.ng;
+  const double* n_base = DOUBLEP(py_n_sg);
+  const double* sigma_base = need_gga ? DOUBLEP(py_sigma_xg) : nullptr;
+  const double* tau_base = need_mgga ? DOUBLEP(py_tau_sg) : nullptr;
+  double* e_base = DOUBLEP(py_e_g);
+  double* dedn_base = DOUBLEP(py_dedn_sg);
+  double* dedsigma_base = need_gga ? DOUBLEP(py_dedsigma_xg) : nullptr;
+  double* dedtau_base = need_mgga ? DOUBLEP(py_dedtau_sg) : nullptr;
 
-  // setup pointers using most complex functional
-  switch(self->functional[0]->info->family)
+  const size_t len_e = (size_t)ng;
+  const size_t len_s = (size_t)self->nspin * (size_t)ng;
+  const size_t len_sig = (size_t)(spinpolarized ? 3 : 1) * (size_t)ng;
+  const bool no_alias =
+      libxc_disjoint(e_base, len_e, n_base, len_s) &&
+      libxc_disjoint(e_base, len_e, sigma_base, len_sig) &&
+      libxc_disjoint(e_base, len_e, tau_base, len_s) &&
+      libxc_disjoint(e_base, len_e, dedn_base, len_s) &&
+      libxc_disjoint(e_base, len_e, dedsigma_base, len_sig) &&
+      libxc_disjoint(e_base, len_e, dedtau_base, len_s) &&
+      libxc_disjoint(dedn_base, len_s, n_base, len_s) &&
+      libxc_disjoint(dedn_base, len_s, sigma_base, len_sig) &&
+      libxc_disjoint(dedn_base, len_s, tau_base, len_s) &&
+      libxc_disjoint(dedn_base, len_s, dedsigma_base, len_sig) &&
+      libxc_disjoint(dedn_base, len_s, dedtau_base, len_s) &&
+      libxc_disjoint(dedsigma_base, len_sig, n_base, len_s) &&
+      libxc_disjoint(dedsigma_base, len_sig, sigma_base, len_sig) &&
+      libxc_disjoint(dedsigma_base, len_sig, tau_base, len_s) &&
+      libxc_disjoint(dedsigma_base, len_sig, dedtau_base, len_s) &&
+      libxc_disjoint(dedtau_base, len_s, n_base, len_s) &&
+      libxc_disjoint(dedtau_base, len_s, sigma_base, len_sig) &&
+      libxc_disjoint(dedtau_base, len_s, tau_base, len_s);
+
+  const ptrdiff_t nblocks = (ng + BLOCKSIZE - 1) / BLOCKSIZE;
+  int nthreads = 1;
+#ifdef _OPENMP
+  if (no_alias && !self->on_device && nblocks >= 2) {
+    int max_t = omp_get_max_threads();
+    if (max_t > 1) {
+      int cap = (nblocks < 64) ? (int)nblocks : 64;
+      nthreads = std::min(max_t, cap);
+    }
+  }
+#endif
+
+  if (nthreads <= 1) {
+    LibXCThreadScratch& tls = g_libxc_tls;
+    for (ptrdiff_t b = 0; b < nblocks; b++) {
+      const ptrdiff_t off = b * BLOCKSIZE;
+      const int bs = (int)std::min<ptrdiff_t>(BLOCKSIZE, ng - off);
+      eval_libxc_block(self->functional, spinpolarized, no_alias, ng, off, bs,
+                       n_base, sigma_base, tau_base,
+                       e_base, dedn_base, dedsigma_base, dedtau_base, tls);
+    }
+  } else {
+    #pragma omp parallel num_threads(nthreads)
     {
-    case XC_FAMILY_MGGA:
-      inlist.p[2].p = DOUBLEP(py_tau_sg);
-      inlist.p[2].special = 0;
-      inlist.p[2].spinsize = 2;
-      inlist.num++;
-      outlist.p[3].p = DOUBLEP(py_dedtau_sg);
-      outlist.p[3].special = 0;
-      outlist.p[3].spinsize = 2;
-      outlist.num++;
-      // don't break here since MGGA also needs GGA ptrs
-    case XC_FAMILY_HYB_GGA:
-    case XC_FAMILY_GGA:
-      inlist.p[1].p = DOUBLEP(py_sigma_xg);
-      inlist.p[1].special = 0;
-      inlist.p[1].spinsize = 3;
-      inlist.num++;
-      outlist.p[2].p = DOUBLEP(py_dedsigma_xg);
-      outlist.p[2].special = 0;
-      outlist.p[2].spinsize = 3;
-      outlist.num++;
-      // don't break here since GGA also needs LDA ptrs
-    case XC_FAMILY_LDA:
-      inlist.p[0].p = DOUBLEP(py_n_sg);
-      inlist.p[0].special = N_SG;
-      inlist.p[0].spinsize = 2;
-      inlist.num += 1;
-      outlist.p[0].p = DOUBLEP(py_e_g);
-      outlist.p[0].special = E_G;
-      outlist.p[0].spinsize = 1;
-      outlist.p[1].p = DOUBLEP(py_dedn_sg);
-      outlist.p[1].special = DEDN_SG;
-      outlist.p[1].spinsize = 2;
-      outlist.num += 2;
+      LibXCThreadScratch& tls = g_libxc_tls;
+      #pragma omp for schedule(static)
+      for (ptrdiff_t b = 0; b < nblocks; b++) {
+        const ptrdiff_t off = b * BLOCKSIZE;
+        const int bs = (int)std::min<ptrdiff_t>(BLOCKSIZE, ng - off);
+        eval_libxc_block(self->functional, spinpolarized, true, ng, off, bs,
+                         n_base, sigma_base, tau_base,
+                         e_base, dedn_base, dedsigma_base, dedtau_base, tls);
+      }
     }
-
-  assert(inlist.num < MAXPTR);
-  assert(outlist.num < MAXPTR);
-
-  double *inblock[MAXPTR];
-  double *outblock[MAXPTR];
-  setupblockptrs(&info, &inlist, &outlist, &inblock[0], &outblock[0], blocksize);
-
-  do {
-    blocksize = blocksize<remaining ? blocksize : remaining;
-    data2block(&info, &inlist, inblock, blocksize);
-    double *n_sg = inblock[0];
-    double *sigma_xg, *tau_sg;
-    if (info.spinpolarized) {
-      sigma_xg = inblock[1];
-      tau_sg = inblock[2];
-    } else {
-      sigma_xg = inlist.p[1].p;
-      tau_sg = inlist.p[2].p;
-    }
-    double *e_g = outblock[0];
-    double *dedn_sg = outblock[1];
-    double *dedsigma_xg = outblock[2];
-    double *dedtau_sg = outblock[3];
-    for (int i=0; i<2; i++) {
-      if (self->functional[i] == NULL) continue;
-      XC(func_type) *func = self->functional[i];
-      int noutcopy=0;
-      switch(func->info->family)
-	{
-	case XC_FAMILY_LDA:
-	  xc_lda_exc_vxc(func, blocksize, n_sg, e_g, dedn_sg);
-	  noutcopy = 2; // potentially decrease the size for block2dataadd if second functional less complex.
-	  break;
-	case XC_FAMILY_HYB_GGA:
-	case XC_FAMILY_GGA:
-	  xc_gga_exc_vxc(func, blocksize,
-			 n_sg, sigma_xg, e_g,
-			 dedn_sg, dedsigma_xg);
-	  noutcopy = 3; // potentially decrease the size for block2dataadd if second functional less complex.
-	  break;
-	case XC_FAMILY_MGGA:
-	  xc_mgga_exc_vxc(func, blocksize, n_sg, sigma_xg, scratch_lapl,
-			  tau_sg, e_g, dedn_sg, dedsigma_xg, scratch_vlapl,
-			  dedtau_sg);
-	  noutcopy = 4; // potentially decrease the size for block2dataadd if second functional less complex.
-	  break;
-	}
-      // if we have more than 1 functional, add results
-      // canonical example: adding "x" results to "c"
-      if (i==0)
-	block2data(&info, &outblock[0], &outlist, n_sg, blocksize);
-      else
-	block2dataadd(&info, &outblock[0], &outlist, n_sg, blocksize, noutcopy);
-    }
-
-    for (int i=0; i<inlist.num; i++) inlist.p[i].p+=blocksize;
-    for (int i=0; i<outlist.num; i++) outlist.p[i].p+=blocksize;
-
-    remaining -= blocksize;
-  } while (remaining>0);
+  }
 
   Py_RETURN_NONE;
 }
@@ -563,7 +909,10 @@ lxcXCFunctional_CalculateFXC(lxcXCFunctionalObject *self, PyObject *args)
 
   double *inblock[MAXPTR];
   double *outblock[MAXPTR];
-  setupblockptrs(&info, &inlist, &outlist, &inblock[0], &outblock[0], blocksize);
+  setupblockptrs(&info, &inlist, &outlist, &inblock[0], &outblock[0],
+                 g_libxc_tls.buf, blocksize);
+  if (remaining <= 0)
+    Py_RETURN_NONE;
 
   do {
     blocksize = blocksize<remaining ? blocksize : remaining;
@@ -693,14 +1042,6 @@ PyObject * NewlxcXCFunctionalObject(PyObject *obj, PyObject *args)
   int xc, x, c; /* functionals identifier number */
   int nspin; /* XC_UNPOLARIZED or XC_POLARIZED  */
   int on_device = 0;
-
-  if (!scratch) {
-    scratch = (double*)malloc(LIBXCSCRATCHSIZE*sizeof(double));
-    const int laplsize = BLOCKSIZE*sizeof(double)*2;
-    scratch_lapl = (double*)malloc(laplsize);
-    memset(scratch_lapl,0,laplsize);
-    scratch_vlapl = (double*)malloc(laplsize);
-  }
 
   if (!PyArg_ParseTuple(args, "iiii|p", &xc, &x, &c, &nspin, &on_device)) {
     return NULL;

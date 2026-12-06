@@ -46,6 +46,7 @@ static constexpr int OP_MAX_STENCIL = 128;
 
 struct StencilSplitPlan {
   bool can_split = false;
+  bool has_fast = false;
   int r = 0;
   int n[3] = {0, 0, 0};
   long pad_s0 = 0;
@@ -78,31 +79,21 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
                                                  bool allow_split,
                                                  bool real)
 {
+  (void)real;
   StencilSplitPlan plan;
-  if (!allow_split || !real)
-    return plan;
-  const int r = bc->padding[0];
   const int n0 = bc->size1[0];
   const int n1 = bc->size1[1];
   const int n2 = bc->size1[2];
-  if (r <= 0 || bc->padding[1] != r || bc->padding[2] != r)
-    return plan;
-  if (n0 <= 4 * r || n1 <= 4 * r || n2 <= 4 * r)
-    return plan;
-  if (n0 < 2 * r + 4 || n1 < 2 * r + 4 || n2 < 2 * r + 4)
+  if (n0 <= 0 || n1 <= 0 || n2 <= 0)
     return plan;
   if (s->n[0] != n0 || s->n[1] != n1 || s->n[2] != n2)
     return plan;
 
-  const long ps1 = (long)n2 + 2 * r;
-  const long ps0 = ((long)n1 + 2 * r) * ps1;
-  if (s->j[2] != 2 * r || s->j[1] != 2 * r * ps1 || s->j[0] != 2 * r * ps0)
-    return plan;
-
+  const long ps1 = (long)n2 + s->j[2];
+  const long ps0 = (long)n1 * ps1 + s->j[1];
   const long us1 = (long)n2;
   const long us0 = (long)n1 * us1;
 
-  plan.r = r;
   plan.n[0] = n0;
   plan.n[1] = n1;
   plan.n[2] = n2;
@@ -115,7 +106,25 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
   plan.coefs = s->coefs;
   plan.pad_offsets = s->offsets;
 
+  const int r = bc->padding[0];
+  bool can_try_split = allow_split &&
+      r > 0 && bc->padding[1] == r && bc->padding[2] == r &&
+      bc->size2[0] == n0 + 2 * r &&
+      bc->size2[1] == n1 + 2 * r &&
+      bc->size2[2] == n2 + 2 * r &&
+      bc->sendstart[0][0][0] == r &&
+      bc->sendstart[0][0][1] == r &&
+      bc->sendstart[0][0][2] == r &&
+      s->j[2] == 2 * r &&
+      s->j[1] == 2 * r * ps1 &&
+      s->j[0] == 2 * r * ps0 &&
+      n0 > 4 * r && n1 > 4 * r && n2 > 4 * r &&
+      n0 >= 2 * r + 4 && n1 >= 2 * r + 4 && n2 >= 2 * r + 4;
+  plan.r = can_try_split ? r : 0;
+
   auto decode_unpad = [&](long off, long& unpad_out) -> bool {
+    if (!can_try_split)
+      return false;
     long dx = (off >= 0) ? (off + ps0 / 2) / ps0 : -((-off + ps0 / 2) / ps0);
     long rem = off - dx * ps0;
     long dy = (rem >= 0) ? (rem + ps1 / 2) / ps1 : -((-rem + ps1 / 2) / ps1);
@@ -128,20 +137,30 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
   };
 
   if (s->ncoefs > OP_MAX_STENCIL) {
-    plan.unpad_offsets_vec.resize(s->ncoefs);
-    for (int c = 0; c < s->ncoefs; c++) {
-      if (!decode_unpad(s->offsets[c], plan.unpad_offsets_vec[c]))
-        return plan;
+    if (can_try_split) {
+      plan.unpad_offsets_vec.resize(s->ncoefs);
+      for (int c = 0; c < s->ncoefs; c++) {
+        if (!decode_unpad(s->offsets[c], plan.unpad_offsets_vec[c]))
+          return plan;
+      }
+      plan.can_split = true;
     }
-    plan.can_split = true;
     return plan;
   }
 
-  long unpad_tmp[OP_MAX_STENCIL];
-  for (int c = 0; c < s->ncoefs; c++) {
-    if (!decode_unpad(s->offsets[c], unpad_tmp[c]))
-      return plan;
+  long unpad_tmp[OP_MAX_STENCIL] = {};
+  if (can_try_split) {
+    for (int c = 0; c < s->ncoefs; c++) {
+      if (!decode_unpad(s->offsets[c], unpad_tmp[c])) {
+        can_try_split = false;
+        break;
+      }
+    }
   }
+  plan.has_fast = true;
+  plan.can_split = can_try_split;
+  if (!can_try_split)
+    plan.r = 0;
 
   if (r == 3 && s->ncoefs == 19) {
     double c0_d = 0.0;
@@ -180,7 +199,6 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
       plan.cx1 = cx_p[1]; plan.cx2 = cx_p[2]; plan.cx3 = cx_p[3];
       plan.cy1 = cy_p[1]; plan.cy2 = cy_p[2]; plan.cy3 = cy_p[3];
       plan.cz1 = cz_p[1]; plan.cz2 = cz_p[2]; plan.cz3 = cz_p[3];
-      plan.can_split = true;
       return plan;
     }
   }
@@ -219,11 +237,11 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
       plan.cx1 = cx_p;
       plan.cy1 = cy_p;
       plan.cz1 = cz_p;
-      plan.can_split = true;
       return plan;
     }
   }
 
+  const long nd_scale = real ? 1 : 2;
   bool used[OP_MAX_STENCIL] = {};
   double c0_d = 0.0;
   for (int c = 0; c < s->ncoefs; c++) {
@@ -249,41 +267,51 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
       used[match] = true;
       const int idx = plan.npairs++;
       if (off_p > 0) {
-        plan.pair_pad[idx] = off_p;
-        plan.pair_unpad[idx] = off_u;
+        plan.pair_pad[idx] = off_p * nd_scale;
+        plan.pair_unpad[idx] = off_u * nd_scale;
       } else {
-        plan.pair_pad[idx] = -off_p;
-        plan.pair_unpad[idx] = -off_u;
+        plan.pair_pad[idx] = -off_p * nd_scale;
+        plan.pair_unpad[idx] = -off_u * nd_scale;
       }
       plan.pair_w[idx] = w;
     } else {
       const int idx = plan.nsingles++;
-      plan.single_pad[idx] = off_p;
-      plan.single_unpad[idx] = off_u;
+      plan.single_pad[idx] = off_p * nd_scale;
+      plan.single_unpad[idx] = off_u * nd_scale;
       plan.single_w[idx] = w;
     }
   }
   plan.c0 = c0_d;
-  plan.can_split = true;
+  // For complex general/non-orthogonal stencils (e.g. 25-pt hexagonal),
+  // splitting into interior + 6 narrow boundary subboxes fragments the z-axis
+  // and costs more than a single contiguous padded pass through has_fast.
+  if (!real) {
+    plan.can_split = false;
+    plan.r = 0;
+  }
   return plan;
 }
 
-template <bool HAS_VT, bool USE_PAD, typename TVal>
-static void eval_fd_subbox(const StencilSplitPlan& plan,
-                           const TVal* GPAW_RESTRICT a,
-                           const double* GPAW_RESTRICT vt,
-                           TVal* GPAW_RESTRICT b,
-                           long x0, long x1, long y0, long y1, long z0, long z1)
+template <bool HAS_VT, bool USE_PAD, int ND>
+static void eval_fd_pencil_1b(const StencilSplitPlan& plan,
+                              const double* GPAW_RESTRICT a_band,
+                              const double* GPAW_RESTRICT vt,
+                              double* GPAW_RESTRICT b_band,
+                              long x0, long x1,
+                              long jb1, long jb1_end,
+                              long jb2, long jb2_end)
 {
-  if (x0 >= x1 || y0 >= y1 || z0 >= z1)
-    return;
-
-  const long a_s0 = USE_PAD ? plan.pad_s0 : plan.unpad_s0;
-  const long a_s1 = USE_PAD ? plan.pad_s1 : plan.unpad_s1;
-  const long b_s0 = plan.unpad_s0;
-  const long b_s1 = plan.unpad_s1;
-  constexpr long B1 = 16;
-  constexpr long B2 = 64;
+  const long a_s0 = (USE_PAD ? plan.pad_s0 : plan.unpad_s0) * ND;
+  const long a_s1 = (USE_PAD ? plan.pad_s1 : plan.unpad_s1) * ND;
+  const long vt_s0 = plan.unpad_s0;
+  const long vt_s1 = plan.unpad_s1;
+  const long b_s0 = vt_s0 * ND;
+  const long b_s1 = vt_s1 * ND;
+  constexpr long B2_D = (ND == 2) ? 128 : 64;
+  const long len_z = jb2_end - jb2;
+  const long len_d = len_z * ND;
+  const long k_beg = jb2 * ND;
+  const long k_end = jb2_end * ND;
 
   if (plan.is_ortho3) {
     const double c0 = plan.c0;
@@ -293,52 +321,70 @@ static void eval_fd_subbox(const StencilSplitPlan& plan,
     const long s0_1 = a_s0, s0_2 = 2 * a_s0, s0_3 = 3 * a_s0;
     const long s1_1 = a_s1, s1_2 = 2 * a_s1, s1_3 = 3 * a_s1;
 
-    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
-      const long jb1_end = std::min(jb1 + B1, y1);
-      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
-        const long jb2_end = std::min(jb2 + B2, z1);
-        for (long i0 = x0; i0 < x1; i0++) {
-          const TVal* a_i0 = a + i0 * a_s0;
-          TVal* b_i0 = b + i0 * b_s0;
-          const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
-          for (long i1 = jb1; i1 < jb1_end; i1++) {
-            const TVal* ac = a_i0 + i1 * a_s1;
-            TVal* bc_row = b_i0 + i1 * b_s1;
-            if constexpr (HAS_VT) {
-              const double* vt_row = vt_i0 + i1 * b_s1;
+    for (long i0 = x0; i0 < x1; i0++) {
+      const double* a_i0 = a_band + i0 * a_s0;
+      double* b_i0 = b_band + i0 * b_s0;
+      const double* vt_i0 = HAS_VT ? (vt + i0 * vt_s0) : nullptr;
+      for (long i1 = jb1; i1 < jb1_end; i1++) {
+        const double* ac = a_i0 + i1 * a_s1;
+        double* bc_row = b_i0 + i1 * b_s1;
+        if constexpr (!HAS_VT) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long i2 = jb2; i2 < jb2_end; i2++) {
-                TVal x = c0 * ac[i2]
-                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
-                    + cz2 * (ac[i2 + 2] + ac[i2 - 2])
-                    + cz3 * (ac[i2 + 3] + ac[i2 - 3])
-                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
-                    + cy2 * (ac[i2 + s1_2] + ac[i2 - s1_2])
-                    + cy3 * (ac[i2 + s1_3] + ac[i2 - s1_3])
-                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1])
-                    + cx2 * (ac[i2 + s0_2] + ac[i2 - s0_2])
-                    + cx3 * (ac[i2 + s0_3] + ac[i2 - s0_3]);
-                bc_row[i2] = x + vt_row[i2] * ac[i2];
-              }
-            } else {
+          for (long k = k_beg; k < k_end; k++) {
+            bc_row[k] = c0 * ac[k]
+                + cz1 * (ac[k + ND] + ac[k - ND])
+                + cz2 * (ac[k + 2 * ND] + ac[k - 2 * ND])
+                + cz3 * (ac[k + 3 * ND] + ac[k - 3 * ND])
+                + cy1 * (ac[k + s1_1] + ac[k - s1_1])
+                + cy2 * (ac[k + s1_2] + ac[k - s1_2])
+                + cy3 * (ac[k + s1_3] + ac[k - s1_3])
+                + cx1 * (ac[k + s0_1] + ac[k - s0_1])
+                + cx2 * (ac[k + s0_2] + ac[k - s0_2])
+                + cx3 * (ac[k + s0_3] + ac[k - s0_3]);
+          }
+        } else if constexpr (ND == 1) {
+          const double* vt_row = vt_i0 + i1 * vt_s1;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long i2 = jb2; i2 < jb2_end; i2++) {
-                bc_row[i2] = c0 * ac[i2]
-                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
-                    + cz2 * (ac[i2 + 2] + ac[i2 - 2])
-                    + cz3 * (ac[i2 + 3] + ac[i2 - 3])
-                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
-                    + cy2 * (ac[i2 + s1_2] + ac[i2 - s1_2])
-                    + cy3 * (ac[i2 + s1_3] + ac[i2 - s1_3])
-                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1])
-                    + cx2 * (ac[i2 + s0_2] + ac[i2 - s0_2])
-                    + cx3 * (ac[i2 + s0_3] + ac[i2 - s0_3]);
-              }
-            }
+          for (long i2 = jb2; i2 < jb2_end; i2++) {
+            bc_row[i2] = (c0 + vt_row[i2]) * ac[i2]
+                + cz1 * (ac[i2 + 1] + ac[i2 - 1])
+                + cz2 * (ac[i2 + 2] + ac[i2 - 2])
+                + cz3 * (ac[i2 + 3] + ac[i2 - 3])
+                + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
+                + cy2 * (ac[i2 + s1_2] + ac[i2 - s1_2])
+                + cy3 * (ac[i2 + s1_3] + ac[i2 - s1_3])
+                + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1])
+                + cx2 * (ac[i2 + s0_2] + ac[i2 - s0_2])
+                + cx3 * (ac[i2 + s0_3] + ac[i2 - s0_3]);
+          }
+        } else {
+          const double* vtc = vt_i0 + i1 * vt_s1 + jb2;
+          double vt_dup[B2_D];
+          for (long j = 0; j < len_z; j++) {
+            const double v = c0 + vtc[j];
+            vt_dup[2 * j] = v;
+            vt_dup[2 * j + 1] = v;
+          }
+          const double* ac0 = ac + k_beg;
+          double* bc0 = bc_row + k_beg;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (long k = 0; k < len_d; k++) {
+            bc0[k] = vt_dup[k] * ac0[k]
+                + cz1 * (ac0[k + 2] + ac0[k - 2])
+                + cz2 * (ac0[k + 4] + ac0[k - 4])
+                + cz3 * (ac0[k + 6] + ac0[k - 6])
+                + cy1 * (ac0[k + s1_1] + ac0[k - s1_1])
+                + cy2 * (ac0[k + s1_2] + ac0[k - s1_2])
+                + cy3 * (ac0[k + s1_3] + ac0[k - s1_3])
+                + cx1 * (ac0[k + s0_1] + ac0[k - s0_1])
+                + cx2 * (ac0[k + s0_2] + ac0[k - s0_2])
+                + cx3 * (ac0[k + s0_3] + ac0[k - s0_3]);
           }
         }
       }
@@ -350,40 +396,52 @@ static void eval_fd_subbox(const StencilSplitPlan& plan,
     const double c0 = plan.c0;
     const double cx1 = plan.cx1, cy1 = plan.cy1, cz1 = plan.cz1;
     const long s0_1 = a_s0, s1_1 = a_s1;
-    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
-      const long jb1_end = std::min(jb1 + B1, y1);
-      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
-        const long jb2_end = std::min(jb2 + B2, z1);
-        for (long i0 = x0; i0 < x1; i0++) {
-          const TVal* a_i0 = a + i0 * a_s0;
-          TVal* b_i0 = b + i0 * b_s0;
-          const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
-          for (long i1 = jb1; i1 < jb1_end; i1++) {
-            const TVal* ac = a_i0 + i1 * a_s1;
-            TVal* bc_row = b_i0 + i1 * b_s1;
-            if constexpr (HAS_VT) {
-              const double* vt_row = vt_i0 + i1 * b_s1;
+    for (long i0 = x0; i0 < x1; i0++) {
+      const double* a_i0 = a_band + i0 * a_s0;
+      double* b_i0 = b_band + i0 * b_s0;
+      const double* vt_i0 = HAS_VT ? (vt + i0 * vt_s0) : nullptr;
+      for (long i1 = jb1; i1 < jb1_end; i1++) {
+        const double* ac = a_i0 + i1 * a_s1;
+        double* bc_row = b_i0 + i1 * b_s1;
+        if constexpr (!HAS_VT) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long i2 = jb2; i2 < jb2_end; i2++) {
-                TVal x = c0 * ac[i2]
-                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
-                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
-                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1]);
-                bc_row[i2] = x + vt_row[i2] * ac[i2];
-              }
-            } else {
+          for (long k = k_beg; k < k_end; k++) {
+            bc_row[k] = c0 * ac[k]
+                + cz1 * (ac[k + ND] + ac[k - ND])
+                + cy1 * (ac[k + s1_1] + ac[k - s1_1])
+                + cx1 * (ac[k + s0_1] + ac[k - s0_1]);
+          }
+        } else if constexpr (ND == 1) {
+          const double* vt_row = vt_i0 + i1 * vt_s1;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long i2 = jb2; i2 < jb2_end; i2++) {
-                bc_row[i2] = c0 * ac[i2]
-                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
-                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
-                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1]);
-              }
-            }
+          for (long i2 = jb2; i2 < jb2_end; i2++) {
+            bc_row[i2] = (c0 + vt_row[i2]) * ac[i2]
+                + cz1 * (ac[i2 + 1] + ac[i2 - 1])
+                + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
+                + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1]);
+          }
+        } else {
+          const double* vtc = vt_i0 + i1 * vt_s1 + jb2;
+          double vt_dup[B2_D];
+          for (long j = 0; j < len_z; j++) {
+            const double v = c0 + vtc[j];
+            vt_dup[2 * j] = v;
+            vt_dup[2 * j + 1] = v;
+          }
+          const double* ac0 = ac + k_beg;
+          double* bc0 = bc_row + k_beg;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (long k = 0; k < len_d; k++) {
+            bc0[k] = vt_dup[k] * ac0[k]
+                + cz1 * (ac0[k + 2] + ac0[k - 2])
+                + cy1 * (ac0[k + s1_1] + ac0[k - s1_1])
+                + cx1 * (ac0[k + s0_1] + ac0[k - s0_1]);
           }
         }
       }
@@ -395,79 +453,130 @@ static void eval_fd_subbox(const StencilSplitPlan& plan,
     const double c0 = plan.c0;
     const long* pair_off = USE_PAD ? plan.pair_pad : plan.pair_unpad;
     const long* single_off = USE_PAD ? plan.single_pad : plan.single_unpad;
-    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
-      const long jb1_end = std::min(jb1 + B1, y1);
-      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
-        const long len = std::min(B2, z1 - jb2);
-        for (long i0 = x0; i0 < x1; i0++) {
-          const TVal* a_i0 = a + i0 * a_s0;
-          TVal* b_i0 = b + i0 * b_s0;
-          const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
-          for (long i1 = jb1; i1 < jb1_end; i1++) {
-            const TVal* ac = a_i0 + i1 * a_s1 + jb2;
-            TVal* bc_row = b_i0 + i1 * b_s1 + jb2;
-            TVal acc[B2];
-            if constexpr (HAS_VT) {
-              const double* vtc = vt_i0 + i1 * b_s1 + jb2;
+
+    for (long i0 = x0; i0 < x1; i0++) {
+      const double* a_i0 = a_band + i0 * a_s0;
+      double* b_i0 = b_band + i0 * b_s0;
+      const double* vt_i0 = HAS_VT ? (vt + i0 * vt_s0) : nullptr;
+      for (long i1 = jb1; i1 < jb1_end; i1++) {
+        const double* ac = a_i0 + i1 * a_s1 + k_beg;
+        double* bc_row = b_i0 + i1 * b_s1 + k_beg;
+        double acc[B2_D];
+        int p = 0;
+        if constexpr (!HAS_VT) {
+          if (plan.npairs >= 4) {
+            const double w0 = plan.pair_w[0], w1 = plan.pair_w[1];
+            const double w2 = plan.pair_w[2], w3 = plan.pair_w[3];
+            const double* ap0 = ac + pair_off[0];
+            const double* am0 = ac - pair_off[0];
+            const double* ap1 = ac + pair_off[1];
+            const double* am1 = ac - pair_off[1];
+            const double* ap2 = ac + pair_off[2];
+            const double* am2 = ac - pair_off[2];
+            const double* ap3 = ac + pair_off[3];
+            const double* am3 = ac - pair_off[3];
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
-                acc[k] = c0 * ac[k] + vtc[k] * ac[k];
-            } else {
+            for (long k = 0; k < len_d; k++)
+              acc[k] = c0 * ac[k]
+                  + w0 * (ap0[k] + am0[k])
+                  + w1 * (ap1[k] + am1[k])
+                  + w2 * (ap2[k] + am2[k])
+                  + w3 * (ap3[k] + am3[k]);
+            p = 4;
+          } else {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
-                acc[k] = c0 * ac[k];
-            }
-            int p = 0;
-            for (; p + 3 < plan.npairs; p += 4) {
-              const double w0 = plan.pair_w[p], w1 = plan.pair_w[p + 1];
-              const double w2 = plan.pair_w[p + 2], w3 = plan.pair_w[p + 3];
-              const TVal* ap0 = ac + pair_off[p];
-              const TVal* am0 = ac - pair_off[p];
-              const TVal* ap1 = ac + pair_off[p + 1];
-              const TVal* am1 = ac - pair_off[p + 1];
-              const TVal* ap2 = ac + pair_off[p + 2];
-              const TVal* am2 = ac - pair_off[p + 2];
-              const TVal* ap3 = ac + pair_off[p + 3];
-              const TVal* am3 = ac - pair_off[p + 3];
+            for (long k = 0; k < len_d; k++)
+              acc[k] = c0 * ac[k];
+          }
+        } else if constexpr (ND == 1) {
+          const double* vtc = vt_i0 + i1 * vt_s1 + jb2;
+          if (plan.npairs >= 4) {
+            const double w0 = plan.pair_w[0], w1 = plan.pair_w[1];
+            const double w2 = plan.pair_w[2], w3 = plan.pair_w[3];
+            const double* ap0 = ac + pair_off[0];
+            const double* am0 = ac - pair_off[0];
+            const double* ap1 = ac + pair_off[1];
+            const double* am1 = ac - pair_off[1];
+            const double* ap2 = ac + pair_off[2];
+            const double* am2 = ac - pair_off[2];
+            const double* ap3 = ac + pair_off[3];
+            const double* am3 = ac - pair_off[3];
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
-                acc[k] += w0 * (ap0[k] + am0[k])
-                        + w1 * (ap1[k] + am1[k])
-                        + w2 * (ap2[k] + am2[k])
-                        + w3 * (ap3[k] + am3[k]);
-            }
-            for (; p < plan.npairs; p++) {
-              const double w0 = plan.pair_w[p];
-              const TVal* ap0 = ac + pair_off[p];
-              const TVal* am0 = ac - pair_off[p];
+            for (long k = 0; k < len_z; k++)
+              acc[k] = (c0 + vtc[k]) * ac[k]
+                  + w0 * (ap0[k] + am0[k])
+                  + w1 * (ap1[k] + am1[k])
+                  + w2 * (ap2[k] + am2[k])
+                  + w3 * (ap3[k] + am3[k]);
+            p = 4;
+          } else {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
-                acc[k] += w0 * (ap0[k] + am0[k]);
-            }
-            for (int q = 0; q < plan.nsingles; q++) {
-              const double w0 = plan.single_w[q];
-              const TVal* aq = ac + single_off[q];
+            for (long k = 0; k < len_z; k++)
+              acc[k] = (c0 + vtc[k]) * ac[k];
+          }
+        } else {
+          const double* vtc = vt_i0 + i1 * vt_s1 + jb2;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
-                acc[k] += w0 * aq[k];
-            }
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-            for (long k = 0; k < len; k++)
-              bc_row[k] = acc[k];
+          for (long j = 0; j < len_z; j++) {
+            const double v = c0 + vtc[j];
+            acc[2 * j] = v * ac[2 * j];
+            acc[2 * j + 1] = v * ac[2 * j + 1];
           }
         }
+        for (; p + 3 < plan.npairs; p += 4) {
+          const double w0 = plan.pair_w[p], w1 = plan.pair_w[p + 1];
+          const double w2 = plan.pair_w[p + 2], w3 = plan.pair_w[p + 3];
+          const double* ap0 = ac + pair_off[p];
+          const double* am0 = ac - pair_off[p];
+          const double* ap1 = ac + pair_off[p + 1];
+          const double* am1 = ac - pair_off[p + 1];
+          const double* ap2 = ac + pair_off[p + 2];
+          const double* am2 = ac - pair_off[p + 2];
+          const double* ap3 = ac + pair_off[p + 3];
+          const double* am3 = ac - pair_off[p + 3];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (long k = 0; k < len_d; k++)
+            acc[k] += w0 * (ap0[k] + am0[k])
+                    + w1 * (ap1[k] + am1[k])
+                    + w2 * (ap2[k] + am2[k])
+                    + w3 * (ap3[k] + am3[k]);
+        }
+        for (; p < plan.npairs; p++) {
+          const double w0 = plan.pair_w[p];
+          const double* ap0 = ac + pair_off[p];
+          const double* am0 = ac - pair_off[p];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (long k = 0; k < len_d; k++)
+            acc[k] += w0 * (ap0[k] + am0[k]);
+        }
+        for (int q = 0; q < plan.nsingles; q++) {
+          const double w0 = plan.single_w[q];
+          const double* aq = ac + single_off[q];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+          for (long k = 0; k < len_d; k++)
+            acc[k] += w0 * aq[k];
+        }
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (long k = 0; k < len_d; k++)
+          bc_row[k] = acc[k];
       }
     }
     return;
@@ -475,111 +584,145 @@ static void eval_fd_subbox(const StencilSplitPlan& plan,
 
   const long* offs = USE_PAD ? plan.pad_offsets : plan.unpad_offsets_vec.data();
   for (long i0 = x0; i0 < x1; i0++) {
-    const TVal* a_i0 = a + i0 * a_s0;
-    TVal* b_i0 = b + i0 * b_s0;
-    const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
-    for (long i1 = y0; i1 < y1; i1++) {
-      const TVal* a_row = a_i0 + i1 * a_s1;
-      TVal* b_row = b_i0 + i1 * b_s1;
-      const double* vt_row = HAS_VT ? (vt_i0 + i1 * b_s1) : nullptr;
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-      for (long i2 = z0; i2 < z1; i2++) {
-        TVal x = TVal{};
-        for (int c = 0; c < plan.ncoefs; c++)
-          x += a_row[i2 + offs[c]] * plan.coefs[c];
-        if constexpr (HAS_VT)
-          x += vt_row[i2] * a_row[i2];
-        b_row[i2] = x;
+    const double* vt_i0 = HAS_VT ? (vt + i0 * vt_s0) : nullptr;
+    for (long i1 = jb1; i1 < jb1_end; i1++) {
+      const double* vt_row = HAS_VT ? (vt_i0 + i1 * vt_s1) : nullptr;
+      const double* a_row = a_band + i0 * a_s0 + i1 * a_s1;
+      double* b_row = b_band + i0 * b_s0 + i1 * b_s1;
+      for (long i2 = jb2; i2 < jb2_end; i2++) {
+        for (int d = 0; d < ND; d++) {
+          const long k = i2 * ND + d;
+          double x = 0.0;
+          for (int c = 0; c < plan.ncoefs; c++)
+            x += a_row[k + offs[c] * ND] * plan.coefs[c];
+          if constexpr (HAS_VT)
+            x += vt_row[i2] * a_row[k];
+          b_row[k] = x;
+        }
       }
     }
   }
 }
 
 template <bool USE_PAD>
-static inline void eval_fd_subbox_dispatch(const StencilSplitPlan& plan,
-                                           const double* a,
-                                           const double* vt,
-                                           double* b,
-                                           bool real,
-                                           long x0, long x1,
-                                           long y0, long y1,
-                                           long z0, long z1)
+static void eval_fd_subbox_batch(const StencilSplitPlan& plan,
+                                 const double* a_base, ptrdiff_t a_stride,
+                                 const double* vt,
+                                 double* b_base, ptrdiff_t b_stride,
+                                 int nb, bool real,
+                                 long x0, long x1,
+                                 long y0, long y1,
+                                 long z0, long z1)
 {
-  if (real) {
-    if (vt)
-      eval_fd_subbox<true, USE_PAD, double>(
-          plan, a, vt, b, x0, x1, y0, y1, z0, z1);
-    else
-      eval_fd_subbox<false, USE_PAD, double>(
-          plan, a, nullptr, b, x0, x1, y0, y1, z0, z1);
-  } else {
-    if (vt)
-      eval_fd_subbox<true, USE_PAD, double_complex>(
-          plan, (const double_complex*)a, vt, (double_complex*)b,
-          x0, x1, y0, y1, z0, z1);
-    else
-      eval_fd_subbox<false, USE_PAD, double_complex>(
-          plan, (const double_complex*)a, nullptr, (double_complex*)b,
-          x0, x1, y0, y1, z0, z1);
+  if (x0 >= x1 || y0 >= y1 || z0 >= z1 || nb <= 0)
+    return;
+  const ptrdiff_t center_off =
+      USE_PAD ? (real ? plan.pad_center_off : 2 * plan.pad_center_off) : 0;
+  constexpr long B1 = 16;
+  const long B2_Z = 64;
+
+  if (!vt) {
+    for (int m = 0; m < nb; m++) {
+      const double* a_m = a_base + (ptrdiff_t)m * a_stride + center_off;
+      double* b_m = b_base + (ptrdiff_t)m * b_stride;
+      for (long jb1 = y0; jb1 < y1; jb1 += B1) {
+        const long jb1_end = std::min(jb1 + B1, y1);
+        for (long jb2 = z0; jb2 < z1; jb2 += B2_Z) {
+          const long jb2_end = std::min(jb2 + B2_Z, z1);
+          if (real)
+            eval_fd_pencil_1b<false, USE_PAD, 1>(
+                plan, a_m, nullptr, b_m, x0, x1, jb1, jb1_end, jb2, jb2_end);
+          else
+            eval_fd_pencil_1b<false, USE_PAD, 2>(
+                plan, a_m, nullptr, b_m, x0, x1, jb1, jb1_end, jb2, jb2_end);
+        }
+      }
+    }
+    return;
+  }
+
+  // Band-outer over spatial tiles so each band's 7 x-planes and overlapping
+  // y-tile boundaries stay hot in L1/L2 without evicting other bands.
+  for (int m = 0; m < nb; m++) {
+    const double* a_m = a_base + (ptrdiff_t)m * a_stride + center_off;
+    double* b_m = b_base + (ptrdiff_t)m * b_stride;
+    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
+      const long jb1_end = std::min(jb1 + B1, y1);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2_Z) {
+        const long jb2_end = std::min(jb2 + B2_Z, z1);
+        if (real)
+          eval_fd_pencil_1b<true, USE_PAD, 1>(
+              plan, a_m, vt, b_m, x0, x1, jb1, jb1_end, jb2, jb2_end);
+        else
+          eval_fd_pencil_1b<true, USE_PAD, 2>(
+              plan, a_m, vt, b_m, x0, x1, jb1, jb1_end, jb2, jb2_end);
+      }
+    }
   }
 }
 
-static inline void eval_fd_interior(const StencilSplitPlan& plan,
-                                    const double* in_m,
-                                    const double* vt,
-                                    double* out_m,
-                                    bool real)
+static inline void eval_fd_interior_batch(const StencilSplitPlan& plan,
+                                          const double* in_base,
+                                          ptrdiff_t ng,
+                                          const double* vt,
+                                          double* out_base,
+                                          int nb, bool real)
 {
   const int r = plan.r;
-  eval_fd_subbox_dispatch<false>(
-      plan, in_m, vt, out_m, real,
+  eval_fd_subbox_batch<false>(
+      plan, in_base, ng, vt, out_base, ng, nb, real,
       r, plan.n[0] - r, r, plan.n[1] - r, r, plan.n[2] - r);
 }
 
-static inline void eval_fd_boundary(const StencilSplitPlan& plan,
-                                    const double* buf_m,
-                                    const double* vt,
-                                    double* out_m,
-                                    bool real)
+static inline void eval_fd_boundary_batch(const StencilSplitPlan& plan,
+                                          const double* buf_base,
+                                          ptrdiff_t ng2,
+                                          const double* vt,
+                                          double* out_base,
+                                          ptrdiff_t ng,
+                                          int nb, bool real)
 {
   const int r = plan.r;
   const int n0 = plan.n[0], n1 = plan.n[1], n2 = plan.n[2];
-  const double* a_center = buf_m + (real ? plan.pad_center_off
-                                         : 2 * plan.pad_center_off);
-  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
-                                0, r, 0, n1, 0, n2);
-  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
-                                n0 - r, n0, 0, n1, 0, n2);
-  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
-                                r, n0 - r, 0, r, 0, n2);
-  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
-                                r, n0 - r, n1 - r, n1, 0, n2);
-  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
-                                r, n0 - r, r, n1 - r, 0, r);
-  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
-                                r, n0 - r, r, n1 - r, n2 - r, n2);
+  // Band-outer across the 6 boundary faces so each band's padded halo buffer
+  // stays hot in L2 cache instead of streaming all nb buffers 6 times.
+  for (int m = 0; m < nb; m++) {
+    const double* b_m = buf_base + (ptrdiff_t)m * ng2;
+    double* o_m = out_base + (ptrdiff_t)m * ng;
+    eval_fd_subbox_batch<true>(plan, b_m, ng2, vt, o_m, ng, 1, real,
+                               0, r, 0, n1, 0, n2);
+    eval_fd_subbox_batch<true>(plan, b_m, ng2, vt, o_m, ng, 1, real,
+                               n0 - r, n0, 0, n1, 0, n2);
+    eval_fd_subbox_batch<true>(plan, b_m, ng2, vt, o_m, ng, 1, real,
+                               r, n0 - r, 0, r, 0, n2);
+    eval_fd_subbox_batch<true>(plan, b_m, ng2, vt, o_m, ng, 1, real,
+                               r, n0 - r, n1 - r, n1, 0, n2);
+    eval_fd_subbox_batch<true>(plan, b_m, ng2, vt, o_m, ng, 1, real,
+                               r, n0 - r, r, n1 - r, 0, r);
+    eval_fd_subbox_batch<true>(plan, b_m, ng2, vt, o_m, ng, 1, real,
+                               r, n0 - r, r, n1 - r, n2 - r, n2);
+  }
 }
 
-template <bool USE_PAD, bool HAS_BETA>
-static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
-                                    const double* GPAW_RESTRICT a,
-                                    const double* GPAW_RESTRICT rhs,
-                                    double* GPAW_RESTRICT b,
-                                    double alpha, double beta,
-                                    long x0, long x1, long y0, long y1,
-                                    long z0, long z1)
+template <bool USE_PAD, bool HAS_BETA, int ND>
+static void eval_fd_subbox_epilogue_1b(const StencilSplitPlan& plan,
+                                       const double* GPAW_RESTRICT a_band,
+                                       const double* GPAW_RESTRICT r_band,
+                                       double* GPAW_RESTRICT b_band,
+                                       double alpha, double beta,
+                                       long x0, long x1, long y0, long y1,
+                                       long z0, long z1)
 {
   if (x0 >= x1 || y0 >= y1 || z0 >= z1)
     return;
 
-  const long a_s0 = USE_PAD ? plan.pad_s0 : plan.unpad_s0;
-  const long a_s1 = USE_PAD ? plan.pad_s1 : plan.unpad_s1;
-  const long b_s0 = plan.unpad_s0;
-  const long b_s1 = plan.unpad_s1;
+  const long a_s0 = (USE_PAD ? plan.pad_s0 : plan.unpad_s0) * ND;
+  const long a_s1 = (USE_PAD ? plan.pad_s1 : plan.unpad_s1) * ND;
+  const long b_s0 = plan.unpad_s0 * ND;
+  const long b_s1 = plan.unpad_s1 * ND;
   constexpr long B1 = 16;
-  constexpr long B2 = 64;
+  constexpr long B2_D = (ND == 2) ? 128 : 64;
+  constexpr long B2_Z = B2_D / ND;
 
   if (plan.is_ortho3) {
     const double c0 = plan.c0;
@@ -591,34 +734,35 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
 
     for (long jb1 = y0; jb1 < y1; jb1 += B1) {
       const long jb1_end = std::min(jb1 + B1, y1);
-      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
-        const long jb2_end = std::min(jb2 + B2, z1);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2_Z) {
+        const long k_beg = jb2 * ND;
+        const long k_end = std::min(jb2 + B2_Z, z1) * ND;
         for (long i0 = x0; i0 < x1; i0++) {
-          const double* a_i0 = a + i0 * a_s0;
-          const double* r_i0 = rhs + i0 * b_s0;
-          double* b_i0 = b + i0 * b_s0;
+          const double* a_i0 = a_band + i0 * a_s0;
+          const double* r_i0 = r_band + i0 * b_s0;
+          double* b_i0 = b_band + i0 * b_s0;
           for (long i1 = jb1; i1 < jb1_end; i1++) {
-            const double* ac = a_i0 + i1 * a_s1;
-            const double* rc = r_i0 + i1 * b_s1;
-            double* bc_row = b_i0 + i1 * b_s1;
+            const double* GPAW_RESTRICT ac = a_i0 + i1 * a_s1;
+            const double* GPAW_RESTRICT rc = r_i0 + i1 * b_s1;
+            double* GPAW_RESTRICT bc_row = b_i0 + i1 * b_s1;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (long i2 = jb2; i2 < jb2_end; i2++) {
-              double x = c0 * ac[i2]
-                  + cz1 * (ac[i2 + 1] + ac[i2 - 1])
-                  + cz2 * (ac[i2 + 2] + ac[i2 - 2])
-                  + cz3 * (ac[i2 + 3] + ac[i2 - 3])
-                  + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
-                  + cy2 * (ac[i2 + s1_2] + ac[i2 - s1_2])
-                  + cy3 * (ac[i2 + s1_3] + ac[i2 - s1_3])
-                  + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1])
-                  + cx2 * (ac[i2 + s0_2] + ac[i2 - s0_2])
-                  + cx3 * (ac[i2 + s0_3] + ac[i2 - s0_3]);
+            for (long k = k_beg; k < k_end; k++) {
+              const double x = c0 * ac[k]
+                  + cz1 * (ac[k + ND] + ac[k - ND])
+                  + cz2 * (ac[k + 2 * ND] + ac[k - 2 * ND])
+                  + cz3 * (ac[k + 3 * ND] + ac[k - 3 * ND])
+                  + cy1 * (ac[k + s1_1] + ac[k - s1_1])
+                  + cy2 * (ac[k + s1_2] + ac[k - s1_2])
+                  + cy3 * (ac[k + s1_3] + ac[k - s1_3])
+                  + cx1 * (ac[k + s0_1] + ac[k - s0_1])
+                  + cx2 * (ac[k + s0_2] + ac[k - s0_2])
+                  + cx3 * (ac[k + s0_3] + ac[k - s0_3]);
               if constexpr (HAS_BETA)
-                bc_row[i2] = alpha * (x - rc[i2]) + beta * ac[i2];
+                bc_row[k] = alpha * (x - rc[k]) + beta * ac[k];
               else
-                bc_row[i2] = alpha * (x - rc[i2]);
+                bc_row[k] = alpha * (x - rc[k]);
             }
           }
         }
@@ -633,28 +777,29 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
     const long s0_1 = a_s0, s1_1 = a_s1;
     for (long jb1 = y0; jb1 < y1; jb1 += B1) {
       const long jb1_end = std::min(jb1 + B1, y1);
-      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
-        const long jb2_end = std::min(jb2 + B2, z1);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2_Z) {
+        const long k_beg = jb2 * ND;
+        const long k_end = std::min(jb2 + B2_Z, z1) * ND;
         for (long i0 = x0; i0 < x1; i0++) {
-          const double* a_i0 = a + i0 * a_s0;
-          const double* r_i0 = rhs + i0 * b_s0;
-          double* b_i0 = b + i0 * b_s0;
+          const double* a_i0 = a_band + i0 * a_s0;
+          const double* r_i0 = r_band + i0 * b_s0;
+          double* b_i0 = b_band + i0 * b_s0;
           for (long i1 = jb1; i1 < jb1_end; i1++) {
-            const double* ac = a_i0 + i1 * a_s1;
-            const double* rc = r_i0 + i1 * b_s1;
-            double* bc_row = b_i0 + i1 * b_s1;
+            const double* GPAW_RESTRICT ac = a_i0 + i1 * a_s1;
+            const double* GPAW_RESTRICT rc = r_i0 + i1 * b_s1;
+            double* GPAW_RESTRICT bc_row = b_i0 + i1 * b_s1;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (long i2 = jb2; i2 < jb2_end; i2++) {
-              double x = c0 * ac[i2]
-                  + cz1 * (ac[i2 + 1] + ac[i2 - 1])
-                  + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
-                  + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1]);
+            for (long k = k_beg; k < k_end; k++) {
+              const double x = c0 * ac[k]
+                  + cz1 * (ac[k + ND] + ac[k - ND])
+                  + cy1 * (ac[k + s1_1] + ac[k - s1_1])
+                  + cx1 * (ac[k + s0_1] + ac[k - s0_1]);
               if constexpr (HAS_BETA)
-                bc_row[i2] = alpha * (x - rc[i2]) + beta * ac[i2];
+                bc_row[k] = alpha * (x - rc[k]) + beta * ac[k];
               else
-                bc_row[i2] = alpha * (x - rc[i2]);
+                bc_row[k] = alpha * (x - rc[k]);
             }
           }
         }
@@ -667,25 +812,50 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
     const double c0 = plan.c0;
     const long* pair_off = USE_PAD ? plan.pair_pad : plan.pair_unpad;
     const long* single_off = USE_PAD ? plan.single_pad : plan.single_unpad;
+
     for (long jb1 = y0; jb1 < y1; jb1 += B1) {
       const long jb1_end = std::min(jb1 + B1, y1);
-      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
-        const long len = std::min(B2, z1 - jb2);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2_Z) {
+        const long len_d = std::min(B2_Z, z1 - jb2) * ND;
+        const long k_beg = jb2 * ND;
         for (long i0 = x0; i0 < x1; i0++) {
-          const double* a_i0 = a + i0 * a_s0;
-          const double* r_i0 = rhs + i0 * b_s0;
-          double* b_i0 = b + i0 * b_s0;
+          const double* a_i0 = a_band + i0 * a_s0;
+          const double* r_i0 = r_band + i0 * b_s0;
+          double* b_i0 = b_band + i0 * b_s0;
           for (long i1 = jb1; i1 < jb1_end; i1++) {
-            const double* ac = a_i0 + i1 * a_s1 + jb2;
-            const double* rc = r_i0 + i1 * b_s1 + jb2;
-            double* bc_row = b_i0 + i1 * b_s1 + jb2;
-            double acc[B2];
+            const double* GPAW_RESTRICT ac = a_i0 + i1 * a_s1 + k_beg;
+            const double* GPAW_RESTRICT rc = r_i0 + i1 * b_s1 + k_beg;
+            double* GPAW_RESTRICT bc_row = b_i0 + i1 * b_s1 + k_beg;
+            double acc[B2_D];
+            int p = 0;
+            if (plan.npairs >= 4) {
+              const double w0 = plan.pair_w[0], w1 = plan.pair_w[1];
+              const double w2 = plan.pair_w[2], w3 = plan.pair_w[3];
+              const double* ap0 = ac + pair_off[0];
+              const double* am0 = ac - pair_off[0];
+              const double* ap1 = ac + pair_off[1];
+              const double* am1 = ac - pair_off[1];
+              const double* ap2 = ac + pair_off[2];
+              const double* am2 = ac - pair_off[2];
+              const double* ap3 = ac + pair_off[3];
+              const double* am3 = ac - pair_off[3];
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (long k = 0; k < len; k++)
-              acc[k] = c0 * ac[k];
-            int p = 0;
+              for (long k = 0; k < len_d; k++)
+                acc[k] = c0 * ac[k]
+                    + w0 * (ap0[k] + am0[k])
+                    + w1 * (ap1[k] + am1[k])
+                    + w2 * (ap2[k] + am2[k])
+                    + w3 * (ap3[k] + am3[k]);
+              p = 4;
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long k = 0; k < len_d; k++)
+                acc[k] = c0 * ac[k];
+            }
             for (; p + 3 < plan.npairs; p += 4) {
               const double w0 = plan.pair_w[p], w1 = plan.pair_w[p + 1];
               const double w2 = plan.pair_w[p + 2], w3 = plan.pair_w[p + 3];
@@ -700,7 +870,7 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
+              for (long k = 0; k < len_d; k++)
                 acc[k] += w0 * (ap0[k] + am0[k])
                         + w1 * (ap1[k] + am1[k])
                         + w2 * (ap2[k] + am2[k])
@@ -713,7 +883,7 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
+              for (long k = 0; k < len_d; k++)
                 acc[k] += w0 * (ap0[k] + am0[k]);
             }
             for (int q = 0; q < plan.nsingles; q++) {
@@ -722,13 +892,13 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-              for (long k = 0; k < len; k++)
+              for (long k = 0; k < len_d; k++)
                 acc[k] += w0 * aq[k];
             }
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (long k = 0; k < len; k++) {
+            for (long k = 0; k < len_d; k++) {
               if constexpr (HAS_BETA)
                 bc_row[k] = alpha * (acc[k] - rc[k]) + beta * ac[k];
               else
@@ -743,69 +913,111 @@ static void eval_fd_subbox_epilogue(const StencilSplitPlan& plan,
 
   const long* offs = USE_PAD ? plan.pad_offsets : plan.unpad_offsets_vec.data();
   for (long i0 = x0; i0 < x1; i0++) {
-    const double* a_i0 = a + i0 * a_s0;
-    const double* r_i0 = rhs + i0 * b_s0;
-    double* b_i0 = b + i0 * b_s0;
     for (long i1 = y0; i1 < y1; i1++) {
-      const double* a_row = a_i0 + i1 * a_s1;
-      const double* r_row = r_i0 + i1 * b_s1;
-      double* b_row = b_i0 + i1 * b_s1;
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-      for (long i2 = z0; i2 < z1; i2++) {
+      const double* a_row = a_band + i0 * a_s0 + i1 * a_s1;
+      const double* r_row = r_band + i0 * b_s0 + i1 * b_s1;
+      double* b_row = b_band + i0 * b_s0 + i1 * b_s1;
+      for (long k = z0 * ND; k < z1 * ND; k++) {
         double x = 0.0;
         for (int c = 0; c < plan.ncoefs; c++)
-          x += a_row[i2 + offs[c]] * plan.coefs[c];
+          x += a_row[k + offs[c] * ND] * plan.coefs[c];
         if constexpr (HAS_BETA)
-          b_row[i2] = alpha * (x - r_row[i2]) + beta * a_row[i2];
+          b_row[k] = alpha * (x - r_row[k]) + beta * a_row[k];
         else
-          b_row[i2] = alpha * (x - r_row[i2]);
+          b_row[k] = alpha * (x - r_row[k]);
       }
     }
   }
 }
 
-static inline void eval_fd_interior_epilogue(const StencilSplitPlan& plan,
-                                             const double* in_m,
-                                             const double* rhs_m,
-                                             double* out_m,
-                                             double alpha, double beta)
+template <bool USE_PAD>
+static void eval_fd_subbox_epilogue_batch(const StencilSplitPlan& plan,
+                                          const double* a_base,
+                                          ptrdiff_t a_stride,
+                                          const double* rhs_base,
+                                          double* b_base,
+                                          ptrdiff_t b_stride,
+                                          int nb, double alpha, double beta,
+                                          bool real,
+                                          long x0, long x1,
+                                          long y0, long y1,
+                                          long z0, long z1)
 {
-  const int r = plan.r;
-  if (beta != 0.0)
-    eval_fd_subbox_epilogue<false, true>(
-        plan, in_m, rhs_m, out_m, alpha, beta,
-        r, plan.n[0] - r, r, plan.n[1] - r, r, plan.n[2] - r);
-  else
-    eval_fd_subbox_epilogue<false, false>(
-        plan, in_m, rhs_m, out_m, alpha, 0.0,
-        r, plan.n[0] - r, r, plan.n[1] - r, r, plan.n[2] - r);
+  const ptrdiff_t center_off =
+      USE_PAD ? (real ? plan.pad_center_off : 2 * plan.pad_center_off) : 0;
+  const bool has_beta = (beta != 0.0);
+  for (int m = 0; m < nb; m++) {
+    const double* a_m = a_base + (ptrdiff_t)m * a_stride + center_off;
+    const double* r_m = rhs_base + (ptrdiff_t)m * b_stride;
+    double* b_m = b_base + (ptrdiff_t)m * b_stride;
+    if (real) {
+      if (has_beta)
+        eval_fd_subbox_epilogue_1b<USE_PAD, true, 1>(
+            plan, a_m, r_m, b_m, alpha, beta, x0, x1, y0, y1, z0, z1);
+      else
+        eval_fd_subbox_epilogue_1b<USE_PAD, false, 1>(
+            plan, a_m, r_m, b_m, alpha, 0.0, x0, x1, y0, y1, z0, z1);
+    } else {
+      if (has_beta)
+        eval_fd_subbox_epilogue_1b<USE_PAD, true, 2>(
+            plan, a_m, r_m, b_m, alpha, beta, x0, x1, y0, y1, z0, z1);
+      else
+        eval_fd_subbox_epilogue_1b<USE_PAD, false, 2>(
+            plan, a_m, r_m, b_m, alpha, 0.0, x0, x1, y0, y1, z0, z1);
+    }
+  }
 }
 
-static inline void eval_fd_boundary_epilogue(const StencilSplitPlan& plan,
-                                             const double* buf_m,
-                                             const double* rhs_m,
-                                             double* out_m,
-                                             double alpha, double beta)
+static inline void eval_fd_interior_epilogue_batch(const StencilSplitPlan& plan,
+                                                   const double* in_base,
+                                                   ptrdiff_t ng,
+                                                   const double* rhs_base,
+                                                   double* out_base,
+                                                   int nb,
+                                                   double alpha, double beta,
+                                                   bool real)
+{
+  const int r = plan.r;
+  eval_fd_subbox_epilogue_batch<false>(
+      plan, in_base, ng, rhs_base, out_base, ng, nb, alpha, beta, real,
+      r, plan.n[0] - r, r, plan.n[1] - r, r, plan.n[2] - r);
+}
+
+static inline void eval_fd_boundary_epilogue_batch(const StencilSplitPlan& plan,
+                                                   const double* buf_base,
+                                                   ptrdiff_t ng2,
+                                                   const double* rhs_base,
+                                                   double* out_base,
+                                                   ptrdiff_t ng,
+                                                   int nb,
+                                                   double alpha, double beta,
+                                                   bool real)
 {
   const int r = plan.r;
   const int n0 = plan.n[0], n1 = plan.n[1], n2 = plan.n[2];
-  const double* a_center = buf_m + plan.pad_center_off;
-  auto run = [&](long x0, long x1, long y0, long y1, long z0, long z1) {
-    if (beta != 0.0)
-      eval_fd_subbox_epilogue<true, true>(
-          plan, a_center, rhs_m, out_m, alpha, beta, x0, x1, y0, y1, z0, z1);
-    else
-      eval_fd_subbox_epilogue<true, false>(
-          plan, a_center, rhs_m, out_m, alpha, 0.0, x0, x1, y0, y1, z0, z1);
-  };
-  run(0, r, 0, n1, 0, n2);
-  run(n0 - r, n0, 0, n1, 0, n2);
-  run(r, n0 - r, 0, r, 0, n2);
-  run(r, n0 - r, n1 - r, n1, 0, n2);
-  run(r, n0 - r, r, n1 - r, 0, r);
-  run(r, n0 - r, r, n1 - r, n2 - r, n2);
+  for (int m = 0; m < nb; m++) {
+    const double* b_m = buf_base + (ptrdiff_t)m * ng2;
+    const double* r_m = rhs_base + (ptrdiff_t)m * ng;
+    double* o_m = out_base + (ptrdiff_t)m * ng;
+    eval_fd_subbox_epilogue_batch<true>(
+        plan, b_m, ng2, r_m, o_m, ng, 1, alpha, beta, real,
+        0, r, 0, n1, 0, n2);
+    eval_fd_subbox_epilogue_batch<true>(
+        plan, b_m, ng2, r_m, o_m, ng, 1, alpha, beta, real,
+        n0 - r, n0, 0, n1, 0, n2);
+    eval_fd_subbox_epilogue_batch<true>(
+        plan, b_m, ng2, r_m, o_m, ng, 1, alpha, beta, real,
+        r, n0 - r, 0, r, 0, n2);
+    eval_fd_subbox_epilogue_batch<true>(
+        plan, b_m, ng2, r_m, o_m, ng, 1, alpha, beta, real,
+        r, n0 - r, n1 - r, n1, 0, n2);
+    eval_fd_subbox_epilogue_batch<true>(
+        plan, b_m, ng2, r_m, o_m, ng, 1, alpha, beta, real,
+        r, n0 - r, r, n1 - r, 0, r);
+    eval_fd_subbox_epilogue_batch<true>(
+        plan, b_m, ng2, r_m, o_m, ng, 1, alpha, beta, real,
+        r, n0 - r, r, n1 - r, n2 - r, n2);
+  }
 }
 
 template <bool HAS_BETA>
@@ -1359,9 +1571,15 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
                        thread_id, chunksize);
             bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
           }
-        for (int m = 0; m < chunksize; m++)
-          eval_fd_stencil(&self->stencil, buf + (ptrdiff_t)m * ng2, vt,
-                          my_out + (ptrdiff_t)m * ng, real);
+        if (plan.has_fast) {
+          eval_fd_subbox_batch<true>(
+              plan, buf, ng2, vt, my_out, ng, chunksize, real,
+              0, plan.n[0], 0, plan.n[1], 0, plan.n[2]);
+        } else {
+          for (int m = 0; m < chunksize; m++)
+            eval_fd_stencil(&self->stencil, buf + (ptrdiff_t)m * ng2, vt,
+                            my_out + (ptrdiff_t)m * ng, real);
+        }
         continue;
       }
 
@@ -1378,9 +1596,7 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
                              recvbuf + (ptrdiff_t)i * cs_recv,
                              sendbuf + (ptrdiff_t)i * cs_send,
                              ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
-        for (int m = 0; m < chunksize; m++)
-          eval_fd_interior(plan, my_in + (ptrdiff_t)m * ng, vt,
-                           my_out + (ptrdiff_t)m * ng, real);
+        eval_fd_interior_batch(plan, my_in, ng, vt, my_out, chunksize, real);
         for (int i = 0; i < 3; i++)
           bc_unpack2(bc, buf, i, recvreq + 2 * i, sendreq + 2 * i,
                      recvbuf + (ptrdiff_t)i * cs_recv, chunksize);
@@ -1388,9 +1604,7 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
         bc_unpack1_nopaste(bc, buf, 0, recvreq, sendreq,
                            recvbuf, sendbuf, ph ? ph : NULL,
                            thread_id, chunksize);
-        for (int m = 0; m < chunksize; m++)
-          eval_fd_interior(plan, my_in + (ptrdiff_t)m * ng, vt,
-                           my_out + (ptrdiff_t)m * ng, real);
+        eval_fd_interior_batch(plan, my_in, ng, vt, my_out, chunksize, real);
         bc_unpack2(bc, buf, 0, recvreq, sendreq, recvbuf, chunksize);
         for (int i = 1; i < 3; i++) {
           bc_unpack1_nopaste(bc, buf, i, recvreq, sendreq,
@@ -1399,9 +1613,7 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
           bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
         }
       }
-      for (int m = 0; m < chunksize; m++)
-        eval_fd_boundary(plan, buf + (ptrdiff_t)m * ng2, vt,
-                         my_out + (ptrdiff_t)m * ng, real);
+      eval_fd_boundary_batch(plan, buf, ng2, vt, my_out, ng, chunksize, real);
     }
 }
 
@@ -1464,11 +1676,17 @@ void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
                    thread_id, chunksize);
         bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
       }
-      for (int m = 0; m < chunksize; m++)
-        eval_fd_stencil_epilogue(&self->stencil, buf + (ptrdiff_t)m * ng2,
-                                 my_rhs + (ptrdiff_t)m * ng,
-                                 my_out + (ptrdiff_t)m * ng,
-                                 alpha, beta, real);
+      if (plan.has_fast && no_alias) {
+        eval_fd_subbox_epilogue_batch<true>(
+            plan, buf, ng2, my_rhs, my_out, ng, chunksize,
+            alpha, beta, real, 0, plan.n[0], 0, plan.n[1], 0, plan.n[2]);
+      } else {
+        for (int m = 0; m < chunksize; m++)
+          eval_fd_stencil_epilogue(&self->stencil, buf + (ptrdiff_t)m * ng2,
+                                   my_rhs + (ptrdiff_t)m * ng,
+                                   my_out + (ptrdiff_t)m * ng,
+                                   alpha, beta, real);
+      }
       continue;
     }
 
@@ -1485,11 +1703,8 @@ void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
                            recvbuf + (ptrdiff_t)i * cs_recv,
                            sendbuf + (ptrdiff_t)i * cs_send,
                            ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
-      for (int m = 0; m < chunksize; m++)
-        eval_fd_interior_epilogue(plan, my_in + (ptrdiff_t)m * ng,
-                                  my_rhs + (ptrdiff_t)m * ng,
-                                  my_out + (ptrdiff_t)m * ng,
-                                  alpha, beta);
+      eval_fd_interior_epilogue_batch(plan, my_in, ng, my_rhs, my_out,
+                                      chunksize, alpha, beta, real);
       for (int i = 0; i < 3; i++)
         bc_unpack2(bc, buf, i, recvreq + 2 * i, sendreq + 2 * i,
                    recvbuf + (ptrdiff_t)i * cs_recv, chunksize);
@@ -1497,11 +1712,8 @@ void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
       bc_unpack1_nopaste(bc, buf, 0, recvreq, sendreq,
                          recvbuf, sendbuf, ph ? ph : NULL,
                          thread_id, chunksize);
-      for (int m = 0; m < chunksize; m++)
-        eval_fd_interior_epilogue(plan, my_in + (ptrdiff_t)m * ng,
-                                  my_rhs + (ptrdiff_t)m * ng,
-                                  my_out + (ptrdiff_t)m * ng,
-                                  alpha, beta);
+      eval_fd_interior_epilogue_batch(plan, my_in, ng, my_rhs, my_out,
+                                      chunksize, alpha, beta, real);
       bc_unpack2(bc, buf, 0, recvreq, sendreq, recvbuf, chunksize);
       for (int i = 1; i < 3; i++) {
         bc_unpack1_nopaste(bc, buf, i, recvreq, sendreq,
@@ -1510,11 +1722,8 @@ void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
         bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
       }
     }
-    for (int m = 0; m < chunksize; m++)
-      eval_fd_boundary_epilogue(plan, buf + (ptrdiff_t)m * ng2,
-                                my_rhs + (ptrdiff_t)m * ng,
-                                my_out + (ptrdiff_t)m * ng,
-                                alpha, beta);
+    eval_fd_boundary_epilogue_batch(plan, buf, ng2, my_rhs, my_out, ng,
+                                    chunksize, alpha, beta, real);
   }
 }
 
@@ -1623,9 +1832,7 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
       }
       odd = odd ^ 1;
       if (plan.can_split) {
-        for (int m = 0; m < chunk; m++)
-          eval_fd_interior(plan, cur_in + (ptrdiff_t)m * ng, vt,
-                           my_out + (ptrdiff_t)m * ng, real);
+        eval_fd_interior_batch(plan, cur_in, ng, vt, my_out, chunk, real);
       }
       for (int i = 0; i < 3; i++)
         {
@@ -1634,10 +1841,14 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
                      recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, chunk);
         }
       if (plan.can_split) {
-        for (int m = 0; m < chunk; m++)
-          eval_fd_boundary(
-              plan, buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
-              vt, my_out + (ptrdiff_t)m * ng, real);
+        eval_fd_boundary_batch(
+            plan, buf + (ptrdiff_t)odd * cs_ng2, ng2,
+            vt, my_out, ng, chunk, real);
+      } else if (plan.has_fast) {
+        eval_fd_subbox_batch<true>(
+            plan, buf + (ptrdiff_t)odd * cs_ng2, ng2,
+            vt, my_out, ng, chunk, real,
+            0, plan.n[0], 0, plan.n[1], 0, plan.n[2]);
       } else {
         for (int m = 0; m < chunk; m++)
           eval_fd_stencil(&self->stencil,
@@ -1651,9 +1862,7 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
   const double* last_in = in + (ptrdiff_t)(end - last_chunk) * ng;
   my_out = out + (ptrdiff_t)(end - last_chunk) * ng;
   if (plan.can_split) {
-    for (int m = 0; m < last_chunk; m++)
-      eval_fd_interior(plan, last_in + (ptrdiff_t)m * ng, vt,
-                       my_out + (ptrdiff_t)m * ng, real);
+    eval_fd_interior_batch(plan, last_in, ng, vt, my_out, last_chunk, real);
   }
   for (int i = 0; i < 3; i++)
     {
@@ -1662,10 +1871,14 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
                  recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, last_chunk);
     }
   if (plan.can_split) {
-    for (int m = 0; m < last_chunk; m++)
-      eval_fd_boundary(
-          plan, buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
-          vt, my_out + (ptrdiff_t)m * ng, real);
+    eval_fd_boundary_batch(
+        plan, buf + (ptrdiff_t)odd * cs_ng2, ng2,
+        vt, my_out, ng, last_chunk, real);
+  } else if (plan.has_fast) {
+    eval_fd_subbox_batch<true>(
+        plan, buf + (ptrdiff_t)odd * cs_ng2, ng2,
+        vt, my_out, ng, last_chunk, real,
+        0, plan.n[0], 0, plan.n[1], 0, plan.n[2]);
   } else {
     for (int m = 0; m < last_chunk; m++)
       eval_fd_stencil(&self->stencil,

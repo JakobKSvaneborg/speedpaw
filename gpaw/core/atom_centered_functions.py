@@ -87,16 +87,16 @@ class AtomCenteredFunctions(XP):
                     atomdist.comm)
         return atomdist
 
-    def add_to(self, functions, coefs=1.0):
+    def add_to(self, functions, coefs=1.0, q=0):
         """Add atom-centered functions multiplied by *coefs* to *functions*."""
         self._lazy_init()
         if isinstance(coefs, float):
             self._lfc.add(functions.data, coefs)
         else:
-            self._lfc.add(functions.data, coefs, q=0)
+            self._lfc.add(functions.data, coefs, q=q)
 
     @trace
-    def integrate(self, functions, out=None, add_to=False):
+    def integrate(self, functions, out=None, add_to=False, q=0):
         """Calculate integrals of atom-centered functions multiplied by
         *functions*.
         """
@@ -104,10 +104,10 @@ class AtomCenteredFunctions(XP):
         if out is None:
             assert not add_to
             out = self.layout.empty(functions.dims, functions.comm)
-        self._lfc.integrate(functions.data, out, q=0, add_to=add_to)
+        self._lfc.integrate(functions.data, out, q=q, add_to=add_to)
         return out
 
-    def derivative(self, functions, out=None):
+    def derivative(self, functions, out=None, q=0):
         """Calculate derivatives of integrals with respect to atom
         positions.
         """
@@ -116,7 +116,7 @@ class AtomCenteredFunctions(XP):
             out = self.layout.empty(functions.dims + (3,), functions.comm)
         coef_axiv = {a: self.xp.moveaxis(array_xvi, -2, -1)
                      for a, array_xvi in out._arrays.items()}
-        self._lfc.derivative(functions.data, coef_axiv, q=0)
+        self._lfc.derivative(functions.data, coef_axiv, q=q)
         return out
 
     def stress_contribution(self, a, c=1.0):
@@ -133,11 +133,16 @@ class UGAtomCenteredFunctions(AtomCenteredFunctions):
                  atomdist=None,
                  integrals=None,
                  cut=False,
+                 forces=True,
+                 kpts_kc=None,
                  xp=np):
         super().__init__(functions, relpos_ac, atomdist, xp=xp)
         self.grid = grid
         self.integrals = integrals
         self.cut = cut
+        self.forces = forces
+        self.kpts_kc = (None if kpts_kc is None
+                        else np.asarray(kpts_kc, dtype=float))
 
     def new(self, grid, atomdist):
         return UGAtomCenteredFunctions(
@@ -147,17 +152,21 @@ class UGAtomCenteredFunctions(AtomCenteredFunctions):
             atomdist=atomdist,
             integrals=self.integrals,
             cut=self.cut,
+            forces=self.forces,
+            kpts_kc=self.kpts_kc,
             xp=self.xp)
 
     def _lazy_init(self):
         if self._lfc is not None:
             return
         gd = self.grid._gd
-        kd = KPointDescriptor(np.array([self.grid.kpt]))
+        kpts = (np.array([self.grid.kpt]) if self.kpts_kc is None
+                else self.kpts_kc)
+        kd = KPointDescriptor(kpts)
         self._lfc = LFC(gd, self.functions, kd,
                         dtype=self.grid.dtype,
                         integral=self.integrals,
-                        forces=True,
+                        forces=self.forces,
                         cut=self.cut,
                         xp=self.xp)
         self._lfc.set_positions(self.relpos_ac)

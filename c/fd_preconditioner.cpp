@@ -39,6 +39,24 @@ void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
                            const double* in, const double* rhs, double* out,
                            double alpha, double beta,
                            bool real, const double_complex* ph);
+void transapply_worker_restrict_dual(TransformerObject *self, int chunksize,
+                                     int start, int end, int thread_id,
+                                     int nthreads,
+                                     const double* in,
+                                     double* out_r, double* out_d,
+                                     double scale, bool negate,
+                                     bool real, const double_complex* ph);
+void transapply_worker_interp_sub(TransformerObject *self, int chunksize,
+                                  int start, int end, int thread_id,
+                                  int nthreads,
+                                  const double* in,
+                                  double* out_d, double* scratch_q,
+                                  bool real, const double_complex* ph);
+
+static inline float flush_denorm_f(float v)
+{
+    return (std::fabs(v) < 1e-30f) ? 0.0f : v;
+}
 
 template <int K, typename T>
 static void restrict1D_f(const T* a, int n, ptrdiff_t m, T* GPAW_RESTRICT b)
@@ -77,9 +95,11 @@ static void restrict1D_f(const T* a, int n, ptrdiff_t m, T* GPAW_RESTRICT b)
     }
 }
 
-template <int ND>
+template <int ND, bool HAS_DUAL>
 static void restrict_k2_3d_f(const float* GPAW_RESTRICT a, const int n[3],
                              float* GPAW_RESTRICT b,
+                             float* GPAW_RESTRICT b2,
+                             float scale,
                              float* GPAW_RESTRICT line)
 {
     const int nb0 = (n[0] - 1) / 2;
@@ -119,15 +139,20 @@ static void restrict_k2_3d_f(const float* GPAW_RESTRICT a, const int n[3],
                 const float sp = 0.5f * (r21[k] + 0.5f * (r20[k] + r22[k]));
                 line[k] = 0.5f * (s0 + 0.5f * (sm + sp));
             }
-            float* GPAW_RESTRICT dst =
-                b + ((ptrdiff_t)i0 * nb1 + i1) * nb2f;
+            const ptrdiff_t row_off = ((ptrdiff_t)i0 * nb1 + i1) * nb2f;
+            float* GPAW_RESTRICT dst = b + row_off;
+            float* GPAW_RESTRICT dst2 = HAS_DUAL ? (b2 + row_off) : nullptr;
             if constexpr (ND == 1) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
                 for (int i2 = 0; i2 < nb2; i2++) {
                     const ptrdiff_t z = 2 * i2 + 1;
-                    dst[i2] = 0.5f * (line[z] + 0.5f * (line[z - 1] + line[z + 1]));
+                    const float v = 0.5f * (
+                        line[z] + 0.5f * (line[z - 1] + line[z + 1]));
+                    dst[i2] = v;
+                    if constexpr (HAS_DUAL)
+                        dst2[i2] = flush_denorm_f(scale * v);
                 }
             } else {
 #ifdef _OPENMP
@@ -135,10 +160,16 @@ static void restrict_k2_3d_f(const float* GPAW_RESTRICT a, const int n[3],
 #endif
                 for (int i2 = 0; i2 < nb2; i2++) {
                     const ptrdiff_t z = (2 * i2 + 1) * 2;
-                    dst[2 * i2] = 0.5f * (
+                    const float vr = 0.5f * (
                         line[z] + 0.5f * (line[z - 2] + line[z + 2]));
-                    dst[2 * i2 + 1] = 0.5f * (
+                    const float vi = 0.5f * (
                         line[z + 1] + 0.5f * (line[z - 1] + line[z + 3]));
+                    dst[2 * i2] = vr;
+                    dst[2 * i2 + 1] = vi;
+                    if constexpr (HAS_DUAL) {
+                        dst2[2 * i2] = flush_denorm_f(scale * vr);
+                        dst2[2 * i2 + 1] = flush_denorm_f(scale * vi);
+                    }
                 }
             }
         }
@@ -150,9 +181,9 @@ static void restrict_f(int k, T* a, const int n[3], T* b, T* w)
 {
     if (k == 2) {
         constexpr int ND = std::is_same<T, float>::value ? 1 : 2;
-        restrict_k2_3d_f<ND>(reinterpret_cast<const float*>(a), n,
-                             reinterpret_cast<float*>(b),
-                             reinterpret_cast<float*>(w));
+        restrict_k2_3d_f<ND, false>(reinterpret_cast<const float*>(a), n,
+                                    reinterpret_cast<float*>(b), nullptr, 0.0f,
+                                    reinterpret_cast<float*>(w));
         return;
     }
     void (*plg)(const T*, int, ptrdiff_t, T*);
@@ -213,11 +244,126 @@ static void interpolate1D_f(const T* a, const int n, const ptrdiff_t m,
     }
 }
 
-template <int ND>
+// Mode 0: b = v; Mode 1: b = flush_denorm_f(b - v)
+template <int ND, int MODE>
 static void interpolate_k2_3d_f(const int skip[3][2],
                                 const float* GPAW_RESTRICT a, const int size[3],
                                 float* GPAW_RESTRICT b,
                                 float* GPAW_RESTRICT line)
+{
+    const int out_n0 = (size[0] - 1) * 2 - skip[0][0] + skip[0][1];
+    const int out_n1 = (size[1] - 1) * 2 - skip[1][0] + skip[1][1];
+    const int out_n2 = (size[2] - 1) * 2 - skip[2][0] + skip[2][1];
+    if (out_n0 <= 0 || out_n1 <= 0 || out_n2 <= 0)
+        return;
+
+    const ptrdiff_t s2f = (ptrdiff_t)size[2] * ND;
+    const ptrdiff_t s12f = (ptrdiff_t)size[1] * s2f;
+    const ptrdiff_t out_n2f = (ptrdiff_t)out_n2 * ND;
+    const int n_z = size[2] - 1 + skip[2][1];
+    const int s20 = skip[2][0];
+    const int iz_end = n_z - skip[2][1];
+
+    auto store_f = [](float& dst_elem, float v) {
+        if constexpr (MODE == 1)
+            dst_elem = flush_denorm_f(dst_elem - v);
+        else
+            dst_elem = v;
+    };
+
+    for (int ox = 0; ox < out_n0; ox++) {
+        const int gx = ox + skip[0][0];
+        const int ix = gx >> 1;
+        const bool odd_x = (gx & 1) != 0;
+        const float* px0 = a + (ptrdiff_t)ix * s12f;
+        const float* px1 = odd_x ? (px0 + s12f) : px0;
+        for (int oy = 0; oy < out_n1; oy++) {
+            const int gy = oy + skip[1][0];
+            const int iy = gy >> 1;
+            const bool odd_y = (gy & 1) != 0;
+            const ptrdiff_t y0 = (ptrdiff_t)iy * s2f;
+            const ptrdiff_t y1 = odd_y ? (y0 + s2f) : y0;
+            const float* GPAW_RESTRICT r00 = px0 + y0;
+            const float* GPAW_RESTRICT r01 = px0 + y1;
+            const float* GPAW_RESTRICT r10 = px1 + y0;
+            const float* GPAW_RESTRICT r11 = px1 + y1;
+
+            if (!odd_x && !odd_y) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = r00[k];
+            } else if (!odd_x) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = 0.5f * (r00[k] + r01[k]);
+            } else if (!odd_y) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = 0.5f * (r00[k] + r10[k]);
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = 0.25f * ((r00[k] + r01[k]) + (r10[k] + r11[k]));
+            }
+
+            float* GPAW_RESTRICT dst =
+                b + ((ptrdiff_t)ox * out_n1 + oy) * out_n2f;
+            if constexpr (ND == 1) {
+                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1]))
+                    store_f(dst[0], 0.5f * (line[0] + line[1]));
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int iz = s20; iz < iz_end; iz++) {
+                    const int oz = 2 * iz - s20;
+                    store_f(dst[oz], line[iz]);
+                    store_f(dst[oz + 1], 0.5f * (line[iz] + line[iz + 1]));
+                }
+                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
+                    const int iz = n_z - 1;
+                    store_f(dst[2 * iz - s20], line[iz]);
+                }
+            } else {
+                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1])) {
+                    store_f(dst[0], 0.5f * (line[0] + line[2]));
+                    store_f(dst[1], 0.5f * (line[1] + line[3]));
+                }
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int iz = s20; iz < iz_end; iz++) {
+                    const int oz = (2 * iz - s20) * 2;
+                    store_f(dst[oz], line[2 * iz]);
+                    store_f(dst[oz + 1], line[2 * iz + 1]);
+                    store_f(dst[oz + 2], 0.5f * (line[2 * iz] + line[2 * iz + 2]));
+                    store_f(dst[oz + 3], 0.5f * (line[2 * iz + 1] + line[2 * iz + 3]));
+                }
+                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
+                    const int iz = n_z - 1;
+                    const int oz = (2 * iz - s20) * 2;
+                    store_f(dst[oz], line[2 * iz]);
+                    store_f(dst[oz + 1], line[2 * iz + 1]);
+                }
+            }
+        }
+    }
+}
+
+template <int ND>
+static void interpolate_k2_3d_f_to_f64(const int skip[3][2],
+                                       const float* GPAW_RESTRICT a,
+                                       const int size[3],
+                                       double* GPAW_RESTRICT b_d,
+                                       double scale_d,
+                                       float* GPAW_RESTRICT line)
 {
     const int out_n0 = (size[0] - 1) * 2 - skip[0][0] + skip[0][1];
     const int out_n1 = (size[1] - 1) * 2 - skip[1][0] + skip[1][1];
@@ -275,43 +421,43 @@ static void interpolate_k2_3d_f(const int skip[3][2],
                     line[k] = 0.25f * ((r00[k] + r01[k]) + (r10[k] + r11[k]));
             }
 
-            float* GPAW_RESTRICT dst =
-                b + ((ptrdiff_t)ox * out_n1 + oy) * out_n2f;
+            double* GPAW_RESTRICT dst =
+                b_d + ((ptrdiff_t)ox * out_n1 + oy) * out_n2f;
             if constexpr (ND == 1) {
                 if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1]))
-                    dst[0] = 0.5f * (line[0] + line[1]);
+                    dst[0] = (double)(0.5f * (line[0] + line[1])) * scale_d;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
                 for (int iz = s20; iz < iz_end; iz++) {
                     const int oz = 2 * iz - s20;
-                    dst[oz] = line[iz];
-                    dst[oz + 1] = 0.5f * (line[iz] + line[iz + 1]);
+                    dst[oz] = (double)line[iz] * scale_d;
+                    dst[oz + 1] = (double)(0.5f * (line[iz] + line[iz + 1])) * scale_d;
                 }
                 if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
                     const int iz = n_z - 1;
-                    dst[2 * iz - s20] = line[iz];
+                    dst[2 * iz - s20] = (double)line[iz] * scale_d;
                 }
             } else {
                 if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1])) {
-                    dst[0] = 0.5f * (line[0] + line[2]);
-                    dst[1] = 0.5f * (line[1] + line[3]);
+                    dst[0] = (double)(0.5f * (line[0] + line[2])) * scale_d;
+                    dst[1] = (double)(0.5f * (line[1] + line[3])) * scale_d;
                 }
 #ifdef _OPENMP
 #pragma omp simd
 #endif
                 for (int iz = s20; iz < iz_end; iz++) {
                     const int oz = (2 * iz - s20) * 2;
-                    dst[oz] = line[2 * iz];
-                    dst[oz + 1] = line[2 * iz + 1];
-                    dst[oz + 2] = 0.5f * (line[2 * iz] + line[2 * iz + 2]);
-                    dst[oz + 3] = 0.5f * (line[2 * iz + 1] + line[2 * iz + 3]);
+                    dst[oz] = (double)line[2 * iz] * scale_d;
+                    dst[oz + 1] = (double)line[2 * iz + 1] * scale_d;
+                    dst[oz + 2] = (double)(0.5f * (line[2 * iz] + line[2 * iz + 2])) * scale_d;
+                    dst[oz + 3] = (double)(0.5f * (line[2 * iz + 1] + line[2 * iz + 3])) * scale_d;
                 }
                 if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
                     const int iz = n_z - 1;
                     const int oz = (2 * iz - s20) * 2;
-                    dst[oz] = line[2 * iz];
-                    dst[oz + 1] = line[2 * iz + 1];
+                    dst[oz] = (double)line[2 * iz] * scale_d;
+                    dst[oz + 1] = (double)line[2 * iz + 1] * scale_d;
                 }
             }
         }
@@ -325,9 +471,9 @@ static void interpolate_f(int k, const int skip[3][2],
 {
     if (k == 2) {
         constexpr int ND = std::is_same<T, float>::value ? 1 : 2;
-        interpolate_k2_3d_f<ND>(skip, reinterpret_cast<const float*>(a), size,
-                                reinterpret_cast<float*>(b),
-                                reinterpret_cast<float*>(w));
+        interpolate_k2_3d_f<ND, 0>(skip, reinterpret_cast<const float*>(a), size,
+                                   reinterpret_cast<float*>(b),
+                                   reinterpret_cast<float*>(w));
         return;
     }
     void (*ip)(const T*, const int, const ptrdiff_t, T*, const int[2]);
@@ -347,11 +493,6 @@ static void interpolate_f(int k, const int skip[3][2],
        (ptrdiff_t)((size[1] - e) * 2 - skip[1][0] + skip[1][1]) *
        ((size[2] - e) * 2 - skip[2][0] + skip[2][1]),
        b, skip[0]);
-}
-
-static inline float flush_denorm_f(float v)
-{
-    return (std::fabs(v) < 1e-30f) ? 0.0f : v;
 }
 
 template <bool HAS_BETA>
@@ -578,10 +719,13 @@ static void apply_worker_f_epilogue(OperatorObject* self, int nb,
     }
 }
 
-static void transapply_worker_f(TransformerObject* self, int nb,
-                                const float* in, float* out,
-                                bool real, const float_complex* ph_f,
-                                int thread_id)
+static void transapply_worker_f_restrict_dual(TransformerObject* self, int nb,
+                                              const float* in,
+                                              float* out_r, float* out_d,
+                                              float scale,
+                                              bool real,
+                                              const float_complex* ph_f,
+                                              int thread_id)
 {
     boundary_conditions* bc = self->bc;
     const int* size2 = bc->size2;
@@ -590,7 +734,7 @@ static void transapply_worker_f(TransformerObject* self, int nb,
                     self->size_out[1] * self->size_out[2];
     size_t buf2size = (self->k == 2)
                       ? (size_t)bc->ndouble * size2[2]
-                      : (self->interpolate ? (ng2 * 16) : ((ng2 + 1) / 2));
+                      : ((ng2 + 1) / 2);
 
     double* sendbuf_d = NULL;
     double* recvbuf_d = NULL;
@@ -615,27 +759,180 @@ static void transapply_worker_f(TransformerObject* self, int nb,
                      thread_id, nb);
         bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
     }
-    for (int m = 0; m < nb; m++) {
-        if (real) {
-            if (self->interpolate)
-                interpolate_f(self->k, self->skip, buf + (size_t)m * ng2,
-                              bc->size2, out + (size_t)m * out_ng, buf2);
+    if (self->k == 2) {
+        for (int m = 0; m < nb; m++) {
+            const float* bm = buf + (size_t)m * ng2;
+            float* rm = out_r + (size_t)m * out_ng;
+            float* dm = out_d + (size_t)m * out_ng;
+            if (real)
+                restrict_k2_3d_f<1, true>(bm, bc->size2, rm, dm, scale, buf2);
             else
-                restrict_f(self->k, buf + (size_t)m * ng2, bc->size2,
-                           out + (size_t)m * out_ng, buf2);
-        } else {
-            if (self->interpolate)
-                interpolate_f(self->k, self->skip,
-                              (const float_complex*)(buf + (size_t)m * ng2),
-                              bc->size2,
-                              (float_complex*)(out + (size_t)m * out_ng),
-                              (float_complex*)buf2);
-            else
-                restrict_f(self->k, (float_complex*)(buf + (size_t)m * ng2),
-                           bc->size2,
-                           (float_complex*)(out + (size_t)m * out_ng),
-                           (float_complex*)buf2);
+                restrict_k2_3d_f<2, true>(bm, bc->size2, rm, dm, scale, buf2);
         }
+        return;
+    }
+    for (int m = 0; m < nb; m++) {
+        if (real)
+            restrict_f(self->k, buf + (size_t)m * ng2, bc->size2,
+                       out_r + (size_t)m * out_ng, buf2);
+        else
+            restrict_f(self->k, (float_complex*)(buf + (size_t)m * ng2),
+                       bc->size2,
+                       (float_complex*)(out_r + (size_t)m * out_ng),
+                       (float_complex*)buf2);
+    }
+    const size_t total = (size_t)nb * out_ng;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+    for (size_t i = 0; i < total; i++)
+        out_d[i] = flush_denorm_f(scale * out_r[i]);
+}
+
+static void transapply_worker_f_interp_sub(TransformerObject* self, int nb,
+                                           const float* in,
+                                           float* out_d, float* scratch_q,
+                                           bool real,
+                                           const float_complex* ph_f,
+                                           int thread_id)
+{
+    boundary_conditions* bc = self->bc;
+    const int* size2 = bc->size2;
+    size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2];
+    size_t out_ng = (size_t)bc->ndouble * self->size_out[0] *
+                    self->size_out[1] * self->size_out[2];
+    size_t buf2size = (self->k == 2)
+                      ? (size_t)bc->ndouble * size2[2]
+                      : (ng2 * 16);
+
+    double* sendbuf_d = NULL;
+    double* recvbuf_d = NULL;
+    double* buf_d = NULL;
+    double* buf2_d = NULL;
+    bc_get_buffers(bc, thread_id,
+                   ((size_t)bc->maxsend * nb + 1) / 2,
+                   ((size_t)bc->maxrecv * nb + 1) / 2,
+                   (ng2 * nb + 1) / 2,
+                   (buf2size + 1) / 2,
+                   &sendbuf_d, &recvbuf_d, &buf_d, &buf2_d);
+    float* sendbuf = (float*)sendbuf_d;
+    float* recvbuf = (float*)recvbuf_d;
+    float* buf = (float*)buf_d;
+    float* buf2 = (float*)buf2_d;
+
+    MPI_Request recvreq[2];
+    MPI_Request sendreq[2];
+    for (int i = 0; i < 3; i++) {
+        bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                     thread_id, nb);
+        bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+    }
+    if (self->k == 2) {
+        for (int m = 0; m < nb; m++) {
+            const float* bm = buf + (size_t)m * ng2;
+            float* dm = out_d + (size_t)m * out_ng;
+            if (real)
+                interpolate_k2_3d_f<1, 1>(self->skip, bm, bc->size2, dm, buf2);
+            else
+                interpolate_k2_3d_f<2, 1>(self->skip, bm, bc->size2, dm, buf2);
+        }
+        return;
+    }
+    for (int m = 0; m < nb; m++) {
+        if (real)
+            interpolate_f(self->k, self->skip, buf + (size_t)m * ng2,
+                          bc->size2, scratch_q + (size_t)m * out_ng, buf2);
+        else
+            interpolate_f(self->k, self->skip,
+                          (const float_complex*)(buf + (size_t)m * ng2),
+                          bc->size2,
+                          (float_complex*)(scratch_q + (size_t)m * out_ng),
+                          (float_complex*)buf2);
+    }
+    const size_t total = (size_t)nb * out_ng;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+    for (size_t i = 0; i < total; i++)
+        out_d[i] = flush_denorm_f(out_d[i] - scratch_q[i]);
+}
+
+static void transapply_worker_f_interp_to_f64(TransformerObject* self, int nb,
+                                              const float* in,
+                                              double* out_d,
+                                              float* scratch_f,
+                                              const double* band_scale,
+                                              const char* band_zero,
+                                              int b0,
+                                              bool real,
+                                              const float_complex* ph_f,
+                                              int thread_id)
+{
+    boundary_conditions* bc = self->bc;
+    const int* size2 = bc->size2;
+    size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2];
+    size_t out_ng = (size_t)bc->ndouble * self->size_out[0] *
+                    self->size_out[1] * self->size_out[2];
+    size_t buf2size = (self->k == 2)
+                      ? (size_t)bc->ndouble * size2[2]
+                      : (ng2 * 16);
+
+    double* sendbuf_d = NULL;
+    double* recvbuf_d = NULL;
+    double* buf_d = NULL;
+    double* buf2_d = NULL;
+    bc_get_buffers(bc, thread_id,
+                   ((size_t)bc->maxsend * nb + 1) / 2,
+                   ((size_t)bc->maxrecv * nb + 1) / 2,
+                   (ng2 * nb + 1) / 2,
+                   (buf2size + 1) / 2,
+                   &sendbuf_d, &recvbuf_d, &buf_d, &buf2_d);
+    float* sendbuf = (float*)sendbuf_d;
+    float* recvbuf = (float*)recvbuf_d;
+    float* buf = (float*)buf_d;
+    float* buf2 = (float*)buf2_d;
+
+    MPI_Request recvreq[2];
+    MPI_Request sendreq[2];
+    for (int i = 0; i < 3; i++) {
+        bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                     thread_id, nb);
+        bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+    }
+    if (self->k == 2) {
+        for (int m = 0; m < nb; m++) {
+            const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
+            const float* bm = buf + (size_t)m * ng2;
+            double* dm = out_d + (size_t)m * out_ng;
+            if (real)
+                interpolate_k2_3d_f_to_f64<1>(self->skip, bm, bc->size2,
+                                              dm, s, buf2);
+            else
+                interpolate_k2_3d_f_to_f64<2>(self->skip, bm, bc->size2,
+                                              dm, s, buf2);
+        }
+        return;
+    }
+    for (int m = 0; m < nb; m++) {
+        if (real)
+            interpolate_f(self->k, self->skip, buf + (size_t)m * ng2,
+                          bc->size2, scratch_f + (size_t)m * out_ng, buf2);
+        else
+            interpolate_f(self->k, self->skip,
+                          (const float_complex*)(buf + (size_t)m * ng2),
+                          bc->size2,
+                          (float_complex*)(scratch_f + (size_t)m * out_ng),
+                          (float_complex*)buf2);
+        const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
+        const float* GPAW_RESTRICT src_f = scratch_f + (size_t)m * out_ng;
+        double* GPAW_RESTRICT dst_d = out_d + (size_t)m * out_ng;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (size_t i = 0; i < out_ng; i++)
+            dst_d[i] = (double)src_f[i] * s;
     }
 }
 
@@ -789,6 +1086,47 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         PyArray_DIMS(d0)[3] != kin0->bc->size1[2]) {
         PyErr_SetString(PyExc_ValueError,
                         "d0 spatial dimensions do not match kin0 grid.");
+        return NULL;
+    }
+    auto match3 = [](const int a[3], const int b[3]) -> bool {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    };
+    if (!match3(rest0->bc->size1, kin0->bc->size1) ||
+        !match3(rest0->size_out, kin1->bc->size1) ||
+        !match3(rest1->bc->size1, kin1->bc->size1) ||
+        !match3(rest1->size_out, kin2->bc->size1) ||
+        !match3(intp2->bc->size1, kin2->bc->size1) ||
+        !match3(intp2->size_out, kin1->bc->size1) ||
+        !match3(intp1->bc->size1, kin1->bc->size1) ||
+        !match3(intp1->size_out, kin0->bc->size1)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Transformer and operator grid dimensions do not match.");
+        return NULL;
+    }
+    if ((d1 && (PyArray_DIMS(d1)[1] != kin1->bc->size1[0] ||
+                PyArray_DIMS(d1)[2] != kin1->bc->size1[1] ||
+                PyArray_DIMS(d1)[3] != kin1->bc->size1[2])) ||
+        (r1 && (PyArray_DIMS(r1)[1] != kin1->bc->size1[0] ||
+                PyArray_DIMS(r1)[2] != kin1->bc->size1[1] ||
+                PyArray_DIMS(r1)[3] != kin1->bc->size1[2])) ||
+        (q1 && (PyArray_DIMS(q1)[1] != kin1->bc->size1[0] ||
+                PyArray_DIMS(q1)[2] != kin1->bc->size1[1] ||
+                PyArray_DIMS(q1)[3] != kin1->bc->size1[2]))) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Coarse level-1 work arrays do not match kin1 grid.");
+        return NULL;
+    }
+    if ((d2 && (PyArray_DIMS(d2)[1] != kin2->bc->size1[0] ||
+                PyArray_DIMS(d2)[2] != kin2->bc->size1[1] ||
+                PyArray_DIMS(d2)[3] != kin2->bc->size1[2])) ||
+        (r2 && (PyArray_DIMS(r2)[1] != kin2->bc->size1[0] ||
+                PyArray_DIMS(r2)[2] != kin2->bc->size1[1] ||
+                PyArray_DIMS(r2)[3] != kin2->bc->size1[2])) ||
+        (q2 && (PyArray_DIMS(q2)[1] != kin2->bc->size1[0] ||
+                PyArray_DIMS(q2)[2] != kin2->bc->size1[1] ||
+                PyArray_DIMS(q2)[3] != kin2->bc->size1[2]))) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Coarse level-2 work arrays do not match kin2 grid.");
         return NULL;
     }
     size0 = (size_t)PyArray_DIMS(d0)[1] * PyArray_DIMS(d0)[2] * PyArray_DIMS(d0)[3];
@@ -1051,28 +1389,51 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const auto& band_inv_scale = g_precond_f32_ws.band_inv_scale;
     const auto& band_zero = g_precond_f32_ws.band_zero;
 
-    auto disjoint_doubles = [](const double* a, const double* b,
-                               size_t n) -> bool {
-        if (!a || !b || n == 0)
+    auto disjoint_ranges = [](const double* a, size_t na,
+                              const double* b, size_t nb) -> bool {
+        if (!a || !b || na == 0 || nb == 0)
             return true;
         uintptr_t a_beg = reinterpret_cast<uintptr_t>(a);
-        uintptr_t a_end = a_beg + n * sizeof(double);
+        uintptr_t a_end = a_beg + na * sizeof(double);
         uintptr_t b_beg = reinterpret_cast<uintptr_t>(b);
-        uintptr_t b_end = b_beg + n * sizeof(double);
+        uintptr_t b_end = b_beg + nb * sizeof(double);
         return (a_end <= b_beg) || (b_end <= a_beg);
     };
     const size_t tot0 = (size_t)nin * n0;
     const size_t tot1 = (size_t)nin * n1;
     const size_t tot2 = (size_t)nin * n2;
+    if (!disjoint_ranges(d0_base, tot0, res_base, tot0) ||
+        !disjoint_ranges(d0_base, tot0, nres_base, tot0) ||
+        !disjoint_ranges(q0_base, tot0, d0_base, tot0) ||
+        !disjoint_ranges(q0_base, tot0, res_base, tot0) ||
+        !disjoint_ranges(q0_base, tot0, nres_base, tot0)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Fine work arrays d0/q0 must not overlap residuals or each other.");
+        return NULL;
+    }
     const bool can_fuse_0_safe =
-        disjoint_doubles(q0_base, d0_base, tot0) &&
-        disjoint_doubles(q0_base, res_base, tot0);
+        disjoint_ranges(q0_base, tot0, d0_base, tot0) &&
+        disjoint_ranges(q0_base, tot0, res_base, tot0);
     const bool can_fuse_1_safe =
-        disjoint_doubles(q1_base, d1_base, tot1) &&
-        disjoint_doubles(q1_base, r1_base, tot1);
+        disjoint_ranges(q1_base, tot1, d1_base, tot1) &&
+        disjoint_ranges(q1_base, tot1, r1_base, tot1);
     const bool can_fuse_2_safe =
-        disjoint_doubles(q2_base, d2_base, tot2) &&
-        disjoint_doubles(q2_base, r2_base, tot2);
+        disjoint_ranges(q2_base, tot2, d2_base, tot2) &&
+        disjoint_ranges(q2_base, tot2, r2_base, tot2);
+    const double* rest0_src = nres_base ? nres_base : res_base;
+    const bool can_fuse_rest0_safe =
+        disjoint_ranges(r1_base, tot1, d1_base, tot1) &&
+        disjoint_ranges(r1_base, tot1, rest0_src, tot0) &&
+        disjoint_ranges(d1_base, tot1, rest0_src, tot0);
+    const bool can_fuse_rest1_safe =
+        disjoint_ranges(r2_base, tot2, d2_base, tot2) &&
+        disjoint_ranges(r2_base, tot2, q1_base, tot1) &&
+        disjoint_ranges(d2_base, tot2, q1_base, tot1);
+    const double* intp2_src_check = can_fuse_2_safe ? q2_base : d2_base;
+    const bool can_fuse_intp2_safe =
+        disjoint_ranges(d1_base, tot1, intp2_src_check, tot2) &&
+        disjoint_ranges(d1_base, tot1, q1_base, tot1) &&
+        disjoint_ranges(q1_base, tot1, intp2_src_check, tot2);
 
     #pragma omp parallel num_threads(safe_threads)
     {
@@ -1150,64 +1511,42 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 }
 
                 const float_complex* ph_f_ptr = real ? NULL : ph_f;
-                transapply_worker_f(rest0, nb, buf0_f, r1_f, real, ph_f_ptr,
-                                    thread_id);
-
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (size_t i = 0; i < len1; i++)
-                    d1_f[i] = flush_denorm(step4_f * r1_f[i]);
+                /* Fused rest0: r1_f = rest0(buf0_f), d1_f = flush_denorm(step4_f * r1_f) */
+                transapply_worker_f_restrict_dual(
+                    rest0, nb, buf0_f, r1_f, d1_f, step4_f,
+                    real, ph_f_ptr, thread_id);
 
                 /* Fused q1_f = kin1(d1_f) - r1_f */
                 apply_worker_f_epilogue(kin1, nb, d1_f, r1_f, q1_f,
                                         1.0f, 0.0f, real, ph_f_ptr, thread_id);
 
-                transapply_worker_f(rest1, nb, q1_f, r2_f, real, ph_f_ptr,
-                                    thread_id);
-
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (size_t i = 0; i < len2; i++)
-                    d2_f[i] = flush_denorm(step16_f * r2_f[i]);
+                /* Fused rest1: r2_f = rest1(q1_f), d2_f = flush_denorm(step16_f * r2_f) */
+                transapply_worker_f_restrict_dual(
+                    rest1, nb, q1_f, r2_f, d2_f, step16_f,
+                    real, ph_f_ptr, thread_id);
 
                 /* Fused q2_f = d2_f - step16_f * (kin2(d2_f) - r2_f); d2_f is dead */
                 apply_worker_f_epilogue(kin2, nb, d2_f, r2_f, q2_f,
                                         -step16_f, 1.0f, real, ph_f_ptr,
                                         thread_id);
 
-                transapply_worker_f(intp2, nb, q2_f, q1_f, real, ph_f_ptr,
-                                    thread_id);
-
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (size_t i = 0; i < len1; i++)
-                    d1_f[i] = flush_denorm(d1_f[i] - q1_f[i]);
+                /* Fused intp2: d1_f = flush_denorm(d1_f - intp2(q2_f)) */
+                transapply_worker_f_interp_sub(
+                    intp2, nb, q2_f, d1_f, q1_f, real, ph_f_ptr, thread_id);
 
                 /* Fused q1_f = step4_f * (kin1(d1_f) - r1_f) - d1_f; d1_f is dead */
                 apply_worker_f_epilogue(kin1, nb, d1_f, r1_f, q1_f,
                                         step4_f, -1.0f, real, ph_f_ptr,
                                         thread_id);
 
-                transapply_worker_f(intp1, nb, q1_f, buf0_f, real, ph_f_ptr,
-                                    thread_id);
-
                 const bool can_fuse_0 = can_fuse_0_safe;
                 double* const fine_in_base = can_fuse_0 ? q0_base : d0_base;
                 double* const fine_in_p = can_fuse_0 ? q0p : d0p;
-                for (int m = 0; m < nb; m++) {
-                    const size_t moff = (size_t)m * n0;
-                    const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
-                    const float* GPAW_RESTRICT src_f = buf0_f + moff;
-                    double* GPAW_RESTRICT dst_d = fine_in_p + moff;
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                    for (size_t i = 0; i < n0; i++)
-                        dst_d[i] = (double)src_f[i] * s;
-                }
+                /* Fused intp1 + scale + widen directly into FP64 fine_in_p */
+                transapply_worker_f_interp_to_f64(
+                    intp1, nb, q1_f, fine_in_p, buf0_f,
+                    band_scale.data(), band_zero.data(), b0,
+                    real, ph_f_ptr, thread_id);
 
                 if (can_fuse_0) {
                     apply_worker_epilogue(kin0, nb, b0, b1, thread_id, nthreads,
@@ -1237,9 +1576,13 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             const bool can_fuse_1 = can_fuse_1_safe;
             const bool can_fuse_2 = can_fuse_2_safe;
 
-            /* Restrict (-residuals) -> r1. If nresiduals is omitted (None),
-             * restrict residuals directly and negate on the 8x smaller grid r1. */
-            if (nres_base) {
+            /* Restrict (-residuals) -> r1 and d1 = 4*step*r1 (fused when safe). */
+            if (can_fuse_rest0_safe) {
+                transapply_worker_restrict_dual(
+                    rest0, nb, b0, b1, thread_id, nthreads,
+                    nres_base ? nres_base : res_base,
+                    r1_base, d1_base, step4, (nres_base == NULL), real, ph);
+            } else if (nres_base) {
                 transapply_worker(rest0, nb, b0, b1, thread_id, nthreads,
                                   nres_base, r1_base, real, ph);
 #ifdef _OPENMP
@@ -1275,24 +1618,27 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                     q1p[i] -= r1p[i];
             }
 
-            /* Restrict q1 -> r2. */
-            transapply_worker(rest1, nb, b0, b1, thread_id, nthreads,
-                              q1_base, r2_base, real, ph);
-
-            /* d2 <- 16 * step * r2 */
+            /* Restrict q1 -> r2 and d2 = 16*step*r2 (fused when safe). */
+            if (can_fuse_rest1_safe) {
+                transapply_worker_restrict_dual(
+                    rest1, nb, b0, b1, thread_id, nthreads,
+                    q1_base, r2_base, d2_base, step16, false, real, ph);
+            } else {
+                transapply_worker(rest1, nb, b0, b1, thread_id, nthreads,
+                                  q1_base, r2_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (size_t i = 0; i < len2; i++)
-                d2p[i] = step16 * r2p[i];
+                for (size_t i = 0; i < len2; i++)
+                    d2p[i] = step16 * r2p[i];
+            }
 
-            /* Apply d2 --kin2--> q2 with fused epilogue; interpolate -> q1. */
+            /* Apply d2 --kin2--> q2 with fused epilogue; interpolate and subtract into d1. */
+            double* intp2_src = can_fuse_2 ? q2_base : d2_base;
             if (can_fuse_2) {
                 apply_worker_epilogue(kin2, nb, b0, b1, thread_id, nthreads,
                                       d2_base, r2_base, q2_base,
                                       -step16, 1.0, real, ph);
-                transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
-                                  q2_base, q1_base, real, ph);
             } else {
                 apply_worker(kin2, nb, b0, b1, thread_id, nthreads,
                              d2_base, q2_base, real, ph);
@@ -1301,16 +1647,20 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 #endif
                 for (size_t i = 0; i < len2; i++)
                     d2p[i] -= step16 * (q2p[i] - r2p[i]);
-                transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
-                                  d2_base, q1_base, real, ph);
             }
-
-            /* d1 -= q1 */
+            if (can_fuse_intp2_safe) {
+                transapply_worker_interp_sub(
+                    intp2, nb, b0, b1, thread_id, nthreads,
+                    intp2_src, d1_base, q1_base, real, ph);
+            } else {
+                transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
+                                  intp2_src, q1_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (size_t i = 0; i < len1; i++)
-                d1p[i] -= q1p[i];
+                for (size_t i = 0; i < len1; i++)
+                    d1p[i] -= q1p[i];
+            }
 
             /* Apply d1 --kin1--> q1 with fused epilogue; interpolate -> fine. */
             double* const intp1_dst = can_fuse_0 ? q0_base : d0_base;

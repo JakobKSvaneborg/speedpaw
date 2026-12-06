@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 
 import numpy as np
 
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays
+from gpaw.core.atom_centered_functions import UGAtomCenteredFunctions
+from gpaw.core.uniform_grid import UGDesc
 from gpaw.setup import Setups
 
 
@@ -18,9 +21,23 @@ def _estimate_fd_acf_bytes(acf) -> int:
     if lfc is None:
         return 0
     total = 0
-    for sphere in getattr(lfc, 'sphere_a', ()):
-        for arr in getattr(sphere, 'A_wgm', ()):
+    A_Wgm = getattr(lfc, 'A_Wgm', None)
+    if A_Wgm is not None:
+        for arr in A_Wgm:
             total += int(getattr(arr, 'nbytes', 0))
+    else:
+        for sphere in getattr(lfc, 'sphere_a', ()):
+            arrs = getattr(sphere, 'A_wgm', None)
+            if arrs is not None:
+                for arr in arrs:
+                    total += int(getattr(arr, 'nbytes', 0))
+    for attr in ('G_B', 'W_B', 'M_W', 'phase_qW'):
+        arr = getattr(lfc, attr, None)
+        if arr is not None:
+            total += int(getattr(arr, 'nbytes', 0))
+    if getattr(acf, 'xp', np) is not np:
+        # Account for mirrored GPU LFC arenas (A_gm, GB1, nGBcum, phase_k).
+        total *= 2
     return total
 
 
@@ -36,24 +53,41 @@ def _fd_cache_total_bytes(phit_cache: dict) -> int:
 
 def _evict_fd_cache_to_budget(phit_cache: dict,
                               keep_key,
-                              max_bytes: int) -> None:
-    """Evict oldest FD cache entries (except *keep_key*) to stay in budget."""
-    if max_bytes <= 0:
+                              max_bytes: int,
+                              comm=None,
+                              all_zero_budget: bool = False) -> None:
+    """Collectively evict oldest FD cache entries to stay within budget.
+
+    Drops *keep_key* as well if it still exceeds *max_bytes* on any rank after
+    all older FD entries have been evicted, so oversized entries cannot remain
+    pinned above the budget.
+    """
+    if all_zero_budget or max_bytes < 0:
         stale = [k for k in phit_cache
-                 if k != keep_key and isinstance(k, tuple) and k
-                 and k[0] == 'fd']
+                 if isinstance(k, tuple) and k and k[0] == 'fd']
         for k in stale:
             del phit_cache[k]
         return
-    while _fd_cache_total_bytes(phit_cache) > max_bytes:
+    while True:
+        total = _fd_cache_total_bytes(phit_cache)
+        local_over = 1 if total > max_bytes else 0
+        if comm is not None and comm.size > 1:
+            any_over = int(comm.max_scalar(float(local_over)))
+        else:
+            any_over = local_over
+        if not any_over:
+            break
         victim = None
         for k in phit_cache:
             if k != keep_key and isinstance(k, tuple) and k and k[0] == 'fd':
                 victim = k
                 break
-        if victim is None:
-            break
-        del phit_cache[victim]
+        if victim is not None:
+            del phit_cache[victim]
+            continue
+        if keep_key in phit_cache:
+            del phit_cache[keep_key]
+        break
 
 
 def _sync_acf_atomdist(acf, atomdist) -> None:
@@ -80,6 +114,17 @@ def _evict_cache_entries(phit_cache: dict,
             del phit_cache[next(iter(phit_cache))]
 
 
+def _normalize_shared_kpts(kpts_kc) -> tuple[tuple[float, float, float], ...]:
+    seen = set()
+    out = []
+    for k in kpts_kc:
+        kt = (float(k[0]), float(k[1]), float(k[2]))
+        if kt not in seen:
+            seen.add(kt)
+            out.append(kt)
+    return tuple(out)
+
+
 def _move_wave_functions_fd_cached(
         oldrelpos_ac: np.ndarray,
         newrelpos_ac: np.ndarray,
@@ -88,27 +133,56 @@ def _move_wave_functions_fd_cached(
         setups: Setups,
         phit_cache: dict,
         phit_cache_maxsize: int,
-        fd_cache_max_bytes: int = _FD_PHIT_CACHE_MAX_BYTES) -> None:
+        fd_cache_max_bytes: int = _FD_PHIT_CACHE_MAX_BYTES,
+        kpts_kc=None,
+        get_kpts_kc: Callable | None = None) -> None:
     """FD wave-function move using a byte-bounded partial-wave LFC cache.
 
-    Retaining both the ``old`` and ``new`` position LFCs per grid/k-point
-    allows spin-up and spin-down blocks to share both LFCs without rebuilding,
-    and allows step ``t + 1`` to reuse step ``t``'s ``new`` LFC as its ``old``
-    LFC while recycling the stale slot in place. Entries exceeding the per-rank
-    byte budget fall back to the single in-place move path.
+    When *kpts_kc* (or *get_kpts_kc*) supplies the rank's unique k-points,
+    a single multi-k-point ``UGAtomCenteredFunctions`` LFC shares all real
+    spline volumes, grid segments, and communication metadata across every
+    k-point and spin on the rank, indexing per-k-point periodic-image Bloch
+    phases via ``q``. Retaining both the ``old`` and ``new`` position LFCs
+    allows step ``t + 1`` to reuse step ``t``'s ``new`` LFC as its ``old``
+    LFC while recycling the stale slot in place. Entries exceeding the
+    per-rank byte budget fall back collectively to the single in-place path.
     """
     desc = psit_nX.desc
     atomdist = P_ani.layout.atomdist
+    comm = desc.comm
     cell_key = tuple(float(c) for c in desc.cell_cv.ravel())
+    kpt_tuple = (float(desc.kpt_c[0]),
+                 float(desc.kpt_c[1]),
+                 float(desc.kpt_c[2]))
+
+    use_ug_acf = isinstance(desc, UGDesc)
+    shared_kpts = None
+    if use_ug_acf:
+        if kpts_kc is not None:
+            shared_kpts = _normalize_shared_kpts(kpts_kc)
+        elif get_kpts_kc is not None:
+            raw_kpts = get_kpts_kc(desc.dtype)
+            if raw_kpts:
+                shared_kpts = _normalize_shared_kpts(raw_kpts)
+
+    if shared_kpts and kpt_tuple in shared_kpts:
+        q_idx = shared_kpts.index(kpt_tuple)
+        kpts_for_lfc = np.asarray(shared_kpts, dtype=float)
+        kpt_key: object = ('shared', shared_kpts)
+    else:
+        q_idx = 0
+        kpts_for_lfc = None
+        kpt_key = kpt_tuple
+
     cache_key = (
         'fd',
-        tuple(float(k) for k in desc.kpt_c),
+        kpt_key,
         cell_key,
         tuple(int(n) for n in desc.size_c),
         tuple(bool(p) for p in desc.pbc_c),
         desc.dtype,
-        desc.comm.size,
-        desc.comm.rank,
+        comm.size,
+        comm.rank,
         tuple(int(n) for n in desc.start_c),
         tuple(int(n) for n in desc.end_c),
         tuple(id(s) for s in setups),
@@ -120,14 +194,39 @@ def _move_wave_functions_fd_cached(
     new_arr = np.asarray(newrelpos_ac, dtype=float)
     same_pos = bool(np.array_equal(old_arr, new_arr))
 
+    if comm.size > 1:
+        b_min = int(comm.min_scalar(float(fd_cache_max_bytes)))
+        b_max = int(comm.max_scalar(float(fd_cache_max_bytes)))
+        # Uniform positive budget: enforce communicator-wide minimum across all
+        # ranks. Heterogeneous budgets (e.g. per-rank unit test budgets) still
+        # synchronize admission/eviction collectively via comm.max_scalar.
+        eff_max_bytes = b_min if b_min == b_max else int(fd_cache_max_bytes)
+        all_zero_budget = (b_max <= 0) or (b_min < 0)
+        budget_comm = comm
+    else:
+        eff_max_bytes = int(fd_cache_max_bytes)
+        all_zero_budget = eff_max_bytes <= 0
+        budget_comm = None
+
     def _create_acf(relpos, adist):
-        return desc.atom_centered_functions(
+        acf = desc.atom_centered_functions(
             [setup.get_partial_waves_for_atomic_orbitals()
              for setup in setups],
             relpos,
             atomdist=adist,
             cut=True,
             xp=psit_nX.xp)
+        if isinstance(acf, UGAtomCenteredFunctions):
+            acf.forces = False
+            if kpts_for_lfc is not None:
+                acf.kpts_kc = kpts_for_lfc
+        return acf
+
+    def _add_to_acf(acf, arr_nX, coefs):
+        if use_ug_acf:
+            acf.add_to(arr_nX, coefs, q=q_idx)
+        else:
+            acf.add_to(arr_nX, coefs)
 
     slots: list[tuple[np.ndarray, object]] | None = phit_cache.get(cache_key)
     if slots is None:
@@ -137,7 +236,7 @@ def _move_wave_functions_fd_cached(
             P_nb[:] = -P_ani[a][..., :P_nb.shape[-1]]
 
         # Subtract partial wave expansion at old positions:
-        phit_old.add_to(psit_nX, P_anb)
+        _add_to_acf(phit_old, psit_nX, P_anb)
 
         if np.issubdtype(desc.dtype, np.complexfloating):
             disp_ac = (new_arr - old_arr).round()
@@ -148,13 +247,22 @@ def _move_wave_functions_fd_cached(
             P_anb.data *= -1.0
 
         acf_bytes = _estimate_fd_acf_bytes(phit_old)
-        if 2 * acf_bytes > fd_cache_max_bytes:
+        local_over = 1 if (
+            all_zero_budget or 2 * acf_bytes > eff_max_bytes) else 0
+        if budget_comm is not None:
+            any_over = int(budget_comm.max_scalar(float(local_over)))
+        else:
+            any_over = local_over
+        if any_over:
             if not same_pos:
                 atomdist2 = phit_old.move(new_arr, atomdist)
                 _sync_acf_atomdist(phit_old, atomdist2)
                 if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
                     P_anb = P_anb.moved(atomdist2)
-            phit_old.add_to(psit_nX, P_anb)
+            _add_to_acf(phit_old, psit_nX, P_anb)
+            _evict_fd_cache_to_budget(phit_cache, None, eff_max_bytes,
+                                      comm=budget_comm,
+                                      all_zero_budget=all_zero_budget)
             return
 
         if same_pos:
@@ -169,12 +277,14 @@ def _move_wave_functions_fd_cached(
         atomdist2 = phit_new.atomdist
         if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
             P_anb = P_anb.moved(atomdist2)
-        phit_new.add_to(psit_nX, P_anb)
+        _add_to_acf(phit_new, psit_nX, P_anb)
 
         phit_cache[cache_key] = new_slots
         _evict_cache_entries(phit_cache, cache_key, cell_key,
                              phit_cache_maxsize)
-        _evict_fd_cache_to_budget(phit_cache, cache_key, fd_cache_max_bytes)
+        _evict_fd_cache_to_budget(phit_cache, cache_key, eff_max_bytes,
+                                  comm=budget_comm,
+                                  all_zero_budget=all_zero_budget)
         return
 
     if isinstance(phit_cache, OrderedDict):
@@ -214,7 +324,7 @@ def _move_wave_functions_fd_cached(
         P_nb[:] = -P_ani[a][..., :P_nb.shape[-1]]
 
     # Subtract partial wave expansion at old positions:
-    phit_old.add_to(psit_nX, P_anb)
+    _add_to_acf(phit_old, psit_nX, P_anb)
 
     if np.issubdtype(desc.dtype, np.complexfloating):
         disp_ac = (new_arr - old_arr).round()
@@ -259,8 +369,10 @@ def _move_wave_functions_fd_cached(
     atomdist2 = phit_new.atomdist
     if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
         P_anb = P_anb.moved(atomdist2)
-    phit_new.add_to(psit_nX, P_anb)
-    _evict_fd_cache_to_budget(phit_cache, cache_key, fd_cache_max_bytes)
+    _add_to_acf(phit_new, psit_nX, P_anb)
+    _evict_fd_cache_to_budget(phit_cache, cache_key, eff_max_bytes,
+                              comm=budget_comm,
+                              all_zero_budget=all_zero_budget)
 
 
 def move_wave_functions(
@@ -271,7 +383,9 @@ def move_wave_functions(
         setups: Setups,
         phit_cache: dict | None = None,
         phit_cache_maxsize: int = 8,
-        fd_cache_max_bytes: int = _FD_PHIT_CACHE_MAX_BYTES) -> None:
+        fd_cache_max_bytes: int = _FD_PHIT_CACHE_MAX_BYTES,
+        kpts_kc=None,
+        get_kpts_kc: Callable | None = None) -> None:
     """Move wavefunctions with atoms according to PAW basis
 
     Wavefunctions are approximated as:::
@@ -293,7 +407,9 @@ def move_wave_functions(
         _move_wave_functions_fd_cached(
             oldrelpos_ac, newrelpos_ac, P_ani, psit_nX, setups,
             phit_cache, phit_cache_maxsize,
-            fd_cache_max_bytes=fd_cache_max_bytes)
+            fd_cache_max_bytes=fd_cache_max_bytes,
+            kpts_kc=kpts_kc,
+            get_kpts_kc=get_kpts_kc)
         return
 
     # Create or reuse partial-wave ACF object (b denotes bound states):
@@ -324,6 +440,8 @@ def move_wave_functions(
             atomdist=atomdist,
             cut=True,
             xp=psit_nX.xp)
+        if isinstance(phit_abX, UGAtomCenteredFunctions):
+            phit_abX.forces = False
         if cache_key is not None:
             phit_cache[cache_key] = phit_abX
             _evict_cache_entries(phit_cache, cache_key, cell_key,
