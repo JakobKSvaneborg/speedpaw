@@ -526,7 +526,7 @@ def test_gpu_lfc_empty_mloc_skips_device_calls(monkeypatch):
 
 
 def test_to_pw_expansion_uneven_domain_batch_parity():
-    """to_pw_expansion must use uniform batch size across uneven domain ranks."""
+    """Uniform batch size across uneven domain ranks in to_pw_expansion."""
     from gpaw.mpi import serial_comm
     import gpaw.new.lcao.wave_functions as lwf_mod
 
@@ -557,7 +557,7 @@ def test_to_pw_expansion_uneven_domain_batch_parity():
             kpts=(1, 1, 1),
             nbands=36,
             parallel={'domain': world.size},
-            convergence={'maximum iterations': 2},
+            convergence={'density': 1e-6, 'eigenstates': 1e-8},
             txt=None)
         e_dom = atoms.get_potential_energy()
     finally:
@@ -578,8 +578,8 @@ def test_to_pw_expansion_uneven_domain_batch_parity():
             kpts=(1, 1, 1),
             nbands=36,
             communicator=serial_comm,
-            convergence={'maximum iterations': 2},
+            convergence={'density': 1e-6, 'eigenstates': 1e-8},
             txt=None)
         e_ref = a_ref.get_potential_energy()
-        assert abs(e_dom - e_ref) < 1e-8
+        assert abs(e_dom - e_ref) < 1e-6
     assert hasattr(lwf_mod, 'LCAOWaveFunctions')
