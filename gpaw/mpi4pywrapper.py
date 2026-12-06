@@ -128,6 +128,25 @@ class MPI4PYWrapper:
                 dst[...] = src
             return
         maybe_sync(sbuffer)
+        if (isinstance(sbuffer, np.ndarray) and
+                isinstance(rbuffer, np.ndarray) and
+                sbuffer.nbytes > 0 and rbuffer.nbytes > 0):
+            s_beg = sbuffer.ctypes.data
+            s_end = s_beg + sbuffer.nbytes
+            r_beg = rbuffer.ctypes.data
+            r_end = r_beg + rbuffer.nbytes
+            if s_beg < r_end and r_beg < s_end:
+                sbuffer = sbuffer.copy()
+        elif sbuffer is rbuffer:
+            sbuffer = sbuffer.copy()
+        sc_arr = np.asarray(scounts)
+        sd_arr = np.asarray(sdispls)
+        if np.any((sc_arr == 0) & (sd_arr != 0)):
+            sdispls = np.where(sc_arr > 0, sd_arr, 0)
+        rc_arr = np.asarray(rcounts)
+        rd_arr = np.asarray(rdispls)
+        if np.any((rc_arr == 0) & (rd_arr != 0)):
+            rdispls = np.where(rc_arr > 0, rd_arr, 0)
         self.comm.Alltoallv((sbuffer, (scounts, sdispls), sbuffer.dtype.char),
                             (rbuffer, (rcounts, rdispls), rbuffer.dtype.char))
 

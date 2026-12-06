@@ -207,7 +207,8 @@ def test_pw_fullshape_iter_by_dims_uneven_c72_stress(dtype, nm, nbands):
     out_parent = np.zeros((2 * nbands, pw_dist.myshape[0]),
                           dtype=np.complex128)
     out_strided = pw_dist.from_data(out_parent[::2])
-    assert not out_strided.data.flags.c_contiguous or nbands <= 1
+    assert (not out_strided.data.flags.c_contiguous or nbands <= 1 or
+            pw_dist.myshape[0] == 0)
     for y, psit_yG in arr_dist.fullshape_iter_by_dims(buf_xG, out_strided):
         if len(y) == 0:
             continue
@@ -480,7 +481,7 @@ def test_cufft_plan_cache_and_fast_lookup():
 
 
 @pytest.mark.parametrize('dtype', [np.float64, np.complex128])
-@pytest.mark.parametrize('M', [4, 32])
+@pytest.mark.parametrize('M', [4, 32, 128])
 def test_gpu_matrix_eigh_invcholesky_and_diagonalizer(dtype, M):
     """Verify Matrix.eigh, eighl, invcholesky, and CPUPYDiagonalizer on GPU/
     cpupy for both small (M=4) and medium (M=32) matrices.
@@ -615,9 +616,42 @@ def test_apply_mgga_multidim_distributed_pre_gathered():
     vt_2d = pw.zeros((2, 2))
     ham.apply_mgga(dedtaut_full, psit_2d, vt_2d)
 
-    psit_1d = pw.from_data(np.ascontiguousarray(psit_2d.data).reshape(
+    pt = pw.from_data(np.ascontiguousarray(psit_2d.data).reshape(
         (4, pw.myshape[0])))
+    psit_1d = pt
     vt_1d = pw.zeros(4)
     ham.apply_mgga(dedtaut_full, psit_1d, vt_1d)
     np.testing.assert_allclose(
         vt_2d.data.reshape((4, -1)), vt_1d.data, rtol=1e-12, atol=1e-12)
+
+
+def test_mpi4py_wrapper_size_gt1_overlap_and_zero_count_displs():
+    """Verify MPI4PYWrapper copies overlapping host buffers and zeros displs
+    for zero-count peers when size > 1.
+    """
+    calls = []
+
+    class _MockComm:
+        size = 2
+        rank = 0
+
+        def Alltoallv(self, send_spec, recv_spec):
+            sbuf, (sc, sd), sdt = send_spec
+            rbuf, (rc, rd), rdt = recv_spec
+            calls.append((sbuf, np.asarray(sc).copy(), np.asarray(sd).copy(),
+                          sdt, rbuf, np.asarray(rc).copy(),
+                          np.asarray(rd).copy(), rdt))
+
+    w = MPI4PYWrapper(_MockComm())
+    buf = np.arange(8, dtype=np.float64)
+    sc = np.array([2, 0], dtype=np.int64)
+    sd = np.array([0, 99], dtype=np.int64)
+    rc = np.array([0, 2], dtype=np.int64)
+    rd = np.array([77, 2], dtype=np.int64)
+    w.alltoallv(buf, sc, sd, buf, rc, rd)
+
+    assert len(calls) == 1
+    s_arg, _, sd_arg, _, r_arg, _, rd_arg, _ = calls[0]
+    assert not np.shares_memory(s_arg, r_arg)
+    assert np.array_equal(sd_arg, [0, 0])
+    assert np.array_equal(rd_arg, [0, 2])

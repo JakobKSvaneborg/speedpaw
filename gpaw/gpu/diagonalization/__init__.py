@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from gpaw.core.matrix import Matrix
 
 
-_NVIDIA_GPU_EIGH_MIN_M = 24
+_NVIDIA_GPU_EIGH_MIN_M = 128
 _CPUPY_DIAGONALIZER = CPUPYDiagonalizer()
 _CUPY_DIAGONALIZER: CuPyDiagonalizer | None = None
 _MAGMA_DIAGONALIZER: MagmaDiagonalizer | None = None

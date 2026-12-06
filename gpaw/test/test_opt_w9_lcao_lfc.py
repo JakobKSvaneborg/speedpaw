@@ -425,3 +425,100 @@ def test_lcao_uneven_kpt_and_empty_m_band_ranks():
     )
     atoms2.get_potential_energy()
     make_sure_we_have_lcao_coefs(atoms2.calc.dft)
+
+
+def test_gpu_lfc_empty_mloc_skips_device_calls(monkeypatch):
+    """GPU LFC wrappers must return early without invoking C++ device kernels
+    when Mstart == Mstop (0-element local orbital slice).
+    """
+    atoms = _make_bloch_si_calc(kpts=(2, 1, 1))
+    atoms.get_potential_energy()
+    basis = atoms.calc.dft.scf_loop.hamiltonian.basis
+
+    class DummyDevArr:
+        def __init__(self, arr: np.ndarray):
+            self._arr = np.ascontiguousarray(arr)
+            self.dtype = self._arr.dtype
+            self.shape = self._arr.shape
+            self.ndim = self._arr.ndim
+            self.size = self._arr.size
+            self.flags = self._arr.flags
+
+        def __getitem__(self, item):
+            return DummyDevArr(self._arr[item])
+
+        def __setitem__(self, item, val):
+            self._arr[item] = val
+
+    class DummyXP:
+        @staticmethod
+        def asarray(a, dtype=None):
+            return DummyDevArr(np.asarray(a, dtype=dtype))
+
+        @staticmethod
+        def ascontiguousarray(a, dtype=None):
+            arr = a._arr if isinstance(a, DummyDevArr) else np.asarray(a)
+            return DummyDevArr(np.ascontiguousarray(arr, dtype=dtype))
+
+        @staticmethod
+        def zeros(shape, dtype=float):
+            return DummyDevArr(np.zeros(shape, dtype=dtype))
+
+        @staticmethod
+        def empty(shape, dtype=float):
+            return DummyDevArr(np.empty(shape, dtype=dtype))
+
+        @staticmethod
+        def arange(n, dtype=np.int32):
+            return DummyDevArr(np.arange(n, dtype=dtype))
+
+    class ForbidGpuLFC:
+        def construct_density(self, *args):
+            raise AssertionError('construct_density called on empty Mloc')
+
+        def construct_density_x(self, *args):
+            raise AssertionError('construct_density_x called on empty Mloc')
+
+        def calculate_potential_matrix(self, *args):
+            raise AssertionError('calculate_potential_matrix called on empty')
+
+        def calculate_potential_matrices(self, *args):
+            raise AssertionError(
+                'calculate_potential_matrices called on empty Mloc')
+
+    old_xp = basis.xp
+    old_m = (basis.Mstart, basis.Mstop)
+    old_gamma, old_dtype = basis.gamma, basis.dtype
+    try:
+        monkeypatch.setattr(lfc_mod, 'cupy_is_fake', False)
+        basis.xp = DummyXP
+        basis._gpu_lfc = ForbidGpuLFC()
+        basis._gpu_lfc_built = True
+        basis._gpu_x_W = None
+        basis._gpu_x_map = None
+        basis.set_matrix_distribution(basis.Mmax, basis.Mmax)
+
+        vt_dev = DummyDevArr(np.ones(tuple(basis.gd.n_c), dtype=np.float64))
+        nt_dev = DummyDevArr(np.zeros(tuple(basis.gd.n_c), dtype=np.float64))
+        n_x = len(basis.sdisp_xc)
+        rho_x_empty = DummyDevArr(
+            np.zeros((n_x, 0, basis.Mmax), dtype=np.float64))
+        basis.construct_density_x(rho_x_empty, nt_dev)
+        V_out = basis.calculate_potential_matrices(vt_dev, allow_sparse=False)
+        assert V_out.shape == (n_x, 0, basis.Mmax)
+
+        basis.gamma = True
+        basis.dtype = float
+        rho_empty = DummyDevArr(np.zeros((0, basis.Mmax), dtype=np.float64))
+        Vt_empty = DummyDevArr(np.zeros((0, basis.Mmax), dtype=np.float64))
+        basis.construct_density(rho_empty, nt_dev, q=-1)
+        basis.calculate_potential_matrix(vt_dev, Vt_empty, q=-1)
+    finally:
+        basis.xp = old_xp
+        basis.gamma = old_gamma
+        basis.dtype = old_dtype
+        basis._gpu_lfc = None
+        basis._gpu_lfc_built = False
+        basis._gpu_x_W = None
+        basis._gpu_x_map = None
+        basis.set_matrix_distribution(*old_m)

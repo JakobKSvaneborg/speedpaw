@@ -1459,6 +1459,9 @@ class BasisFunctions(LocalizedFunctionsCollection):
             if gpu_lfc == 'empty':
                 return
             if gpu_lfc is not None:
+                if (self.Mstop <= self.Mstart or rho_MM.size == 0 or
+                        nt_G.size == 0):
+                    return
                 rho_gpu = self.xp.ascontiguousarray(rho_MM, dtype=nt_G.dtype)
                 gpu_lfc.construct_density(
                     nt_G, rho_gpu, int(self.Mstart), int(self.Mstop))
@@ -1494,6 +1497,9 @@ class BasisFunctions(LocalizedFunctionsCollection):
                     return
                 if (gpu_lfc is not None and
                         hasattr(gpu_lfc, 'construct_density_x')):
+                    if (self.Mstop <= self.Mstart or rho_xMM.size == 0 or
+                            nt_G.size == 0):
+                        return
                     rho_gpu = self.xp.ascontiguousarray(
                         rho_xMM, dtype=nt_G.dtype)
                     x_i, x_map = self._get_gpu_x_arrays()
@@ -1636,7 +1642,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 if gpu_lfc is not None:
                     Vt_xMM = self.xp.zeros(
                         (1, Mloc, self.Mmax), dtype=vt_G.dtype)
-                    if gpu_lfc != 'empty' and Mloc > 0 and self.Mmax > 0:
+                    if (gpu_lfc != 'empty' and Mloc > 0 and self.Mmax > 0 and
+                            vt_G.size > 0):
                         gpu_lfc.calculate_potential_matrix(
                             self.xp.ascontiguousarray(vt_G),
                             Vt_xMM[0], int(self.Mstart), int(self.Mstop))
@@ -1654,7 +1661,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
                             hasattr(gpu_lfc, 'calculate_potential_matrices')):
                         Vt_xMM = self.xp.zeros(
                             (n_x, Mloc, self.Mmax), dtype=vt_G.dtype)
-                        if Mloc > 0 and self.Mmax > 0:
+                        if Mloc > 0 and self.Mmax > 0 and vt_G.size > 0:
                             x_i, x_map = self._get_gpu_x_arrays()
                             gpu_lfc.calculate_potential_matrices(
                                 self.xp.ascontiguousarray(vt_G),
@@ -1758,6 +1765,9 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 return
             if gpu_lfc is not None:
                 Vt_MM[:] = 0.0
+                if (self.Mstop <= self.Mstart or Vt_MM.size == 0 or
+                        vt_G.size == 0):
+                    return
                 gpu_lfc.calculate_potential_matrix(
                     self.xp.ascontiguousarray(vt_G, dtype=Vt_MM.dtype),
                     Vt_MM, int(self.Mstart), int(self.Mstop))
