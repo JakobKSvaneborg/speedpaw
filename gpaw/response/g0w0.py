@@ -20,6 +20,7 @@ from gpaw.old.pw.descriptor import PWMapping, count_reciprocal_vectors
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.chi0 import Chi0Calculator, get_frequency_descriptor
 from gpaw.response.coulomb_kernels import CoulombKernel
+from gpaw.response.ifft_cache import get_ifft_cache
 from gpaw.response.mpa_sampling import mpa_frequency_sampling
 from gpaw.response.pair import (KPoint, KPointPair, KPointPairFactory,
                                 phase_shifted_fft_indices)
@@ -468,8 +469,8 @@ class _LazyG0W0KPoint:
         b0 = self.na + loc0
         b1 = self.na + loc1
         if b1 > b0:
-            ut_nR = self._ibz2bz.map_pseudo_waves(
-                self._gs.pd.ifft_many(self._kpt.psit_nG[b0:b1], self._ik))
+            ut_nR = get_ifft_cache(self._gs).get_band_slice(
+                self._gs, self.s, self.K, b0, b1)
             proj = self._kpt.projections.new(nbands=b1 - b0, bcomm=None)
             proj.array[:] = self._kpt.projections.array[b0:b1]
             proj = self._ibz2bz.map_projections(proj)
@@ -501,12 +502,18 @@ class PairDistribution:
         self.kd = kptpair_factory.gs.kd
         self.blockcomm = blockcomm
         self.mysKn1n2 = mysKn1n2
-        self.mykpts = [self.get_k_point(s, K, n1, n2)
-                       for s, K, n1, n2 in self.mysKn1n2]
         self._stream_kpt2 = (
             getattr(kptpair_factory.get_k_point, '__func__', None)
             is KPointPairFactory.get_k_point
             and isinstance(kptpair_factory.gs, ResponseGroundStateAdapter))
+        if self._stream_kpt2:
+            ifft_cache = get_ifft_cache(kptpair_factory.gs)
+            self.mykpts = [
+                ifft_cache.get_k_point(kptpair_factory, s, K, n1, n2)
+                for s, K, n1, n2 in self.mysKn1n2]
+        else:
+            self.mykpts = [self.get_k_point(s, K, n1, n2)
+                           for s, K, n1, n2 in self.mysKn1n2]
 
     def kpt_pairs_by_q(self, q_c, m1, m2):
         mykpts = self.mykpts

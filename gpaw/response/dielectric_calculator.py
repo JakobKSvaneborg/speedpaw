@@ -71,25 +71,23 @@ class DielectricFunctionCalculator:
         """
         Calculates inverse dielectric matrix for all frequencies.
         """
-        epsinv_wGG = np.zeros((self.wblocks.nlocal, *self.I_GG.shape),
-                              dtype=complex)
-
-        # chi0_wGG cannot be a cached property since some cores do not have
-        # any frequency points. Therefore we get it here.
+        # Complete collective XC evaluation and chi0 redistribution on all
+        # ranks first so frequency-idle ranks can skip dense (nG, nG) buffers.
         if self.mode != 'GW':
             _ = self.fxc_GG
         chi0_wGG = self.chi0.body.array_with_distribution('wGG')
-        if self.wblocks.nlocal == 0:
-            return epsinv_wGG
         nG = self.qpd.ngmax
+        if self.wblocks.nlocal == 0:
+            return np.empty((0, nG, nG), dtype=complex)
+        epsinv_wGG = np.empty((self.wblocks.nlocal, nG, nG), dtype=complex)
         work_buf = (np.empty((nG, nG), dtype=complex),
                     np.empty((nG, nG), dtype=complex))
 
         for w, epsinv_GG in enumerate(epsinv_wGG):
             epsinv_GG[:] = self.single_frequency_epsinv_GG(
                 w, chi0_wGG, _work_buf=work_buf)
-            if only_correlation:
-                epsinv_GG -= self.I_GG
+            if only_correlation and nG > 0:
+                epsinv_GG.flat[::nG + 1] -= 1.0
         return epsinv_wGG
 
     def single_frequency_epsinv_GG(self, w, chi0_wGG, *, _work_buf=None):
@@ -107,9 +105,9 @@ class DielectricFunctionCalculator:
             self.sqrtV_G,
             chi0_wGG[w],
             self.mode,
-            self.fxc_GG,
-            I_GG=self.I_GG,
-            V_GG=self.V_GG,
+            None if self.mode == 'GW' else self.fxc_GG,
+            I_GG=None if self.mode == 'GW' else self.I_GG,
+            V_GG=None,
             chiVV_buf=_work_buf[0] if _work_buf else None,
             is_imag_or_static=is_imag_or_static)
         if self.optical_limit:
@@ -141,17 +139,23 @@ class _DielectricFunctionCalculator:
                 np.multiply(chi0_GG, V_GG, out=chiVV_buf)
             self.chiVV_GG = chiVV_buf
 
-        self.I_GG = np.eye(len(sqrtV_G)) if I_GG is None else I_GG
+        self._I_GG = I_GG
 
         self.fxc_GG = fxc_GG
         self.chi0_GG = chi0_GG
         self.mode = mode
         self.is_imag_or_static = is_imag_or_static
 
+    @property
+    def I_GG(self):
+        if self._I_GG is None:
+            self._I_GG = np.eye(len(self.sqrtV_G))
+        return self._I_GG
+
     def new_with(self, *, sqrtV_G, chi0_GG, V_GG=None):
         return _DielectricFunctionCalculator(
             sqrtV_G, chi0_GG, self.mode, fxc_GG=self.fxc_GG,
-            I_GG=self.I_GG, V_GG=V_GG, chiVV_buf=self.chiVV_GG,
+            I_GG=self._I_GG, V_GG=V_GG, chiVV_buf=self.chiVV_GG,
             is_imag_or_static=self.is_imag_or_static)
 
     def _chiVVfxc_GG(self):
@@ -172,7 +176,11 @@ class _DielectricFunctionCalculator:
         return gws_inv_GG @ (self.I_GG - self.chiVV_GG)
 
     def eps_GG_plain(self):
-        return self.I_GG - self.chiVV_GG
+        eps_GG = -self.chiVV_GG
+        nG = len(self.sqrtV_G)
+        if nG > 0:
+            eps_GG.flat[::nG + 1] += 1.0
+        return eps_GG
 
     def eps_GG_w_fxc(self):
         return self.I_GG - self._chiVVfxc_GG()

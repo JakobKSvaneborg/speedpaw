@@ -99,35 +99,91 @@ class FDOperator:
     def __str__(self):
         return '<' + self.description + '>'
 
-    def __call__(self, in_xR, out_xR=None):
+    def _validate_arrays(self, in_xg, out_xg, vt_xg=None):
+        """Validate dtypes, shapes, and C-contiguity for operator apply."""
+        if in_xg.dtype != self.dtype or out_xg.dtype != in_xg.dtype:
+            raise TypeError(
+                f'Expected in/out dtype {self.dtype}, got '
+                f'{in_xg.dtype} and {out_xg.dtype}')
+        if in_xg.ndim not in (3, 4) or out_xg.shape != in_xg.shape:
+            raise ValueError(
+                f'Incompatible shapes {in_xg.shape} and {out_xg.shape}')
+        if in_xg.shape[-3:] != self.shape:
+            raise ValueError(
+                f'Expected grid shape {self.shape}, got {in_xg.shape[-3:]}')
+        if not in_xg.flags.c_contiguous or not out_xg.flags.c_contiguous:
+            raise ValueError('in_xg and out_xg must be C-contiguous')
+        if vt_xg is not None:
+            if vt_xg.dtype != np.float64:
+                raise TypeError(f'Expected float64 vt, got {vt_xg.dtype}')
+            if vt_xg.shape != self.shape:
+                raise ValueError(
+                    f'Expected vt shape {self.shape}, got {vt_xg.shape}')
+            if not vt_xg.flags.c_contiguous:
+                raise ValueError('vt must be C-contiguous')
+
+    def __call__(self, in_xR, out_xR=None, vt_R=None):
         """New UGArray interface."""
         if out_xR is None:
             out_xR = in_xR.new()
+        vt_data = None if vt_R is None else vt_R.data
         if self.xp is np:
-            self.operator.apply(in_xR.data, out_xR.data,
-                                in_xR.desc.phase_factor_cd)
+            if vt_data is None:
+                self.operator.apply(in_xR.data, out_xR.data,
+                                    in_xR.desc.phase_factor_cd)
+            else:
+                self.operator.apply(in_xR.data, out_xR.data,
+                                    in_xR.desc.phase_factor_cd, vt_data)
         elif cupy_is_fake:
-            self.operator.apply(in_xR.data._data, out_xR.data._data,
-                                in_xR.desc.phase_factor_cd)
+            if vt_data is None:
+                self.operator.apply(in_xR.data._data, out_xR.data._data,
+                                    in_xR.desc.phase_factor_cd)
+            else:
+                self.operator.apply(in_xR.data._data, out_xR.data._data,
+                                    in_xR.desc.phase_factor_cd,
+                                    vt_data._data)
         else:
             assert isinstance(in_xR.data, self.xp.ndarray)
             assert isinstance(out_xR.data, self.xp.ndarray)
-            self.operator.apply_gpu(in_xR.data.data.ptr, out_xR.data.data.ptr,
-                                    in_xR.data.shape, in_xR.data.dtype,
-                                    in_xR.desc.phase_factor_cd)
+            if vt_data is not None:
+                assert isinstance(vt_data, self.xp.ndarray)
+            self._validate_arrays(in_xR.data, out_xR.data, vt_data)
+            cuda = getattr(self.xp, 'cuda', None)
+            stream_ptr = (int(cuda.get_current_stream().ptr)
+                          if cuda is not None else 0)
+            self.operator.apply_gpu(
+                in_xR.data.data.ptr,
+                out_xR.data.data.ptr,
+                in_xR.data.shape, in_xR.data.dtype,
+                in_xR.desc.phase_factor_cd,
+                None if vt_data is None else vt_data.data.ptr,
+                stream_ptr)
         return out_xR
 
-    def apply(self, in_xg, out_xg, phase_cd=None):
+    def apply(self, in_xg, out_xg, phase_cd=None, vt_xg=None):
         """Old NumPy interface."""
         if self.xp is np:
-            self.operator.apply(in_xg, out_xg, phase_cd)
+            if vt_xg is None:
+                self.operator.apply(in_xg, out_xg, phase_cd)
+            else:
+                self.operator.apply(in_xg, out_xg, phase_cd, vt_xg)
         elif cupy_is_fake:
-            self.operator.apply(in_xg._data, out_xg._data,
-                                phase_cd)
+            if vt_xg is None:
+                self.operator.apply(in_xg._data, out_xg._data, phase_cd)
+            else:
+                self.operator.apply(in_xg._data, out_xg._data,
+                                    phase_cd, vt_xg._data)
         else:
-            self.operator.apply_gpu(in_xg.data.ptr,
-                                    out_xg.data.ptr,
-                                    in_xg.shape, in_xg.dtype, phase_cd)
+            self._validate_arrays(in_xg, out_xg, vt_xg)
+            cuda = getattr(self.xp, 'cuda', None)
+            stream_ptr = (int(cuda.get_current_stream().ptr)
+                          if cuda is not None else 0)
+            self.operator.apply_gpu(
+                in_xg.data.ptr,
+                out_xg.data.ptr,
+                in_xg.shape, in_xg.dtype, phase_cd,
+                None if vt_xg is None else vt_xg.data.ptr,
+                stream_ptr)
 
     def relax(self, relax_method, f_g, s_g, n, w=None):
         if self.xp is np:
@@ -151,7 +207,7 @@ if debug:
     _FDOperator = FDOperator
 
     class FDOperator(_FDOperator):  # type: ignore
-        def apply(self, in_xg, out_xg, phase_cd=None):
+        def apply(self, in_xg, out_xg, phase_cd=None, vt_xg=None):
             assert in_xg.shape == out_xg.shape
             assert in_xg.shape[-3:] == self.shape
             assert in_xg.flags.c_contiguous
@@ -161,7 +217,11 @@ if debug:
             assert (self.dtype == float or
                     (phase_cd.dtype == complex and
                      phase_cd.shape == (3, 2)))
-            super().apply(in_xg, out_xg, phase_cd)
+            if vt_xg is not None:
+                assert vt_xg.shape == self.shape
+                assert vt_xg.flags.c_contiguous
+                assert vt_xg.dtype == np.float64
+            super().apply(in_xg, out_xg, phase_cd, vt_xg)
 
         def relax(self, relax_method, f_g, s_g, n, w=None):
             assert f_g.shape == self.shape
@@ -364,12 +424,12 @@ class LaplaceA(FDOperator):
         a = -16.0 * np.sum(c)
         b = 10.0 * c + 0.125 * a
         super().__init__([a,
-                         b[0], b[0],
-                         b[1], b[1],
-                         b[2], b[2],
-                         c0, c0, c0, c0,
-                         c1, c1, c1, c1,
-                         c2, c2, c2, c2],
+                          b[0], b[0],
+                          b[1], b[1],
+                          b[2], b[2],
+                          c0, c0, c0, c0,
+                          c1, c1, c1, c1,
+                          c2, c2, c2, c2],
                          [(0, 0, 0),
                          (-1, 0, 0), (1, 0, 0),
                          (0, -1, 0), (0, 1, 0),

@@ -434,31 +434,50 @@ class CuPyFFTPlans(FFTPlans):
                  size_c: IntVector,
                  dtype: DTypeLike,
                  blocksize: int | None = None):
-        from gpaw.gpu import cupy as cp
+        from gpaw.gpu import cupy as cp, cupyx
         self.dtype = np.dtype(dtype)
         super().__init__(size_c, dtype, empty=cp.empty,
                          blocksize=blocksize)
         self.xp = cp
+        self._cupyx = cupyx
         self._cufft_plans: dict[tuple, object] = {}
         self._use_cufft_plan = (not cupy_is_fake and not is_hip)
+        self._cufft = None
+        if self._use_cufft_plan:
+            try:
+                from cupy.cuda import cufft
+                self._cufft = cufft
+            except Exception:
+                self._use_cufft_plan = False
+        self._size_tuple = tuple(int(s) for s in self.size_c)
+        self._has_positive_size = all(s > 0 for s in self._size_tuple)
+        self._r_strides = self.tmp_R.strides
+        self._q_strides = self.tmp_Q.strides
+        self._r_dtype = self.tmp_R.dtype
+        self._q_dtype = self.tmp_Q.dtype
 
     def _get_cufft_plan(self, nbatch: int, direction: str, tmp_R, tmp_Q):
         if (not self._use_cufft_plan or nbatch <= 0 or
-                any(int(s) <= 0 for s in self.size_c)):
+                not self._has_positive_size):
             return None
-        try:
-            from cupy.cuda import cufft
-        except Exception:
+        cufft = self._cufft
+        if cufft is None:
             self._use_cufft_plan = False
             return None
 
-        key = (nbatch, direction, tmp_R.strides, tmp_Q.strides,
-               tmp_R.dtype, tmp_Q.dtype)
+        if (tmp_R.strides == self._r_strides and
+                tmp_Q.strides == self._q_strides and
+                tmp_R.dtype == self._r_dtype and
+                tmp_Q.dtype == self._q_dtype):
+            key: tuple = (nbatch, direction)
+        else:
+            key = (nbatch, direction, tmp_R.strides, tmp_Q.strides,
+                   tmp_R.dtype, tmp_Q.dtype)
         plan = self._cufft_plans.get(key)
         if plan is not None:
             return plan
 
-        shape = tuple(int(s) for s in self.size_c)
+        shape = self._size_tuple
         is_real = np.issubdtype(tmp_R.dtype, np.floating)
         try:
             if not is_real:
@@ -512,7 +531,6 @@ class CuPyFFTPlans(FFTPlans):
         return plan
 
     def fft(self, n: int | None = None):
-        from gpaw.gpu import cupyx
         if n is None or self.blocksize is None or n == self.blocksize:
             tmp_R, tmp_Q = self.tmp_R, self.tmp_Q
             nbatch = self.blocksize or 1
@@ -523,9 +541,9 @@ class CuPyFFTPlans(FFTPlans):
             return
         plan = self._get_cufft_plan(nbatch, 'fft', tmp_R, tmp_Q)
         if plan is not None:
-            from cupy.cuda import cufft
-            plan.fft(tmp_R, tmp_Q, cufft.CUFFT_FORWARD)
+            plan.fft(tmp_R, tmp_Q, self._cufft.CUFFT_FORWARD)
             return
+        cupyx = self._cupyx
         if np.issubdtype(tmp_R.dtype, np.floating):
             if is_hip:
                 tmp_Q[:] = rfftn_patch(tmp_R)
@@ -537,7 +555,6 @@ class CuPyFFTPlans(FFTPlans):
                 tmp_R, axes=(-3, -2, -1), overwrite_x=True)
 
     def ifft(self, n: int | None = None):
-        from gpaw.gpu import cupyx
         if n is None or self.blocksize is None or n == self.blocksize:
             tmp_R, tmp_Q = self.tmp_R, self.tmp_Q
             nbatch = self.blocksize or 1
@@ -548,9 +565,9 @@ class CuPyFFTPlans(FFTPlans):
             return
         plan = self._get_cufft_plan(nbatch, 'ifft', tmp_R, tmp_Q)
         if plan is not None:
-            from cupy.cuda import cufft
-            plan.fft(tmp_Q, tmp_R, cufft.CUFFT_INVERSE)
+            plan.fft(tmp_Q, tmp_R, self._cufft.CUFFT_INVERSE)
             return
+        cupyx = self._cupyx
         if np.issubdtype(tmp_R.dtype, np.floating):
             if is_hip:
                 tmp_R[:] = irfftn_patch(

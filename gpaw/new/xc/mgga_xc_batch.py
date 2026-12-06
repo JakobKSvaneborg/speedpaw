@@ -60,6 +60,7 @@ class MGGAXCCorrection(GGAXCCorrection):
         self.tauct0_g = xp.asarray(tauct_g / norm)
 
     def _select_xc_evaluator(self):
+        from gpaw.new.xc.gpu_xc_kernels import is_gpu_scan_supported
         from gpaw.xc.libvdwxc import VDWXC
 
         xc = getattr(self.functional, 'xc', None)
@@ -70,6 +71,9 @@ class MGGAXCCorrection(GGAXCCorrection):
             return partial(_evaluate_mgga_cpu, kernel)
         if getattr(kernel, 'gpu_available', False):
             return partial(_evaluate_mgga_libxc_gpu, kernel)
+        nspins = self.density_sap.shape[0]
+        if is_gpu_scan_supported(xc, nspins):
+            return partial(_evaluate_mgga_scan_gpu, kernel, self.xp)
         return partial(_evaluate_mgga_gpu_via_cpu, kernel)
 
     def _eval_grid_mgga(self, D_saLq, radial_qg, radial_gq, core_sg,
@@ -220,6 +224,28 @@ def _evaluate_mgga_libxc_gpu(kernel,
         energy_x, density_sx, potential_sx,
         sigma_xr, sigma_derivative_xr,
         tau_sx, tau_derivative_sx)
+
+
+def _evaluate_mgga_scan_gpu(kernel,
+                            xp,
+                            density_sx,
+                            potential_sx,
+                            energy_x,
+                            sigma_xr,
+                            sigma_derivative_xr,
+                            tau_sx,
+                            tau_derivative_sx):
+    """Evaluate unpolarized SCAN directly on GPU, falling back if needed."""
+    from gpaw.new.xc.gpu_xc_kernels import evaluate_scan_nspins1_gpu
+
+    if evaluate_scan_nspins1_gpu(
+            energy_x, density_sx, potential_sx,
+            sigma_xr, sigma_derivative_xr,
+            tau_sx, tau_derivative_sx, xp):
+        return
+    _evaluate_mgga_gpu_via_cpu(
+        kernel, density_sx, potential_sx, energy_x,
+        sigma_xr, sigma_derivative_xr, tau_sx, tau_derivative_sx)
 
 
 def _evaluate_mgga_gpu_via_cpu(kernel,

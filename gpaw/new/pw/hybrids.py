@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import pi
 from pathlib import Path
 from time import time
@@ -219,6 +219,81 @@ class Psit:
     spin: int
     dP_anvi: AtomArrays | None = None  # used for forces
     k_bz: int = -1
+    _species_q1_cache: dict[tuple, object] = field(
+        default_factory=dict, repr=False, compare=False)
+
+    def invalidate_cache(self) -> None:
+        """Clear cached species-packed Q1 buffers."""
+        self._species_q1_cache.clear()
+
+
+def _array_sig(arr) -> tuple:
+    if isinstance(arr, np.ndarray):
+        ptr = int(arr.ctypes.data)
+    else:
+        data_obj = getattr(arr, 'data', None)
+        ptr = int(getattr(data_obj, 'ptr', 0))
+    return (id(arr), tuple(arr.shape), str(arr.dtype), ptr)
+
+
+_MAX_SPECIES_Q1_CACHE_BYTES = 64 * 1024 * 1024
+
+
+def _get_species_q1_fwd_4d(
+        psit1: Psit,
+        atoms_g: list[int],
+        S: int,
+        ni: int,
+        nL: int,
+        sub_n1: list[int],
+        sub_np,
+        sub_xp,
+        eikR_conj,
+        xp,
+        q_dtype):
+    """Return phased species-packed Q1 tensor ``(S, ni, nc, nL)``."""
+    Q1_aniL = psit1.Q_aniL
+    nc = len(sub_n1)
+    cache = getattr(psit1, '_species_q1_cache', None)
+    if cache is None:
+        cache = {}
+        psit1._species_q1_cache = cache
+
+    arr_sig = tuple(_array_sig(Q1_aniL[a]) for a in atoms_g)
+    ut_sig = _array_sig(psit1.ut_nR.data)
+    kpt_sig = tuple(float(x) for x in psit1.kpt_c)
+    raw_key = (
+        'raw', tuple(atoms_g), ni, nL, tuple(sub_n1),
+        str(np.dtype(q_dtype)), xp is np, id(Q1_aniL),
+        arr_sig, ut_sig, kpt_sig)
+
+    Q1_raw_4d = cache.get(raw_key)
+    if Q1_raw_4d is None:
+        if xp is not np and all(isinstance(Q1_aniL[a], np.ndarray)
+                                for a in atoms_g):
+            q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
+            for s_i, a in enumerate(atoms_g):
+                q1_host[s_i] = np.moveaxis(Q1_aniL[a][sub_np], 0, 1)
+            Q1_raw_4d = xp.asarray(q1_host)
+        else:
+            Q1_raw_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
+            for s_i, a in enumerate(atoms_g):
+                q1_arr = Q1_aniL[a]
+                if isinstance(q1_arr, np.ndarray):
+                    q1_c = xp.asarray(q1_arr[sub_np], dtype=q_dtype)
+                else:
+                    q1_c = q1_arr[sub_xp]
+                    if q1_c.dtype != q_dtype:
+                        q1_c = q1_c.astype(q_dtype)
+                Q1_raw_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
+        item_nbytes = int(Q1_raw_4d.nbytes)
+        if item_nbytes <= _MAX_SPECIES_Q1_CACHE_BYTES:
+            total_bytes = sum(int(v.nbytes) for v in cache.values())
+            if total_bytes + item_nbytes > _MAX_SPECIES_Q1_CACHE_BYTES:
+                cache.clear()
+            cache[raw_key] = Q1_raw_4d
+
+    return Q1_raw_4d * eikR_conj[:, None, None, None]
 
 
 def truncated_coulomb(cell_cv,
@@ -354,7 +429,12 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
     occ_skn = ibzwfs.get_all_occs(broadcast=True)
 
     pw = ibzwfs._wfs_u[0].psit_nX.desc.new(comm=None)
-    delta_xp = [xp.asarray(setup.Delta_iiL) for setup in setups]
+    delta_xp = [
+        (xp.asarray(np.ascontiguousarray(
+            setup.Delta_iiL.transpose(1, 0, 2).reshape(
+                (setup.Delta_iiL.shape[0], -1)))),
+         setup.Delta_iiL.shape[0], setup.Delta_iiL.shape[2])
+        for setup in setups]
 
     mypsits = []
     for rank, K, (na, nb) in blocks:
@@ -376,9 +456,10 @@ def ibz2bz(ibzwfs: PWFDIBZWaveFunctions,
                 relpos_ac, xp=xp)
             P_ani = pt_aiG.integrate(psit_nG)
             psit_nR = psit_nG.ifft(grid=grid, plan=plan, periodic=False)
-            Q_aniL = {a: xp.einsum('ijL, nj -> niL',
-                                   delta_xp[a], P_ani[a].conj())
-                      for a in range(len(setups))}
+            Q_aniL = {
+                a: (P_ani[a].conj() @ delta_xp[a][0]).reshape(
+                    (P_ani[a].shape[0], delta_xp[a][1], delta_xp[a][2]))
+                for a in range(len(setups))}
             k = ibz.bz2ibz_K[K]
             f_n = occ_skn[spin, k, na:nb]
             psit = Psit(psit_nR, P_ani, f_n, psit_nG.desc.kpt_c, Q_aniL, spin,
@@ -1481,27 +1562,9 @@ class PWHybridHamiltonian(PWHamiltonian):
                      p_contig, p_slice, p_cols,
                      q_contig, q_slice, q_cols,
                      P2_g, eikR_conj, V2_g) in prepared_species:
-                    if xp is not np and all(
-                            isinstance(Q1_aniL[a], np.ndarray)
-                            for a in atoms_g):
-                        q1_host = np.empty((S, ni, nc, nL), dtype=q_dtype)
-                        for s_i, a in enumerate(atoms_g):
-                            q1_host[s_i] = np.moveaxis(
-                                Q1_aniL[a][sub_np], 0, 1)
-                        Q1_fwd_4d = xp.asarray(q1_host)
-                    else:
-                        Q1_fwd_4d = xp.empty((S, ni, nc, nL), dtype=q_dtype)
-                        for s_i, a in enumerate(atoms_g):
-                            q1_arr = Q1_aniL[a]
-                            if isinstance(q1_arr, np.ndarray):
-                                q1_c = xp.asarray(
-                                    q1_arr[sub_np], dtype=q_dtype)
-                            else:
-                                q1_c = q1_arr[sub_xp]
-                                if q1_c.dtype != q_dtype:
-                                    q1_c = q1_c.astype(q_dtype)
-                            Q1_fwd_4d[s_i] = xp.moveaxis(q1_c, 0, 1)
-                    Q1_fwd_4d *= eikR_conj[:, None, None, None]
+                    Q1_fwd_4d = _get_species_q1_fwd_4d(
+                        psit1, atoms_g, S, ni, nL,
+                        sub_n1, sub_np, sub_xp, eikR_conj, xp, q_dtype)
                     Q1_fwd = Q1_fwd_4d.reshape((S, ni, nc * nL))
                     Q_fwd = (P2_g @ Q1_fwd).reshape((S, N2, nc, nL))
                     Q_fwd_flat = xp.ascontiguousarray(
@@ -1548,9 +1611,13 @@ class PWHybridHamiltonian(PWHamiltonian):
                         tmp_yG = tmp_yG_buf[:ny]
                         tmp_yG[:] = rhot_yG
                         rhot_yG *= v_G_xp
-                        e12_y = xp.einsum('nG, nG -> n',
-                                          tmp_yG.view(float),
-                                          rhot_yG.view(float))
+                        if NG == 0:
+                            e12_y = xp.zeros(ny, dtype=float)
+                        else:
+                            e12_y = (
+                                tmp_yG.view(float).reshape((ny, 1, 2 * NG))
+                                @ rhot_yG.view(float).reshape((ny, 2 * NG, 1))
+                            )[:, 0, 0]
                         if self.real and NG > 0:
                             e12_y = (2.0 * e12_y -
                                      (tmp_yG[:, 0] * rhot_yG[:, 0]).real)

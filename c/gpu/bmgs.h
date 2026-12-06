@@ -14,6 +14,10 @@ void bmgs_fd_gpu(const bmgsstencil_gpu* s, const double* adev,
                  double* bdev, int boundary, int blocks,
                  gpuStream_t stream);
 
+void bmgs_fd_vt_gpu(const bmgsstencil_gpu* s, const double* adev,
+                    const double* vtdev, double* bdev, int boundary,
+                    int blocks, gpuStream_t stream);
+
 void bmgs_relax_gpu(const int relax_method, const bmgsstencil_gpu* s,
                     double* adev, double* bdev, const double* src,
                     const double w, int boundary, gpuStream_t stream);
@@ -54,6 +58,10 @@ void bmgs_interpolate_stencil_gpu(int k, int skip[3][2],
 void bmgs_fd_gpuz(const bmgsstencil_gpu* s, const gpuDoubleComplex* adev,
                   gpuDoubleComplex* bdev, int boundary, int blocks,
                   gpuStream_t stream);
+
+void bmgs_fd_vt_gpuz(const bmgsstencil_gpu* s, const gpuDoubleComplex* adev,
+                     const double* vtdev, gpuDoubleComplex* bdev,
+                     int boundary, int blocks, gpuStream_t stream);
 
 void bmgs_cut_gpuz(const gpuDoubleComplex* a, const int n[3],
                    const int c[3], gpuDoubleComplex* b, const int m[3],

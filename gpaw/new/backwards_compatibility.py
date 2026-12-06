@@ -45,10 +45,10 @@ class _ScaledArrayProxy:
         return self.shape[0]
 
     def __getitem__(self, item):
-        return np.asarray(self._data[item]) * self._scale
+        return as_np(self._data[item]) * self._scale
 
     def __array__(self, dtype=None, copy=None):
-        arr = np.asarray(self._data[:]) * self._scale
+        arr = as_np(self._data[:]) * self._scale
         if dtype is not None:
             return np.asarray(arr, dtype=dtype)
         return arr

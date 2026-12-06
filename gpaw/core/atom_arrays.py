@@ -10,7 +10,7 @@ import numpy as np
 
 from gpaw import debug
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import XP, cupy_is_fake, cupyx
+from gpaw.gpu import XP, cupy_is_fake
 from gpaw.gpu import cupy as cp
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import prod, zips
@@ -832,12 +832,22 @@ class _SparseProjectorTopo:
         self.nao = nao
         self.indices = indices
         self.ni_tuple = ni_tuple
-        self.col_idx_a = {
-            a: np.ascontiguousarray(col_idx_a[a], dtype=np.int32)
-            for a in indices}
-        self.all_in_range = all(
-            len(c) == 0 or (int(c[0]) >= 0 and int(c[-1]) < nao)
-            for c in self.col_idx_a.values())
+        self.col_idx_a = {}
+        for a in indices:
+            c = np.ascontiguousarray(col_idx_a[a], dtype=np.int32)
+            if c.ndim != 1:
+                raise ValueError(
+                    f'col_idx_a[{a}] must be 1D, got shape {c.shape}')
+            if len(c) > 0:
+                if np.any(c[1:] <= c[:-1]):
+                    raise ValueError(
+                        f'col_idx_a[{a}] must be strictly increasing '
+                        '(sorted and unique)')
+                if int(c[0]) < 0 or int(c[-1]) >= nao:
+                    raise ValueError(
+                        f'col_idx_a[{a}] indices must be in [0, {nao})')
+            self.col_idx_a[a] = c
+        self.all_in_range = True
         self.col_xp_cache: dict[int, dict[int, object]] = {}
         self.proj_topo_cache: dict[int, list] = {}
         self.bdp_topo_cache: dict[tuple[int, int, int], tuple] = {}
@@ -921,6 +931,12 @@ class SparseAtomProjectors:
         self._topo = (
             _topo if _topo is not None
             else _get_sparse_topo(nao, layout, col_idx_a))
+        for a, I1, I2 in layout.myindices:
+            expected_shape = (len(self._topo.col_idx_a[a]), I2 - I1)
+            if blocks_a[a].shape != expected_shape:
+                raise ValueError(
+                    f'blocks_a[{a}] shape {blocks_a[a].shape} != '
+                    f'{expected_shape}')
         if col_idx_xp_a is not None:
             self._col_idx_xp_a = col_idx_xp_a
         else:
@@ -1305,6 +1321,7 @@ class SparseAtomProjectors:
                 self.xp is np and
                 out_MM.xp is np and
                 self.dtype in (np.float64, np.complex128) and
+                np.dtype(out_MM.data.dtype) == np.dtype(self.dtype) and
                 out_MM.data.flags.c_contiguous):
             active_atoms, P_flat, col_flat, meta, d_tot = (
                 self._get_cpp_buffers(M1, M2))
@@ -1328,10 +1345,13 @@ class SparseAtomProjectors:
             use_gather = (block_aii.layout.xp is xp and
                           block_aii.dims == () and
                           set(active_atoms).issubset(block_aii._arrays))
+            out_dtype = np.dtype(out_MM.data.dtype)
+            block_dtype = np.dtype(block_aii.layout.dtype)
+            work_dtype = np.result_type(self.dtype, out_dtype, block_dtype)
             if use_gather:
                 block_data = block_aii.data
-                if block_data.dtype != self.dtype:
-                    block_data = block_data.astype(self.dtype)
+                if block_data.dtype != work_dtype:
+                    block_data = block_data.astype(work_dtype)
                 flat_data = block_data.ravel()
                 gather_idxs = self._get_gpu_dh_gather(
                     block_aii.layout, M1, M2, groups, xp)
@@ -1341,7 +1361,7 @@ class SparseAtomProjectors:
                     np.asarray(
                         block_aii[a] if block_aii.layout.xp is np
                         else cp.asnumpy(block_aii[a]),
-                        dtype=self.dtype).ravel()
+                        dtype=work_dtype).ravel()
                     for a in active_atoms]
                 dH_all_xp = xp.asarray(np.concatenate(dH_parts))
                 dH_batches = []
@@ -1355,10 +1375,13 @@ class SparseAtomProjectors:
                     off += sz
                 gather_idxs = None
 
-            kern = (None if cupy_is_fake or not hasattr(xp, 'RawKernel')
+            raw_kern_ok = (out_dtype == np.dtype(self.dtype) and
+                           work_dtype == np.dtype(self.dtype))
+            kern = (None if (cupy_is_fake or not raw_kern_ok or
+                             not hasattr(xp, 'RawKernel'))
                     else _get_gpu_sparse_bdp_kernel(xp, self.dtype))
             out_rows, out_cols = out_MM.data.shape
-            itemsize = self.dtype.itemsize
+            itemsize = work_dtype.itemsize
             if kern is not None:
                 stride_r = out_MM.data.strides[0] // itemsize
                 stride_c = out_MM.data.strides[1] // itemsize
@@ -1379,43 +1402,79 @@ class SparseAtomProjectors:
                         ].reshape((kc, ni, ni))
                     else:
                         dH_sub = dH_batches[g_idx][k0:k1]
-                    P1_sub = P1_batch[k0:k1]
-                    P2_T_sub = xp.moveaxis(P_loc_batch[k0:k1], 1, 2)
-                    C_sub = (P1_sub @ dH_sub).conj() @ P2_T_sub
-                    if kern is not None:
-                        C_sub_c = xp.ascontiguousarray(C_sub)
-                        total = kc * B_r * B_c
-                        if total > 0:
-                            threads = 256
-                            blocks = (total + threads - 1) // threads
-                            kern((blocks,), (threads,),
-                                 (C_sub_c, rows_r_xp[k0:k1], cols_c_xp[k0:k1],
-                                  out_MM.data,
-                                  np.int32(kc), np.int32(B_r), np.int32(B_c),
-                                  np.int32(out_rows), np.int32(out_cols),
-                                  np.int64(stride_r), np.int64(stride_c)))
-                    elif cupy_is_fake:
-                        out_np = out_MM.data._data
-                        c_np = C_sub._data
-                        for k in range(kc):
-                            nr = int(slices_np[k0 + k, 2])
-                            nc = int(slices_np[k0 + k, 3])
-                            r_idx = rows_r_np[k0 + k, :nr]
-                            c_idx = cols_c_np[k0 + k, :nc]
-                            out_np[r_idx[:, None], c_idx[None, :]] += (
-                                c_np[k, :nr, :nc])
-                    else:
-                        for k in range(kc):
-                            nr = int(slices_np[k0 + k, 2])
-                            nc = int(slices_np[k0 + k, 3])
-                            r_idx = rows_r_xp[k0 + k, :nr]
-                            c_idx = cols_c_xp[k0 + k, :nc]
-                            cupyx.scatter_add(
-                                out_MM.data,
-                                (r_idx[:, None], c_idx[None, :]),
-                                C_sub[k, :nr, :nc])
+                    P1_sub = xp.asarray(P1_batch[k0:k1], dtype=work_dtype)
+                    P2_T_sub = xp.asarray(
+                        xp.moveaxis(P_loc_batch[k0:k1], 1, 2),
+                        dtype=work_dtype)
+                    PH_sub = (P1_sub @ dH_sub).conj()
+                    max_elems = max(
+                        1, _MAX_GPU_BDP_CHUNK_BYTES // max(1, kc * itemsize))
+                    tile_r = min(B_r, max(1, max_elems // max(1, B_c)))
+                    tile_c = min(B_c, max(1, max_elems // max(1, tile_r)))
+                    for r0 in range(0, B_r, tile_r):
+                        r1 = min(r0 + tile_r, B_r)
+                        br_t = r1 - r0
+                        PH_r = PH_sub[:, r0:r1, :]
+                        for c0 in range(0, B_c, tile_c):
+                            c1 = min(c0 + tile_c, B_c)
+                            bc_t = c1 - c0
+                            C_sub = PH_r @ P2_T_sub[:, :, c0:c1]
+                            if kern is not None:
+                                C_sub_c = xp.ascontiguousarray(
+                                    C_sub, dtype=self.dtype)
+                                r_tile_xp = xp.ascontiguousarray(
+                                    rows_r_xp[k0:k1, r0:r1])
+                                c_tile_xp = xp.ascontiguousarray(
+                                    cols_c_xp[k0:k1, c0:c1])
+                                total = kc * br_t * bc_t
+                                if total > 0:
+                                    threads = 256
+                                    blocks = (total + threads - 1) // threads
+                                    kern((blocks,), (threads,),
+                                         (C_sub_c, r_tile_xp, c_tile_xp,
+                                          out_MM.data,
+                                          np.int32(kc), np.int32(br_t),
+                                          np.int32(bc_t),
+                                          np.int32(out_rows),
+                                          np.int32(out_cols),
+                                          np.int64(stride_r),
+                                          np.int64(stride_c)))
+                            elif cupy_is_fake:
+                                out_np = out_MM.data._data
+                                c_np = C_sub._data
+                                for k in range(kc):
+                                    nr = int(slices_np[k0 + k, 2])
+                                    nc = int(slices_np[k0 + k, 3])
+                                    rr1 = min(r1, nr)
+                                    cc1 = min(c1, nc)
+                                    if rr1 <= r0 or cc1 <= c0:
+                                        continue
+                                    r_idx = rows_r_np[k0 + k, r0:rr1]
+                                    c_idx = cols_c_np[k0 + k, c0:cc1]
+                                    np.add.at(
+                                        out_np,
+                                        (r_idx[:, None], c_idx[None, :]),
+                                        c_np[k, :rr1 - r0, :cc1 - c0])
+                            else:
+                                for k in range(kc):
+                                    nr = int(slices_np[k0 + k, 2])
+                                    nc = int(slices_np[k0 + k, 3])
+                                    rr1 = min(r1, nr)
+                                    cc1 = min(c1, nc)
+                                    if rr1 <= r0 or cc1 <= c0:
+                                        continue
+                                    r_idx = rows_r_xp[k0 + k, r0:rr1]
+                                    c_idx = cols_c_xp[k0 + k, c0:cc1]
+                                    c_val = C_sub[k, :rr1 - r0, :cc1 - c0]
+                                    if c_val.dtype != out_dtype:
+                                        c_val = c_val.astype(out_dtype)
+                                    out_MM.data[
+                                        r_idx[:, None], c_idx[None, :]
+                                    ] += c_val
             return
 
+        work_dtype = np.result_type(
+            self.dtype, out_MM.data.dtype, block_aii.layout.dtype)
         for a in self.layout.atomdist.indices:
             cols_np = self.col_idx_a[a]
             if len(cols_np) == 0:
@@ -1424,15 +1483,36 @@ class SparseAtomProjectors:
             i2 = int(np.searchsorted(cols_np, M2, side='left'))
             if i1 >= i2:
                 continue
-            P_loc = (xp.asarray(self.blocks_a[a]) if self.xp is not xp
+            P_loc = (xp.asarray(self.blocks_a[a], dtype=work_dtype)
+                     if (self.xp is not xp or
+                         np.dtype(self.dtype) != work_dtype)
                      else self.blocks_a[a])
             cols = (xp.asarray(cols_np) if self.xp is not xp
                     else self._col_idx_xp_a[a])
             P1 = P_loc[i1:i2]
-            dH = xp.asarray(block_aii[a], dtype=self.dtype)
-            C = (P1 @ dH).conj() @ P_loc.T
+            dH = xp.asarray(block_aii[a], dtype=work_dtype)
+            PH = (P1 @ dH).conj()
             rows = xp.asarray(cols_np[i1:i2] - M1)
-            out_MM.data[rows[:, None], cols[None, :]] += C
+            nr_a = len(rows)
+            nc_a = len(cols)
+            itemsize = work_dtype.itemsize
+            max_elems = max(1, _MAX_GPU_BDP_CHUNK_BYTES // max(1, itemsize))
+            tile_r = min(nr_a, max(1, max_elems // max(1, nc_a)))
+            tile_c = min(nc_a, max(1, max_elems // max(1, tile_r)))
+            for r0 in range(0, nr_a, tile_r):
+                r1 = min(r0 + tile_r, nr_a)
+                for c0 in range(0, nc_a, tile_c):
+                    c1 = min(c0 + tile_c, nc_a)
+                    C_tile = PH[r0:r1] @ P_loc[c0:c1].T
+                    if np.dtype(C_tile.dtype) != np.dtype(out_MM.data.dtype):
+                        C_tile = C_tile.astype(out_MM.data.dtype)
+                    r_sl = rows[r0:r1]
+                    c_sl = cols[c0:c1]
+                    if out_MM.xp is np:
+                        np.add.at(out_MM.data,
+                                  (r_sl[:, None], c_sl[None, :]), C_tile)
+                    else:
+                        out_MM.data[r_sl[:, None], c_sl[None, :]] += C_tile
 
 
 def block_diag_product(P_aMi: AtomArrays | SparseAtomProjectors,

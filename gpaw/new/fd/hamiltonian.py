@@ -135,6 +135,45 @@ class FDHamiltonian(Hamiltonian):
                 self.kin.operator.apply(
                     p_np, o_np, psit_nR.desc.phase_factor_cd, v_np)
                 return
+        can_gpu_op = (
+            hasattr(self.kin, 'operator')
+            and xp is not np
+            and not cupy_is_fake
+            and psit_data.ndim in (3, 4)
+            and psit_data.dtype == self.kin.dtype
+            and psit_data.dtype in (np.float64, np.complex128)
+            and out_data.dtype == psit_data.dtype
+            and psit_data.shape == out_data.shape
+            and vt_data.shape == tuple(self._gd.n_c)
+            and psit_data.shape[-3:] == vt_data.shape
+            and vt_data.dtype == np.float64
+            and psit_data.flags.c_contiguous
+            and out_data.flags.c_contiguous
+            and vt_data.flags.c_contiguous)
+        if can_gpu_op:
+            cuda = getattr(xp, 'cuda', None)
+            stream_ptr = (int(cuda.get_current_stream().ptr)
+                          if cuda is not None else 0)
+            self.kin.operator.apply_gpu(
+                psit_data.data.ptr, out_data.data.ptr,
+                psit_data.shape, psit_data.dtype,
+                psit_nR.desc.phase_factor_cd, vt_data.data.ptr, stream_ptr)
+            return
+        if out_data.dtype != psit_data.dtype:
+            if np.iscomplexobj(psit_data) != np.iscomplexobj(out_data):
+                raise TypeError(
+                    f'Destination dtype {out_data.dtype} must match '
+                    f'psit dtype {psit_data.dtype}')
+            stage_out = psit_nR.new()
+            self.kin(psit_nR, stage_out)
+            stage_data = stage_out.data
+            if psit_data.shape[-3:] == vt_data.shape:
+                stage_data += psit_data * vt_data
+            else:
+                for p, o in zips(psit_data, stage_data):
+                    o += p * vt_data
+            out_data[:] = stage_data
+            return
         self.kin(psit_nR, out)
         if (xp is not np and not cupy_is_fake
                 and hasattr(xp, 'RawKernel')

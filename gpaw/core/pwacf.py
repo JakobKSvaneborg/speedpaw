@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 from math import pi
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+import gpaw.cgpaw as cgpaw
 from gpaw.cgpaw import pwlfc_expand_old
 from gpaw.core.atom_arrays import AtomArraysLayout, AtomDistribution
 from gpaw.core.atom_centered_functions import AtomCenteredFunctions
@@ -20,6 +22,32 @@ from gpaw.spline import Spline
 from gpaw.typing import ArrayLike1D
 from gpaw.utilities import as_complex_dtype, as_real_dtype
 from gpaw.utilities.blas import mmm
+
+pwlfc_expand_sep = getattr(cgpaw, 'pwlfc_expand_sep', None)
+pwlfc_add_sep_1 = getattr(cgpaw, 'pwlfc_add_sep_1', None)
+pwlfc_integrate_sep_1 = getattr(cgpaw, 'pwlfc_integrate_sep_1', None)
+
+
+def _raw_np(arr):
+    return arr._data if hasattr(arr, '_data') else arr
+
+
+def _gpu_device_ordinal(xp) -> int:
+    if xp is np or cupy_is_fake:
+        return -1
+    try:
+        return int(xp.cuda.runtime.getDevice())
+    except Exception:
+        return 0
+
+
+def _gpu_stream_ptr(xp) -> int:
+    if xp is np or cupy_is_fake:
+        return 0
+    try:
+        return int(xp.cuda.get_current_stream().ptr)
+    except Exception:
+        return 0
 
 
 def _cpu_mmm(alpha, a, opa, b, opb, beta, c):
@@ -661,23 +689,62 @@ class PWLFC:  # (BaseLFC)
         return (_ATOM_GPU_TILE_MAX_NI if self._is_real_gpu()
                 else _ATOM_TILE_MAX_NI)
 
-    def _get_sep_scratch(self, nG_sub: int, natoms: int):
+    def _sep_scratch_key(self):
+        cdtype = np.dtype(as_complex_dtype(self.dtype))
+        return (id(self.xp), _gpu_device_ordinal(self.xp),
+                _gpu_stream_ptr(self.xp), cdtype)
+
+    def _checkout_sep_scratch(self, nG_sub: int, natoms: int):
         needed = nG_sub * natoms
         cdtype = np.dtype(as_complex_dtype(self.dtype))
-        key = (id(self.xp), cdtype)
-        entry = _sep_scratch_cache.get(key)
-        if entry is not None and entry[0].size >= needed:
-            _sep_scratch_cache.move_to_end(key)
-            buf_emi, buf_tmp = entry
-        else:
-            alloc = max(needed, _SEP_PHASE_SUBBLOCK * natoms)
-            buf_emi = self.xp.empty(alloc, dtype=cdtype)
-            buf_tmp = self.xp.empty(alloc, dtype=cdtype)
-            if 2 * alloc * cdtype.itemsize <= _SEP_SCRATCH_MAX_BYTES:
-                _sep_scratch_cache[key] = (buf_emi, buf_tmp)
-                _sep_scratch_cache.move_to_end(key)
-                while len(_sep_scratch_cache) > _SEP_SCRATCH_MAX_ENTRIES:
-                    _sep_scratch_cache.popitem(last=False)
+        key = self._sep_scratch_key()
+        bucket = _sep_scratch_cache.get(key)
+        if bucket:
+            for idx in range(len(bucket) - 1, -1, -1):
+                if bucket[idx][0].size >= needed:
+                    buf_emi, buf_tmp = bucket.pop(idx)
+                    if not bucket:
+                        _sep_scratch_cache.pop(key, None)
+                    else:
+                        _sep_scratch_cache.move_to_end(key)
+                    return key, buf_emi, buf_tmp
+        alloc = max(needed, _SEP_PHASE_SUBBLOCK * natoms)
+        buf_emi = self.xp.empty(alloc, dtype=cdtype)
+        buf_tmp = self.xp.empty(alloc, dtype=cdtype)
+        return key, buf_emi, buf_tmp
+
+    def _checkin_sep_scratch(self, key, buf_emi, buf_tmp) -> None:
+        cdtype = key[3]
+        if 2 * buf_emi.size * cdtype.itemsize > _SEP_SCRATCH_MAX_BYTES:
+            return
+        bucket = _sep_scratch_cache.get(key)
+        if bucket is None:
+            bucket = []
+            _sep_scratch_cache[key] = bucket
+        if len(bucket) >= 2:
+            return
+        bucket.append((buf_emi, buf_tmp))
+        _sep_scratch_cache.move_to_end(key)
+        while sum(len(b) for b in _sep_scratch_cache.values()) > (
+                _SEP_SCRATCH_MAX_ENTRIES):
+            oldest_key, oldest_bucket = next(iter(_sep_scratch_cache.items()))
+            oldest_bucket.pop(0)
+            if not oldest_bucket:
+                _sep_scratch_cache.pop(oldest_key, None)
+
+    @contextlib.contextmanager
+    def _acquire_sep_scratch(self, nG_sub: int, natoms: int):
+        needed = nG_sub * natoms
+        key, buf_emi, buf_tmp = self._checkout_sep_scratch(nG_sub, natoms)
+        try:
+            yield (buf_emi.ravel()[:needed].reshape((nG_sub, natoms)),
+                   buf_tmp.ravel()[:needed].reshape((nG_sub, natoms)))
+        finally:
+            self._checkin_sep_scratch(key, buf_emi, buf_tmp)
+
+    def _get_sep_scratch(self, nG_sub: int, natoms: int):
+        needed = nG_sub * natoms
+        _key, buf_emi, buf_tmp = self._checkout_sep_scratch(nG_sub, natoms)
         return (buf_emi.ravel()[:needed].reshape((nG_sub, natoms)),
                 buf_tmp.ravel()[:needed].reshape((nG_sub, natoms)))
 
@@ -895,12 +962,33 @@ class PWLFC:  # (BaseLFC)
                          l_s, a_J, s_J, cc, f_GI_64)
         f_GI_out[:] = f_GI_64
 
+    def _ensure_tile_sep_phase(self, tile: _AtomTile):
+        if tile.sep_phase_c is None:
+            self._ensure_separable_phases()
+            tile.sep_phase_c = tuple(
+                np.ascontiguousarray(_raw_np(p)[:, tile.atom_indices])
+                for p in self._sep_phase_c)
+        return tile.sep_phase_c
+
     def _expand_tile(self, tile: _AtomTile, G1: int, G2: int, cc: bool,
                      f_GI) -> None:
         xp = self.xp
         if G2 <= G1 or tile.nI_tile == 0:
             return
         need_fp64_stage = as_real_dtype(self.dtype) != np.float64
+        if (self.emiGR_Ga is None and (xp is np or cupy_is_fake) and
+                self._can_use_separable_phase() and
+                pwlfc_expand_sep is not None):
+            p0, p1, p2 = self._ensure_tile_sep_phase(tile)
+            i0, i1, i2 = self._sep_idx_c
+            pwlfc_expand_sep(
+                _raw_np(self.f_Gs[G1:G2]),
+                p0, p1, p2,
+                _raw_np(i0[G1:G2]), _raw_np(i1[G1:G2]), _raw_np(i2[G1:G2]),
+                _raw_np(self.Y_GL[G1:G2]),
+                _raw_np(self.l_s), _raw_np(tile.a_J), _raw_np(tile.s_J),
+                int(cc), _raw_np(f_GI))
+            return
         if xp is np:
             if self.emiGR_Ga is not None:
                 _touch_emigr_lru(self._cache_id)
@@ -914,30 +1002,26 @@ class PWLFC:  # (BaseLFC)
                     pwlfc_expand_old(self.f_Gs[G1:G2], emiGR, self.Y_GL[G1:G2],
                                      self.l_s, tile.a_J, tile.s_J, cc, f_GI)
             elif self._can_use_separable_phase():
-                self._ensure_separable_phases()
-                if tile.sep_phase_c is None:
-                    tile.sep_phase_c = tuple(
-                        np.ascontiguousarray(p[:, tile.atom_indices])
-                        for p in self._sep_phase_c)
+                p0, p1, p2 = self._ensure_tile_sep_phase(tile)
                 n_tile_a = len(tile.atom_indices)
                 for g0 in range(G1, G2, _SEP_PHASE_SUBBLOCK):
                     g1 = min(g0 + _SEP_PHASE_SUBBLOCK, G2)
                     r0 = 2 * (g0 - G1) if self.real else (g0 - G1)
                     r1 = 2 * (g1 - G1) if self.real else (g1 - G1)
-                    emi_buf, tmp_buf = self._get_sep_scratch(
-                        g1 - g0, n_tile_a)
-                    emiGR = self._eval_emiGR(
-                        g0, g1, sep_phase_c=tile.sep_phase_c,
-                        out=emi_buf, tmp=tmp_buf)
-                    if need_fp64_stage:
-                        self._expand_single_precision_cpu(
-                            self.f_Gs[g0:g1], self.Y_GL[g0:g1],
-                            self.l_s, tile.a_J, tile.s_J, cc, f_GI[r0:r1],
-                            emiGR=emiGR)
-                    else:
-                        pwlfc_expand_old(
-                            self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
-                            self.l_s, tile.a_J, tile.s_J, cc, f_GI[r0:r1])
+                    with self._acquire_sep_scratch(
+                            g1 - g0, n_tile_a) as (emi_buf, tmp_buf):
+                        emiGR = self._eval_emiGR(
+                            g0, g1, sep_phase_c=(p0, p1, p2),
+                            out=emi_buf, tmp=tmp_buf)
+                        if need_fp64_stage:
+                            self._expand_single_precision_cpu(
+                                self.f_Gs[g0:g1], self.Y_GL[g0:g1],
+                                self.l_s, tile.a_J, tile.s_J, cc, f_GI[r0:r1],
+                                emiGR=emiGR)
+                        else:
+                            pwlfc_expand_old(
+                                self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
+                                self.l_s, tile.a_J, tile.s_J, cc, f_GI[r0:r1])
             elif need_fp64_stage:
                 self._expand_single_precision_cpu(
                     self.f_Gs[G1:G2], self.Y_GL[G1:G2],
@@ -987,6 +1071,17 @@ class PWLFC:  # (BaseLFC)
                 pwlfc_expand_old(f_Gs, self.emiGR_Ga[G1:G2], Y_GL,
                                  self.l_s, self.a_J, self.s_J,
                                  cc, f_GI)
+        elif ((xp is np or cupy_is_fake) and
+              self._can_use_separable_phase() and
+              pwlfc_expand_sep is not None):
+            self._ensure_separable_phases()
+            p0, p1, p2 = self._sep_phase_c
+            i0, i1, i2 = self._sep_idx_c
+            pwlfc_expand_sep(
+                _raw_np(f_Gs), _raw_np(p0), _raw_np(p1), _raw_np(p2),
+                _raw_np(i0[G1:G2]), _raw_np(i1[G1:G2]), _raw_np(i2[G1:G2]),
+                _raw_np(Y_GL), _raw_np(self.l_s), _raw_np(self.a_J),
+                _raw_np(self.s_J), int(cc), _raw_np(f_GI))
         elif xp is np:
             if len(pos_av) > 8 and self._can_use_separable_phase():
                 natoms = len(pos_av)
@@ -994,18 +1089,19 @@ class PWLFC:  # (BaseLFC)
                     g1 = min(g0 + _SEP_PHASE_SUBBLOCK, G2)
                     r0 = 2 * (g0 - G1) if self.real else (g0 - G1)
                     r1 = 2 * (g1 - G1) if self.real else (g1 - G1)
-                    emi_buf, tmp_buf = self._get_sep_scratch(g1 - g0, natoms)
-                    emiGR = self._eval_emiGR(
-                        g0, g1, out=emi_buf, tmp=tmp_buf)
-                    if need_fp64_stage:
-                        self._expand_single_precision_cpu(
-                            self.f_Gs[g0:g1], self.Y_GL[g0:g1],
-                            self.l_s, self.a_J, self.s_J, cc, f_GI[r0:r1],
-                            emiGR=emiGR)
-                    else:
-                        pwlfc_expand_old(
-                            self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
-                            self.l_s, self.a_J, self.s_J, cc, f_GI[r0:r1])
+                    with self._acquire_sep_scratch(
+                            g1 - g0, natoms) as (emi_buf, tmp_buf):
+                        emiGR = self._eval_emiGR(
+                            g0, g1, out=emi_buf, tmp=tmp_buf)
+                        if need_fp64_stage:
+                            self._expand_single_precision_cpu(
+                                self.f_Gs[g0:g1], self.Y_GL[g0:g1],
+                                self.l_s, self.a_J, self.s_J, cc, f_GI[r0:r1],
+                                emiGR=emiGR)
+                        else:
+                            pwlfc_expand_old(
+                                self.f_Gs[g0:g1], emiGR, self.Y_GL[g0:g1],
+                                self.l_s, self.a_J, self.s_J, cc, f_GI[r0:r1])
             elif need_fp64_stage:
                 self._expand_single_precision_cpu(
                     f_Gs, Y_GL, self.l_s, self.a_J, self.s_J, cc, f_GI,
@@ -1225,6 +1321,25 @@ class PWLFC:  # (BaseLFC)
             if self.comm.size != 1:
                 self.comm.sum(c_xI)
 
+        if (nx == 1 and False not in self._f_GI_cache and
+                (self.xp is np or cupy_is_fake) and
+                self.emiGR_Ga is None and
+                self._can_use_separable_phase() and
+                pwlfc_add_sep_1 is not None and
+                a_xG.flags.c_contiguous):
+            self._ensure_separable_phases()
+            p0, p1, p2 = self._sep_phase_c
+            i0, i1, i2 = self._sep_idx_c
+            pwlfc_add_sep_1(
+                _raw_np(self.f_Gs),
+                _raw_np(p0), _raw_np(p1), _raw_np(p2),
+                _raw_np(i0), _raw_np(i1), _raw_np(i2),
+                _raw_np(self.Y_GL), _raw_np(self.l_s),
+                _raw_np(self.a_J), _raw_np(self.s_J),
+                _raw_np(c_xI.ravel()), 1.0 / self.pw.dv, 0,
+                _raw_np(a_xG.ravel()))
+            return
+
         a_xG = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
 
         for G1, G2 in self.block():
@@ -1260,11 +1375,22 @@ class PWLFC:  # (BaseLFC)
             1, max_tile_nI * itemsize)))
         c_buf = xp.empty(win_nx * max_tile_nI, dtype=self.dtype)
 
-        fdtype = (as_real_dtype(self.dtype) if self.real
-                  else as_complex_dtype(self.dtype))
-        max_nG = max(1, self.blocksize or self.pw.maxmysize)
-        max_nrows = max_nG * (2 if self.real else 1)
-        f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
+        use_sep_1 = (
+            nx == 1 and (xp is np or cupy_is_fake) and
+            self.emiGR_Ga is None and self._can_use_separable_phase() and
+            pwlfc_add_sep_1 is not None and
+            a_xG.flags.c_contiguous)
+        if use_sep_1:
+            self._ensure_separable_phases()
+            i0, i1, i2 = self._sep_idx_c
+            a_flat_np = _raw_np(a_xG.ravel())
+            f_buf = None
+        else:
+            fdtype = (as_real_dtype(self.dtype) if self.real
+                      else as_complex_dtype(self.dtype))
+            max_nG = max(1, self.blocksize or self.pw.maxmysize)
+            max_nrows = max_nG * (2 if self.real else 1)
+            f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
 
         a_2d = a_xG.reshape((nx, a_xG.shape[-1])).view(self.dtype)
         is_scalar = isinstance(c_axi, (float, int, np.number))
@@ -1287,6 +1413,17 @@ class PWLFC:  # (BaseLFC)
                                 c_flat[a][x1:x2] * self.eikR_a[a].conj())
                     if self.comm.size > 1:
                         self.comm.broadcast(c_wI, tile.owner_rank)
+
+                if use_sep_1:
+                    p0, p1, p2 = self._ensure_tile_sep_phase(tile)
+                    pwlfc_add_sep_1(
+                        _raw_np(self.f_Gs), p0, p1, p2,
+                        _raw_np(i0), _raw_np(i1), _raw_np(i2),
+                        _raw_np(self.Y_GL), _raw_np(self.l_s),
+                        _raw_np(tile.a_J), _raw_np(tile.s_J),
+                        _raw_np(c_wI.ravel()), 1.0 / self.pw.dv, 0,
+                        a_flat_np)
+                    continue
 
                 a_wG = a_2d[x1:x2]
                 for G1, G2 in self.block():
@@ -1338,39 +1475,64 @@ class PWLFC:  # (BaseLFC)
                 b_xI[:] = 0.0
             x = 0.0
 
-        a_xG = a_xG.reshape((nx, a_xG.shape[-1]))
+        cc_int = not self.real
+        if (nx == 1 and cc_int not in self._f_GI_cache and
+                (xp is np or cupy_is_fake) and
+                self.emiGR_Ga is None and
+                self._can_use_separable_phase() and
+                pwlfc_integrate_sep_1 is not None and
+                a_xG.flags.c_contiguous):
+            self._ensure_separable_phases()
+            p0, p1, p2 = self._sep_phase_c
+            i0, i1, i2 = self._sep_idx_c
+            pwlfc_integrate_sep_1(
+                _raw_np(self.f_Gs),
+                _raw_np(p0), _raw_np(p1), _raw_np(p2),
+                _raw_np(i0), _raw_np(i1), _raw_np(i2),
+                _raw_np(self.Y_GL), _raw_np(self.l_s),
+                _raw_np(self.a_J), _raw_np(self.s_J),
+                _raw_np(a_xG.ravel()),
+                int(self.real), int(cc_int),
+                int(self.comm.rank == 0),
+                int(direct_real and add_to),
+                _raw_np(b_xI.ravel()))
+            if direct_real:
+                return c_axi
+        else:
+            a_xG = a_xG.reshape((nx, a_xG.shape[-1]))
 
-        alpha = 1.0
-        if self.real:
-            alpha *= 2
-            a_xG = a_xG.view(self.dtype)
-
-        for G1, G2 in self.block():
-            if G2 <= G1:
-                continue
-            f_GI = self._expand_buffered(G1, G2, cc=not self.real)
-            saved_row0 = None
+            alpha = 1.0
             if self.real:
-                if G1 == 0 and G2 > 0 and self.comm.rank == 0:
-                    if False in self._f_GI_cache:
-                        saved_row0 = f_GI[0].copy()
-                    f_GI[0] *= 0.5
-                G1 *= 2
-                G2 *= 2
-            try:
-                if xp is np:
-                    _cpu_mmm(alpha, a_xG[:, G1:G2], 'N', f_GI, 'N', x, b_xI)
-                else:
-                    _xp_gemm('N', 'N',
-                             a_xG[:, G1:G2], f_GI, b_xI,
-                             alpha, x)
-            finally:
-                if saved_row0 is not None:
-                    f_GI[0] = saved_row0
-            x = 1.0
+                alpha *= 2
+                a_xG = a_xG.view(self.dtype)
 
-        if direct_real:
-            return c_axi
+            for G1, G2 in self.block():
+                if G2 <= G1:
+                    continue
+                f_GI = self._expand_buffered(G1, G2, cc=cc_int)
+                saved_row0 = None
+                if self.real:
+                    if G1 == 0 and G2 > 0 and self.comm.rank == 0:
+                        if False in self._f_GI_cache:
+                            saved_row0 = f_GI[0].copy()
+                        f_GI[0] *= 0.5
+                    G1 *= 2
+                    G2 *= 2
+                try:
+                    if xp is np:
+                        _cpu_mmm(alpha, a_xG[:, G1:G2], 'N',
+                                 f_GI, 'N', x, b_xI)
+                    else:
+                        _xp_gemm('N', 'N',
+                                 a_xG[:, G1:G2], f_GI, b_xI,
+                                 alpha, x)
+                finally:
+                    if saved_row0 is not None:
+                        f_GI[0] = saved_row0
+                x = 1.0
+
+            if direct_real:
+                return c_axi
 
         self.comm.sum(b_xI)
         with tracectx('Displace integrals', gpu=True):
@@ -1416,17 +1578,28 @@ class PWLFC:  # (BaseLFC)
             1, max_tile_nI * itemsize)))
         b_buf = xp.empty(win_nx * max_tile_nI, dtype=self.dtype)
 
-        fdtype = (as_real_dtype(self.dtype) if self.real
-                  else as_complex_dtype(self.dtype))
-        max_nG = max(1, self.blocksize or self.pw.maxmysize)
-        max_nrows = max_nG * (2 if self.real else 1)
-        f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
+        cc_int = not self.real
+        use_sep_1 = (
+            nx == 1 and (xp is np or cupy_is_fake) and
+            self.emiGR_Ga is None and self._can_use_separable_phase() and
+            pwlfc_integrate_sep_1 is not None and
+            a_xG.flags.c_contiguous)
+        if use_sep_1:
+            self._ensure_separable_phases()
+            i0, i1, i2 = self._sep_idx_c
+            a_flat_np = _raw_np(a_xG.ravel())
+            f_buf = None
+        else:
+            fdtype = (as_real_dtype(self.dtype) if self.real
+                      else as_complex_dtype(self.dtype))
+            max_nG = max(1, self.blocksize or self.pw.maxmysize)
+            max_nrows = max_nG * (2 if self.real else 1)
+            f_buf = xp.empty(max_nrows * max_tile_nI, dtype=fdtype)
 
         a_2d = a_xG.reshape((nx, a_xG.shape[-1]))
         alpha = 2.0 if self.real else 1.0
         if self.real:
             a_2d = a_2d.view(self.dtype)
-        cc_int = not self.real
 
         for tile in tiles:
             nI_t = tile.nI_tile
@@ -1434,28 +1607,39 @@ class PWLFC:  # (BaseLFC)
                 x2 = min(x1 + win_nx, nx)
                 wnx = x2 - x1
                 b_wI = b_buf[:wnx * nI_t].reshape((wnx, nI_t))
-                a_wG = a_2d[x1:x2]
-                beta = 0.0
-                for G1, G2 in self.block():
-                    nG_blk = G2 - G1
-                    if nG_blk == 0:
-                        continue
-                    nrows = (2 * nG_blk) if self.real else nG_blk
-                    f_GI = f_buf[:nrows * nI_t].reshape((nrows, nI_t))
-                    self._expand_tile(tile, G1, G2, cc_int, f_GI)
-                    if self.real and G1 == 0 and self.comm.rank == 0:
-                        f_GI[0] *= 0.5
-                    g1 = (2 * G1) if self.real else G1
-                    g2 = (2 * G2) if self.real else G2
-                    if xp is np:
-                        _cpu_mmm(alpha, a_wG[:, g1:g2], 'N', f_GI, 'N',
-                                 beta, b_wI)
-                    else:
-                        _xp_gemm('N', 'N', a_wG[:, g1:g2], f_GI, b_wI,
-                                 alpha, beta)
-                    beta = 1.0
-                if beta == 0.0:
-                    b_wI[:] = 0.0
+                if use_sep_1:
+                    p0, p1, p2 = self._ensure_tile_sep_phase(tile)
+                    pwlfc_integrate_sep_1(
+                        _raw_np(self.f_Gs), p0, p1, p2,
+                        _raw_np(i0), _raw_np(i1), _raw_np(i2),
+                        _raw_np(self.Y_GL), _raw_np(self.l_s),
+                        _raw_np(tile.a_J), _raw_np(tile.s_J),
+                        a_flat_np, int(self.real), int(cc_int),
+                        int(self.comm.rank == 0), 0,
+                        _raw_np(b_wI.ravel()))
+                else:
+                    a_wG = a_2d[x1:x2]
+                    beta = 0.0
+                    for G1, G2 in self.block():
+                        nG_blk = G2 - G1
+                        if nG_blk == 0:
+                            continue
+                        nrows = (2 * nG_blk) if self.real else nG_blk
+                        f_GI = f_buf[:nrows * nI_t].reshape((nrows, nI_t))
+                        self._expand_tile(tile, G1, G2, cc_int, f_GI)
+                        if self.real and G1 == 0 and self.comm.rank == 0:
+                            f_GI[0] *= 0.5
+                        g1 = (2 * G1) if self.real else G1
+                        g2 = (2 * G2) if self.real else G2
+                        if xp is np:
+                            _cpu_mmm(alpha, a_wG[:, g1:g2], 'N', f_GI, 'N',
+                                     beta, b_wI)
+                        else:
+                            _xp_gemm('N', 'N', a_wG[:, g1:g2], f_GI, b_wI,
+                                     alpha, beta)
+                        beta = 1.0
+                    if beta == 0.0:
+                        b_wI[:] = 0.0
 
                 if self.comm.size > 1:
                     self.comm.sum(b_wI, root=tile.owner_rank)
@@ -1701,22 +1885,27 @@ class PWLFC:  # (BaseLFC)
             G_vG = xp.ascontiguousarray(G_Gv.T)
             if (xp is np and self.emiGR_Ga is None and
                     self._can_use_separable_phase()):
-                emi_buf, tmp_buf = self._get_sep_scratch(
-                    nG_blk, len(self.pos_av))
-                emiGR_Ga = self._eval_emiGR(G1, G2, out=emi_buf, tmp=tmp_buf)
+                sep_ctx = self._acquire_sep_scratch(nG_blk, len(self.pos_av))
             else:
-                emiGR_Ga = self._eval_emiGR(G1, G2)
+                sep_ctx = contextlib.nullcontext((None, None))
+            with sep_ctx as (emi_buf, tmp_buf):
+                if emi_buf is not None:
+                    emiGR_Ga = self._eval_emiGR(
+                        G1, G2, out=emi_buf, tmp=tmp_buf)
+                else:
+                    emiGR_Ga = self._eval_emiGR(G1, G2)
 
-            f1_IG = f1_buf[:self.nI * nG_blk].reshape((self.nI, nG_blk))
-            f2_vIG = f2_buf[:3 * self.nI * nG_blk].reshape(
-                (3, self.nI, nG_blk))
-            for a, l, I1, I2, f_G, dfdGoG_G in things:
-                L1 = l**2
-                L2 = (l + 1)**2
-                emiGR_l = emiGR_Ga[:, a] * (-1.0j)**l
-                f1_IG[I1:I2] = (emiGR_l * dfdGoG_G[G1:G2]) * Y_LG[L1:L2, G1:G2]
-                f2_vIG[:, I1:I2] = (
-                    (emiGR_l * f_G[G1:G2]) * Z_vLG[:, L1:L2])
+                f1_IG = f1_buf[:self.nI * nG_blk].reshape((self.nI, nG_blk))
+                f2_vIG = f2_buf[:3 * self.nI * nG_blk].reshape(
+                    (3, self.nI, nG_blk))
+                for a, l, I1, I2, f_G, dfdGoG_G in things:
+                    L1 = l**2
+                    L2 = (l + 1)**2
+                    emiGR_l = emiGR_Ga[:, a] * (-1.0j)**l
+                    f1_IG[I1:I2] = (
+                        (emiGR_l * dfdGoG_G[G1:G2]) * Y_LG[L1:L2, G1:G2])
+                    f2_vIG[:, I1:I2] = (
+                        (emiGR_l * f_G[G1:G2]) * Z_vLG[:, L1:L2])
 
             GG_sG = GG_buf[:6 * nG_blk].reshape((6, nG_blk))
             for idx, (v1, v2) in enumerate(pairs):
@@ -1875,40 +2064,41 @@ class PWLFC:  # (BaseLFC)
                     G_vG = xp.ascontiguousarray(G_Gv.T)
                     if (xp is np and self.emiGR_Ga is None and
                             self._can_use_separable_phase()):
-                        self._ensure_separable_phases()
-                        if tile.sep_phase_c is None:
-                            tile.sep_phase_c = tuple(
-                                np.ascontiguousarray(p[:, tile.atom_indices])
-                                for p in self._sep_phase_c)
-                        emi_buf, tmp_buf = self._get_sep_scratch(
+                        p_tile = self._ensure_tile_sep_phase(tile)
+                        sep_ctx = self._acquire_sep_scratch(
                             nG_blk, len(tile.atom_indices))
-                        emiGR_Ga = self._eval_emiGR(
-                            G1, G2, sep_phase_c=tile.sep_phase_c,
-                            out=emi_buf, tmp=tmp_buf)
                     else:
-                        atom_idx = (tile.atom_indices
-                                    if self.emiGR_Ga is not None
-                                    else tile.atom_indices_xp)
-                        emiGR_Ga = self._eval_emiGR(G1, G2, atom_idx)
+                        p_tile = None
+                        sep_ctx = contextlib.nullcontext((None, None))
+                    with sep_ctx as (emi_buf, tmp_buf):
+                        if emi_buf is not None:
+                            emiGR_Ga = self._eval_emiGR(
+                                G1, G2, sep_phase_c=p_tile,
+                                out=emi_buf, tmp=tmp_buf)
+                        else:
+                            atom_idx = (tile.atom_indices
+                                        if self.emiGR_Ga is not None
+                                        else tile.atom_indices_xp)
+                            emiGR_Ga = self._eval_emiGR(G1, G2, atom_idx)
 
-                    f1_IG = f1_buf[:nI_t * nG_blk].reshape((nI_t, nG_blk))
-                    f2_vIG = f2_buf[:3 * nI_t * nG_blk].reshape(
-                        (3, nI_t, nG_blk))
-                    for loc_a, (a_glob, tI1, _tI2) in enumerate(
-                            tile.local_indices):
-                        emi_a = emiGR_Ga[:, loc_a]
-                        for l, rel1, rel2, f_G, dfdGoG_G in things_by_atom[
-                                a_glob]:
-                            L1 = l**2
-                            L2 = (l + 1)**2
-                            emiGR_l = emi_a * (-1.0j)**l
-                            c1 = tI1 + rel1
-                            c2 = tI1 + rel2
-                            f1_IG[c1:c2] = (
-                                (emiGR_l * dfdGoG_G[G1:G2]) *
-                                Y_LG[L1:L2, G1:G2])
-                            f2_vIG[:, c1:c2] = (
-                                (emiGR_l * f_G[G1:G2]) * Z_vLG[:, L1:L2])
+                        f1_IG = f1_buf[:nI_t * nG_blk].reshape((nI_t, nG_blk))
+                        f2_vIG = f2_buf[:3 * nI_t * nG_blk].reshape(
+                            (3, nI_t, nG_blk))
+                        for loc_a, (a_glob, tI1, _tI2) in enumerate(
+                                tile.local_indices):
+                            emi_a = emiGR_Ga[:, loc_a]
+                            for l, rel1, rel2, f_G, dfdGoG_G in (
+                                    things_by_atom[a_glob]):
+                                L1 = l**2
+                                L2 = (l + 1)**2
+                                emiGR_l = emi_a * (-1.0j)**l
+                                c1 = tI1 + rel1
+                                c2 = tI1 + rel2
+                                f1_IG[c1:c2] = (
+                                    (emiGR_l * dfdGoG_G[G1:G2]) *
+                                    Y_LG[L1:L2, G1:G2])
+                                f2_vIG[:, c1:c2] = (
+                                    (emiGR_l * f_G[G1:G2]) * Z_vLG[:, L1:L2])
 
                     GG_sG = GG_buf[:6 * nG_blk].reshape((6, nG_blk))
                     for idx, (v1, v2) in enumerate(pairs):

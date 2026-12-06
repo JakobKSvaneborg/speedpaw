@@ -3,6 +3,7 @@
 #include "extensions.h"
 #include <cstdlib>
 #include <cmath>
+#include <climits>
 
 template <typename T>
 bool _pw_insert(npy_intp nG,
@@ -482,6 +483,1087 @@ PyObject *pwlfc_expand_old(PyObject *self, PyObject *args)
             emiGR_Ga += natoms;
             Y_GL += nL;
             f_GI += nI;
+        }
+    }
+
+    Py_RETURN_NONE;
+}
+
+template <typename TReal, bool is_complex, typename TIdx>
+static void pwlfc_expand_sep_impl(
+    int nG,
+    int nJ,
+    int nL,
+    int nsplines,
+    int nI,
+    int natoms,
+    bool cc,
+    const TReal* f_Gs,
+    const TReal* p0,
+    const TReal* p1,
+    const TReal* p2,
+    const TIdx* i0,
+    const TIdx* i1,
+    const TIdx* i2,
+    const TReal* Y_GL,
+    const npy_int32* l_s,
+    const npy_int32* a_J,
+    const npy_int32* s_J,
+    TReal* f_GI)
+{
+    for (int G = 0; G < nG; G++) {
+        const TReal* __restrict p0_row = p0 + 2 * (size_t)i0[G] * natoms;
+        const TReal* __restrict p1_row = p1 + 2 * (size_t)i1[G] * natoms;
+        const TReal* __restrict p2_row = p2 + 2 * (size_t)i2[G] * natoms;
+        const TReal* __restrict f_row = f_Gs + (size_t)G * nsplines;
+        const TReal* __restrict Y_row = Y_GL + (size_t)G * nL;
+        TReal* __restrict out_base = f_GI + 2 * (size_t)G * nI;
+
+        int J1 = 0;
+        int I1 = 0;
+        while (J1 < nJ) {
+            const int a = a_J[J1];
+            int J2 = J1 + 1;
+            while (J2 < nJ && a_J[J2] == a)
+                J2++;
+
+            const double p0r = static_cast<double>(p0_row[2 * a + 0]);
+            const double p0i = static_cast<double>(p0_row[2 * a + 1]);
+            const double p1r = static_cast<double>(p1_row[2 * a + 0]);
+            const double p1i = static_cast<double>(p1_row[2 * a + 1]);
+            const double p2r = static_cast<double>(p2_row[2 * a + 0]);
+            const double p2i = static_cast<double>(p2_row[2 * a + 1]);
+            const double r01 = p0r * p1r - p0i * p1i;
+            const double i01 = p0r * p1i + p0i * p1r;
+            const double er = r01 * p2r - i01 * p2i;
+            const double ei = r01 * p2i + i01 * p2r;
+
+            for (int J = J1; J < J2; J++) {
+                const int s = s_J[J];
+                const int l = l_s[s];
+                if (l < 0)
+                    continue;
+                const int mod4 = l & 3;
+                const bool swap_ri = (mod4 & 1) != 0;
+                const double sr = (mod4 >= 2) ? -1.0 : 1.0;
+                double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
+                if (cc)
+                    si = -si;
+
+                const double fs = static_cast<double>(f_row[s]);
+                const double f1_r = (swap_ri ? ei : er) * (sr * fs);
+                const double f1_i = (swap_ri ? er : ei) * (si * fs);
+                const TReal* __restrict Y = Y_row + l * l;
+                const int nm = 2 * l + 1;
+                if constexpr (is_complex) {
+                    TReal* __restrict out = out_base + 2 * I1;
+                    for (int m = 0; m < nm; m++) {
+                        const double y = static_cast<double>(Y[m]);
+                        out[2 * m + 0] = static_cast<TReal>(f1_r * y);
+                        out[2 * m + 1] = static_cast<TReal>(f1_i * y);
+                    }
+                } else {
+                    TReal* __restrict out_r = out_base + I1;
+                    TReal* __restrict out_i = out_r + nI;
+                    for (int m = 0; m < nm; m++) {
+                        const double y = static_cast<double>(Y[m]);
+                        out_r[m] = static_cast<TReal>(f1_r * y);
+                        out_i[m] = static_cast<TReal>(f1_i * y);
+                    }
+                }
+                I1 += nm;
+            }
+            J1 = J2;
+        }
+    }
+}
+
+template <typename TReal, bool is_real_pw, typename TIdx>
+static void pwlfc_add_sep_1_impl(
+    int nG,
+    int nJ,
+    int nL,
+    int nsplines,
+    int natoms,
+    bool cc,
+    double inv_dv,
+    const TReal* f_Gs,
+    const TReal* p0,
+    const TReal* p1,
+    const TReal* p2,
+    const TIdx* i0,
+    const TIdx* i1,
+    const TIdx* i2,
+    const TReal* Y_GL,
+    const npy_int32* l_s,
+    const npy_int32* a_J,
+    const npy_int32* s_J,
+    const TReal* c_I,
+    TReal* a_G)
+{
+    constexpr int TILE = 64;
+    double acc_r[TILE];
+    double acc_i[TILE];
+    double atom_r[TILE];
+    double atom_i[TILE];
+
+    for (int G0 = 0; G0 < nG; G0 += TILE) {
+        const int len = (G0 + TILE <= nG) ? TILE : (nG - G0);
+        for (int g = 0; g < len; g++) {
+            acc_r[g] = 0.0;
+            acc_i[g] = 0.0;
+        }
+
+        int J1 = 0;
+        int I1 = 0;
+        while (J1 < nJ) {
+            const int a = a_J[J1];
+            int J2 = J1 + 1;
+            while (J2 < nJ && a_J[J2] == a)
+                J2++;
+
+            for (int g = 0; g < len; g++) {
+                atom_r[g] = 0.0;
+                atom_i[g] = 0.0;
+            }
+
+            for (int J = J1; J < J2; J++) {
+                const int s = s_J[J];
+                const int l = l_s[s];
+                if (l < 0)
+                    continue;
+                const int nm = 2 * l + 1;
+                const int l2 = l * l;
+                const int mod4 = l & 3;
+                const bool swap_ri = (mod4 & 1) != 0;
+                const double sr = (mod4 >= 2) ? -1.0 : 1.0;
+                double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
+                if (cc)
+                    si = -si;
+
+                if constexpr (is_real_pw) {
+                    const TReal* __restrict cJ = c_I + I1;
+                    for (int g = 0; g < len; g++) {
+                        const size_t G = (size_t)(G0 + g);
+                        const TReal* __restrict Y = Y_GL + G * nL + l2;
+                        double yc = 0.0;
+                        for (int m = 0; m < nm; m++)
+                            yc += static_cast<double>(Y[m]) *
+                                  static_cast<double>(cJ[m]);
+                        const double val =
+                            yc * static_cast<double>(f_Gs[G * nsplines + s]);
+                        if (swap_ri)
+                            atom_i[g] += si * val;
+                        else
+                            atom_r[g] += sr * val;
+                    }
+                } else {
+                    const TReal* __restrict cJ = c_I + 2 * I1;
+                    for (int g = 0; g < len; g++) {
+                        const size_t G = (size_t)(G0 + g);
+                        const TReal* __restrict Y = Y_GL + G * nL + l2;
+                        double ycr = 0.0;
+                        double yci = 0.0;
+                        for (int m = 0; m < nm; m++) {
+                            const double y = static_cast<double>(Y[m]);
+                            ycr += y * static_cast<double>(cJ[2 * m + 0]);
+                            yci += y * static_cast<double>(cJ[2 * m + 1]);
+                        }
+                        const double fs =
+                            static_cast<double>(f_Gs[G * nsplines + s]);
+                        const double vr = ycr * fs;
+                        const double vi = yci * fs;
+                        if (swap_ri) {
+                            atom_r[g] += -si * vi;
+                            atom_i[g] += si * vr;
+                        } else {
+                            atom_r[g] += sr * vr;
+                            atom_i[g] += sr * vi;
+                        }
+                    }
+                }
+                I1 += nm;
+            }
+
+            for (int g = 0; g < len; g++) {
+                const size_t G = (size_t)(G0 + g);
+                const size_t o0 = (size_t)i0[G] * natoms + a;
+                const size_t o1 = (size_t)i1[G] * natoms + a;
+                const size_t o2 = (size_t)i2[G] * natoms + a;
+                const double p0r = static_cast<double>(p0[2 * o0 + 0]);
+                const double p0i = static_cast<double>(p0[2 * o0 + 1]);
+                const double p1r = static_cast<double>(p1[2 * o1 + 0]);
+                const double p1i = static_cast<double>(p1[2 * o1 + 1]);
+                const double p2r = static_cast<double>(p2[2 * o2 + 0]);
+                const double p2i = static_cast<double>(p2[2 * o2 + 1]);
+                const double r01 = p0r * p1r - p0i * p1i;
+                const double i01 = p0r * p1i + p0i * p1r;
+                const double er = r01 * p2r - i01 * p2i;
+                const double ei_raw = r01 * p2i + i01 * p2r;
+                const double ei = cc ? -ei_raw : ei_raw;
+                const double ar = atom_r[g];
+                const double ai = atom_i[g];
+                acc_r[g] += ar * er - ai * ei;
+                acc_i[g] += ar * ei + ai * er;
+            }
+
+            J1 = J2;
+        }
+
+        TReal* __restrict out = a_G + 2 * (size_t)G0;
+        for (int g = 0; g < len; g++) {
+            out[2 * g + 0] = static_cast<TReal>(
+                static_cast<double>(out[2 * g + 0]) + inv_dv * acc_r[g]);
+            out[2 * g + 1] = static_cast<TReal>(
+                static_cast<double>(out[2 * g + 1]) + inv_dv * acc_i[g]);
+        }
+    }
+}
+
+template <typename TReal, bool is_real_pw, typename TIdx>
+static void pwlfc_integrate_sep_1_impl(
+    int nG,
+    int nJ,
+    int nL,
+    int nsplines,
+    int nI,
+    int natoms,
+    bool cc,
+    bool has_g0,
+    bool add_to,
+    const TReal* f_Gs,
+    const TReal* p0,
+    const TReal* p1,
+    const TReal* p2,
+    const TIdx* i0,
+    const TIdx* i1,
+    const TIdx* i2,
+    const TReal* Y_GL,
+    const npy_int32* l_s,
+    const npy_int32* a_J,
+    const npy_int32* s_J,
+    const TReal* a_G,
+    TReal* b_I)
+{
+    if (!add_to) {
+        const int nvals = is_real_pw ? nI : (2 * nI);
+        for (int i = 0; i < nvals; i++)
+            b_I[i] = static_cast<TReal>(0.0);
+    }
+    if (nG <= 0 || nJ <= 0)
+        return;
+
+    constexpr int TILE = 64;
+    double aw_r[TILE];
+    double aw_i[TILE];
+    double ae_r[TILE];
+    double ae_i[TILE];
+
+    for (int G0 = 0; G0 < nG; G0 += TILE) {
+        const int len = (G0 + TILE <= nG) ? TILE : (nG - G0);
+        const TReal* __restrict a_ptr = a_G + 2 * (size_t)G0;
+        if constexpr (is_real_pw) {
+            for (int g = 0; g < len; g++) {
+                const double w = (has_g0 && G0 == 0 && g == 0) ? 1.0 : 2.0;
+                aw_r[g] = w * static_cast<double>(a_ptr[2 * g + 0]);
+                aw_i[g] = w * static_cast<double>(a_ptr[2 * g + 1]);
+            }
+        } else {
+            for (int g = 0; g < len; g++) {
+                aw_r[g] = static_cast<double>(a_ptr[2 * g + 0]);
+                aw_i[g] = static_cast<double>(a_ptr[2 * g + 1]);
+            }
+        }
+
+        int J1 = 0;
+        int I1 = 0;
+        while (J1 < nJ) {
+            const int a = a_J[J1];
+            int J2 = J1 + 1;
+            while (J2 < nJ && a_J[J2] == a)
+                J2++;
+
+            for (int g = 0; g < len; g++) {
+                const size_t G = (size_t)(G0 + g);
+                const size_t o0 = (size_t)i0[G] * natoms + a;
+                const size_t o1 = (size_t)i1[G] * natoms + a;
+                const size_t o2 = (size_t)i2[G] * natoms + a;
+                const double p0r = static_cast<double>(p0[2 * o0 + 0]);
+                const double p0i = static_cast<double>(p0[2 * o0 + 1]);
+                const double p1r = static_cast<double>(p1[2 * o1 + 0]);
+                const double p1i = static_cast<double>(p1[2 * o1 + 1]);
+                const double p2r = static_cast<double>(p2[2 * o2 + 0]);
+                const double p2i = static_cast<double>(p2[2 * o2 + 1]);
+                const double r01 = p0r * p1r - p0i * p1i;
+                const double i01 = p0r * p1i + p0i * p1r;
+                const double er = r01 * p2r - i01 * p2i;
+                const double ei = r01 * p2i + i01 * p2r;
+                const double ar = aw_r[g];
+                const double ai = aw_i[g];
+                if constexpr (is_real_pw) {
+                    const double eic = cc ? ei : -ei;
+                    ae_r[g] = ar * er - ai * eic;
+                    ae_i[g] = ar * eic + ai * er;
+                } else {
+                    const double eie = cc ? -ei : ei;
+                    ae_r[g] = ar * er - ai * eie;
+                    ae_i[g] = ar * eie + ai * er;
+                }
+            }
+
+            for (int J = J1; J < J2; J++) {
+                const int s = s_J[J];
+                const int l = l_s[s];
+                if (l < 0)
+                    continue;
+                const int nm = 2 * l + 1;
+                const int l2 = l * l;
+                const int mod4 = l & 3;
+                const bool swap_ri = (mod4 & 1) != 0;
+                const double sr = (mod4 >= 2) ? -1.0 : 1.0;
+                double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
+                if (cc)
+                    si = -si;
+
+                if constexpr (is_real_pw) {
+                    double acc_m[16] = {0.0};
+                    double* acc_ptr = (nm <= 16) ? acc_m : new double[nm]();
+                    for (int g = 0; g < len; g++) {
+                        const size_t G = (size_t)(G0 + g);
+                        const double fs =
+                            static_cast<double>(f_Gs[G * nsplines + s]);
+                        const double t =
+                            (swap_ri ? (si * ae_i[g]) : (sr * ae_r[g])) * fs;
+                        const TReal* __restrict Y = Y_GL + G * nL + l2;
+                        for (int m = 0; m < nm; m++)
+                            acc_ptr[m] += t * static_cast<double>(Y[m]);
+                    }
+                    TReal* __restrict dst = b_I + I1;
+                    for (int m = 0; m < nm; m++)
+                        dst[m] = static_cast<TReal>(
+                            static_cast<double>(dst[m]) + acc_ptr[m]);
+                    if (nm > 16)
+                        delete[] acc_ptr;
+                } else {
+                    double acc_mr[16] = {0.0};
+                    double acc_mi[16] = {0.0};
+                    double* ar_ptr = (nm <= 16) ? acc_mr : new double[nm]();
+                    double* ai_ptr = (nm <= 16) ? acc_mi : new double[nm]();
+                    for (int g = 0; g < len; g++) {
+                        const size_t G = (size_t)(G0 + g);
+                        const double fs =
+                            static_cast<double>(f_Gs[G * nsplines + s]);
+                        const double tr = (swap_ri ? (-si * ae_i[g])
+                                                   : (sr * ae_r[g])) * fs;
+                        const double ti = (swap_ri ? (si * ae_r[g])
+                                                   : (sr * ae_i[g])) * fs;
+                        const TReal* __restrict Y = Y_GL + G * nL + l2;
+                        for (int m = 0; m < nm; m++) {
+                            const double y = static_cast<double>(Y[m]);
+                            ar_ptr[m] += tr * y;
+                            ai_ptr[m] += ti * y;
+                        }
+                    }
+                    TReal* __restrict dst = b_I + 2 * I1;
+                    for (int m = 0; m < nm; m++) {
+                        dst[2 * m + 0] = static_cast<TReal>(
+                            static_cast<double>(dst[2 * m + 0]) + ar_ptr[m]);
+                        dst[2 * m + 1] = static_cast<TReal>(
+                            static_cast<double>(dst[2 * m + 1]) + ai_ptr[m]);
+                    }
+                    if (nm > 16) {
+                        delete[] ar_ptr;
+                        delete[] ai_ptr;
+                    }
+                }
+                I1 += nm;
+            }
+            J1 = J2;
+        }
+    }
+}
+
+static bool validate_sep_common(
+    const char *fn_name,
+    PyArrayObject *f_Gs_obj,
+    PyArrayObject *p0_obj,
+    PyArrayObject *p1_obj,
+    PyArrayObject *p2_obj,
+    PyArrayObject *i0_obj,
+    PyArrayObject *i1_obj,
+    PyArrayObject *i2_obj,
+    PyArrayObject *Y_GL_obj,
+    PyArrayObject *l_s_obj,
+    PyArrayObject *a_J_obj,
+    PyArrayObject *s_J_obj,
+    int i0_type,
+    int &nG,
+    int &nJ,
+    int &nL,
+    int &nsplines,
+    int &natoms,
+    npy_intp &expected_nI)
+{
+    if (PyArray_NDIM(f_Gs_obj) != 2 || PyArray_NDIM(Y_GL_obj) != 2 ||
+        PyArray_NDIM(p0_obj) != 2 || PyArray_NDIM(p1_obj) != 2 ||
+        PyArray_NDIM(p2_obj) != 2 ||
+        PyArray_NDIM(i0_obj) != 1 || PyArray_NDIM(i1_obj) != 1 ||
+        PyArray_NDIM(i2_obj) != 1 || PyArray_NDIM(l_s_obj) != 1 ||
+        PyArray_NDIM(a_J_obj) != 1 || PyArray_NDIM(s_J_obj) != 1) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: unexpected array ndim.", fn_name);
+        return false;
+    }
+
+    const npy_intp nG_p = PyArray_DIM(f_Gs_obj, 0);
+    const npy_intp nspl_p = PyArray_DIM(f_Gs_obj, 1);
+    const npy_intp nJ_p = PyArray_DIM(a_J_obj, 0);
+    const npy_intp nL_p = PyArray_DIM(Y_GL_obj, 1);
+    const npy_intp nat_p = PyArray_DIM(p0_obj, 1);
+    const npy_intp n0 = PyArray_DIM(p0_obj, 0);
+    const npy_intp n1 = PyArray_DIM(p1_obj, 0);
+    const npy_intp n2 = PyArray_DIM(p2_obj, 0);
+
+    if (PyArray_DIM(Y_GL_obj, 0) != nG_p ||
+        PyArray_DIM(i0_obj, 0) != nG_p ||
+        PyArray_DIM(i1_obj, 0) != nG_p ||
+        PyArray_DIM(i2_obj, 0) != nG_p ||
+        PyArray_DIM(p1_obj, 1) != nat_p ||
+        PyArray_DIM(p2_obj, 1) != nat_p ||
+        PyArray_DIM(l_s_obj, 0) != nspl_p ||
+        PyArray_DIM(s_J_obj, 0) != nJ_p) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: mismatched array dimensions.", fn_name);
+        return false;
+    }
+    if (nG_p > INT_MAX || nspl_p > INT_MAX || nJ_p > INT_MAX ||
+        nL_p > INT_MAX || nat_p > INT_MAX) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: dimension exceeds int32 range.", fn_name);
+        return false;
+    }
+
+    const npy_int32 *l_s = (const npy_int32*)PyArray_DATA(l_s_obj);
+    for (npy_intp s = 0; s < nspl_p; s++) {
+        npy_int32 l = l_s[s];
+        if (l < 0 || ((npy_intp)l + 1) * ((npy_intp)l + 1) > nL_p) {
+            PyErr_Format(PyExc_ValueError,
+                         "%s: l_s value out of Y_GL range.", fn_name);
+            return false;
+        }
+    }
+
+    const npy_int32 *a_J = (const npy_int32*)PyArray_DATA(a_J_obj);
+    const npy_int32 *s_J = (const npy_int32*)PyArray_DATA(s_J_obj);
+    npy_intp exp_nI = 0;
+    for (npy_intp J = 0; J < nJ_p; J++) {
+        npy_int32 a = a_J[J];
+        npy_int32 s = s_J[J];
+        if (a < 0 || a >= nat_p || s < 0 || s >= nspl_p) {
+            PyErr_Format(PyExc_ValueError,
+                         "%s: a_J or s_J index out of bounds.", fn_name);
+            return false;
+        }
+        exp_nI += 2 * (npy_intp)l_s[s] + 1;
+    }
+
+    auto check_idx = [&](const void *i0p, const void *i1p, const void *i2p,
+                         auto tag) {
+        using T = decltype(tag);
+        const T *p_i0 = (const T*)i0p;
+        const T *p_i1 = (const T*)i1p;
+        const T *p_i2 = (const T*)i2p;
+        for (npy_intp G = 0; G < nG_p; G++) {
+            npy_intp v0 = (npy_intp)p_i0[G];
+            npy_intp v1 = (npy_intp)p_i1[G];
+            npy_intp v2 = (npy_intp)p_i2[G];
+            if (v0 < 0 || v0 >= n0 || v1 < 0 || v1 >= n1 ||
+                v2 < 0 || v2 >= n2) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool idx_ok = (i0_type == NPY_INT16)
+        ? check_idx(PyArray_DATA(i0_obj), PyArray_DATA(i1_obj),
+                    PyArray_DATA(i2_obj), npy_int16(0))
+        : check_idx(PyArray_DATA(i0_obj), PyArray_DATA(i1_obj),
+                    PyArray_DATA(i2_obj), npy_int32(0));
+    if (!idx_ok) {
+        PyErr_Format(PyExc_ValueError,
+                     "%s: i0/i1/i2 index out of phase table range.", fn_name);
+        return false;
+    }
+
+    nG = (int)nG_p;
+    nJ = (int)nJ_p;
+    nL = (int)nL_p;
+    nsplines = (int)nspl_p;
+    natoms = (int)nat_p;
+    expected_nI = exp_nI;
+    return true;
+}
+
+PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args)
+{
+    PyArrayObject *f_Gs_obj, *p0_obj, *p1_obj, *p2_obj;
+    PyArrayObject *i0_obj, *i1_obj, *i2_obj, *Y_GL_obj;
+    PyArrayObject *l_s_obj, *a_J_obj, *s_J_obj, *f_GI_obj;
+    int cc;
+
+    if (!PyArg_ParseTuple(args, "OOOOOOOOOOOiO",
+                          &f_Gs_obj, &p0_obj, &p1_obj, &p2_obj,
+                          &i0_obj, &i1_obj, &i2_obj, &Y_GL_obj,
+                          &l_s_obj, &a_J_obj, &s_J_obj,
+                          &cc, &f_GI_obj))
+        return NULL;
+
+    CHK_ARRAY_RO(f_Gs_obj);
+    CHK_ARRAY_RO(p0_obj);
+    CHK_ARRAY_RO(p1_obj);
+    CHK_ARRAY_RO(p2_obj);
+    CHK_ARRAY_RO(i0_obj);
+    CHK_ARRAY_RO(i1_obj);
+    CHK_ARRAY_RO(i2_obj);
+    CHK_ARRAY_RO(Y_GL_obj);
+    CHK_ARRAY_RO(l_s_obj);
+    CHK_ARRAY_RO(a_J_obj);
+    CHK_ARRAY_RO(s_J_obj);
+    CHK_ARRAY(f_GI_obj);
+
+    const int f_type = PyArray_TYPE(f_Gs_obj);
+    const int p0_type = PyArray_TYPE(p0_obj);
+    const int p1_type = PyArray_TYPE(p1_obj);
+    const int p2_type = PyArray_TYPE(p2_obj);
+    const int y_type = PyArray_TYPE(Y_GL_obj);
+    const int gi_type = PyArray_TYPE(f_GI_obj);
+    const int i0_type = PyArray_TYPE(i0_obj);
+    const int i1_type = PyArray_TYPE(i1_obj);
+    const int i2_type = PyArray_TYPE(i2_obj);
+
+    const bool is_fp64 = (f_type == NPY_DOUBLE);
+    const bool is_fp32 = (f_type == NPY_FLOAT);
+    if (!is_fp64 && !is_fp32) {
+        PyErr_SetString(PyExc_TypeError,
+                        "pwlfc_expand_sep requires float32 or float64 f_Gs.");
+        return NULL;
+    }
+    const int c_expected = is_fp64 ? NPY_CDOUBLE : NPY_CFLOAT;
+    if (p0_type != c_expected || p1_type != c_expected ||
+        p2_type != c_expected || y_type != f_type ||
+        (gi_type != f_type && gi_type != c_expected)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_expand_sep array dtypes do not match precision.");
+        return NULL;
+    }
+    if ((i0_type != NPY_INT16 && i0_type != NPY_INT32) ||
+        i1_type != i0_type || i2_type != i0_type) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_expand_sep requires matching int16 or int32 i0, i1, i2.");
+        return NULL;
+    }
+    if (PyArray_TYPE(l_s_obj) != NPY_INT32 ||
+        PyArray_TYPE(a_J_obj) != NPY_INT32 ||
+        PyArray_TYPE(s_J_obj) != NPY_INT32) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_expand_sep requires int32 l_s, a_J, s_J.");
+        return NULL;
+    }
+
+    int nG, nJ, nL, nsplines, natoms;
+    npy_intp expected_nI;
+    if (!validate_sep_common("pwlfc_expand_sep",
+                             f_Gs_obj, p0_obj, p1_obj, p2_obj,
+                             i0_obj, i1_obj, i2_obj, Y_GL_obj,
+                             l_s_obj, a_J_obj, s_J_obj, i0_type,
+                             nG, nJ, nL, nsplines, natoms, expected_nI))
+        return NULL;
+
+    const bool is_complex = (gi_type == c_expected);
+    const npy_intp expected_rows =
+        is_complex ? (npy_intp)nG : 2 * (npy_intp)nG;
+    if (PyArray_NDIM(f_GI_obj) != 2 ||
+        PyArray_DIM(f_GI_obj, 0) != expected_rows ||
+        PyArray_DIM(f_GI_obj, 1) < expected_nI ||
+        PyArray_DIM(f_GI_obj, 1) > INT_MAX) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "pwlfc_expand_sep: invalid f_GI shape.");
+        return NULL;
+    }
+    const int nI = (int)PyArray_DIM(f_GI_obj, 1);
+
+    if (nG == 0 || nJ == 0)
+        Py_RETURN_NONE;
+
+    const bool idx_i16 = (i0_type == NPY_INT16);
+    const npy_int32 *l_s = (const npy_int32*)PyArray_DATA(l_s_obj);
+    const npy_int32 *a_J = (const npy_int32*)PyArray_DATA(a_J_obj);
+    const npy_int32 *s_J = (const npy_int32*)PyArray_DATA(s_J_obj);
+
+    if (is_fp64) {
+        const double *f_Gs = (const double*)PyArray_DATA(f_Gs_obj);
+        const double *p0 = (const double*)PyArray_DATA(p0_obj);
+        const double *p1 = (const double*)PyArray_DATA(p1_obj);
+        const double *p2 = (const double*)PyArray_DATA(p2_obj);
+        const double *Y_GL = (const double*)PyArray_DATA(Y_GL_obj);
+        double *f_GI = (double*)PyArray_DATA(f_GI_obj);
+        if (is_complex) {
+            if (idx_i16) {
+                pwlfc_expand_sep_impl<double, true, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            } else {
+                pwlfc_expand_sep_impl<double, true, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            }
+        } else {
+            if (idx_i16) {
+                pwlfc_expand_sep_impl<double, false, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            } else {
+                pwlfc_expand_sep_impl<double, false, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            }
+        }
+    } else {
+        const float *f_Gs = (const float*)PyArray_DATA(f_Gs_obj);
+        const float *p0 = (const float*)PyArray_DATA(p0_obj);
+        const float *p1 = (const float*)PyArray_DATA(p1_obj);
+        const float *p2 = (const float*)PyArray_DATA(p2_obj);
+        const float *Y_GL = (const float*)PyArray_DATA(Y_GL_obj);
+        float *f_GI = (float*)PyArray_DATA(f_GI_obj);
+        if (is_complex) {
+            if (idx_i16) {
+                pwlfc_expand_sep_impl<float, true, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            } else {
+                pwlfc_expand_sep_impl<float, true, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            }
+        } else {
+            if (idx_i16) {
+                pwlfc_expand_sep_impl<float, false, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            } else {
+                pwlfc_expand_sep_impl<float, false, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms, cc != 0, f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, f_GI);
+            }
+        }
+    }
+
+    Py_RETURN_NONE;
+}
+
+PyObject *pwlfc_add_sep_1(PyObject *self, PyObject *args)
+{
+    PyArrayObject *f_Gs_obj, *p0_obj, *p1_obj, *p2_obj;
+    PyArrayObject *i0_obj, *i1_obj, *i2_obj, *Y_GL_obj;
+    PyArrayObject *l_s_obj, *a_J_obj, *s_J_obj, *c_I_obj, *a_G_obj;
+    double inv_dv;
+    int cc;
+
+    if (!PyArg_ParseTuple(args, "OOOOOOOOOOOOdiO",
+                          &f_Gs_obj, &p0_obj, &p1_obj, &p2_obj,
+                          &i0_obj, &i1_obj, &i2_obj, &Y_GL_obj,
+                          &l_s_obj, &a_J_obj, &s_J_obj,
+                          &c_I_obj, &inv_dv, &cc, &a_G_obj))
+        return NULL;
+
+    CHK_ARRAY_RO(f_Gs_obj);
+    CHK_ARRAY_RO(p0_obj);
+    CHK_ARRAY_RO(p1_obj);
+    CHK_ARRAY_RO(p2_obj);
+    CHK_ARRAY_RO(i0_obj);
+    CHK_ARRAY_RO(i1_obj);
+    CHK_ARRAY_RO(i2_obj);
+    CHK_ARRAY_RO(Y_GL_obj);
+    CHK_ARRAY_RO(l_s_obj);
+    CHK_ARRAY_RO(a_J_obj);
+    CHK_ARRAY_RO(s_J_obj);
+    CHK_ARRAY_RO(c_I_obj);
+    CHK_ARRAY(a_G_obj);
+
+    const int f_type = PyArray_TYPE(f_Gs_obj);
+    const bool is_fp64 = (f_type == NPY_DOUBLE);
+    const bool is_fp32 = (f_type == NPY_FLOAT);
+    if (!is_fp64 && !is_fp32) {
+        PyErr_SetString(PyExc_TypeError,
+                        "pwlfc_add_sep_1 requires float32 or float64 f_Gs.");
+        return NULL;
+    }
+    const int c_expected = is_fp64 ? NPY_CDOUBLE : NPY_CFLOAT;
+    if (PyArray_TYPE(p0_obj) != c_expected ||
+        PyArray_TYPE(p1_obj) != c_expected ||
+        PyArray_TYPE(p2_obj) != c_expected ||
+        PyArray_TYPE(Y_GL_obj) != f_type ||
+        PyArray_TYPE(a_G_obj) != c_expected ||
+        (PyArray_TYPE(c_I_obj) != f_type &&
+         PyArray_TYPE(c_I_obj) != c_expected)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_add_sep_1 array dtypes do not match precision.");
+        return NULL;
+    }
+    const int i0_type = PyArray_TYPE(i0_obj);
+    if ((i0_type != NPY_INT16 && i0_type != NPY_INT32) ||
+        PyArray_TYPE(i1_obj) != i0_type || PyArray_TYPE(i2_obj) != i0_type) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_add_sep_1 requires matching int16 or int32 i0, i1, i2.");
+        return NULL;
+    }
+    if (PyArray_TYPE(l_s_obj) != NPY_INT32 ||
+        PyArray_TYPE(a_J_obj) != NPY_INT32 ||
+        PyArray_TYPE(s_J_obj) != NPY_INT32) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_add_sep_1 requires int32 l_s, a_J, s_J.");
+        return NULL;
+    }
+
+    int nG, nJ, nL, nsplines, natoms;
+    npy_intp expected_nI;
+    if (!validate_sep_common("pwlfc_add_sep_1",
+                             f_Gs_obj, p0_obj, p1_obj, p2_obj,
+                             i0_obj, i1_obj, i2_obj, Y_GL_obj,
+                             l_s_obj, a_J_obj, s_J_obj, i0_type,
+                             nG, nJ, nL, nsplines, natoms, expected_nI))
+        return NULL;
+
+    if (PyArray_SIZE(c_I_obj) < expected_nI ||
+        PyArray_SIZE(a_G_obj) < (npy_intp)nG) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "pwlfc_add_sep_1: c_I or a_G too small.");
+        return NULL;
+    }
+    if (nG == 0 || nJ == 0)
+        Py_RETURN_NONE;
+
+    const bool is_real_pw = (PyArray_TYPE(c_I_obj) == f_type);
+    const bool idx_i16 = (i0_type == NPY_INT16);
+    const npy_int32 *l_s = (const npy_int32*)PyArray_DATA(l_s_obj);
+    const npy_int32 *a_J = (const npy_int32*)PyArray_DATA(a_J_obj);
+    const npy_int32 *s_J = (const npy_int32*)PyArray_DATA(s_J_obj);
+
+    if (is_fp64) {
+        const double *f_Gs = (const double*)PyArray_DATA(f_Gs_obj);
+        const double *p0 = (const double*)PyArray_DATA(p0_obj);
+        const double *p1 = (const double*)PyArray_DATA(p1_obj);
+        const double *p2 = (const double*)PyArray_DATA(p2_obj);
+        const double *Y_GL = (const double*)PyArray_DATA(Y_GL_obj);
+        const double *c_I = (const double*)PyArray_DATA(c_I_obj);
+        double *a_G = (double*)PyArray_DATA(a_G_obj);
+        if (is_real_pw) {
+            if (idx_i16) {
+                pwlfc_add_sep_1_impl<double, true, npy_int16>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            } else {
+                pwlfc_add_sep_1_impl<double, true, npy_int32>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            }
+        } else {
+            if (idx_i16) {
+                pwlfc_add_sep_1_impl<double, false, npy_int16>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            } else {
+                pwlfc_add_sep_1_impl<double, false, npy_int32>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            }
+        }
+    } else {
+        const float *f_Gs = (const float*)PyArray_DATA(f_Gs_obj);
+        const float *p0 = (const float*)PyArray_DATA(p0_obj);
+        const float *p1 = (const float*)PyArray_DATA(p1_obj);
+        const float *p2 = (const float*)PyArray_DATA(p2_obj);
+        const float *Y_GL = (const float*)PyArray_DATA(Y_GL_obj);
+        const float *c_I = (const float*)PyArray_DATA(c_I_obj);
+        float *a_G = (float*)PyArray_DATA(a_G_obj);
+        if (is_real_pw) {
+            if (idx_i16) {
+                pwlfc_add_sep_1_impl<float, true, npy_int16>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            } else {
+                pwlfc_add_sep_1_impl<float, true, npy_int32>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            }
+        } else {
+            if (idx_i16) {
+                pwlfc_add_sep_1_impl<float, false, npy_int16>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            } else {
+                pwlfc_add_sep_1_impl<float, false, npy_int32>(
+                    nG, nJ, nL, nsplines, natoms, cc != 0, inv_dv,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, c_I, a_G);
+            }
+        }
+    }
+
+    Py_RETURN_NONE;
+}
+
+PyObject *pwlfc_integrate_sep_1(PyObject *self, PyObject *args)
+{
+    PyArrayObject *f_Gs_obj, *p0_obj, *p1_obj, *p2_obj;
+    PyArrayObject *i0_obj, *i1_obj, *i2_obj, *Y_GL_obj;
+    PyArrayObject *l_s_obj, *a_J_obj, *s_J_obj, *a_G_obj, *b_I_obj;
+    int is_real, cc, has_g0, add_to;
+
+    if (!PyArg_ParseTuple(args, "OOOOOOOOOOOOiiiiO",
+                          &f_Gs_obj, &p0_obj, &p1_obj, &p2_obj,
+                          &i0_obj, &i1_obj, &i2_obj, &Y_GL_obj,
+                          &l_s_obj, &a_J_obj, &s_J_obj,
+                          &a_G_obj, &is_real, &cc, &has_g0, &add_to, &b_I_obj))
+        return NULL;
+
+    CHK_ARRAY_RO(f_Gs_obj);
+    CHK_ARRAY_RO(p0_obj);
+    CHK_ARRAY_RO(p1_obj);
+    CHK_ARRAY_RO(p2_obj);
+    CHK_ARRAY_RO(i0_obj);
+    CHK_ARRAY_RO(i1_obj);
+    CHK_ARRAY_RO(i2_obj);
+    CHK_ARRAY_RO(Y_GL_obj);
+    CHK_ARRAY_RO(l_s_obj);
+    CHK_ARRAY_RO(a_J_obj);
+    CHK_ARRAY_RO(s_J_obj);
+    CHK_ARRAY_RO(a_G_obj);
+    CHK_ARRAY(b_I_obj);
+
+    const int f_type = PyArray_TYPE(f_Gs_obj);
+    const bool is_fp64 = (f_type == NPY_DOUBLE);
+    const bool is_fp32 = (f_type == NPY_FLOAT);
+    if (!is_fp64 && !is_fp32) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_integrate_sep_1 requires float32 or float64 f_Gs.");
+        return NULL;
+    }
+    const int c_expected = is_fp64 ? NPY_CDOUBLE : NPY_CFLOAT;
+    const int b_expected = is_real ? f_type : c_expected;
+    if (PyArray_TYPE(p0_obj) != c_expected ||
+        PyArray_TYPE(p1_obj) != c_expected ||
+        PyArray_TYPE(p2_obj) != c_expected ||
+        PyArray_TYPE(Y_GL_obj) != f_type ||
+        PyArray_TYPE(a_G_obj) != c_expected ||
+        PyArray_TYPE(b_I_obj) != b_expected) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_integrate_sep_1 array dtypes do not match precision/mode.");
+        return NULL;
+    }
+    const int i0_type = PyArray_TYPE(i0_obj);
+    if ((i0_type != NPY_INT16 && i0_type != NPY_INT32) ||
+        PyArray_TYPE(i1_obj) != i0_type || PyArray_TYPE(i2_obj) != i0_type) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_integrate_sep_1 requires matching int16/int32 i0, i1, i2.");
+        return NULL;
+    }
+    if (PyArray_TYPE(l_s_obj) != NPY_INT32 ||
+        PyArray_TYPE(a_J_obj) != NPY_INT32 ||
+        PyArray_TYPE(s_J_obj) != NPY_INT32) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pwlfc_integrate_sep_1 requires int32 l_s, a_J, s_J.");
+        return NULL;
+    }
+
+    int nG, nJ, nL, nsplines, natoms;
+    npy_intp expected_nI;
+    if (!validate_sep_common("pwlfc_integrate_sep_1",
+                             f_Gs_obj, p0_obj, p1_obj, p2_obj,
+                             i0_obj, i1_obj, i2_obj, Y_GL_obj,
+                             l_s_obj, a_J_obj, s_J_obj, i0_type,
+                             nG, nJ, nL, nsplines, natoms, expected_nI))
+        return NULL;
+
+    if (PyArray_SIZE(a_G_obj) < (npy_intp)nG ||
+        PyArray_SIZE(b_I_obj) < expected_nI ||
+        PyArray_SIZE(b_I_obj) > INT_MAX) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "pwlfc_integrate_sep_1: a_G or b_I too small.");
+        return NULL;
+    }
+    const int nI = (int)PyArray_SIZE(b_I_obj);
+
+    const bool idx_i16 = (i0_type == NPY_INT16);
+    const npy_int32 *l_s = (const npy_int32*)PyArray_DATA(l_s_obj);
+    const npy_int32 *a_J = (const npy_int32*)PyArray_DATA(a_J_obj);
+    const npy_int32 *s_J = (const npy_int32*)PyArray_DATA(s_J_obj);
+
+    if (is_fp64) {
+        const double *f_Gs = (const double*)PyArray_DATA(f_Gs_obj);
+        const double *p0 = (const double*)PyArray_DATA(p0_obj);
+        const double *p1 = (const double*)PyArray_DATA(p1_obj);
+        const double *p2 = (const double*)PyArray_DATA(p2_obj);
+        const double *Y_GL = (const double*)PyArray_DATA(Y_GL_obj);
+        const double *a_G = (const double*)PyArray_DATA(a_G_obj);
+        double *b_I = (double*)PyArray_DATA(b_I_obj);
+        if (is_real) {
+            if (idx_i16) {
+                pwlfc_integrate_sep_1_impl<double, true, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            } else {
+                pwlfc_integrate_sep_1_impl<double, true, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            }
+        } else {
+            if (idx_i16) {
+                pwlfc_integrate_sep_1_impl<double, false, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            } else {
+                pwlfc_integrate_sep_1_impl<double, false, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            }
+        }
+    } else {
+        const float *f_Gs = (const float*)PyArray_DATA(f_Gs_obj);
+        const float *p0 = (const float*)PyArray_DATA(p0_obj);
+        const float *p1 = (const float*)PyArray_DATA(p1_obj);
+        const float *p2 = (const float*)PyArray_DATA(p2_obj);
+        const float *Y_GL = (const float*)PyArray_DATA(Y_GL_obj);
+        const float *a_G = (const float*)PyArray_DATA(a_G_obj);
+        float *b_I = (float*)PyArray_DATA(b_I_obj);
+        if (is_real) {
+            if (idx_i16) {
+                pwlfc_integrate_sep_1_impl<float, true, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            } else {
+                pwlfc_integrate_sep_1_impl<float, true, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            }
+        } else {
+            if (idx_i16) {
+                pwlfc_integrate_sep_1_impl<float, false, npy_int16>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int16*)PyArray_DATA(i0_obj),
+                    (const npy_int16*)PyArray_DATA(i1_obj),
+                    (const npy_int16*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            } else {
+                pwlfc_integrate_sep_1_impl<float, false, npy_int32>(
+                    nG, nJ, nL, nsplines, nI, natoms,
+                    cc != 0, has_g0 != 0, add_to != 0,
+                    f_Gs, p0, p1, p2,
+                    (const npy_int32*)PyArray_DATA(i0_obj),
+                    (const npy_int32*)PyArray_DATA(i1_obj),
+                    (const npy_int32*)PyArray_DATA(i2_obj),
+                    Y_GL, l_s, a_J, s_J, a_G, b_I);
+            }
         }
     }
 

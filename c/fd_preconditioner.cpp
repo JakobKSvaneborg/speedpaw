@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>  // for memcpy
 #include <cassert>
+#include <type_traits>
 #include <vector>
 
 #ifndef MPI_MAX
@@ -70,13 +71,86 @@ static void restrict1D_f(const T* a, int n, ptrdiff_t m, T* GPAW_RESTRICT b)
     }
 }
 
+template <int ND>
+static void restrict_k2_3d_f(const float* GPAW_RESTRICT a, const int n[3],
+                             float* GPAW_RESTRICT b,
+                             float* GPAW_RESTRICT line)
+{
+    const int nb0 = (n[0] - 1) / 2;
+    const int nb1 = (n[1] - 1) / 2;
+    const int nb2 = (n[2] - 1) / 2;
+    if (nb0 <= 0 || nb1 <= 0 || nb2 <= 0)
+        return;
+    const ptrdiff_t n2f = (ptrdiff_t)n[2] * ND;
+    const ptrdiff_t n12f = (ptrdiff_t)n[1] * n2f;
+    const ptrdiff_t nb2f = (ptrdiff_t)nb2 * ND;
+
+    for (int i0 = 0; i0 < nb0; i0++) {
+        const ptrdiff_t x = 2 * i0 + 1;
+        const float* pxm = a + (x - 1) * n12f;
+        const float* px0 = a + x * n12f;
+        const float* pxp = a + (x + 1) * n12f;
+        for (int i1 = 0; i1 < nb1; i1++) {
+            const ptrdiff_t y = 2 * i1 + 1;
+            const ptrdiff_t ym = (y - 1) * n2f;
+            const ptrdiff_t y0 = y * n2f;
+            const ptrdiff_t yp = (y + 1) * n2f;
+            const float* GPAW_RESTRICT r00 = pxm + ym;
+            const float* GPAW_RESTRICT r01 = pxm + y0;
+            const float* GPAW_RESTRICT r02 = pxm + yp;
+            const float* GPAW_RESTRICT r10 = px0 + ym;
+            const float* GPAW_RESTRICT r11 = px0 + y0;
+            const float* GPAW_RESTRICT r12 = px0 + yp;
+            const float* GPAW_RESTRICT r20 = pxp + ym;
+            const float* GPAW_RESTRICT r21 = pxp + y0;
+            const float* GPAW_RESTRICT r22 = pxp + yp;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (ptrdiff_t k = 0; k < n2f; k++) {
+                const float sm = 0.5f * (r01[k] + 0.5f * (r00[k] + r02[k]));
+                const float s0 = 0.5f * (r11[k] + 0.5f * (r10[k] + r12[k]));
+                const float sp = 0.5f * (r21[k] + 0.5f * (r20[k] + r22[k]));
+                line[k] = 0.5f * (s0 + 0.5f * (sm + sp));
+            }
+            float* GPAW_RESTRICT dst =
+                b + ((ptrdiff_t)i0 * nb1 + i1) * nb2f;
+            if constexpr (ND == 1) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int i2 = 0; i2 < nb2; i2++) {
+                    const ptrdiff_t z = 2 * i2 + 1;
+                    dst[i2] = 0.5f * (line[z] + 0.5f * (line[z - 1] + line[z + 1]));
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int i2 = 0; i2 < nb2; i2++) {
+                    const ptrdiff_t z = (2 * i2 + 1) * 2;
+                    dst[2 * i2] = 0.5f * (
+                        line[z] + 0.5f * (line[z - 2] + line[z + 2]));
+                    dst[2 * i2 + 1] = 0.5f * (
+                        line[z + 1] + 0.5f * (line[z - 1] + line[z + 3]));
+                }
+            }
+        }
+    }
+}
+
 template <typename T>
 static void restrict_f(int k, T* a, const int n[3], T* b, T* w)
 {
+    if (k == 2) {
+        constexpr int ND = std::is_same<T, float>::value ? 1 : 2;
+        restrict_k2_3d_f<ND>(reinterpret_cast<const float*>(a), n,
+                             reinterpret_cast<float*>(b),
+                             reinterpret_cast<float*>(w));
+        return;
+    }
     void (*plg)(const T*, int, ptrdiff_t, T*);
-    if (k == 2)
-        plg = restrict1D_f<2, T>;
-    else if (k == 4)
+    if (k == 4)
         plg = restrict1D_f<4, T>;
     else if (k == 6)
         plg = restrict1D_f<6, T>;
@@ -133,15 +207,125 @@ static void interpolate1D_f(const T* a, const int n, const ptrdiff_t m,
     }
 }
 
+template <int ND>
+static void interpolate_k2_3d_f(const int skip[3][2],
+                                const float* GPAW_RESTRICT a, const int size[3],
+                                float* GPAW_RESTRICT b,
+                                float* GPAW_RESTRICT line)
+{
+    const int out_n0 = (size[0] - 1) * 2 - skip[0][0] + skip[0][1];
+    const int out_n1 = (size[1] - 1) * 2 - skip[1][0] + skip[1][1];
+    const int out_n2 = (size[2] - 1) * 2 - skip[2][0] + skip[2][1];
+    if (out_n0 <= 0 || out_n1 <= 0 || out_n2 <= 0)
+        return;
+
+    const ptrdiff_t s2f = (ptrdiff_t)size[2] * ND;
+    const ptrdiff_t s12f = (ptrdiff_t)size[1] * s2f;
+    const ptrdiff_t out_n2f = (ptrdiff_t)out_n2 * ND;
+    const int n_z = size[2] - 1 + skip[2][1];
+    const int s20 = skip[2][0];
+    const int iz_end = n_z - skip[2][1];
+
+    for (int ox = 0; ox < out_n0; ox++) {
+        const int gx = ox + skip[0][0];
+        const int ix = gx >> 1;
+        const bool odd_x = (gx & 1) != 0;
+        const float* px0 = a + (ptrdiff_t)ix * s12f;
+        const float* px1 = odd_x ? (px0 + s12f) : px0;
+        for (int oy = 0; oy < out_n1; oy++) {
+            const int gy = oy + skip[1][0];
+            const int iy = gy >> 1;
+            const bool odd_y = (gy & 1) != 0;
+            const ptrdiff_t y0 = (ptrdiff_t)iy * s2f;
+            const ptrdiff_t y1 = odd_y ? (y0 + s2f) : y0;
+            const float* GPAW_RESTRICT r00 = px0 + y0;
+            const float* GPAW_RESTRICT r01 = px0 + y1;
+            const float* GPAW_RESTRICT r10 = px1 + y0;
+            const float* GPAW_RESTRICT r11 = px1 + y1;
+
+            if (!odd_x && !odd_y) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = r00[k];
+            } else if (!odd_x) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = 0.5f * (r00[k] + r01[k]);
+            } else if (!odd_y) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = 0.5f * (r00[k] + r10[k]);
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < s2f; k++)
+                    line[k] = 0.25f * ((r00[k] + r01[k]) + (r10[k] + r11[k]));
+            }
+
+            float* GPAW_RESTRICT dst =
+                b + ((ptrdiff_t)ox * out_n1 + oy) * out_n2f;
+            if constexpr (ND == 1) {
+                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1]))
+                    dst[0] = 0.5f * (line[0] + line[1]);
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int iz = s20; iz < iz_end; iz++) {
+                    const int oz = 2 * iz - s20;
+                    dst[oz] = line[iz];
+                    dst[oz + 1] = 0.5f * (line[iz] + line[iz + 1]);
+                }
+                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
+                    const int iz = n_z - 1;
+                    dst[2 * iz - s20] = line[iz];
+                }
+            } else {
+                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1])) {
+                    dst[0] = 0.5f * (line[0] + line[2]);
+                    dst[1] = 0.5f * (line[1] + line[3]);
+                }
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int iz = s20; iz < iz_end; iz++) {
+                    const int oz = (2 * iz - s20) * 2;
+                    dst[oz] = line[2 * iz];
+                    dst[oz + 1] = line[2 * iz + 1];
+                    dst[oz + 2] = 0.5f * (line[2 * iz] + line[2 * iz + 2]);
+                    dst[oz + 3] = 0.5f * (line[2 * iz + 1] + line[2 * iz + 3]);
+                }
+                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
+                    const int iz = n_z - 1;
+                    const int oz = (2 * iz - s20) * 2;
+                    dst[oz] = line[2 * iz];
+                    dst[oz + 1] = line[2 * iz + 1];
+                }
+            }
+        }
+    }
+}
+
 template <typename T>
 static void interpolate_f(int k, const int skip[3][2],
                           const T* a, const int size[3],
                           T* GPAW_RESTRICT b, T* GPAW_RESTRICT w)
 {
+    if (k == 2) {
+        constexpr int ND = std::is_same<T, float>::value ? 1 : 2;
+        interpolate_k2_3d_f<ND>(skip, reinterpret_cast<const float*>(a), size,
+                                reinterpret_cast<float*>(b),
+                                reinterpret_cast<float*>(w));
+        return;
+    }
     void (*ip)(const T*, const int, const ptrdiff_t, T*, const int[2]);
-    if (k == 2)
-        ip = interpolate1D_f<2, T>;
-    else if (k == 4)
+    if (k == 4)
         ip = interpolate1D_f<4, T>;
     else if (k == 6)
         ip = interpolate1D_f<6, T>;
@@ -210,7 +394,9 @@ static void transapply_worker_f(TransformerObject* self, int nb,
     size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2];
     size_t out_ng = (size_t)bc->ndouble * self->size_out[0] *
                     self->size_out[1] * self->size_out[2];
-    size_t buf2size = self->interpolate ? (ng2 * 16) : ((ng2 + 1) / 2);
+    size_t buf2size = (self->k == 2)
+                      ? (size_t)bc->ndouble * size2[2]
+                      : (self->interpolate ? (ng2 * 16) : ((ng2 + 1) / 2));
 
     double* sendbuf_d = NULL;
     double* recvbuf_d = NULL;
@@ -559,30 +745,45 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         band_inv_scale.assign(nin, 1.0);
         band_zero.assign(nin, 0);
         const double* src_scan = nres_base ? nres_base : res_base;
-        std::vector<double> band_max(nin, 0.0);
+        std::vector<double> band_comm(2 * nin, 0.0);
+        double* band_max = band_comm.data();
+        double* band_nan = band_comm.data() + nin;
         if (n0 > 0) {
             #pragma omp parallel num_threads(safe_threads)
             {
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+                const int nthreads = omp_get_num_threads();
+#else
+                const int tid = 0;
+                const int nthreads = 1;
+#endif
+                const size_t chunk = (n0 + (size_t)nthreads - 1) / (size_t)nthreads;
+                const size_t i0 = std::min(n0, (size_t)tid * chunk);
+                const size_t i1 = std::min(n0, i0 + chunk);
                 std::vector<double> local_max(nin, 0.0);
+                std::vector<double> local_nan(nin, 0.0);
                 for (int b = 0; b < nin; b++) {
-                    const double* sb = src_scan + (size_t)b * n0;
+                    const double* GPAW_RESTRICT sb = src_scan + (size_t)b * n0;
                     double bmax = 0.0;
-                    #pragma omp for schedule(static) nowait
-                    for (size_t i = 0; i < n0; i++) {
+                    double nsum = 0.0;
+                    #pragma omp simd reduction(max:bmax) reduction(+:nsum)
+                    for (size_t i = i0; i < i1; i++) {
                         double v = std::fabs(sb[i]);
-                        if (std::isnan(v))
+                        if (v > bmax)
                             bmax = v;
-                        else if (!std::isnan(bmax) && v > bmax)
-                            bmax = v;
+                        nsum += v;
                     }
                     local_max[b] = bmax;
+                    if (std::isnan(nsum))
+                        local_nan[b] = 1.0;
                 }
                 #pragma omp critical
                 {
                     for (int b = 0; b < nin; b++) {
-                        if (std::isnan(local_max[b]))
-                            band_max[b] = local_max[b];
-                        else if (!std::isnan(band_max[b]) && local_max[b] > band_max[b])
+                        if (local_nan[b] > 0.0)
+                            band_nan[b] = 1.0;
+                        if (local_max[b] > band_max[b])
                             band_max[b] = local_max[b];
                     }
                 }
@@ -590,24 +791,14 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
         }
 #ifdef PARALLEL
         if (kin0->bc->comm != MPI_COMM_NULL) {
-            int has_nan = 0;
-            for (int b = 0; b < nin; b++) {
-                if (std::isnan(band_max[b])) {
-                    has_nan = 1;
-                    band_max[b] = 0.0;
-                }
-            }
-            int any_nan = 0;
-            MPI_Allreduce(&has_nan, &any_nan, 1, MPI_INT, MPI_MAX, kin0->bc->comm);
-            MPI_Allreduce(MPI_IN_PLACE, band_max.data(), nin, MPI_DOUBLE,
+            MPI_Allreduce(MPI_IN_PLACE, band_comm.data(), 2 * nin, MPI_DOUBLE,
                           MPI_MAX, kin0->bc->comm);
-            if (any_nan) {
-                for (int b = 0; b < nin; b++)
-                    if (band_max[b] == 0.0)
-                        band_max[b] = NAN;
-            }
         }
 #endif
+        for (int b = 0; b < nin; b++) {
+            if (band_nan[b] > 0.0)
+                band_max[b] = NAN;
+        }
         bool all_exact_zero = true;
         for (int b = 0; b < nin; b++) {
             double bmax = band_max[b];
