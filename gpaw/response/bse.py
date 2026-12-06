@@ -61,6 +61,11 @@ def _pawcorr_nbytes(pawcorr) -> int:
     x_ag = getattr(pawcorr, '_x_aG', None)
     if x_ag is not None:
         total += int(x_ag.nbytes)
+    else:
+        phase_terms = getattr(pawcorr, '_phase_terms', None)
+        if phase_terms is not None:
+            total += sum(int(p.nbytes) + int(k.nbytes)
+                         for p, k in phase_terms)
     q_over = getattr(pawcorr, '_Q_aGii_override', None)
     if q_over is not None:
         total += sum(int(arr.nbytes) for arr in q_over)
@@ -1214,7 +1219,53 @@ class BSEBackend:
                     pass
             else:
                 ut1_conj = ut1_conj[:n1_len]
-            if n2_len <= max_pairs:
+            use_direct_fft = (
+                qpd.gd.comm.size == 1
+                and getattr(qpd, 'blocksize', None) is None
+                and hasattr(qpd, '_get_batch_fftplans')
+                and hasattr(qpd, 'max_fft_batch_size'))
+            if use_direct_fft:
+                max_batch = qpd.max_fft_batch_size()
+                if max_batch > 1:
+                    plans = qpd._get_batch_fftplans(max_batch)
+                    tmp_R = plans.tmp_R
+                    tmp_Q_2d = plans.tmp_Q.reshape(max_batch, -1)
+                else:
+                    plans = qpd._get_batch_fftplans(None)
+                    tmp_R = plans.tmp_R[np.newaxis]
+                    tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
+                if n2_len <= max_batch:
+                    n_chunk_d = max(1, max_batch // n2_len)
+                    for n0 in range(0, n1_len, n_chunk_d):
+                        n1 = min(n0 + n_chunk_d, n1_len)
+                        cnt = (n1 - n0) * n2_len
+                        bview = tmp_R[:cnt].reshape(
+                            n1 - n0, n2_len, *qpd.gd.N_c)
+                        np.multiply(ut1_conj[n0:n1, np.newaxis],
+                                    kpt2.ut_nR[np.newaxis, :n2_len],
+                                    out=bview)
+                        with self.context.timer('fft'):
+                            if max_batch > 1:
+                                plans.fft(cnt)
+                            else:
+                                plans.fft()
+                        rho_nnG[n0:n1] = tmp_Q_2d[:cnt, I_G].reshape(
+                            (n1 - n0, n2_len, nG))
+                else:
+                    for n in range(n1_len):
+                        ut1cc_R = ut1_conj[n]
+                        for m0 in range(0, n2_len, max_batch):
+                            m1 = min(m0 + max_batch, n2_len)
+                            cnt = m1 - m0
+                            np.multiply(
+                                ut1cc_R, kpt2.ut_nR[m0:m1], out=tmp_R[:cnt])
+                            with self.context.timer('fft'):
+                                if max_batch > 1:
+                                    plans.fft(cnt)
+                                else:
+                                    plans.fft()
+                            rho_nnG[n, m0:m1] = tmp_Q_2d[:cnt, I_G]
+            elif n2_len <= max_pairs:
                 buf = np.empty(
                     (min(n_chunk, n1_len) * n2_len, *qpd.gd.N_c),
                     dtype=complex)
@@ -1519,14 +1570,23 @@ class BSEBackend:
         df_sqrt_S[keep_idx] = np.sqrt(np.maximum(df_R, 0.0))
 
         comm = self.context.comm
-        rblocks = Blocks1D(comm, nR)
-        keep_loc = keep_idx[rblocks.myslice]
+        mySsize = self.myKsize * self.nv * self.nc
+        iS0 = self.myKrange[0] * self.nv * self.nc if self.myKsize > 0 else 0
+        # Keep compact Haydock Lanczos vectors in k-owned order so exchange
+        # and direct kernels never need R<->k Alltoallv redistributions.
+        kr0_me = int(np.searchsorted(keep_idx, iS0, side='left'))
+        kr1_me = int(np.searchsorted(keep_idx, iS0 + mySsize, side='left'))
+        keep_loc = keep_idx[kr0_me:kr1_me]
+        active_k_loc = np.ascontiguousarray(keep_loc - iS0, dtype=int)
+        n_active_k = len(active_k_loc)
+        full_active_k = (n_active_k == mySsize)
+
         deps_loc = self.deps_S[keep_loc]
         rho_S = self.rho_SG[:, 0] if self.rho_SG is not None else self._rho_S0
         r0_loc = df_sqrt_S[keep_loc] * rho_S[keep_loc].conj()
         beta0_sq = np.array(
             [float(np.vdot(r0_loc, r0_loc).real)
-             if rblocks.nlocal > 0 else 0.0],
+             if n_active_k > 0 else 0.0],
             dtype=np.float64)
         if comm.size > 1:
             comm.sum(beta0_sq)
@@ -1542,8 +1602,6 @@ class BSEBackend:
                 w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
             return vchi_w
 
-        mySsize = self.myKsize * self.nv * self.nc
-        iS0 = self.myKrange[0] * self.nv * self.nc if self.myKsize > 0 else 0
         df_sqrt_loc = df_sqrt_S[iS0:iS0 + mySsize]
         df_sqrt_R_loc = df_sqrt_S[keep_loc]
         nG_ex = len(self.v_G)
@@ -1551,43 +1609,8 @@ class BSEBackend:
         kblocks = Blocks1D(comm, self.nK) if comm.size > 1 else None
         nvc = self.nv * self.nc
 
-        if comm.size > 1:
-            my_k0 = iS0
-            my_k1 = iS0 + mySsize
-            kr0_me = int(np.searchsorted(keep_idx, my_k0, side='left'))
-            kr1_me = int(np.searchsorted(keep_idx, my_k1, side='left'))
-            active_k_loc = np.ascontiguousarray(
-                keep_idx[kr0_me:kr1_me] - my_k0, dtype=int)
-            n_active_k = len(active_k_loc)
-
-            rk_scounts = np.zeros(comm.size, dtype=int)
-            rk_rcounts = np.zeros(comm.size, dtype=int)
-            ra_me, rb_me = rblocks.a, rblocks.b
-            for p in range(comm.size):
-                ka_p = min(p * kblocks.blocksize, self.nK)
-                kb_p = min(ka_p + kblocks.blocksize, self.nK)
-                kr0_p = int(np.searchsorted(keep_idx, ka_p * nvc, side='left'))
-                kr1_p = int(np.searchsorted(keep_idx, kb_p * nvc, side='left'))
-                rk_scounts[p] = max(0, min(rb_me, kr1_p) - max(ra_me, kr0_p))
-
-                ra_p = min(p * rblocks.blocksize, nR)
-                rb_p = min(ra_p + rblocks.blocksize, nR)
-                rk_rcounts[p] = max(0, min(rb_p, kr1_me) - max(ra_p, kr0_me))
-
-            rk_sdispls = np.zeros(comm.size, dtype=int)
-            rk_sdispls[1:] = np.cumsum(rk_scounts[:-1])
-            rk_rdispls = np.zeros(comm.size, dtype=int)
-            rk_rdispls[1:] = np.cumsum(rk_rcounts[:-1])
-            kr_scounts = rk_rcounts
-            kr_sdispls = rk_rdispls
-            kr_rcounts = rk_scounts
-            kr_rdispls = rk_sdispls
-
-            sx_r_send = np.empty(rblocks.nlocal, dtype=complex)
-            sx_k_recv = np.empty(n_active_k, dtype=complex)
-            sx_k_loc = np.zeros(mySsize, dtype=complex)
-            y_k_send = np.empty(n_active_k, dtype=complex)
-            y_r_recv = np.empty(rblocks.nlocal, dtype=complex)
+        sx_k_loc = (None if full_active_k
+                    else np.zeros(mySsize, dtype=complex))
 
         y_loc = np.zeros(mySsize, dtype=complex)
         y_dir_loc = None
@@ -1850,21 +1873,11 @@ class BSEBackend:
             def matvec(x_loc: np.ndarray) -> np.ndarray:
                 nonlocal rho_cache_bytes
                 y_loc_R = deps_loc * x_loc
-                if comm.size == 1:
-                    if nR == self.nS:
-                        x_S = x_loc
-                    else:
-                        x_S = np.zeros(self.nS, dtype=complex)
-                        x_S[keep_idx] = x_loc
-                    sx_k_cur = df_sqrt_S * x_S
+                if full_active_k:
+                    sx_k_cur = df_sqrt_R_loc * x_loc
                 else:
-                    if rblocks.nlocal > 0:
-                        np.multiply(df_sqrt_R_loc, x_loc, out=sx_r_send)
-                    comm.alltoallv(
-                        sx_r_send, rk_scounts, rk_sdispls,
-                        sx_k_recv, rk_rcounts, rk_rdispls)
                     if n_active_k > 0:
-                        sx_k_loc[active_k_loc] = sx_k_recv
+                        sx_k_loc[active_k_loc] = df_sqrt_R_loc * x_loc
                     sx_k_cur = sx_k_loc
 
                 if not irreducible and nG_ex > 0:
@@ -2129,18 +2142,13 @@ class BSEBackend:
                         elif spill_err is not None:
                             raise spill_err
 
-                if comm.size == 1:
-                    y_loc_R += y_loc if nR == self.nS else y_loc[keep_loc]
-                else:
-                    if n_active_k > 0:
-                        np.take(y_loc, active_k_loc, out=y_k_send)
-                    comm.alltoallv(
-                        y_k_send, kr_scounts, kr_sdispls,
-                        y_r_recv, kr_rcounts, kr_rdispls)
-                    y_loc_R += y_r_recv
+                if full_active_k:
+                    y_loc_R += y_loc
+                elif n_active_k > 0:
+                    y_loc_R += y_loc[active_k_loc]
                 return y_loc_R
 
-            Q_basis_loc = np.empty((n_basis, rblocks.nlocal), dtype=complex)
+            Q_basis_loc = np.empty((n_basis, n_active_k), dtype=complex)
             alphas = []
             betas = []
             q_curr = r0_loc / beta0
@@ -2183,7 +2191,7 @@ class BSEBackend:
                     w -= beta_prev * q_prev
                 alpha_buf = np.array(
                     [float(np.vdot(q_curr, w).real)
-                     if rblocks.nlocal > 0 else 0.0],
+                     if n_active_k > 0 else 0.0],
                     dtype=np.float64)
                 if comm.size > 1:
                     comm.sum(alpha_buf)
@@ -2192,22 +2200,22 @@ class BSEBackend:
 
                 # Two-pass distributed modified Gram-Schmidt
                 Q_sub = Q_basis_loc[:it + 1]
-                coeffs = (Q_sub.conj() @ w if rblocks.nlocal > 0
+                coeffs = (Q_sub.conj() @ w if n_active_k > 0
                           else np.zeros(it + 1, dtype=complex))
                 if comm.size > 1:
                     comm.sum(coeffs)
-                if rblocks.nlocal > 0:
+                if n_active_k > 0:
                     w -= coeffs @ Q_sub
-                coeffs2 = (Q_sub.conj() @ w if rblocks.nlocal > 0
+                coeffs2 = (Q_sub.conj() @ w if n_active_k > 0
                            else np.zeros(it + 1, dtype=complex))
                 if comm.size > 1:
                     comm.sum(coeffs2)
-                if rblocks.nlocal > 0:
+                if n_active_k > 0:
                     w -= coeffs2 @ Q_sub
 
                 beta_sq_buf = np.array(
                     [float(np.vdot(w, w).real)
-                     if rblocks.nlocal > 0 else 0.0],
+                     if n_active_k > 0 else 0.0],
                     dtype=np.float64)
                 if comm.size > 1:
                     comm.sum(beta_sq_buf)

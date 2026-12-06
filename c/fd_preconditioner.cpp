@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>  // for memcpy
 #include <cassert>
@@ -33,6 +34,11 @@ void bmgs_fd_f(const bmgsstencil* s, const float* GPAW_RESTRICT a,
                float* GPAW_RESTRICT b);
 void bmgs_fd_fz(const bmgsstencil* s, const float_complex* GPAW_RESTRICT a,
                 float_complex* GPAW_RESTRICT b);
+void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
+                           int end, int thread_id, int nthreads,
+                           const double* in, const double* rhs, double* out,
+                           double alpha, double beta,
+                           bool real, const double_complex* ph);
 
 template <int K, typename T>
 static void restrict1D_f(const T* a, int n, ptrdiff_t m, T* GPAW_RESTRICT b)
@@ -343,9 +349,191 @@ static void interpolate_f(int k, const int skip[3][2],
        b, skip[0]);
 }
 
-static void apply_worker_f(OperatorObject* self, int nb,
-                           const float* in, float* out,
-                           bool real, const float_complex* ph_f, int thread_id)
+static inline float flush_denorm_f(float v)
+{
+    return (std::fabs(v) < 1e-30f) ? 0.0f : v;
+}
+
+template <bool HAS_BETA>
+static void bmgs_fd_f_epilogue_impl(const bmgsstencil* s,
+                                    const float* GPAW_RESTRICT buf_m,
+                                    const float* GPAW_RESTRICT rhs_m,
+                                    float* GPAW_RESTRICT out_m,
+                                    float alpha, float beta, int nd)
+{
+    const long n0 = s->n[0], n1 = s->n[1], n2 = s->n[2];
+    if (n0 <= 0 || n1 <= 0 || n2 <= 0)
+        return;
+    const float* a = buf_m + ((s->j[0] + s->j[1] + s->j[2]) / 2) * nd;
+    const long row_len = n2 * nd;
+    const long a_s1 = (s->j[2] + n2) * nd;
+    const long a_s0 = (s->j[1] + n1 * (s->j[2] + n2)) * nd;
+    const long b_s1 = row_len;
+    const long b_s0 = n1 * row_len;
+    constexpr long B1 = 16;
+    constexpr long B2 = 64;
+    constexpr int MAX_ST = 64;
+
+    if (s->ncoefs <= MAX_ST) {
+        bool used[MAX_ST] = {};
+        float c0 = 0.0f;
+        long pair_off[MAX_ST];
+        float pair_w[MAX_ST];
+        long single_off[MAX_ST];
+        float single_w[MAX_ST];
+        int npairs = 0, nsingles = 0;
+        for (int c = 0; c < s->ncoefs; c++) {
+            if (used[c])
+                continue;
+            long off = s->offsets[c];
+            float w = (float)s->coefs[c];
+            if (off == 0) {
+                c0 += w;
+                used[c] = true;
+                continue;
+            }
+            int match = -1;
+            for (int d = c + 1; d < s->ncoefs; d++) {
+                if (!used[d] && s->offsets[d] == -off &&
+                    s->coefs[d] == s->coefs[c]) {
+                    match = d;
+                    break;
+                }
+            }
+            used[c] = true;
+            if (match >= 0) {
+                used[match] = true;
+                pair_off[npairs] = ((off > 0) ? off : -off) * nd;
+                pair_w[npairs] = w;
+                npairs++;
+            } else {
+                single_off[nsingles] = off * nd;
+                single_w[nsingles] = w;
+                nsingles++;
+            }
+        }
+
+        // Fast 7-point 1st-order orthogonal Laplacian path (standard kin1/kin2).
+        if (npairs == 3 && nsingles == 0) {
+            const long o0 = pair_off[0], o1 = pair_off[1], o2 = pair_off[2];
+            const float w0 = pair_w[0], w1 = pair_w[1], w2 = pair_w[2];
+            for (long jb1 = 0; jb1 < n1; jb1 += B1) {
+                const long jb1_end = std::min(jb1 + B1, n1);
+                for (long jb2 = 0; jb2 < row_len; jb2 += B2) {
+                    const long jb2_end = std::min(jb2 + B2, row_len);
+                    for (long i0 = 0; i0 < n0; i0++) {
+                        const float* a_i0 = a + i0 * a_s0;
+                        const float* r_i0 = rhs_m + i0 * b_s0;
+                        float* b_i0 = out_m + i0 * b_s0;
+                        for (long i1 = jb1; i1 < jb1_end; i1++) {
+                            const float* ac = a_i0 + i1 * a_s1;
+                            const float* rc = r_i0 + i1 * b_s1;
+                            float* bc_row = b_i0 + i1 * b_s1;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                            for (long k = jb2; k < jb2_end; k++) {
+                                float x = c0 * ac[k]
+                                    + w0 * (ac[k + o0] + ac[k - o0])
+                                    + w1 * (ac[k + o1] + ac[k - o1])
+                                    + w2 * (ac[k + o2] + ac[k - o2]);
+                                float v;
+                                if constexpr (HAS_BETA)
+                                    v = alpha * (x - rc[k]) + beta * ac[k];
+                                else
+                                    v = alpha * (x - rc[k]);
+                                bc_row[k] = flush_denorm_f(v);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for (long jb1 = 0; jb1 < n1; jb1 += B1) {
+            const long jb1_end = std::min(jb1 + B1, n1);
+            for (long jb2 = 0; jb2 < row_len; jb2 += B2) {
+                const long len = std::min(B2, row_len - jb2);
+                for (long i0 = 0; i0 < n0; i0++) {
+                    const float* a_i0 = a + i0 * a_s0;
+                    const float* r_i0 = rhs_m + i0 * b_s0;
+                    float* b_i0 = out_m + i0 * b_s0;
+                    for (long i1 = jb1; i1 < jb1_end; i1++) {
+                        const float* ac = a_i0 + i1 * a_s1 + jb2;
+                        const float* rc = r_i0 + i1 * b_s1 + jb2;
+                        float* bc_row = b_i0 + i1 * b_s1 + jb2;
+                        float acc[B2];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                        for (long k = 0; k < len; k++)
+                            acc[k] = c0 * ac[k];
+                        for (int p = 0; p < npairs; p++) {
+                            const float wp = pair_w[p];
+                            const float* ap = ac + pair_off[p];
+                            const float* am = ac - pair_off[p];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                            for (long k = 0; k < len; k++)
+                                acc[k] += wp * (ap[k] + am[k]);
+                        }
+                        for (int q = 0; q < nsingles; q++) {
+                            const float wq = single_w[q];
+                            const float* aq = ac + single_off[q];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                            for (long k = 0; k < len; k++)
+                                acc[k] += wq * aq[k];
+                        }
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                        for (long k = 0; k < len; k++) {
+                            float v;
+                            if constexpr (HAS_BETA)
+                                v = alpha * (acc[k] - rc[k]) + beta * ac[k];
+                            else
+                                v = alpha * (acc[k] - rc[k]);
+                            bc_row[k] = flush_denorm_f(v);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (long i0 = 0; i0 < n0; i0++) {
+        const float* a_i0 = a + i0 * a_s0;
+        const float* r_i0 = rhs_m + i0 * b_s0;
+        float* b_i0 = out_m + i0 * b_s0;
+        for (long i1 = 0; i1 < n1; i1++) {
+            const float* ac = a_i0 + i1 * a_s1;
+            const float* rc = r_i0 + i1 * b_s1;
+            float* bc_row = b_i0 + i1 * b_s1;
+            for (long k = 0; k < row_len; k++) {
+                float x = 0.0f;
+                for (int c = 0; c < s->ncoefs; c++)
+                    x += ac[k + s->offsets[c] * nd] * (float)s->coefs[c];
+                float v;
+                if constexpr (HAS_BETA)
+                    v = alpha * (x - rc[k]) + beta * ac[k];
+                else
+                    v = alpha * (x - rc[k]);
+                bc_row[k] = flush_denorm_f(v);
+            }
+        }
+    }
+}
+
+static void apply_worker_f_epilogue(OperatorObject* self, int nb,
+                                    const float* in, const float* rhs,
+                                    float* out, float alpha, float beta,
+                                    bool real, const float_complex* ph_f,
+                                    int thread_id)
 {
     boundary_conditions* bc = self->bc;
     const int* size1 = bc->size1;
@@ -373,14 +561,20 @@ static void apply_worker_f(OperatorObject* self, int nb,
                      thread_id, nb);
         bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
     }
+    const int nd = real ? 1 : 2;
     for (int m = 0; m < nb; m++) {
-        if (real)
-            bmgs_fd_f(&self->stencil, buf + (ptrdiff_t)m * ng2,
-                      out + (ptrdiff_t)m * ng);
+        if (beta != 0.0f)
+            bmgs_fd_f_epilogue_impl<true>(&self->stencil,
+                                          buf + (ptrdiff_t)m * ng2,
+                                          rhs + (ptrdiff_t)m * ng,
+                                          out + (ptrdiff_t)m * ng,
+                                          alpha, beta, nd);
         else
-            bmgs_fd_fz(&self->stencil,
-                       (const float_complex*)(buf + (ptrdiff_t)m * ng2),
-                       (float_complex*)(out + (ptrdiff_t)m * ng));
+            bmgs_fd_f_epilogue_impl<false>(&self->stencil,
+                                           buf + (ptrdiff_t)m * ng2,
+                                           rhs + (ptrdiff_t)m * ng,
+                                           out + (ptrdiff_t)m * ng,
+                                           alpha, 0.0f, nd);
     }
 }
 
@@ -857,6 +1051,29 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
     const auto& band_inv_scale = g_precond_f32_ws.band_inv_scale;
     const auto& band_zero = g_precond_f32_ws.band_zero;
 
+    auto disjoint_doubles = [](const double* a, const double* b,
+                               size_t n) -> bool {
+        if (!a || !b || n == 0)
+            return true;
+        uintptr_t a_beg = reinterpret_cast<uintptr_t>(a);
+        uintptr_t a_end = a_beg + n * sizeof(double);
+        uintptr_t b_beg = reinterpret_cast<uintptr_t>(b);
+        uintptr_t b_end = b_beg + n * sizeof(double);
+        return (a_end <= b_beg) || (b_end <= a_beg);
+    };
+    const size_t tot0 = (size_t)nin * n0;
+    const size_t tot1 = (size_t)nin * n1;
+    const size_t tot2 = (size_t)nin * n2;
+    const bool can_fuse_0_safe =
+        disjoint_doubles(q0_base, d0_base, tot0) &&
+        disjoint_doubles(q0_base, res_base, tot0);
+    const bool can_fuse_1_safe =
+        disjoint_doubles(q1_base, d1_base, tot1) &&
+        disjoint_doubles(q1_base, r1_base, tot1);
+    const bool can_fuse_2_safe =
+        disjoint_doubles(q2_base, d2_base, tot2) &&
+        disjoint_doubles(q2_base, r2_base, tot2);
+
     #pragma omp parallel num_threads(safe_threads)
     {
         int nthreads, thread_id;
@@ -942,13 +1159,9 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 for (size_t i = 0; i < len1; i++)
                     d1_f[i] = flush_denorm(step4_f * r1_f[i]);
 
-                apply_worker_f(kin1, nb, d1_f, q1_f, real, ph_f_ptr, thread_id);
-
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (size_t i = 0; i < len1; i++)
-                    q1_f[i] = flush_denorm(q1_f[i] - r1_f[i]);
+                /* Fused q1_f = kin1(d1_f) - r1_f */
+                apply_worker_f_epilogue(kin1, nb, d1_f, r1_f, q1_f,
+                                        1.0f, 0.0f, real, ph_f_ptr, thread_id);
 
                 transapply_worker_f(rest1, nb, q1_f, r2_f, real, ph_f_ptr,
                                     thread_id);
@@ -959,15 +1172,12 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 for (size_t i = 0; i < len2; i++)
                     d2_f[i] = flush_denorm(step16_f * r2_f[i]);
 
-                apply_worker_f(kin2, nb, d2_f, q2_f, real, ph_f_ptr, thread_id);
+                /* Fused q2_f = d2_f - step16_f * (kin2(d2_f) - r2_f); d2_f is dead */
+                apply_worker_f_epilogue(kin2, nb, d2_f, r2_f, q2_f,
+                                        -step16_f, 1.0f, real, ph_f_ptr,
+                                        thread_id);
 
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (size_t i = 0; i < len2; i++)
-                    d2_f[i] = flush_denorm(d2_f[i] - step16_f * (q2_f[i] - r2_f[i]));
-
-                transapply_worker_f(intp2, nb, d2_f, q1_f, real, ph_f_ptr,
+                transapply_worker_f(intp2, nb, q2_f, q1_f, real, ph_f_ptr,
                                     thread_id);
 
 #ifdef _OPENMP
@@ -976,22 +1186,22 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 for (size_t i = 0; i < len1; i++)
                     d1_f[i] = flush_denorm(d1_f[i] - q1_f[i]);
 
-                apply_worker_f(kin1, nb, d1_f, q1_f, real, ph_f_ptr, thread_id);
+                /* Fused q1_f = step4_f * (kin1(d1_f) - r1_f) - d1_f; d1_f is dead */
+                apply_worker_f_epilogue(kin1, nb, d1_f, r1_f, q1_f,
+                                        step4_f, -1.0f, real, ph_f_ptr,
+                                        thread_id);
 
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (size_t i = 0; i < len1; i++)
-                    d1_f[i] = flush_denorm(step4_f * (q1_f[i] - r1_f[i]) - d1_f[i]);
-
-                transapply_worker_f(intp1, nb, d1_f, buf0_f, real, ph_f_ptr,
+                transapply_worker_f(intp1, nb, q1_f, buf0_f, real, ph_f_ptr,
                                     thread_id);
 
+                const bool can_fuse_0 = can_fuse_0_safe;
+                double* const fine_in_base = can_fuse_0 ? q0_base : d0_base;
+                double* const fine_in_p = can_fuse_0 ? q0p : d0p;
                 for (int m = 0; m < nb; m++) {
                     const size_t moff = (size_t)m * n0;
                     const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
                     const float* GPAW_RESTRICT src_f = buf0_f + moff;
-                    double* GPAW_RESTRICT dst_d = d0p + moff;
+                    double* GPAW_RESTRICT dst_d = fine_in_p + moff;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
@@ -999,14 +1209,19 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                         dst_d[i] = (double)src_f[i] * s;
                 }
 
-                apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
-                             d0_base, q0_base, real, ph);
-
+                if (can_fuse_0) {
+                    apply_worker_epilogue(kin0, nb, b0, b1, thread_id, nthreads,
+                                          fine_in_base, res_base, d0_base,
+                                          step, -1.0, real, ph);
+                } else {
+                    apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
+                                 d0_base, q0_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (size_t i = 0; i < len0; i++)
-                    d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
+                    for (size_t i = 0; i < len0; i++)
+                        d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
+                }
 
                 continue;
             }
@@ -1017,6 +1232,10 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             double* GPAW_RESTRICT r2p = r2_base + off2;
             double* GPAW_RESTRICT d2p = d2_base + off2;
             double* GPAW_RESTRICT q2p = q2_base + off2;
+
+            const bool can_fuse_0 = can_fuse_0_safe;
+            const bool can_fuse_1 = can_fuse_1_safe;
+            const bool can_fuse_2 = can_fuse_2_safe;
 
             /* Restrict (-residuals) -> r1. If nresiduals is omitted (None),
              * restrict residuals directly and negate on the 8x smaller grid r1. */
@@ -1041,16 +1260,20 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
                 }
             }
 
-            /* Apply d1 --kin1--> q1. */
-            apply_worker(kin1, nb, b0, b1, thread_id, nthreads,
-                         d1_base, q1_base, real, ph);
-
-            /* q1 -= r1 */
+            /* Apply d1 --kin1--> q1 with fused q1 -= r1. */
+            if (can_fuse_1) {
+                apply_worker_epilogue(kin1, nb, b0, b1, thread_id, nthreads,
+                                      d1_base, r1_base, q1_base,
+                                      1.0, 0.0, real, ph);
+            } else {
+                apply_worker(kin1, nb, b0, b1, thread_id, nthreads,
+                             d1_base, q1_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (size_t i = 0; i < len1; i++)
-                q1p[i] -= r1p[i];
+                for (size_t i = 0; i < len1; i++)
+                    q1p[i] -= r1p[i];
+            }
 
             /* Restrict q1 -> r2. */
             transapply_worker(rest1, nb, b0, b1, thread_id, nthreads,
@@ -1063,20 +1286,24 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             for (size_t i = 0; i < len2; i++)
                 d2p[i] = step16 * r2p[i];
 
-            /* Apply d2 --kin2--> q2. */
-            apply_worker(kin2, nb, b0, b1, thread_id, nthreads,
-                         d2_base, q2_base, real, ph);
-
-            /* q2 -= r2; d2 -= 16 * step * q2 (fused, q2 is dead afterwards). */
+            /* Apply d2 --kin2--> q2 with fused epilogue; interpolate -> q1. */
+            if (can_fuse_2) {
+                apply_worker_epilogue(kin2, nb, b0, b1, thread_id, nthreads,
+                                      d2_base, r2_base, q2_base,
+                                      -step16, 1.0, real, ph);
+                transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
+                                  q2_base, q1_base, real, ph);
+            } else {
+                apply_worker(kin2, nb, b0, b1, thread_id, nthreads,
+                             d2_base, q2_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (size_t i = 0; i < len2; i++)
-                d2p[i] -= step16 * (q2p[i] - r2p[i]);
-
-            /* Interpolate d2 -> q1. */
-            transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
-                              d2_base, q1_base, real, ph);
+                for (size_t i = 0; i < len2; i++)
+                    d2p[i] -= step16 * (q2p[i] - r2p[i]);
+                transapply_worker(intp2, nb, b0, b1, thread_id, nthreads,
+                                  d2_base, q1_base, real, ph);
+            }
 
             /* d1 -= q1 */
 #ifdef _OPENMP
@@ -1085,31 +1312,40 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             for (size_t i = 0; i < len1; i++)
                 d1p[i] -= q1p[i];
 
-            /* Apply d1 --kin1--> q1. */
-            apply_worker(kin1, nb, b0, b1, thread_id, nthreads,
-                         d1_base, q1_base, real, ph);
-
-            /* q1 -= r1; d1 -= 4 * step * q1; d1 = -d1 (fused, q1 is dead). */
+            /* Apply d1 --kin1--> q1 with fused epilogue; interpolate -> fine. */
+            double* const intp1_dst = can_fuse_0 ? q0_base : d0_base;
+            if (can_fuse_1) {
+                apply_worker_epilogue(kin1, nb, b0, b1, thread_id, nthreads,
+                                      d1_base, r1_base, q1_base,
+                                      step4, -1.0, real, ph);
+                transapply_worker(intp1, nb, b0, b1, thread_id, nthreads,
+                                  q1_base, intp1_dst, real, ph);
+            } else {
+                apply_worker(kin1, nb, b0, b1, thread_id, nthreads,
+                             d1_base, q1_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (size_t i = 0; i < len1; i++)
-                d1p[i] = step4 * (q1p[i] - r1p[i]) - d1p[i];
+                for (size_t i = 0; i < len1; i++)
+                    d1p[i] = step4 * (q1p[i] - r1p[i]) - d1p[i];
+                transapply_worker(intp1, nb, b0, b1, thread_id, nthreads,
+                                  d1_base, intp1_dst, real, ph);
+            }
 
-            /* Interpolate d1 -> d0. */
-            transapply_worker(intp1, nb, b0, b1, thread_id, nthreads,
-                              d1_base, d0_base, real, ph);
-
-            /* Apply d0 --kin0--> q0. */
-            apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
-                         d0_base, q0_base, real, ph);
-
-            /* q0 -= residuals; d0 -= step * q0; d0 = -d0 (fused, q0 is dead). */
+            /* Apply fine --kin0--> d0 with fused epilogue. */
+            if (can_fuse_0) {
+                apply_worker_epilogue(kin0, nb, b0, b1, thread_id, nthreads,
+                                      q0_base, res_base, d0_base,
+                                      step, -1.0, real, ph);
+            } else {
+                apply_worker(kin0, nb, b0, b1, thread_id, nthreads,
+                             d0_base, q0_base, real, ph);
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (size_t i = 0; i < len0; i++)
-                d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
+                for (size_t i = 0; i < len0; i++)
+                    d0p[i] = step * (q0p[i] - resp[i]) - d0p[i];
+            }
         }
         if (use_fp32 && g_precond_f32_ws.data.capacity() > MAX_RETAIN_FLOATS) {
             std::vector<float>().swap(g_precond_f32_ws.data);

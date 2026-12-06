@@ -12,9 +12,10 @@ import scipy.linalg.blas as sblas
 import gpaw.cgpaw as cgpaw
 import gpaw.utilities.blas as blas
 from gpaw import debug
-from gpaw.gpu import XP, cupy_is_fake, cupyx, gpu_gemm
+from gpaw.gpu import XP, cupy_is_fake, cupyx, gpu_gemm, is_hip
 from gpaw.gpu import cupy as cp
-from gpaw.gpu.diagonalization import suggest_diagonalizer
+from gpaw.gpu.diagonalization import (_NVIDIA_GPU_EIGH_MIN_M,
+                                      suggest_diagonalizer)
 from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
                           copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
@@ -26,6 +27,7 @@ HAS_SCALAPACK = compiled_with_sl()
 
 _MULTI_GPU_SCALAPACK_MIN_M = 1024
 _MULTI_GPU_SCALAPACK_MIN_RANKS = 4
+_cpx_linalg = None
 
 _SUPPORTED_DTYPES = frozenset((
     np.dtype(np.float32),
@@ -545,16 +547,19 @@ class Matrix(XP):
                             d_idx = cp.arange(M_loc)
                             S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
                     if not cupy_is_fake:
-                        import cupyx.scipy.linalg as cpx_linalg
+                        global _cpx_linalg
+                        if _cpx_linalg is None:
+                            import cupyx.scipy.linalg as _cpx_linalg_mod
+                            _cpx_linalg = _cpx_linalg_mod
                         ok_dev = cp.isfinite(S.data).all()
                         if hasattr(cupyx, 'errstate'):
                             with cupyx.errstate(linalg='raise'):
                                 L_nn = cp.linalg.cholesky(S.data)
                         else:
                             L_nn = cp.linalg.cholesky(S.data)
-                        ok_dev = (ok_dev & cp.isfinite(L_nn).all() &
-                                  (cp.diag(L_nn).real > 0).all())
-                        S.data[:] = cpx_linalg.solve_triangular(
+                            ok_dev = (ok_dev & cp.isfinite(L_nn).all() &
+                                      (cp.diag(L_nn).real > 0).all())
+                        S.data[:] = _cpx_linalg.solve_triangular(
                             L_nn, cp.eye(M_loc, dtype=S.dtype),
                             lower=True, overwrite_b=True, check_finite=False)
                         ok_dev = ok_dev & cp.isfinite(S.data).all()
@@ -771,7 +776,8 @@ class Matrix(XP):
                 eig_n = self.dist.eighl(H, L, n_vecs=n_vecs)
             else:
                 eig_n = cp.empty(eig_len)
-            comm2.broadcast(eig_n, 0)
+            if comm2.size > 1:
+                comm2.broadcast(eig_n, 0)
             _broadcast_eigvecs()
             return eig_n
 
@@ -1617,6 +1623,14 @@ class CuPyDistribution(MatrixDistribution):
             H.data[:limit] = H.data.T[:limit].copy()
             return
 
+        if (not debug and not cupy_is_fake and not is_hip and
+                self.comm.size == 1 and
+                H.shape[0] >= _NVIDIA_GPU_EIGH_MIN_M):
+            eig_all, evecs = cp.linalg.eigh(H.data, 'L')
+            H.data.T[:] = evecs
+            eigs[:] = eig_all[:limit] if limit else eig_all
+            return
+
         # TODO some way for the caller to specify options/backend
         diagonalizer, options = suggest_diagonalizer(H)
         options.uplo = 'L'
@@ -1637,6 +1651,17 @@ class CuPyDistribution(MatrixDistribution):
         tmp = H.new()
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
+
+        if (not debug and not cupy_is_fake and not is_hip and
+                M >= _NVIDIA_GPU_EIGH_MIN_M):
+            eig_M, evecs = cp.linalg.eigh(H.data, 'L')
+            if nv < M:
+                if nv > 0:
+                    gpu_gemm('H', 'N', L.data, evecs[:, :nv],
+                             H.data[:, :nv], 1.0, 0.0)
+                return eig_M[:nv]
+            gpu_gemm('H', 'N', L.data, evecs, H.data, 1.0, 0.0)
+            return eig_M
 
         diagonalizer, options = suggest_diagonalizer(H)
         options.inplace = False

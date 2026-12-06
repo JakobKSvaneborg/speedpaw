@@ -15,6 +15,44 @@ from gpaw.xc import XC
 from gpaw.xc.libxc import LibXC
 
 
+_XC_CACHE: dict[str, object] = {}
+_LIBXC_CACHE: dict[str, LibXC] = {}
+
+
+def _get_cached_xc(name):
+    if not isinstance(name, str):
+        return XC(name)
+    xc = _XC_CACHE.get(name)
+    if xc is None:
+        xc = XC(name)
+        _XC_CACHE[name] = xc
+    return xc
+
+
+def _get_cached_libxc(name) -> LibXC:
+    if not isinstance(name, str):
+        return LibXC(name)
+    kernel = _LIBXC_CACHE.get(name)
+    if kernel is None:
+        kernel = LibXC(name)
+        _LIBXC_CACHE[name] = kernel
+    return kernel
+
+
+def _deduplicate_norms(k_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group machine-precision-equal vector norms into unique |G| shells."""
+    n = len(k_arr)
+    if n == 0:
+        return np.empty(0, dtype=float), np.empty(0, dtype=np.intp)
+    k_quant = np.round(k_arr, decimals=12)
+    _, first_idx, inv = np.unique(
+        k_quant, return_index=True, return_inverse=True)
+    k_uniq = k_arr[first_idx]
+    if np.allclose(k_uniq[inv], k_arr, rtol=1e-13, atol=1e-13):
+        return k_uniq, inv
+    return k_arr, np.arange(n, dtype=np.intp)
+
+
 class LocalFTCalculator(ABC):
     r"""Calculator base class for calculators of all-electron plane-wave
     components to arbitrary real-valued real-space functionals f[n](r) which
@@ -236,10 +274,16 @@ class MicroSetup:
 
     def evaluate_function(self, add_f):
         """Evaluate a given function f(r) on the angular and radial grids."""
-        f_ng = np.array([self.rgd.zeros() for n in range(self.Y_nL.shape[0])])
-        for n, Y_L in enumerate(self.Y_nL):
-            n_sg = Y_L @ self.n_sLg
-            add_f(self.rgd, n_sg, f_ng[n])
+        n_ang = self.Y_nL.shape[0]
+        f_ng = np.zeros((n_ang, self.rgd.N), dtype=float)
+        if _supports_batched_radial(add_f):
+            n_sng = np.ascontiguousarray(
+                np.einsum('nL,sLg->sng', self.Y_nL, self.n_sLg))
+            add_f(self.rgd, n_sng, f_ng)
+            return f_ng
+        n_nsg = np.einsum('nL,sLg->nsg', self.Y_nL, self.n_sLg)
+        for n in range(n_ang):
+            add_f(self.rgd, np.ascontiguousarray(n_nsg[n]), f_ng[n])
         return f_ng
 
     def evaluate_paw_correction(self, add_f):
@@ -251,19 +295,32 @@ class MicroSetup:
             (f_ng - ft_ng) where (n=Lebedev index, g=radial grid index)
         """
         rgd = self.rgd
+        n_ang = self.Y_nL.shape[0]
+        if _supports_batched_radial(add_f):
+            f_ng = np.zeros((n_ang, rgd.N), dtype=float)
+            ft_ng = np.zeros((n_ang, rgd.N), dtype=float)
+            n_sng = np.ascontiguousarray(
+                np.einsum('nL,sLg->sng', self.Y_nL, self.n_sLg))
+            nt_sng = np.ascontiguousarray(
+                np.einsum('nL,sLg->sng', self.Y_nL, self.nt_sLg))
+            add_f(rgd, n_sng, f_ng)
+            add_f(rgd, nt_sng, ft_ng)
+            np.subtract(f_ng, ft_ng, out=f_ng)
+            return f_ng
+
         f_g = rgd.zeros()
         ft_g = rgd.zeros()
-        df_ng = np.array([rgd.zeros() for n in range(self.Y_nL.shape[0])])
-        for n, Y_L in enumerate(self.Y_nL):
-            f_g[:] = 0.
-            n_sg = Y_L @ self.n_sLg
-            add_f(rgd, n_sg, f_g)
+        df_ng = np.empty((n_ang, rgd.N), dtype=float)
+        n_nsg = np.einsum('nL,sLg->nsg', self.Y_nL, self.n_sLg)
+        nt_nsg = np.einsum('nL,sLg->nsg', self.Y_nL, self.nt_sLg)
+        for n in range(n_ang):
+            f_g.fill(0.0)
+            add_f(rgd, np.ascontiguousarray(n_nsg[n]), f_g)
 
-            ft_g[:] = 0.
-            nt_sg = Y_L @ self.nt_sLg
-            add_f(rgd, nt_sg, ft_g)
+            ft_g.fill(0.0)
+            add_f(rgd, np.ascontiguousarray(nt_nsg[n]), ft_g)
 
-            df_ng[n, :] = f_g - ft_g
+            np.subtract(f_g, ft_g, out=df_ng[n])
 
         return df_ng
 
@@ -399,11 +456,15 @@ class LocalPAWFTEngine:
 
         # Calculate and add the PAW corrections from each augmentation sphere
         Gnorm_myG, Gdir_myGv = self._calculate_norm_and_direction(G_myGv)
+        Gnorm_uniq, Gnorm_inv = _deduplicate_norms(Gnorm_myG)
         expand_cache = {
             'Gnorm_myG': Gnorm_myG,
             'Gdir_myGv': Gdir_myGv,
+            'Gnorm_uniq': Gnorm_uniq,
+            'Gnorm_inv': Gnorm_inv,
             'Y': {},
             'jl': {},
+            'jl_uniq': {},
         }
         for a, (R_v, micro_setup) in enumerate(zip(R_av, micro_setups)):
             self._add_paw_correction(a, R_v, micro_setup,
@@ -448,6 +509,80 @@ class LocalPAWFTEngine:
         rshe, info_string = micro_setup.expand_paw_correction(
             self._add_f, lmax=self.rshelmax, wmin=self.rshewmin)
         self.print_rshe_info(a, info_string)
+
+        nmyG = G_myGv.shape[0]
+        nM = len(rshe.L_M)
+        if nmyG == 0 or nM == 0:
+            return
+
+        if _expand_cache is not None and 'Gnorm_uniq' in _expand_cache:
+            # Fast shell-deduplicated path: evaluate spherical_jn only on
+            # unique |G| shells and contract per unique l via BLAS dgemm.
+            with self.context.timer(
+                    'Expand plane waves in real spherical harmonics'):
+                Gnorm_uniq = _expand_cache['Gnorm_uniq']
+                Gnorm_inv = _expand_cache['Gnorm_inv']
+                Gdir_myGv = _expand_cache['Gdir_myGv']
+                Y_cache = _expand_cache['Y']
+                jl_uniq_cache = _expand_cache['jl_uniq']
+
+                l_arr = np.asarray(rshe.l_M, dtype=int)
+                unique_l = np.unique(l_arr)
+                r_g = rgd.r_g
+                if len(r_g):
+                    r_arr = np.ascontiguousarray(r_g, dtype=np.float64)
+                    r_key = (
+                        len(r_g),
+                        float(r_g[0]),
+                        float(r_g[1]) if len(r_g) > 1 else 0.0,
+                        float(r_g[-1]),
+                        hashlib.blake2b(
+                            r_arr.tobytes(), digest_size=16).digest(),
+                    )
+                else:
+                    r_key = (0,)
+
+                with self.context.timer('Compute spherical bessel functions'):
+                    j_by_l = {}
+                    kr_gu = None
+                    for l in unique_l:
+                        l_int = int(l)
+                        j_key = (r_key, l_int)
+                        j_gu = jl_uniq_cache.get(j_key)
+                        if j_gu is None:
+                            if kr_gu is None:
+                                kr_gu = (r_g[:, np.newaxis]
+                                         * Gnorm_uniq[np.newaxis, :])
+                            j_gu = np.ascontiguousarray(
+                                spherical_jn(l_int, kr_gu))
+                            jl_uniq_cache[j_key] = j_gu
+                        j_by_l[l_int] = j_gu
+
+                missing_L = [int(L) for L in rshe.L_M if int(L) not in Y_cache]
+                if missing_L:
+                    Y_missing = Yarr(missing_L, Gdir_myGv)
+                    for idx, L in enumerate(missing_L):
+                        Y_cache[L] = Y_missing[idx]
+                Y_MmyG = np.array([Y_cache[int(L)] for L in rshe.L_M])
+                ii_M = (-1j) ** l_arr
+
+            with self.context.timer('Integrate PAW correction'):
+                df_w_gM = rshe.f_gM * rgd.dv_g[:, np.newaxis]
+                radial_Mu = np.empty((nM, len(Gnorm_uniq)), dtype=float)
+                for l in unique_l:
+                    l_int = int(l)
+                    mask_l = (l_arr == l_int)
+                    radial_Mu[mask_l] = df_w_gM[:, mask_l].T @ j_by_l[l_int]
+
+                atomic_corr_myG = np.zeros(nmyG, dtype=complex)
+                for m_idx in range(nM):
+                    atomic_corr_myG += (
+                        ii_M[m_idx] * Y_MmyG[m_idx]
+                        * radial_Mu[m_idx, Gnorm_inv])
+
+                position_prefactor_myG = np.exp(-1j * np.inner(G_myGv, R_v))
+                fPAW_G[G_myG] += position_prefactor_myG * atomic_corr_myG
+            return
 
         # Expand the plane waves in real spherical harmonics (and spherical
         # Bessel functions)
@@ -620,9 +755,10 @@ def calculate_LSDA_Wxc(gd, n_sR, xc='LDA'):
     v_sR = np.zeros(np.shape(n_sR))
 
     # Calculate the spin-dependent potential
-    xc = XC(xc)
+    xc = _get_cached_xc(xc)
     assert xc.type == 'LDA'
-    xc.calculate(gd, n_sR, v_sg=v_sR)
+    n_c = np.ascontiguousarray(n_sR)
+    xc.kernel.calculate(np.empty(n_c.shape[1:]), n_c, v_sR)
 
     return (v_sR[0] - v_sR[1]) / 2
 
@@ -653,7 +789,7 @@ def add_LDA_dens_fxc(gd, n_sR, fxc_R, *, fxc):
         fxc_R += -1. / 3. * (3. / np.pi)**(1. / 3.) * n_sR[0]**(-2. / 3.)
     else:
         assert fxc in ['ALDA_X', 'ALDA']
-        kernel = LibXC(fxc[1:])
+        kernel = _get_cached_libxc(fxc[1:])
         fxc_sR = np.zeros_like(n_sR)
         kernel.xc.calculate_fxc_spinpaired(n_sR.ravel(), fxc_sR)
 
@@ -682,7 +818,23 @@ def add_LSDA_trans_fxc(gd, n_sR, fxc_R, *, fxc):
     else:
         assert fxc in ['ALDA_X', 'ALDA']
         v_sR = np.zeros(np.shape(n_sR))
-        xc = XC(fxc[1:])
-        xc.calculate(gd, n_sR, v_sg=v_sR)
+        xc = _get_cached_xc(fxc[1:])
+        n_c = np.ascontiguousarray(n_sR)
+        xc.kernel.calculate(np.empty(n_c.shape[1:]), n_c, v_sR)
 
         fxc_R += (v_sR[0] - v_sR[1]) / nz_R
+
+
+_BATCHED_RADIAL_FUNCS = frozenset({
+    add_total_density,
+    add_spin_polarization,
+    add_LSDA_Wxc,
+    add_LSDA_zeeman_energy,
+    add_LDA_dens_fxc,
+    add_LSDA_trans_fxc,
+})
+
+
+def _supports_batched_radial(add_f) -> bool:
+    func = getattr(add_f, 'func', add_f)
+    return func in _BATCHED_RADIAL_FUNCS

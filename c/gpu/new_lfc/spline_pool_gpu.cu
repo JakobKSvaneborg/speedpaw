@@ -5,7 +5,8 @@
 #include <cstddef>
 
 SplinePoolGpu::SplinePoolGpu(const SplinePool& cpu_pool)
-    : num(cpu_pool.num_splines()), h_splines(cpu_pool.num_splines())
+    : num(cpu_pool.num_splines()), h_splines(cpu_pool.num_splines()),
+      h_cutoffs(cpu_pool.num_splines())
 {
     if (num_splines() <= 0)
     {
@@ -14,7 +15,9 @@ SplinePoolGpu::SplinePoolGpu(const SplinePool& cpu_pool)
 
     for (size_t i = 0; i < num; ++i)
     {
-        h_splines[i] = GpuSpline::from_cpu(cpu_pool.get_spline(i));
+        const auto& sp = cpu_pool.get_spline(i);
+        h_splines[i] = GpuSpline::from_cpu(sp);
+        h_cutoffs[i] = sp.get_x_end();
     }
 
     d_splines = gpaw::gpu::Tmalloc<GpuSpline>(num);

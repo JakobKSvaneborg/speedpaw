@@ -111,6 +111,12 @@ struct LFCBatchPlan {
   std::vector<LFCBatchDesc> batches;
 };
 
+struct LFCMRun {
+  int M_beg;
+  int len;
+  int panel_off;
+};
+
 struct LFCXGroup {
   int x_val;
   int w_beg;
@@ -119,6 +125,10 @@ struct LFCXGroup {
   int c_len;
   int r_off;
   int r_len;
+  int rrun_beg;
+  int rrun_end;
+  int crun_beg;
+  int crun_end;
 };
 
 struct LFCBatchWInfo {
@@ -159,6 +169,10 @@ struct LFCPanelBatch {
   bool same_A1;
   std::vector<LFCBatchWInfo> batch_w;
   std::vector<LFCXGroup> x_groups;
+  std::vector<LFCMRun> row_runs;
+  std::vector<LFCMRun> col_runs;
+  std::vector<int16_t> pair_g_beg;
+  std::vector<int16_t> pair_g_end;
   std::vector<LFCSegCopyMeta> seg_meta;
   std::vector<LFCItemCopyMeta> item_meta;
   std::vector<double> A_batch;
@@ -756,6 +770,7 @@ static void walk_lfc_batches(
   int cur_stamp = 1;
   int batch_G = 0;
   int batch_NW = 0;
+  size_t batch_nnz = 0;
   int seg_beg = 0;
 
   GRID_LOOP_START(lfc, -1, 0) {
@@ -770,19 +785,31 @@ static void walk_lfc_batches(
       }
     }
     if (active) {
+      int seg_NW = 0;
       int new_NW = 0;
       for (int i = 0; i < ni; i++) {
         LFVolume* v = volume_i[i];
+        seg_NW += v->nm;
         if (stamp_W[v->W] != cur_stamp)
           new_NW += v->nm;
       }
+      int add_G = std::min(nG, B_G - batch_G);
+      int new_tot_NW = batch_NW + new_NW;
+      int new_tot_G = batch_G + add_G;
+      size_t new_nnz = batch_nnz + (size_t)add_G * (size_t)seg_NW;
+      bool low_occupancy = (
+          batch_G >= 12 && new_NW > 0 && new_tot_NW > 96 &&
+          new_nnz * 100ULL <
+              62ULL * (size_t)new_tot_G * (size_t)new_tot_NW);
       if (batch_G > 0 &&
           (batch_G >= B_G ||
-           (batch_G >= 8 && new_NW > 0 && batch_NW + new_NW > MAX_NW))) {
+           (batch_G >= 8 && new_NW > 0 && new_tot_NW > MAX_NW) ||
+           low_occupancy)) {
         emit_batch(seg_beg, (int)segs.size(), batch_G);
         seg_beg = (int)segs.size();
         batch_G = 0;
         batch_NW = 0;
+        batch_nnz = 0;
         cur_stamp++;
       }
       int g_off = 0;
@@ -792,6 +819,7 @@ static void walk_lfc_batches(
           seg_beg = (int)segs.size();
           batch_G = 0;
           batch_NW = 0;
+          batch_nnz = 0;
           cur_stamp++;
         }
         int chunk = std::min(nG - g_off, B_G - batch_G);
@@ -807,6 +835,7 @@ static void walk_lfc_batches(
         }
         segs.push_back({Ga + g_off, chunk, item_off, ni});
         batch_G += chunk;
+        batch_nnz += (size_t)chunk * (size_t)seg_NW;
         g_off += chunk;
       }
     }
@@ -856,7 +885,7 @@ static inline uint64_t lfc_hash_ints(const int* data, int n)
   return h;
 }
 
-static const size_t LFC_MAX_PANEL_CACHE_BYTES = 128ULL * 1024ULL * 1024ULL;
+static const size_t LFC_MAX_PANEL_CACHE_BYTES = 32ULL * 1024ULL * 1024ULL;
 
 static const LFCPanelPlan& get_or_build_panel_plan(
     LFCObject* lfc, int B_G, int MAX_NW,
@@ -890,7 +919,7 @@ static const LFCPanelPlan& get_or_build_panel_plan(
       lfc, B_G, MAX_NW, has_row_W, Mstart, Mstop);
   const LFVolume* vol_W = lfc->volume_W;
 
-  if (cache->panel_plans.size() >= 8) {
+  if (cache->panel_plans.size() >= 4) {
     cache->total_panel_bytes -= cache->panel_plans.front().panel_bytes;
     cache->panel_plans.pop_front();
   }
@@ -904,6 +933,7 @@ static const LFCPanelPlan& get_or_build_panel_plan(
   std::vector<int> stamp_W(nW, -1);
   std::vector<int> col2_W(nW, 0);
   std::vector<int> row1_W(nW, -1);
+  std::vector<int> xg_W(nW, -1);
   std::vector<int> tmp_W;
   size_t est_panel_bytes = 0;
 
@@ -946,16 +976,27 @@ static const LFCPanelPlan& get_or_build_panel_plan(
     bool all_same = true;
     for (size_t idx = 0; idx < tmp_W.size();) {
       int x_val = x_W[tmp_W[idx]];
+      int gx_id = (int)pb.x_groups.size();
       size_t end = idx;
       int c_start = NW;
       int r_start = NW1;
+      int rrun_beg = (int)pb.row_runs.size();
+      int crun_beg = (int)pb.col_runs.size();
       while (end < tmp_W.size() && x_W[tmp_W[end]] == x_val) {
         int W = tmp_W[end];
         int M1 = vol_W[W].M;
         int nm = vol_W[W].nm;
         int c2 = NW;
         col2_W[W] = c2;
+        xg_W[W] = gx_id;
         NW += nm;
+        if ((int)pb.col_runs.size() > crun_beg &&
+            pb.col_runs.back().M_beg + pb.col_runs.back().len == M1 &&
+            pb.col_runs.back().panel_off + pb.col_runs.back().len == c2) {
+          pb.col_runs.back().len += nm;
+        } else {
+          pb.col_runs.push_back({M1, nm, c2});
+        }
         int M1p = MAX(M1, Mstart);
         int nm1p = MIN(M1 + nm, Mstop) - M1p;
         int m1s = M1p - M1;
@@ -963,6 +1004,13 @@ static const LFCPanelPlan& get_or_build_panel_plan(
         if (nm1p > 0) {
           r1 = NW1;
           NW1 += nm1p;
+          if ((int)pb.row_runs.size() > rrun_beg &&
+              pb.row_runs.back().M_beg + pb.row_runs.back().len == M1p &&
+              pb.row_runs.back().panel_off + pb.row_runs.back().len == r1) {
+            pb.row_runs.back().len += nm1p;
+          } else {
+            pb.row_runs.push_back({M1p, nm1p, r1});
+          }
           if (r1 != c2 || m1s != 0 || nm1p != nm)
             all_same = false;
         } else {
@@ -974,7 +1022,9 @@ static const LFCPanelPlan& get_or_build_panel_plan(
       }
       pb.x_groups.push_back({x_val, (int)idx, (int)end,
                              c_start, NW - c_start,
-                             r_start, NW1 - r_start});
+                             r_start, NW1 - r_start,
+                             rrun_beg, (int)pb.row_runs.size(),
+                             crun_beg, (int)pb.col_runs.size()});
       idx = end;
     }
 
@@ -984,10 +1034,19 @@ static const LFCPanelPlan& get_or_build_panel_plan(
 
     if (NW > 0 && NW1 > 0) {
       pb.seg_meta.reserve((size_t)(batch.seg_end - batch.seg_beg));
+      const int n_xg_b = (int)pb.x_groups.size();
+      const bool track_pairs = (n_xg_b > 0 && n_xg_b <= 64 &&
+                                pb.batch_G <= INT16_MAX);
+      if (track_pairs) {
+        pb.pair_g_beg.assign((size_t)n_xg_b * n_xg_b, (int16_t)pb.batch_G);
+        pb.pair_g_end.assign((size_t)n_xg_b * n_xg_b, 0);
+      }
       int g_cur = 0;
       for (int s = batch.seg_beg; s < batch.seg_end; s++) {
         const LFCSegRef& seg = bplan.segs[s];
         int item_beg = (int)pb.item_meta.size();
+        uint64_t mask_c = 0;
+        uint64_t mask_r = 0;
         for (int k = 0; k < seg.ni; k++) {
           const LFCSegItem& it = bplan.items[seg.item_off + k];
           int W = it.W;
@@ -997,9 +1056,31 @@ static const LFCPanelPlan& get_or_build_panel_plan(
           int nm1p = MIN(M1 + nm, Mstop) - M1p;
           pb.item_meta.push_back({
               it.A_gm, W, nm, col2_W[W], row1_W[W], M1p - M1, nm1p});
+          if (track_pairs) {
+            int gx = xg_W[W];
+            mask_c |= (1ULL << gx);
+            if (nm1p > 0)
+              mask_r |= (1ULL << gx);
+          }
         }
         int item_end = (int)pb.item_meta.size();
         pb.seg_meta.push_back({g_cur, seg.nG, seg.Ga, item_beg, item_end});
+        if (track_pairs && mask_r != 0 && mask_c != 0) {
+          int16_t g0 = (int16_t)g_cur;
+          int16_t g1_end = (int16_t)(g_cur + seg.nG);
+          for (uint64_t mr = mask_r; mr != 0; mr &= (mr - 1)) {
+            int g1 = __builtin_ctzll(mr);
+            int row_base = g1 * n_xg_b;
+            for (uint64_t mc = mask_c; mc != 0; mc &= (mc - 1)) {
+              int g2 = __builtin_ctzll(mc);
+              int p = row_base + g2;
+              if (g0 < pb.pair_g_beg[p])
+                pb.pair_g_beg[p] = g0;
+              if (g1_end > pb.pair_g_end[p])
+                pb.pair_g_end[p] = g1_end;
+            }
+          }
+        }
         g_cur += seg.nG;
       }
       est_panel_bytes += (size_t)pb.batch_G * NW * sizeof(double);
@@ -1783,13 +1864,20 @@ static PyObject* calculate_potential_matrices_impl(
     const int* sub_nrows,
     const int* sub_ncols,
     const int* row_map_xM,
-    const int* col_map_xM)
+    const int* col_map_xM,
+    int batch_offset = 0,
+    int batch_stride = 1)
 {
     double dv = lfc->dv;
     double* work_gm = lfc->work_gm;
     int Mloc = Mstop - Mstart;
     if (Mloc <= 0 || nM <= 0 || n_x_out <= 0)
         Py_RETURN_NONE;
+    if (batch_stride < 1 || batch_offset < 0 || batch_offset >= batch_stride) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Invalid batch_offset/batch_stride.");
+        return NULL;
+    }
 #ifndef GPAW_WITHOUT_BLAS
     size_t xstride = (size_t)Mloc * nM;
     const int nW = lfc->nW;
@@ -1874,6 +1962,7 @@ static PyObject* calculate_potential_matrices_impl(
             A_ptr = ws.A_batch.data();
         }
         const int n_xg = (int)pb.x_groups.size();
+        const bool have_pairs = !pb.pair_g_beg.empty();
         int n_slices = (n_xg >= 6 && K_len >= 24 && (ptrdiff_t)NW1 * NW >= 16384) ? 3 : 1;
         int s_beg[4] = {0, 0, 0, n_xg};
         if (n_slices == 3) {
@@ -1903,10 +1992,34 @@ static PyObject* calculate_potential_matrices_impl(
                 int c_tot = (pb.x_groups[ge2 - 1].c_off + pb.x_groups[ge2 - 1].c_len) - c_off0;
                 if (c_tot <= 0)
                     continue;
+                int g_beg = 0;
+                int g_end = K_len;
+                if (have_pairs) {
+                    g_beg = K_len;
+                    g_end = 0;
+                    for (int gx1 = gb1; gx1 < ge1; gx1++) {
+                        if (pb.x_groups[gx1].r_len <= 0)
+                            continue;
+                        int gx2_start = (sl1 == sl2) ? gx1 : gb2;
+                        int row_base = gx1 * n_xg;
+                        for (int gx2 = gx2_start; gx2 < ge2; gx2++) {
+                            int p = row_base + gx2;
+                            int pbeg = pb.pair_g_beg[p];
+                            int pend = pb.pair_g_end[p];
+                            if (pbeg < pend) {
+                                if (pbeg < g_beg) g_beg = pbeg;
+                                if (pend > g_end) g_end = pend;
+                            }
+                        }
+                    }
+                    if (g_beg >= g_end)
+                        continue;
+                }
+                int K_sub = g_end - g_beg;
                 ws.B_buf.resize((size_t)r_tot * c_tot);
-                dgemm_("N", "T", &c_tot, &r_tot, &K_len, &one,
-                       A_ptr + c_off0, &NW,
-                       ws.W_batch.data() + r_off0, &NW1,
+                dgemm_("N", "T", &c_tot, &r_tot, &K_sub, &one,
+                       A_ptr + (size_t)g_beg * NW + c_off0, &NW,
+                       ws.W_batch.data() + (size_t)g_beg * NW1 + r_off0, &NW1,
                        &zero, ws.B_buf.data(), &c_tot);
                 for (int gx1 = gb1; gx1 < ge1; gx1++) {
                     const LFCXGroup& g1 = pb.x_groups[gx1];
@@ -1914,6 +2027,11 @@ static PyObject* calculate_potential_matrices_impl(
                         continue;
                     int gx2_start = (sl1 == sl2) ? gx1 : gb2;
                     for (int gx2 = gx2_start; gx2 < ge2; gx2++) {
+                        if (have_pairs) {
+                            int p = gx1 * n_xg + gx2;
+                            if (pb.pair_g_beg[p] >= pb.pair_g_end[p])
+                                continue;
+                        }
                         const LFCXGroup& g2 = pb.x_groups[gx2];
                         ptrdiff_t x_raw = (ptrdiff_t)g2.x_val - (ptrdiff_t)g1.x_val;
                         ptrdiff_t x_pt = x_raw;
@@ -1931,52 +2049,60 @@ static PyObject* calculate_potential_matrices_impl(
                             : ((x == 0) ? Vt_0 : V_sub_ptrs[x]);
                         if (!Vt_x)
                             continue;
-                        const int* rmap = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
-                        const int* cmap = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
-                        const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
-                        const int sub_nc = sparse_x ? sub_ncols[x] : nM;
-                        for (int k1 = g1.w_beg; k1 < g1.w_end; k1++) {
-                            const LFCBatchWInfo& w1 = pb.batch_w[k1];
-                            if (w1.r1 < 0 || w1.nm1p <= 0)
-                                continue;
-                            if (locks)
-                                lfc_lock_x_row_range(locks, nlocks, x, w1.M1p, w1.nm1p, true);
-                            const double* B_row0 = ws.B_buf.data() + (size_t)(w1.r1 - r_off0) * c_tot;
-                            if (!sparse_x) {
-                                double* Vt_row0 = Vt_x + (size_t)(w1.M1p - Mstart) * nM;
-                                for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-                                    const LFCBatchWInfo& w2 = pb.batch_w[k2];
-                                    double* Vt_mm = Vt_row0 + w2.M;
-                                    const double* B_mm = B_row0 + (w2.c2 - c_off0);
-                                    for (int m1 = 0; m1 < w1.nm1p; m1++) {
+                        if (!sparse_x) {
+                            for (int rr = g1.rrun_beg; rr < g1.rrun_end; rr++) {
+                                const LFCMRun& r1 = pb.row_runs[rr];
+                                if (locks)
+                                    lfc_lock_x_row_range(locks, nlocks, x, r1.M_beg, r1.len, true);
+                                const double* B_row0 = ws.B_buf.data() +
+                                    (size_t)(r1.panel_off - r_off0) * c_tot;
+                                double* Vt_row0 = Vt_x + (size_t)(r1.M_beg - Mstart) * nM;
+                                for (int cr = g2.crun_beg; cr < g2.crun_end; cr++) {
+                                    const LFCMRun& c2 = pb.col_runs[cr];
+                                    double* Vt_mm = Vt_row0 + c2.M_beg;
+                                    const double* B_mm = B_row0 + (c2.panel_off - c_off0);
+                                    for (int m1 = 0; m1 < r1.len; m1++) {
                                         double* dst = Vt_mm + (size_t)m1 * nM;
                                         const double* src = B_mm + (size_t)m1 * c_tot;
-                                        for (int m2 = 0; m2 < w2.nm; m2++)
+                                        for (int m2 = 0; m2 < c2.len; m2++)
                                             dst[m2] += src[m2];
                                     }
                                 }
-                            } else {
-                                const int r_off_local = w1.M1p - Mstart;
-                                for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-                                    const LFCBatchWInfo& w2 = pb.batch_w[k2];
-                                    const double* B_mm = B_row0 + (w2.c2 - c_off0);
-                                    const int* cm2 = cmap + w2.M;
-                                    for (int m1 = 0; m1 < w1.nm1p; m1++) {
+                                if (locks)
+                                    lfc_lock_x_row_range(locks, nlocks, x, r1.M_beg, r1.len, false);
+                            }
+                        } else {
+                            const int* rmap = row_map_xM + (size_t)x * Mloc;
+                            const int* cmap = col_map_xM + (size_t)x * nM;
+                            const int sub_nr = sub_nrows[x];
+                            const int sub_nc = sub_ncols[x];
+                            for (int rr = g1.rrun_beg; rr < g1.rrun_end; rr++) {
+                                const LFCMRun& r1 = pb.row_runs[rr];
+                                if (locks)
+                                    lfc_lock_x_row_range(locks, nlocks, x, r1.M_beg, r1.len, true);
+                                const double* B_row0 = ws.B_buf.data() +
+                                    (size_t)(r1.panel_off - r_off0) * c_tot;
+                                const int r_off_local = r1.M_beg - Mstart;
+                                for (int cr = g2.crun_beg; cr < g2.crun_end; cr++) {
+                                    const LFCMRun& c2 = pb.col_runs[cr];
+                                    const double* B_mm = B_row0 + (c2.panel_off - c_off0);
+                                    const int* cm2 = cmap + c2.M_beg;
+                                    for (int m1 = 0; m1 < r1.len; m1++) {
                                         int rm = rmap[r_off_local + m1];
                                         if ((unsigned)rm >= (unsigned)sub_nr)
                                             continue;
                                         double* dst = Vt_x + (size_t)rm * sub_nc;
                                         const double* src = B_mm + (size_t)m1 * c_tot;
-                                        for (int m2 = 0; m2 < w2.nm; m2++) {
+                                        for (int m2 = 0; m2 < c2.len; m2++) {
                                             int cm = cm2[m2];
                                             if ((unsigned)cm < (unsigned)sub_nc)
                                                 dst[cm] += src[m2];
                                         }
                                     }
                                 }
+                                if (locks)
+                                    lfc_lock_x_row_range(locks, nlocks, x, r1.M_beg, r1.len, false);
                             }
-                            if (locks)
-                                lfc_lock_x_row_range(locks, nlocks, x, w1.M1p, w1.nm1p, false);
                         }
                     }
                 }
@@ -1985,11 +2111,16 @@ static PyObject* calculate_potential_matrices_impl(
     };
 
     int nb = (int)batches.size();
-    if (nb > 0) {
-        if (max_threads <= 1 || lfc->nB < 16) {
+    int n_work = (batch_offset < nb)
+        ? ((nb - 1 - batch_offset) / batch_stride + 1)
+        : 0;
+    if (n_work > 0) {
+        if (max_threads <= 1 || lfc->nB < 16 || n_work <= 1) {
             PotMatWS ws;
-            for (int b = 0; b < nb; b++)
+            for (int bi = 0; bi < n_work; bi++) {
+                int b = batch_offset + bi * batch_stride;
                 process_pot_mat_batch(batches[b], ws, nullptr, 0);
+            }
         } else {
             const int nlocks = 1024;
             std::vector<LFCLock> locks(nlocks);
@@ -1999,8 +2130,10 @@ static PyObject* calculate_potential_matrices_impl(
             {
                 PotMatWS ws;
                 #pragma omp for schedule(dynamic, 1)
-                for (int b = 0; b < nb; b++)
+                for (int bi = 0; bi < n_work; bi++) {
+                    int b = batch_offset + bi * batch_stride;
                     process_pot_mat_batch(batches[b], ws, locks.data(), nlocks);
+                }
             }
             for (int l = 0; l < nlocks; l++)
                 lfc_lock_destroy(&locks[l]);
@@ -2009,6 +2142,8 @@ static PyObject* calculate_potential_matrices_impl(
     (void)work_gm;
     Py_RETURN_NONE;
 #else
+    if (batch_offset != 0)
+        Py_RETURN_NONE;
     GRID_LOOP_START(lfc, -1, 0) {
         for (int i1 = 0; i1 < ni; i1++) {
             LFVolume* v1 = volume_i[i1];
@@ -2101,9 +2236,12 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
     int Mstart;
     int Mstop;
     PyObject* x_map_obj = Py_None;
+    int batch_offset = 0;
+    int batch_stride = 1;
 
-    if (!PyArg_ParseTuple(args, "OOOii|O", &vt_G_obj, &Vt_xMM_obj, &x_W_obj,
-                          &Mstart, &Mstop, &x_map_obj))
+    if (!PyArg_ParseTuple(args, "OOOii|Oii", &vt_G_obj, &Vt_xMM_obj, &x_W_obj,
+                          &Mstart, &Mstop, &x_map_obj,
+                          &batch_offset, &batch_stride))
         return NULL;
 
     if (!PyArray_Check(vt_G_obj) || !PyArray_Check(Vt_xMM_obj) ||
@@ -2163,7 +2301,8 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
     const int* x_W = (const int*)PyArray_DATA(x_W_obj);
     return calculate_potential_matrices_impl(
         lfc, vt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
-        Vt_xMM, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        Vt_xMM, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        batch_offset, batch_stride);
 }
 
 PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
@@ -2177,10 +2316,13 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
     int Mstart;
     int Mstop;
     PyObject* x_map_obj = Py_None;
+    int batch_offset = 0;
+    int batch_stride = 1;
 
-    if (!PyArg_ParseTuple(args, "OOOOOOii|O", &vt_G_obj, &Vt_0_obj,
+    if (!PyArg_ParseTuple(args, "OOOOOOii|Oii", &vt_G_obj, &Vt_0_obj,
                           &V_sub_list_obj, &row_map_obj, &col_map_obj,
-                          &x_W_obj, &Mstart, &Mstop, &x_map_obj))
+                          &x_W_obj, &Mstart, &Mstop, &x_map_obj,
+                          &batch_offset, &batch_stride))
         return NULL;
 
     if (!PyArray_Check(vt_G_obj) || !PyArray_Check(Vt_0_obj) ||
@@ -2289,7 +2431,7 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
     PyObject* res = calculate_potential_matrices_impl(
         lfc, vt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
         nullptr, Vt_0, V_sub_ptrs.data(), sub_nrows.data(), sub_ncols.data(),
-        row_map, col_map);
+        row_map, col_map, batch_offset, batch_stride);
     for (PyObject* r : borrowed_refs) Py_DECREF(r);
     return res;
 }
@@ -3402,14 +3544,24 @@ static PyObject* construct_density_x_impl(
     const int* sub_nrows,
     const int* sub_ncols,
     const int* row_map_xM,
-    const int* col_map_xM)
+    const int* col_map_xM,
+    int batch_offset = 0,
+    int batch_stride = 1,
+    int ncomp = 1,
+    size_t nt_cstride = 0)
 {
   int Mloc = Mstop - Mstart;
-  if (Mloc <= 0 || nM <= 0 || n_x_out <= 0)
+  if (Mloc <= 0 || nM <= 0 || n_x_out <= 0 || ncomp <= 0)
     Py_RETURN_NONE;
+  if (batch_stride < 1 || batch_offset < 0 || batch_offset >= batch_stride) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Invalid batch_offset/batch_stride.");
+    return NULL;
+  }
 
 #ifndef GPAW_WITHOUT_BLAS
   size_t xstride = (size_t)Mloc * nM;
+  size_t rho_cstride = (size_t)n_x_out * xstride;
   const int nW = lfc->nW;
   int max_threads = 1;
 #ifdef _OPENMP
@@ -3471,213 +3623,250 @@ static PyObject* construct_density_x_impl(
       A1_ptr = pb.same_A1 ? ws.A_batch.data() : ws.A1_batch.data();
     }
 
-    ws.W_acc.assign((size_t)K * NW, 0.0);
     const int n_xg = (int)pb.x_groups.size();
+    const bool have_pairs = !pb.pair_g_beg.empty();
     double one = 1.0;
-    for (int gx1 = 0; gx1 < n_xg; gx1++) {
-      const LFCXGroup& g1 = pb.x_groups[gx1];
-      if (g1.r_len <= 0)
-        continue;
-      for (int gx2 = 0; gx2 <= gx1; gx2++) {
-        const LFCXGroup& g2 = pb.x_groups[gx2];
-        ptrdiff_t x_raw = (ptrdiff_t)g1.x_val - (ptrdiff_t)g2.x_val;
-        if (x_raw < 0)
-          continue;
-        ptrdiff_t x_pt = x_raw;
-        if (x_map != nullptr) {
-          if (x_raw >= n_x_map)
-            continue;
-          x_pt = x_map[x_raw];
-        }
-        if (x_pt < 0 || x_pt >= n_x_out)
-          continue;
-        int x = (int)x_pt;
-        bool sparse_x = (rho_xMM == nullptr && x > 0);
-        const double* R_x = (rho_xMM != nullptr)
-            ? (rho_xMM + (size_t)x * xstride)
-            : ((x == 0) ? rho_0 : R_sub_ptrs[x]);
-        if (!R_x)
-          continue;
-        double factor = (x_raw == 0) ? 1.0 : 2.0;
 
-        int r_len = g1.r_len;
-        int c_len = g2.c_len;
-        ws.R_sub.resize((size_t)r_len * c_len);
-        const int* rmap_x = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
-        const int* cmap_x = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
-        const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
-        const int sub_nc = sparse_x ? sub_ncols[x] : nM;
+    for (int comp = 0; comp < ncomp; comp++) {
+      const double* rho_comp = (rho_xMM != nullptr)
+          ? (rho_xMM + (size_t)comp * rho_cstride)
+          : nullptr;
+      double* nt_comp = nt_G + (size_t)comp * nt_cstride;
 
-        for (int k1 = g1.w_beg; k1 < g1.w_end; k1++) {
-          const LFCBatchWInfo& w1 = pb.batch_w[k1];
-          if (w1.r1 < 0 || w1.nm1p <= 0)
+      ws.W_acc.assign((size_t)K * NW, 0.0);
+      for (int gx1 = 0; gx1 < n_xg; gx1++) {
+        const LFCXGroup& g1 = pb.x_groups[gx1];
+        if (g1.r_len <= 0)
+          continue;
+        for (int gx2 = 0; gx2 <= gx1; gx2++) {
+          int g_beg = 0;
+          int g_end = K;
+          if (have_pairs) {
+            int p = gx1 * n_xg + gx2;
+            g_beg = pb.pair_g_beg[p];
+            g_end = pb.pair_g_end[p];
+            if (g_beg >= g_end)
+              continue;
+          }
+          const LFCXGroup& g2 = pb.x_groups[gx2];
+          ptrdiff_t x_raw = (ptrdiff_t)g1.x_val - (ptrdiff_t)g2.x_val;
+          if (x_raw < 0)
             continue;
-          int r_sub_off = w1.r1 - g1.r_off;
+          ptrdiff_t x_pt = x_raw;
+          if (x_map != nullptr) {
+            if (x_raw >= n_x_map)
+              continue;
+            x_pt = x_map[x_raw];
+          }
+          if (x_pt < 0 || x_pt >= n_x_out)
+            continue;
+          int x = (int)x_pt;
+          bool sparse_x = (rho_comp == nullptr && x > 0);
+          const double* R_x = (rho_comp != nullptr)
+              ? (rho_comp + (size_t)x * xstride)
+              : ((x == 0) ? rho_0 : R_sub_ptrs[x]);
+          if (!R_x)
+            continue;
+          double factor = (x_raw == 0) ? 1.0 : 2.0;
+
+          int r_len = g1.r_len;
+          int c_len = g2.c_len;
+          ws.R_sub.resize((size_t)r_len * c_len);
+
           if (!sparse_x) {
-            const double* R_row0 = R_x + (ptrdiff_t)(w1.M1p - Mstart) * nM;
-            for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-              const LFCBatchWInfo& w2 = pb.batch_w[k2];
-              int c_sub_off = w2.c2 - g2.c_off;
-              const double* src_mm = R_row0 + w2.M;
-              double* dst_mm = ws.R_sub.data() + (size_t)r_sub_off * c_len + c_sub_off;
-              for (int m1 = 0; m1 < w1.nm1p; m1++) {
-                std::memcpy(dst_mm + (size_t)m1 * c_len,
-                            src_mm + (ptrdiff_t)m1 * nM,
-                            (size_t)w2.nm * sizeof(double));
+            for (int rr = g1.rrun_beg; rr < g1.rrun_end; rr++) {
+              const LFCMRun& r1 = pb.row_runs[rr];
+              int r_sub_off = r1.panel_off - g1.r_off;
+              const double* R_row0 = R_x + (ptrdiff_t)(r1.M_beg - Mstart) * nM;
+              for (int cr = g2.crun_beg; cr < g2.crun_end; cr++) {
+                const LFCMRun& c2 = pb.col_runs[cr];
+                int c_sub_off = c2.panel_off - g2.c_off;
+                const double* src_mm = R_row0 + c2.M_beg;
+                double* dst_mm = ws.R_sub.data() + (size_t)r_sub_off * c_len + c_sub_off;
+                for (int m1 = 0; m1 < r1.len; m1++) {
+                  std::memcpy(dst_mm + (size_t)m1 * c_len,
+                              src_mm + (ptrdiff_t)m1 * nM,
+                              (size_t)c2.len * sizeof(double));
+                }
               }
             }
           } else {
-            const int* rmap = rmap_x + (w1.M1p - Mstart);
-            for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-              const LFCBatchWInfo& w2 = pb.batch_w[k2];
-              int c_sub_off = w2.c2 - g2.c_off;
-              const int* cm2 = cmap_x + w2.M;
-              for (int m1 = 0; m1 < w1.nm1p; m1++) {
-                double* dst = ws.R_sub.data() +
-                    (size_t)(r_sub_off + m1) * c_len + c_sub_off;
-                int rm = rmap[m1];
-                if ((unsigned)rm >= (unsigned)sub_nr) {
-                  std::memset(dst, 0, (size_t)w2.nm * sizeof(double));
-                } else {
-                  const double* src = R_x + (size_t)rm * sub_nc;
-                  for (int m2 = 0; m2 < w2.nm; m2++) {
-                    int cm = cm2[m2];
-                    dst[m2] = ((unsigned)cm < (unsigned)sub_nc) ? src[cm] : 0.0;
+            const int* rmap_x = row_map_xM + (size_t)x * Mloc;
+            const int* cmap_x = col_map_xM + (size_t)x * nM;
+            const int sub_nr = sub_nrows[x];
+            const int sub_nc = sub_ncols[x];
+            for (int rr = g1.rrun_beg; rr < g1.rrun_end; rr++) {
+              const LFCMRun& r1 = pb.row_runs[rr];
+              int r_sub_off = r1.panel_off - g1.r_off;
+              const int* rmap = rmap_x + (r1.M_beg - Mstart);
+              for (int cr = g2.crun_beg; cr < g2.crun_end; cr++) {
+                const LFCMRun& c2 = pb.col_runs[cr];
+                int c_sub_off = c2.panel_off - g2.c_off;
+                const int* cm2 = cmap_x + c2.M_beg;
+                for (int m1 = 0; m1 < r1.len; m1++) {
+                  double* dst = ws.R_sub.data() +
+                      (size_t)(r_sub_off + m1) * c_len + c_sub_off;
+                  int rm = rmap[m1];
+                  if ((unsigned)rm >= (unsigned)sub_nr) {
+                    std::memset(dst, 0, (size_t)c2.len * sizeof(double));
+                  } else {
+                    const double* src = R_x + (size_t)rm * sub_nc;
+                    for (int m2 = 0; m2 < c2.len; m2++) {
+                      int cm = cm2[m2];
+                      dst[m2] = ((unsigned)cm < (unsigned)sub_nc) ? src[cm] : 0.0;
+                    }
                   }
                 }
               }
             }
           }
-        }
 
-        if ((ptrdiff_t)K * r_len * c_len >= 512) {
-          dgemm_("N", "N", &c_len, &K, &r_len, &factor,
-                 ws.R_sub.data(), &c_len,
-                 A1_ptr + g1.r_off, &NW1,
-                 &one, ws.W_acc.data() + g2.c_off, &NW);
-        } else {
-          for (int g = 0; g < K; g++) {
-            const double* a1_g = A1_ptr + (size_t)g * NW1 + g1.r_off;
-            double* w_g = ws.W_acc.data() + (size_t)g * NW + g2.c_off;
-            for (int r = 0; r < r_len; r++) {
-              double a1 = factor * a1_g[r];
-              const double* r_row = ws.R_sub.data() + (size_t)r * c_len;
-              for (int c = 0; c < c_len; c++)
-                w_g[c] += a1 * r_row[c];
+          int K_sub = g_end - g_beg;
+          if ((ptrdiff_t)K_sub * r_len * c_len >= 512) {
+            dgemm_("N", "N", &c_len, &K_sub, &r_len, &factor,
+                   ws.R_sub.data(), &c_len,
+                   A1_ptr + (size_t)g_beg * NW1 + g1.r_off, &NW1,
+                   &one, ws.W_acc.data() + (size_t)g_beg * NW + g2.c_off, &NW);
+          } else {
+            for (int g = g_beg; g < g_end; g++) {
+              const double* a1_g = A1_ptr + (size_t)g * NW1 + g1.r_off;
+              double* w_g = ws.W_acc.data() + (size_t)g * NW + g2.c_off;
+              for (int r = 0; r < r_len; r++) {
+                double a1 = factor * a1_g[r];
+                const double* r_row = ws.R_sub.data() + (size_t)r * c_len;
+                for (int c = 0; c < c_len; c++)
+                  w_g[c] += a1 * r_row[c];
+              }
             }
           }
         }
       }
-    }
 
-    for (const auto& sm : pb.seg_meta) {
-      for (int g = 0; g < sm.nG; g++) {
-        const double* w_g = ws.W_acc.data() + (size_t)(sm.g_cur + g) * NW;
-        const double* a_g = A_ptr + (size_t)(sm.g_cur + g) * NW;
-        double nt = 0.0;
-        for (int c = 0; c < NW; c++)
-          nt += w_g[c] * a_g[c];
-        nt_G[sm.Ga + g] += nt;
+      for (const auto& sm : pb.seg_meta) {
+        for (int g = 0; g < sm.nG; g++) {
+          const double* w_g = ws.W_acc.data() + (size_t)(sm.g_cur + g) * NW;
+          const double* a_g = A_ptr + (size_t)(sm.g_cur + g) * NW;
+          double nt = 0.0;
+          for (int c = 0; c < NW; c++)
+            nt += w_g[c] * a_g[c];
+          nt_comp[sm.Ga + g] += nt;
+        }
       }
     }
   };
 
   int nb = (int)batches.size();
-  if (nb > 0) {
-    if (max_threads <= 1 || lfc->nB < 16) {
+  int n_work = (batch_offset < nb)
+      ? ((nb - 1 - batch_offset) / batch_stride + 1)
+      : 0;
+  if (n_work > 0) {
+    if (max_threads <= 1 || lfc->nB < 16 || n_work <= 1) {
       DenXWS ws;
-      for (int b = 0; b < nb; b++)
+      for (int bi = 0; bi < n_work; bi++) {
+        int b = batch_offset + bi * batch_stride;
         process_density_x_batch(batches[b], ws);
+      }
     } else {
       #pragma omp parallel
       {
         DenXWS ws;
         #pragma omp for schedule(dynamic, 1)
-        for (int b = 0; b < nb; b++)
+        for (int bi = 0; bi < n_work; bi++) {
+          int b = batch_offset + bi * batch_stride;
           process_density_x_batch(batches[b], ws);
+        }
       }
     }
   }
   Py_RETURN_NONE;
 #else
-  GRID_LOOP_START(lfc, -1, 0) {
-    for (int i1 = 0; i1 < ni; i1++) {
-      LFVolume* v1 = volume_i[i1];
-      int M1 = v1->M;
-      int nm1 = v1->nm;
-      int M1p = MAX(M1, Mstart);
-      int nm1p = MIN(M1 + nm1, Mstop) - M1p;
-      if (nm1p <= 0)
-        continue;
-      int x1 = x_W[v1->W];
-      int m1s = M1p - M1;
-      const double* A1_gm = v1->A_gm;
-      for (int i2 = 0; i2 < ni; i2++) {
-        LFVolume* v2 = volume_i[i2];
-        ptrdiff_t x_raw = (ptrdiff_t)x1 - (ptrdiff_t)x_W[v2->W];
-        if (x_raw < 0)
+  if (batch_offset != 0)
+    Py_RETURN_NONE;
+  size_t rho_cstride = (size_t)n_x_out * Mloc * nM;
+  for (int comp = 0; comp < ncomp; comp++) {
+    const double* rho_comp = (rho_xMM != nullptr)
+        ? (rho_xMM + (size_t)comp * rho_cstride)
+        : nullptr;
+    double* nt_comp = nt_G + (size_t)comp * nt_cstride;
+    GRID_LOOP_START(lfc, -1, 0) {
+      for (int i1 = 0; i1 < ni; i1++) {
+        LFVolume* v1 = volume_i[i1];
+        int M1 = v1->M;
+        int nm1 = v1->nm;
+        int M1p = MAX(M1, Mstart);
+        int nm1p = MIN(M1 + nm1, Mstop) - M1p;
+        if (nm1p <= 0)
           continue;
-        ptrdiff_t x_pt = x_raw;
-        if (x_map != nullptr) {
-          if (x_raw >= n_x_map)
+        int x1 = x_W[v1->W];
+        int m1s = M1p - M1;
+        const double* A1_gm = v1->A_gm;
+        for (int i2 = 0; i2 < ni; i2++) {
+          LFVolume* v2 = volume_i[i2];
+          ptrdiff_t x_raw = (ptrdiff_t)x1 - (ptrdiff_t)x_W[v2->W];
+          if (x_raw < 0)
             continue;
-          x_pt = x_map[x_raw];
-        }
-        if (x_pt < 0 || x_pt >= n_x_out)
-          continue;
-        int x = (int)x_pt;
-        double factor = (x_raw == 0) ? 1.0 : 2.0;
-        int M2 = v2->M;
-        int nm2 = v2->nm;
-        const double* A2_gm = v2->A_gm;
-        if (rho_xMM != nullptr || x == 0) {
-          const double* R_base = (rho_xMM != nullptr)
-              ? (rho_xMM + (ptrdiff_t)x * Mloc * nM)
-              : rho_0;
-          const double* R_mm = R_base + (ptrdiff_t)(M1p - Mstart) * nM + M2;
-          for (int g = 0; g < nG; g++) {
-            const double* a1 = A1_gm + (size_t)g * nm1 + m1s;
-            const double* a2 = A2_gm + (size_t)g * nm2;
-            double nt = 0.0;
-            for (int m1 = 0; m1 < nm1p; m1++) {
-              const double* r_row = R_mm + (ptrdiff_t)m1 * nM;
-              double a1v = a1[m1];
-              for (int m2 = 0; m2 < nm2; m2++)
-                nt += a1v * r_row[m2] * a2[m2];
-            }
-            nt_G[Ga + g] += factor * nt;
+          ptrdiff_t x_pt = x_raw;
+          if (x_map != nullptr) {
+            if (x_raw >= n_x_map)
+              continue;
+            x_pt = x_map[x_raw];
           }
-        } else {
-          const double* R_sub = R_sub_ptrs[x];
-          if (!R_sub)
+          if (x_pt < 0 || x_pt >= n_x_out)
             continue;
-          int sub_nr = sub_nrows[x];
-          int sub_nc = sub_ncols[x];
-          const int* rmap = row_map_xM + (size_t)x * Mloc + (M1p - Mstart);
-          const int* cmap = col_map_xM + (size_t)x * nM + M2;
-          for (int g = 0; g < nG; g++) {
-            const double* a1 = A1_gm + (size_t)g * nm1 + m1s;
-            const double* a2 = A2_gm + (size_t)g * nm2;
-            double nt = 0.0;
-            for (int m1 = 0; m1 < nm1p; m1++) {
-              int rm = rmap[m1];
-              if ((unsigned)rm >= (unsigned)sub_nr)
-                continue;
-              const double* r_row = R_sub + (size_t)rm * sub_nc;
-              double a1v = a1[m1];
-              for (int m2 = 0; m2 < nm2; m2++) {
-                int cm = cmap[m2];
-                if ((unsigned)cm < (unsigned)sub_nc)
-                  nt += a1v * r_row[cm] * a2[m2];
+          int x = (int)x_pt;
+          double factor = (x_raw == 0) ? 1.0 : 2.0;
+          int M2 = v2->M;
+          int nm2 = v2->nm;
+          const double* A2_gm = v2->A_gm;
+          if (rho_comp != nullptr || x == 0) {
+            const double* R_base = (rho_comp != nullptr)
+                ? (rho_comp + (ptrdiff_t)x * Mloc * nM)
+                : rho_0;
+            const double* R_mm = R_base + (ptrdiff_t)(M1p - Mstart) * nM + M2;
+            for (int g = 0; g < nG; g++) {
+              const double* a1 = A1_gm + (size_t)g * nm1 + m1s;
+              const double* a2 = A2_gm + (size_t)g * nm2;
+              double nt = 0.0;
+              for (int m1 = 0; m1 < nm1p; m1++) {
+                const double* r_row = R_mm + (ptrdiff_t)m1 * nM;
+                double a1v = a1[m1];
+                for (int m2 = 0; m2 < nm2; m2++)
+                  nt += a1v * r_row[m2] * a2[m2];
               }
+              nt_comp[Ga + g] += factor * nt;
             }
-            nt_G[Ga + g] += factor * nt;
+          } else {
+            const double* R_sub = R_sub_ptrs[x];
+            if (!R_sub)
+              continue;
+            int sub_nr = sub_nrows[x];
+            int sub_nc = sub_ncols[x];
+            const int* rmap = row_map_xM + (size_t)x * Mloc + (M1p - Mstart);
+            const int* cmap = col_map_xM + (size_t)x * nM + M2;
+            for (int g = 0; g < nG; g++) {
+              const double* a1 = A1_gm + (size_t)g * nm1 + m1s;
+              const double* a2 = A2_gm + (size_t)g * nm2;
+              double nt = 0.0;
+              for (int m1 = 0; m1 < nm1p; m1++) {
+                int rm = rmap[m1];
+                if ((unsigned)rm >= (unsigned)sub_nr)
+                  continue;
+                const double* r_row = R_sub + (size_t)rm * sub_nc;
+                double a1v = a1[m1];
+                for (int m2 = 0; m2 < nm2; m2++) {
+                  int cm = cmap[m2];
+                  if ((unsigned)cm < (unsigned)sub_nc)
+                    nt += a1v * r_row[cm] * a2[m2];
+                }
+              }
+              nt_comp[Ga + g] += factor * nt;
+            }
           }
         }
       }
     }
+    GRID_LOOP_STOP(lfc, -1, 0);
   }
-  GRID_LOOP_STOP(lfc, -1, 0);
   Py_RETURN_NONE;
 #endif
 }
@@ -3690,9 +3879,12 @@ PyObject* construct_density_x(LFCObject *lfc, PyObject *args)
   int Mstart;
   int Mstop;
   PyObject* x_map_obj = Py_None;
+  int batch_offset = 0;
+  int batch_stride = 1;
 
-  if (!PyArg_ParseTuple(args, "OOOii|O", &rho_xMM_obj, &nt_G_obj, &x_W_obj,
-                        &Mstart, &Mstop, &x_map_obj))
+  if (!PyArg_ParseTuple(args, "OOOii|Oii", &rho_xMM_obj, &nt_G_obj, &x_W_obj,
+                        &Mstart, &Mstop, &x_map_obj,
+                        &batch_offset, &batch_stride))
     return NULL;
 
   if (!PyArray_Check(rho_xMM_obj) || !PyArray_Check(nt_G_obj) ||
@@ -3708,11 +3900,34 @@ PyObject* construct_density_x(LFCObject *lfc, PyObject *args)
                     "construct_density_x expects contiguous float64/intc arrays.");
     return NULL;
   }
-  if (PyArray_NDIM(rho_xMM_obj) != 3 || PyArray_NDIM(x_W_obj) != 1 ||
+  int rho_ndim = PyArray_NDIM(rho_xMM_obj);
+  if ((rho_ndim != 3 && rho_ndim != 4) || PyArray_NDIM(x_W_obj) != 1 ||
       PyArray_SIZE(x_W_obj) < lfc->nW) {
     PyErr_SetString(PyExc_ValueError,
                     "Unexpected array shape in construct_density_x.");
     return NULL;
+  }
+
+  int ncomp = 1;
+  int n_x_out = 0;
+  npy_intp rho_Mloc = 0;
+  int nM = 0;
+  size_t nt_cstride = (size_t)PyArray_SIZE(nt_G_obj);
+  if (rho_ndim == 3) {
+    n_x_out = (int)PyArray_DIMS(rho_xMM_obj)[0];
+    rho_Mloc = PyArray_DIMS(rho_xMM_obj)[1];
+    nM = (int)PyArray_DIMS(rho_xMM_obj)[2];
+  } else {
+    ncomp = (int)PyArray_DIMS(rho_xMM_obj)[0];
+    n_x_out = (int)PyArray_DIMS(rho_xMM_obj)[1];
+    rho_Mloc = PyArray_DIMS(rho_xMM_obj)[2];
+    nM = (int)PyArray_DIMS(rho_xMM_obj)[3];
+    if (PyArray_NDIM(nt_G_obj) < 2 || PyArray_DIMS(nt_G_obj)[0] != ncomp) {
+      PyErr_SetString(PyExc_ValueError,
+                      "4D rho_cxMM requires nt_cG with matching leading ncomp dimension.");
+      return NULL;
+    }
+    nt_cstride = (ncomp > 0) ? ((size_t)PyArray_SIZE(nt_G_obj) / (size_t)ncomp) : 0;
   }
 
   const int* x_map = nullptr;
@@ -3728,9 +3943,7 @@ PyObject* construct_density_x(LFCObject *lfc, PyObject *args)
     x_map = (const int*)PyArray_DATA((PyArrayObject*)x_map_obj);
     n_x_map = (int)PyArray_SIZE((PyArrayObject*)x_map_obj);
   }
-  int n_x_out = (int)PyArray_DIMS(rho_xMM_obj)[0];
-  int nM = (int)PyArray_DIMS(rho_xMM_obj)[2];
-  if (Mstop <= Mstart || nM <= 0 || n_x_out <= 0)
+  if (Mstop <= Mstart || nM <= 0 || n_x_out <= 0 || ncomp <= 0)
     Py_RETURN_NONE;
 
   npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
@@ -3740,8 +3953,8 @@ PyObject* construct_density_x(LFCObject *lfc, PyObject *args)
     if (end_M > req_M)
       req_M = end_M;
   }
-  if (Mstart < 0 || PyArray_DIMS(rho_xMM_obj)[1] != (npy_intp)(Mstop - Mstart) ||
-      nM < req_M || PyArray_SIZE(nt_G_obj) < req_G) {
+  if (Mstart < 0 || rho_Mloc != (npy_intp)(Mstop - Mstart) ||
+      nM < req_M || (npy_intp)nt_cstride < req_G) {
     PyErr_SetString(PyExc_ValueError,
                     "Array bounds too small for LFC volumes in construct_density_x.");
     return NULL;
@@ -3752,7 +3965,8 @@ PyObject* construct_density_x(LFCObject *lfc, PyObject *args)
   const int* x_W = (const int*)PyArray_DATA(x_W_obj);
   return construct_density_x_impl(
       lfc, nt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
-      rho_xMM, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+      rho_xMM, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+      batch_offset, batch_stride, ncomp, nt_cstride);
 }
 
 PyObject* construct_density_x_sparse(LFCObject *lfc, PyObject *args)
@@ -3766,10 +3980,13 @@ PyObject* construct_density_x_sparse(LFCObject *lfc, PyObject *args)
   int Mstart;
   int Mstop;
   PyObject* x_map_obj = Py_None;
+  int batch_offset = 0;
+  int batch_stride = 1;
 
-  if (!PyArg_ParseTuple(args, "OOOOOOii|O", &rho_0_obj, &R_sub_list_obj,
+  if (!PyArg_ParseTuple(args, "OOOOOOii|Oii", &rho_0_obj, &R_sub_list_obj,
                         &row_map_obj, &col_map_obj, &nt_G_obj,
-                        &x_W_obj, &Mstart, &Mstop, &x_map_obj))
+                        &x_W_obj, &Mstart, &Mstop, &x_map_obj,
+                        &batch_offset, &batch_stride))
     return NULL;
 
   if (!PyArray_Check(rho_0_obj) || !PyArray_Check(row_map_obj) ||
@@ -3878,7 +4095,8 @@ PyObject* construct_density_x_sparse(LFCObject *lfc, PyObject *args)
   PyObject* res = construct_density_x_impl(
       lfc, nt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
       nullptr, rho_0, R_sub_ptrs.data(), sub_nrows.data(), sub_ncols.data(),
-      row_map, col_map);
+      row_map, col_map, batch_offset, batch_stride, 1,
+      (size_t)PyArray_SIZE(nt_G_obj));
   for (PyObject* r : borrowed_refs) Py_DECREF(r);
   return res;
 }
@@ -5265,7 +5483,7 @@ static inline void force_eval_comp_v1(
 }
 
 #ifndef GPAW_WITHOUT_BLAS
-static const size_t LFC_MAX_DA_CACHE_BYTES = 64ULL * 1024ULL * 1024ULL;
+static const size_t LFC_MAX_DA_CACHE_BYTES = 32ULL * 1024ULL * 1024ULL;
 
 static bool get_or_build_dA_cache(
     LFCObject* lfc,
@@ -6913,13 +7131,21 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
   PyArrayObject* pos_Wc_obj;
   int Mstart, Mstop;
   PyObject* x_map_obj = Py_None;
+  int batch_offset = 0;
+  int batch_stride = 1;
 
-  if (!PyArg_ParseTuple(args, "OOOOOOOOOOii|O",
+  if (!PyArg_ParseTuple(args, "OOOOOOOOOOii|Oii",
                         &vt_G_obj, &rho_pos_obj, &rho_neg_obj, &F_M_obj,
                         &x_W_obj, &h_cv_obj, &n_c_obj,
                         &spline_obj_M_obj, &beg_c_obj, &pos_Wc_obj,
-                        &Mstart, &Mstop, &x_map_obj))
+                        &Mstart, &Mstop, &x_map_obj,
+                        &batch_offset, &batch_stride))
     return NULL;
+  if (batch_stride < 1 || batch_offset < 0 || batch_offset >= batch_stride) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Invalid batch_offset/batch_stride.");
+    return NULL;
+  }
 
   if (!PyArray_Check(vt_G_obj) || !PyArray_ISCARRAY_RO(vt_G_obj) ||
       !PyArray_Check(rho_pos_obj) || !PyArray_ISCARRAY_RO(rho_pos_obj) ||
@@ -7115,6 +7341,7 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
 
     ws.W_batch.assign((size_t)K * NW1, 0.0);
     const int n_xg = (int)pb.x_groups.size();
+    const bool have_pairs = !pb.pair_g_beg.empty();
     double one = 1.0;
 
     for (int gx1 = 0; gx1 < n_xg; gx1++) {
@@ -7123,6 +7350,15 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
         continue;
       int r_len = g1.r_len;
       for (int gx2 = 0; gx2 < n_xg; gx2++) {
+        int g_beg = 0;
+        int g_end = K;
+        if (have_pairs) {
+          int p = gx1 * n_xg + gx2;
+          g_beg = pb.pair_g_beg[p];
+          g_end = pb.pair_g_end[p];
+          if (g_beg >= g_end)
+            continue;
+        }
         const LFCXGroup& g2 = pb.x_groups[gx2];
         int c_len = g2.c_len;
         ptrdiff_t d = (ptrdiff_t)g2.x_val - (ptrdiff_t)g1.x_val;
@@ -7138,32 +7374,31 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
         const double* R_x = ((d >= 0) ? rho_pos : rho_neg) + (size_t)x_pt * xstride;
 
         ws.R_sub.resize((size_t)r_len * c_len);
-        for (int k1 = g1.w_beg; k1 < g1.w_end; k1++) {
-          const LFCBatchWInfo& w1 = pb.batch_w[k1];
-          if (w1.r1 < 0 || w1.nm1p <= 0)
-            continue;
-          int r_sub_off = w1.r1 - g1.r_off;
-          const double* R_row0 = R_x + (ptrdiff_t)(w1.M1p - Mstart) * nM;
-          for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-            const LFCBatchWInfo& w2 = pb.batch_w[k2];
-            int c_sub_off = w2.c2 - g2.c_off;
-            const double* src_mm = R_row0 + w2.M;
+        for (int rr = g1.rrun_beg; rr < g1.rrun_end; rr++) {
+          const LFCMRun& r1 = pb.row_runs[rr];
+          int r_sub_off = r1.panel_off - g1.r_off;
+          const double* R_row0 = R_x + (ptrdiff_t)(r1.M_beg - Mstart) * nM;
+          for (int cr = g2.crun_beg; cr < g2.crun_end; cr++) {
+            const LFCMRun& c2 = pb.col_runs[cr];
+            int c_sub_off = c2.panel_off - g2.c_off;
+            const double* src_mm = R_row0 + c2.M_beg;
             double* dst_mm = ws.R_sub.data() + (size_t)r_sub_off * c_len + c_sub_off;
-            for (int m1 = 0; m1 < w1.nm1p; m1++) {
+            for (int m1 = 0; m1 < r1.len; m1++) {
               std::memcpy(dst_mm + (size_t)m1 * c_len,
                           src_mm + (ptrdiff_t)m1 * nM,
-                          (size_t)w2.nm * sizeof(double));
+                          (size_t)c2.len * sizeof(double));
             }
           }
         }
 
-        if ((ptrdiff_t)K * r_len * c_len >= 512) {
-          dgemm_("T", "N", &r_len, &K, &c_len, &one,
+        int K_sub = g_end - g_beg;
+        if ((ptrdiff_t)K_sub * r_len * c_len >= 512) {
+          dgemm_("T", "N", &r_len, &K_sub, &c_len, &one,
                  ws.R_sub.data(), &c_len,
-                 A_ptr + g2.c_off, &NW,
-                 &one, ws.W_batch.data() + g1.r_off, &NW1);
+                 A_ptr + (size_t)g_beg * NW + g2.c_off, &NW,
+                 &one, ws.W_batch.data() + (size_t)g_beg * NW1 + g1.r_off, &NW1);
         } else {
-          for (int g = 0; g < K; g++) {
+          for (int g = g_beg; g < g_end; g++) {
             const double* a_g = A_ptr + (size_t)g * NW + g2.c_off;
             double* w_g = ws.W_batch.data() + (size_t)g * NW1 + g1.r_off;
             for (int r = 0; r < r_len; r++) {
@@ -7337,11 +7572,16 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
   };
 
   int nb = (int)batches.size();
-  if (nb > 0) {
-    if (max_threads <= 1 || lfc->nB < 16) {
+  int n_work = (batch_offset < nb)
+      ? ((nb - 1 - batch_offset) / batch_stride + 1)
+      : 0;
+  if (n_work > 0) {
+    if (max_threads <= 1 || lfc->nB < 16 || n_work <= 1) {
       ForceXWS ws;
-      for (int b = 0; b < nb; b++)
+      for (int bi = 0; bi < n_work; bi++) {
+        int b = batch_offset + bi * batch_stride;
         process_force_x_batch(batches[b], ws, F0, F1, F2);
+      }
     } else {
       #pragma omp parallel
       {
@@ -7351,8 +7591,10 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
         double* l1 = l0 + Mloc;
         double* l2 = l1 + Mloc;
         #pragma omp for schedule(dynamic, 1)
-        for (int b = 0; b < nb; b++)
+        for (int bi = 0; bi < n_work; bi++) {
+          int b = batch_offset + bi * batch_stride;
           process_force_x_batch(batches[b], ws, l0, l1, l2);
+        }
         #pragma omp critical
         {
           for (int m = 0; m < Mloc; m++) {
@@ -7365,6 +7607,8 @@ PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObje
     }
   }
 #else
+  if (batch_offset != 0)
+    Py_RETURN_NONE;
   size_t xstride = (size_t)Mloc * nM;
   GRID_LOOP_START(lfc, -1, 0) {
     int iza = Ga % n_c[2] + beg_c[2];

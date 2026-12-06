@@ -197,6 +197,13 @@ class LCAOWaveFunctions(WaveFunctions, XP):
 
     @property
     def _layout(self):
+        p_layout = getattr(self.P_aMi, 'layout', None)
+        if (p_layout is not None and
+                p_layout.atomdist.comm is self.domain_comm and
+                len(p_layout.atomdist) == len(self.setups)):
+            if p_layout.dtype == self.dtype and p_layout.xp is self.xp:
+                return p_layout
+            return p_layout.new(dtype=self.dtype, xp=self.xp)
         atomdist = AtomDistribution.from_atom_indices(
             list(self.P_aMi.keys()),
             self.domain_comm,
@@ -319,12 +326,94 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                                             f_n: np.ndarray,
                                             D_asii: AtomArrays) -> None:
         """Add atomic density matrices skipping unoccupied bands."""
-        if self.ncomponents >= 4 or self.xp is not np:
+        if self.xp is not np or D_asii.layout.xp is not np:
             self.add_to_atomic_density_matrices(f_n, D_asii)
             return
 
         mask = f_n != 0.0
         if not mask.any():
+            return
+
+        if self.ncomponents >= 4:
+            f_occ = f_n[mask]
+            if self._P_ani is not None:
+                for D_xii, P_nsi in zips(
+                        D_asii.values(), self._P_ani.values()):
+                    P_occ = P_nsi[mask]
+                    P0 = P_occ[:, 0]
+                    P1 = P_occ[:, 1]
+                    P0f = P0.T.conj() * f_occ
+                    P1f = P1.T.conj() * f_occ
+                    D00 = P0f @ P0
+                    D11 = P1f @ P1
+                    D01 = P0f @ P1
+                    D10 = D01.T.conj()
+                    D_xii[0] += D00 + D11
+                    D_xii[1] += D01 + D10
+                    D_xii[2] += -1j * (D01 - D10)
+                    D_xii[3] += D00 - D11
+                return
+
+            if not isinstance(self.C_nM, Matrix):
+                raise RuntimeError(
+                    'Can not calculate projections due to '
+                    'wave function collapse!')
+            if self.P_aMi.layout.mysize == 0:
+                return
+
+            idx = np.flatnonzero(mask)
+            n_occ = len(idx)
+            M = self.C_nM.shape[1] // 2
+            if idx[-1] - idx[0] + 1 == n_occ:
+                C_occ = np.ascontiguousarray(
+                    self.C_nM.data[idx[0]:idx[-1] + 1]).reshape(2 * n_occ, M)
+            else:
+                C_occ = np.ascontiguousarray(
+                    self.C_nM.data[mask]).reshape(2 * n_occ, M)
+
+            if isinstance(self.P_aMi, SparseAtomProjectors):
+                for D_xii, a in zips(
+                        D_asii.values(), self.P_aMi.layout.atomdist.indices):
+                    P_loc, cols = self.P_aMi.get_sparse(a)
+                    if len(cols) == 0:
+                        continue
+                    P_nsi = (C_occ[:, cols] @ P_loc).reshape(n_occ, 2, -1)
+                    P0 = P_nsi[:, 0]
+                    P1 = P_nsi[:, 1]
+                    P0f = P0.T.conj() * f_occ
+                    P1f = P1.T.conj() * f_occ
+                    D00 = P0f @ P0
+                    D11 = P1f @ P1
+                    D01 = P0f @ P1
+                    D10 = D01.T.conj()
+                    D_xii[0] += D00 + D11
+                    D_xii[1] += D01 + D10
+                    D_xii[2] += -1j * (D01 - D10)
+                    D_xii[3] += D00 - D11
+                return
+
+            if (C_occ.dtype == np.complex128 and
+                    self.P_aMi.data.dtype == np.complex128):
+                P_occ_data = np.empty(
+                    (2 * n_occ, self.P_aMi.data.shape[1]), dtype=self.dtype)
+                mmm(1.0, C_occ, 'N', self.P_aMi.data, 'N', 0.0, P_occ_data)
+            else:
+                P_occ_data = C_occ @ self.P_aMi.data
+            P_occ_3d = P_occ_data.reshape(n_occ, 2, -1)
+            for D_xii, (_, I1, I2) in zips(
+                    D_asii.values(), self.P_aMi.layout.myindices):
+                P0 = P_occ_3d[:, 0, I1:I2]
+                P1 = P_occ_3d[:, 1, I1:I2]
+                P0f = P0.T.conj() * f_occ
+                P1f = P1.T.conj() * f_occ
+                D00 = P0f @ P0
+                D11 = P1f @ P1
+                D01 = P0f @ P1
+                D10 = D01.T.conj()
+                D_xii[0] += D00 + D11
+                D_xii[1] += D01 + D10
+                D_xii[2] += -1j * (D01 - D10)
+                D_xii[3] += D00 - D11
             return
 
         if self._P_ani is not None:
@@ -410,6 +499,173 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         n1 = 0 if n1 is None else n1
         n2 = self.nbands if n2 is None else n2
         return self._gather_band_coefficients(n1, n2)
+
+    def calculate_noncollinear_density_matrices(self,
+                                                Mstart: int | None = None,
+                                                Mstop: int | None = None):
+        """Calculate the 4 Hermitian Pauli density matrices for rows
+        [Mstart, Mstop):
+            D[0] = rho00 + rho11  (n)
+            D[1] = rho01 + rho10  (m_x)
+            D[2] = -1j * (rho01 - rho10)  (m_y)
+            D[3] = rho00 - rho11  (m_z)
+        """
+        assert self.ncomponents == 4
+        M = self.C_nM.shape[1] // 2
+        if Mstart is None:
+            Mstart = self.basis.Mstart
+        if Mstop is None:
+            Mstop = self.basis.Mstop
+        Mloc = Mstop - Mstart
+        xp = self.xp
+        out_dtype = np.dtype(self.dtype)
+        if M <= 0 or (Mloc <= 0 and self.band_comm.size == 1):
+            return xp.zeros((4, max(0, Mloc), M), dtype=out_dtype)
+
+        f_n = self.weight * self.spin_degeneracy * self.myocc_n
+        occ_idx = np.flatnonzero(f_n != 0.0)
+        n_occ = len(occ_idx)
+
+        if self.band_comm.size == 1 and Mstart == 0 and Mstop == M:
+            if xp is np and out_dtype == np.complex128:
+                dc_size = self.domain_comm.size
+                if dc_size > 1 and n_occ >= dc_size:
+                    dc_rank = self.domain_comm.rank
+                    b1 = (dc_rank * n_occ) // dc_size
+                    b2 = ((dc_rank + 1) * n_occ) // dc_size
+                    my_idx = occ_idx[b1:b2]
+                    rho_3MM = np.zeros((3, M, M), dtype=np.complex128)
+                    if len(my_idx) > 0:
+                        C_sub = np.ascontiguousarray(self.C_nM.data[my_idx])
+                        f_sub = f_n[my_idx]
+                        C0 = np.ascontiguousarray(C_sub[:, :M])
+                        C1 = np.ascontiguousarray(C_sub[:, M:])
+                        C0f_T = np.ascontiguousarray(
+                            (C0 * f_sub[:, None]).T.conj())
+                        C1f_T = np.ascontiguousarray(
+                            (C1 * f_sub[:, None]).T.conj())
+                        mmm(1.0, C0f_T, 'N', C0, 'N', 0.0, rho_3MM[0])
+                        mmm(1.0, C1f_T, 'N', C1, 'N', 0.0, rho_3MM[1])
+                        mmm(1.0, C0f_T, 'N', C1, 'N', 0.0, rho_3MM[2])
+                    self.domain_comm.sum(rho_3MM)
+                else:
+                    if self.domain_comm.rank == 0:
+                        rho_3MM = np.zeros((3, M, M), dtype=np.complex128)
+                        if n_occ > 0:
+                            C_sub = np.ascontiguousarray(
+                                self.C_nM.data[occ_idx])
+                            f_sub = f_n[occ_idx]
+                            C0 = np.ascontiguousarray(C_sub[:, :M])
+                            C1 = np.ascontiguousarray(C_sub[:, M:])
+                            C0f_T = np.ascontiguousarray(
+                                (C0 * f_sub[:, None]).T.conj())
+                            C1f_T = np.ascontiguousarray(
+                                (C1 * f_sub[:, None]).T.conj())
+                            mmm(1.0, C0f_T, 'N', C0, 'N', 0.0, rho_3MM[0])
+                            mmm(1.0, C1f_T, 'N', C1, 'N', 0.0, rho_3MM[1])
+                            mmm(1.0, C0f_T, 'N', C1, 'N', 0.0, rho_3MM[2])
+                    else:
+                        rho_3MM = np.empty((3, M, M), dtype=np.complex128)
+                    self.domain_comm.broadcast(rho_3MM, 0)
+                D_4MM = np.empty((4, M, M), dtype=np.complex128)
+                rho00, rho11, rho01 = rho_3MM[0], rho_3MM[1], rho_3MM[2]
+                rho10 = rho01.T.conj()
+                np.add(rho00, rho11, out=D_4MM[0])
+                np.add(rho01, rho10, out=D_4MM[1])
+                D_4MM[2] = -1j * (rho01 - rho10)
+                np.subtract(rho00, rho11, out=D_4MM[3])
+                return D_4MM
+
+            if self.domain_comm.rank == 0:
+                D_4MM = xp.zeros((4, M, M), dtype=out_dtype)
+                if n_occ > 0:
+                    if occ_idx[-1] - occ_idx[0] + 1 == n_occ:
+                        C_sub = self.C_nM.data[occ_idx[0]:occ_idx[-1] + 1]
+                    else:
+                        C_sub = self.C_nM.data[xp.asarray(occ_idx)]
+                    f_sub = xp.asarray(
+                        f_n[occ_idx], dtype=as_real_dtype(out_dtype))
+                    C0 = C_sub[:, :M]
+                    C1 = C_sub[:, M:]
+                    C0f_H = (C0 * f_sub[:, None]).T.conj()
+                    C1f_H = (C1 * f_sub[:, None]).T.conj()
+                    rho00 = C0f_H @ C0
+                    rho11 = C1f_H @ C1
+                    rho01 = C0f_H @ C1
+                    rho10 = rho01.T.conj()
+                    D_4MM[0] = rho00 + rho11
+                    D_4MM[1] = rho01 + rho10
+                    D_4MM[2] = -1j * (rho01 - rho10)
+                    D_4MM[3] = rho00 - rho11
+            else:
+                D_4MM = xp.empty((4, M, M), dtype=out_dtype)
+            self.domain_comm.broadcast(D_4MM, 0)
+            return D_4MM
+
+        # General band-distributed or arbitrary [Mstart, Mstop) row slice:
+        P = self.band_comm.size
+        b = (M + P - 1) // P
+        std_dist = (Mstart == min(self.band_comm.rank * b, M) and
+                    Mstop == min((self.band_comm.rank + 1) * b, M))
+        all_std_dist = (
+            self.band_comm.min_scalar(int(std_dist)) == 1
+            if P > 1 else std_dist)
+        D_4MM = xp.empty((4, max(0, Mloc), M), dtype=out_dtype)
+        if self.domain_comm.rank == 0:
+            if n_occ > 0:
+                C_sub = np.ascontiguousarray(as_np(self.C_nM.data[occ_idx]))
+                f_sub = f_n[occ_idx]
+                C0 = np.ascontiguousarray(C_sub[:, :M])
+                C1 = np.ascontiguousarray(C_sub[:, M:])
+                C0f_T = np.ascontiguousarray((C0 * f_sub[:, None]).T.conj())
+                C1f_T = np.ascontiguousarray((C1 * f_sub[:, None]).T.conj())
+            else:
+                C0 = C1 = C0f_T = C1f_T = None
+
+            def _compute_block(r0: int, r1: int) -> np.ndarray:
+                nr = r1 - r0
+                buf = np.zeros((4, nr, M), dtype=out_dtype)
+                if C0 is not None:
+                    if out_dtype == np.complex128:
+                        r00 = np.empty((nr, M), dtype=np.complex128)
+                        r11 = np.empty((nr, M), dtype=np.complex128)
+                        r01 = np.empty((nr, M), dtype=np.complex128)
+                        r10 = np.empty((nr, M), dtype=np.complex128)
+                        mmm(1.0, C0f_T[r0:r1], 'N', C0, 'N', 0.0, r00)
+                        mmm(1.0, C1f_T[r0:r1], 'N', C1, 'N', 0.0, r11)
+                        mmm(1.0, C0f_T[r0:r1], 'N', C1, 'N', 0.0, r01)
+                        mmm(1.0, C1f_T[r0:r1], 'N', C0, 'N', 0.0, r10)
+                    else:
+                        r00 = C0f_T[r0:r1] @ C0
+                        r11 = C1f_T[r0:r1] @ C1
+                        r01 = C0f_T[r0:r1] @ C1
+                        r10 = C1f_T[r0:r1] @ C0
+                    buf[0] = r00 + r11
+                    buf[1] = r01 + r10
+                    buf[2] = -1j * (r01 - r10)
+                    buf[3] = r00 - r11
+                return buf
+
+            if P == 1:
+                buf = _compute_block(Mstart, Mstop)
+                D_4MM[:] = buf if xp is np else xp.asarray(buf)
+            elif all_std_dist:
+                for r in range(P):
+                    Mr1 = min(r * b, M)
+                    Mr2 = min(Mr1 + b, M)
+                    if Mr2 <= Mr1:
+                        continue
+                    buf = _compute_block(Mr1, Mr2)
+                    self.band_comm.sum(buf, root=r)
+                    if self.band_comm.rank == r:
+                        D_4MM[:] = buf if xp is np else xp.asarray(buf)
+            else:
+                buf = _compute_block(Mstart, Mstop)
+                self.band_comm.sum(buf)
+                D_4MM[:] = buf if xp is np else xp.asarray(buf)
+        if D_4MM.size > 0:
+            self.domain_comm.broadcast(D_4MM, 0)
+        return D_4MM
 
     def calculate_density_matrix(self,
                                  *,
@@ -503,7 +759,8 @@ class LCAOWaveFunctions(WaveFunctions, XP):
                         rho_MM.data[:] = buf
                 if transposed:
                     rho_MM.complex_conjugate()
-            self.domain_comm.broadcast(rho_MM.data, 0)
+            if rho_MM.data.size > 0:
+                self.domain_comm.broadcast(rho_MM.data, 0)
             return rho_MM.data
 
         f_n = self.weight * self.spin_degeneracy * self.myocc_n
@@ -769,8 +1026,11 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             psit_nG = pw.empty(nbands, self.band_comm)
             assert mynbands <= psit_nG.data.shape[0]
 
-            band_bytes = int(np.prod(grid.mysize_c)) * np.dtype(
-                self.dtype).itemsize
+            max_local_pts = 1
+            for d_p in grid.decomp_cp:
+                max_local_pts *= (int(np.max(np.diff(d_p)))
+                                  if len(d_p) > 1 else 0)
+            band_bytes = max_local_pts * np.dtype(self.dtype).itemsize
             b_cap = max(30, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
             B = max(min(mynbands, b_cap), 1)
             psit_bR = grid.empty(B)

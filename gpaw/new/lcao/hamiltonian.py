@@ -278,31 +278,51 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
 
         V_sMM[0].data += wfs.T_MM.data
 
-        for V_MM in V_sMM:
-            wfs.domain_comm.sum(V_MM.data, 0)
-
+        if wfs.domain_comm.size > 1:
+            # Pack all 4 Pauli matrices into one contiguous buffer so
+            # domain_comm.sum executes a single MPI reduction instead of 4.
+            xp = wfs.xp
+            shape = V_sMM[0].data.shape
+            V_4MM = xp.empty((4,) + shape, dtype=V_sMM[0].data.dtype)
+            for s, V_MM in enumerate(V_sMM):
+                V_4MM[s] = V_MM.data
+            wfs.domain_comm.sum(V_4MM, 0)
             if wfs.domain_comm.rank == 0:
-                if np.issubdtype(wfs.dtype, np.complexfloating):
+                is_cplx = np.issubdtype(wfs.dtype, np.complexfloating)
+                for s, V_MM in enumerate(V_sMM):
+                    V_MM.data[:] = V_4MM[s]
+                    if is_cplx:
+                        V_MM.add_hermitian_conjugate(scale=0.5)
+                    else:
+                        V_MM.tril2full()
+        else:
+            is_cplx = np.issubdtype(wfs.dtype, np.complexfloating)
+            for V_MM in V_sMM:
+                if is_cplx:
                     V_MM.add_hermitian_conjugate(scale=0.5)
                 else:
                     V_MM.tril2full()
 
         _, M = V_sMM[0].shape
         if wfs.band_comm.size == 1:
-            v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
             H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
                             dist=(wfs.band_comm,), xp=wfs.xp)
-            H_sMsM.data[:M, :M] = v_MM + z_MM
-            H_sMsM.data[:M, M:] = x_MM - 1j * y_MM
-            H_sMsM.data[M:, :M] = x_MM + 1j * y_MM
-            H_sMsM.data[M:, M:] = v_MM - z_MM
+            if wfs.domain_comm.rank == 0:
+                v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
+                H_sMsM.data[:M, :M] = v_MM + z_MM
+                H_sMsM.data[:M, M:] = x_MM - 1j * y_MM
+                H_sMsM.data[M:, :M] = x_MM + 1j * y_MM
+                H_sMsM.data[M:, M:] = v_MM - z_MM
+            return H_sMsM
+
+        H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                        dist=(wfs.band_comm, wfs.band_comm.size, 1),
+                        xp=wfs.xp)
+        if wfs.domain_comm.rank != 0:
             return H_sMsM
 
         v_MM, x_MM, y_MM, z_MM = (
             V_MM.gather(broadcast=True).data for V_MM in V_sMM)
-        H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
-                        dist=(wfs.band_comm, wfs.band_comm.size, 1),
-                        xp=wfs.xp)
         r1, r2 = H_sMsM.dist.my_row_range()
         if r1 < M and r2 > 0:
             a1 = max(r1, 0)
@@ -325,10 +345,13 @@ class LCAOHamiltonian(Hamiltonian):
         self.basis = basis
 
     def create_hamiltonian_matrix_calculator(self,
-                                             potential
+                                             potential,
+                                             *,
+                                             kpt_comm=None
                                              ) -> HamiltonianMatrixCalculator:
         V_sxMM = [self.basis.calculate_potential_matrices(vt_R.data,
-                                                          allow_sparse=True)
+                                                          allow_sparse=True,
+                                                          kpt_comm=kpt_comm)
                   for vt_R in potential.vt_sR]
 
         dH_asii = potential.dH_asii
@@ -378,7 +401,9 @@ class LCAOKickHamiltonian(LCAOHamiltonian):
             self.dH_asii[a][:] = dH_ii
 
     def create_hamiltonian_matrix_calculator(self,
-                                             potential
+                                             potential,
+                                             *,
+                                             kpt_comm=None
                                              ) -> HamiltonianMatrixCalculator:
         # The supplied potential is ignored.
         # We are kicking with the potential stored by the init

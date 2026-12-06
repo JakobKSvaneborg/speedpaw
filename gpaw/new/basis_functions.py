@@ -719,7 +719,8 @@ class BasisFunctionCollectionBase(ABC):
     def calculate_potential_matrices(
             self,
             vt_G: np.ndarray | cp.ndarray,
-            allow_sparse: bool = False) -> np.ndarray | cp.ndarray:
+            allow_sparse: bool = False,
+            kpt_comm=None) -> np.ndarray | cp.ndarray:
         """"""
         V_MM = self.calculate_potential_matrix(vt_G)
         return V_MM[np.newaxis]

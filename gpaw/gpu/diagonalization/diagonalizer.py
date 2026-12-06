@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from warnings import warn
 
 import numpy as np
+from scipy.linalg import eigh as scipy_eigh
 
 from gpaw import debug
 from gpaw.gpu import cupy as cp
@@ -137,7 +138,8 @@ class NonDistributedDiagonalizer(GPUDiagonalizer):
             eigvals = cp.empty(inout_matrix.shape[0],
                                dtype=as_real_dtype(inout_matrix.dtype))
 
-        comm.broadcast(eigvals, 0)
+        if comm.size > 1:
+            comm.broadcast(eigvals, 0)
 
         if not needs_redist:
             assert isinstance(eigvecs, Matrix), f'{type(eigvecs)}'
@@ -163,13 +165,12 @@ class CPUPYDiagonalizer(NonDistributedDiagonalizer):
                              options: DiagonalizerOptions
                              ) -> tuple[cp.ndarray, cp.ndarray]:
         """"""
-
-        from scipy.linalg import eigh as scipy_eigh
-
-        eigvals, eigvecs = scipy_eigh(cp.asnumpy(inout_matrix),
-                                      lower=(options.uplo == 'L'),
-                                      check_finite=False,
-                                      overwrite_a=options.inplace)
+        eigvals, eigvecs = scipy_eigh(
+            cp.asnumpy(inout_matrix),
+            lower=(options.uplo == 'L'),
+            check_finite=False,
+            overwrite_a=options.inplace,
+            driver='evx' if inout_matrix.size == 1 else 'evd')
 
         eigvals, eigvecs = cp.asarray(eigvals), cp.asarray(eigvecs)
 

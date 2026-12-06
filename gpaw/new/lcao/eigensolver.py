@@ -5,7 +5,8 @@ from gpaw.gpu import as_np
 from gpaw.new.calculation import DFT
 from gpaw.new.eigensolver import Eigensolver, calculate_weights
 from gpaw.new.energies import DFTEnergies
-from gpaw.new.lcao.hamiltonian import HamiltonianMatrixCalculator
+from gpaw.new.lcao.hamiltonian import (
+    HamiltonianMatrixCalculator, LCAOHamiltonian)
 from gpaw.new.lcao.wave_functions import LCAOWaveFunctions
 
 
@@ -23,8 +24,13 @@ class LCAOEigensolver(Eigensolver):
                 hamiltonian,
                 pot_calc=None,
                 energies=None) -> tuple[float, float, DFTEnergies]:
-        matrix_calculator = hamiltonian.create_hamiltonian_matrix_calculator(
-            potential)
+        if isinstance(hamiltonian, LCAOHamiltonian):
+            matrix_calculator = (
+                hamiltonian.create_hamiltonian_matrix_calculator(
+                    potential, kpt_comm=ibzwfs.kpt_comm))
+        else:
+            matrix_calculator = (
+                hamiltonian.create_hamiltonian_matrix_calculator(potential))
 
         weight_un = calculate_weights(self.converge_bands, ibzwfs)
         eig_error = 0.0
@@ -140,13 +146,20 @@ class LCAOEigensolver(Eigensolver):
 
 def make_sure_we_have_lcao_coefs(dft: DFT) -> None:
     """Calculate C_nM if not already there."""
-    for wfs in dft.ibzwfs:
-        assert isinstance(wfs, LCAOWaveFunctions)
-        if isinstance(wfs.C_nM, MatrixWithNoData):
-            break
+    needs_coefs = any(
+        isinstance(wfs.C_nM, MatrixWithNoData) for wfs in dft.ibzwfs)
+    if dft.ibzwfs.kpt_comm.size > 1:
+        needs_coefs = (
+            dft.ibzwfs.kpt_comm.max_scalar(int(needs_coefs)) > 0)
+    if not needs_coefs:
         return
     hamiltonian = dft.scf_loop.hamiltonian
-    matrix_calculator = hamiltonian.create_hamiltonian_matrix_calculator(
-        dft.potential)
+    if isinstance(hamiltonian, LCAOHamiltonian):
+        matrix_calculator = hamiltonian.create_hamiltonian_matrix_calculator(
+            dft.potential, kpt_comm=dft.ibzwfs.kpt_comm)
+    else:
+        matrix_calculator = hamiltonian.create_hamiltonian_matrix_calculator(
+            dft.potential)
     for wfs in dft.ibzwfs:
+        assert isinstance(wfs, LCAOWaveFunctions)
         dft.scf_loop.eigensolver.iterate1(wfs, None, matrix_calculator)

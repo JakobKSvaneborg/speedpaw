@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
+import weakref
 
 import numpy as np
 
@@ -139,38 +140,48 @@ class PWHamiltonian(Hamiltonian):
         # cache them:
         self.pw_cache: OrderedDict[tuple, tuple[PWDesc, object, object]] = (
             OrderedDict())
+        self._pw_fast_cache: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary())
         self._psit_xG_buf = None
         self._mgga_plan = None
         self._mgga_plan_key = None
         self._mgga_tmp_buf = None
+        self._mgga_out_buf = None
+        self._mgga_pw_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._mgga_pw_fast_cache: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary())
         self._vt_gather_cache: list[tuple[object, tuple, UGArray, object]] = []
+        self._dedtaut_gather_cache: list[
+            tuple[object, tuple, UGArray, object]] = []
 
-    def _gather_vt_cached(self, vt_R: UGArray) -> UGArray:
-        comm = vt_R.desc.comm
+    def _gather_ug_cached(
+            self,
+            ug_R: UGArray,
+            cache: list[tuple[object, tuple, UGArray, object]]) -> UGArray:
+        comm = ug_R.desc.comm
         if comm.size == 1:
-            return vt_R
-        xp = vt_R.xp
+            return ug_R
+        xp = ug_R.xp
         if xp is not np and not cupy_is_fake and hasattr(xp, 'cuda'):
             device_id = int(xp.cuda.Device().id)
         else:
             device_id = 0
-        vt_key = (
+        ug_key = (
             id(xp),
             device_id,
-            tuple(int(s) for s in vt_R.desc.size_c),
-            tuple(int(s) for s in vt_R.desc.parsize_c),
-            tuple(tuple(int(x) for x in d) for d in vt_R.desc.decomp_cp),
-            vt_R.data.dtype)
+            tuple(int(s) for s in ug_R.desc.size_c),
+            tuple(int(s) for s in ug_R.desc.parsize_c),
+            tuple(tuple(int(x) for x in d) for d in ug_R.desc.decomp_cp),
+            ug_R.data.dtype)
         matched_idx = -1
-        vt_data = vt_R.data
-        for idx, (c_comm, c_key, _c_vt, c_local) in enumerate(
-                self._vt_gather_cache):
-            if (c_comm is comm and c_key == vt_key and
-                    c_local.shape == vt_data.shape):
+        ug_data = ug_R.data
+        for idx, (c_comm, c_key, _c_ug, c_local) in enumerate(cache):
+            if (c_comm is comm and c_key == ug_key and
+                    c_local.shape == ug_data.shape):
                 if xp is np:
-                    same = np.array_equal(c_local, vt_data)
+                    same = np.array_equal(c_local, ug_data)
                 else:
-                    same = bool((c_local == vt_data).all())
+                    same = bool((c_local == ug_data).all())
                 if same:
                     matched_idx = idx
                     break
@@ -178,22 +189,50 @@ class PWHamiltonian(Hamiltonian):
         comm.min(state)
         if state[0] >= 0 and state[0] == -state[1]:
             hit_idx = int(state[0])
-            entry = self._vt_gather_cache.pop(hit_idx)
-            self._vt_gather_cache.insert(0, entry)
+            entry = cache.pop(hit_idx)
+            cache.insert(0, entry)
             return entry[2]
-        vt_full = vt_R.gather(broadcast=True)
+        ug_full = ug_R.gather(broadcast=True)
         local_view = None
-        for r, block in enumerate(vt_R.desc.blocks(vt_full.data)):
+        for r, block in enumerate(ug_R.desc.blocks(ug_full.data)):
             if r == comm.rank:
                 local_view = block
                 break
         assert local_view is not None
-        if vt_full.data.nbytes <= 256 * 1024 * 1024:
-            self._vt_gather_cache.insert(
-                0, (comm, vt_key, vt_full, local_view))
-            if len(self._vt_gather_cache) > 2:
-                self._vt_gather_cache.pop()
-        return vt_full
+        if ug_full.data.nbytes <= 256 * 1024 * 1024:
+            cache.insert(0, (comm, ug_key, ug_full, local_view))
+            if len(cache) > 2:
+                cache.pop()
+        return ug_full
+
+    def _gather_vt_cached(self, vt_R: UGArray) -> UGArray:
+        return self._gather_ug_cached(vt_R, self._vt_gather_cache)
+
+    def _get_mgga_pw_data(self, pw: PWDesc, q_shape: tuple[int, ...],
+                          data_dtype, xp):
+        fast = self._mgga_pw_fast_cache.get(pw)
+        if fast is not None and fast[0] == (q_shape, data_dtype, xp):
+            return fast[1]
+        key = (tuple(float(k) for k in pw.kpt_c),
+               float(pw.ecut),
+               pw.dtype,
+               tuple(int(s) for s in q_shape),
+               data_dtype,
+               xp)
+        cached = self._mgga_pw_cache.get(key)
+        if cached is None:
+            pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
+            Q_G = pw_local.indices(q_shape, gpu=(xp is not np))
+            Gplusk1_Gv = pw_local.reciprocal_vectors(xp)
+            iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=data_dtype)
+            cached = (pw_local, Q_G, iG_vG)
+            self._mgga_pw_cache[key] = cached
+            if len(self._mgga_pw_cache) > _PW_CACHE_MAXSIZE:
+                self._mgga_pw_cache.popitem(last=False)
+        else:
+            self._mgga_pw_cache.move_to_end(key)
+        self._mgga_pw_fast_cache[pw] = ((q_shape, data_dtype, xp), cached)
+        return cached
 
     @property
     def plan(self):
@@ -222,23 +261,29 @@ class PWHamiltonian(Hamiltonian):
         plan = self.plan
         tmp_R = plan.tmp_R
         tmp_Q = plan.tmp_Q
-        key = (tuple(float(k) for k in pw.kpt_c),
-               float(pw.ecut),
-               pw.dtype,
-               tuple(int(s) for s in tmp_Q.shape[-3:]))
-        cached = self.pw_cache.get(key)
-        if cached is None:
-            pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
-            e_kin_G = pw_local.ekin_G_xp(
-                xp, as_real_dtype(pw_local.dtype), scale=1.0)
-            Q_G = pw_local.indices(tmp_Q.shape[-3:], gpu=(xp is not np))
-            cached = (pw_local, e_kin_G, Q_G)
-            self.pw_cache[key] = cached
-            if len(self.pw_cache) > _PW_CACHE_MAXSIZE:
-                self.pw_cache.popitem(last=False)
+        q_shape = tmp_Q.shape[-3:]
+        fast = self._pw_fast_cache.get(pw)
+        if fast is not None and fast[0] == q_shape:
+            pw_local, e_kin_G, Q_G = fast[1]
         else:
-            self.pw_cache.move_to_end(key)
-            pw_local, e_kin_G, Q_G = cached
+            key = (tuple(float(k) for k in pw.kpt_c),
+                   float(pw.ecut),
+                   pw.dtype,
+                   tuple(int(s) for s in q_shape))
+            cached = self.pw_cache.get(key)
+            if cached is None:
+                pw_local = pw if pw.comm.size == 1 else pw.new(comm=None)
+                e_kin_G = pw_local.ekin_G_xp(
+                    xp, as_real_dtype(pw_local.dtype), scale=1.0)
+                Q_G = pw_local.indices(q_shape, gpu=(xp is not np))
+                cached = (pw_local, e_kin_G, Q_G)
+                self.pw_cache[key] = cached
+                if len(self.pw_cache) > _PW_CACHE_MAXSIZE:
+                    self.pw_cache.popitem(last=False)
+            else:
+                self.pw_cache.move_to_end(key)
+                pw_local, e_kin_G, Q_G = cached
+            self._pw_fast_cache[pw] = (q_shape, cached)
 
         if (xp is np and isinstance(plan, FFTWPlans) and
                 psit_nG.data.dtype == np.complex128 and
@@ -358,83 +403,115 @@ class PWHamiltonian(Hamiltonian):
                    vt_nG: XArray) -> None:
         pw = psit_nG.desc
         xp = psit_nG.xp
+        if len(psit_nG.mydims) != 1:
+            psit_flat = xp.ascontiguousarray(psit_nG.data).reshape(
+                (-1, pw.myshape[0]))
+            psit_1d = pw.from_data(psit_flat)
+            vt_1d = pw.empty(psit_1d.mydims[0], xp=xp)
+            vt_1d.data[:] = 0.0
+            self.apply_mgga(dedtaut_R, psit_1d, vt_1d)
+            vt_nG.data += vt_1d.data.reshape(vt_nG.data.shape)
+            return
+
         nbands = psit_nG.mydims[0]
         if nbands == 0:
             return
 
-        Gplusk1_Gv = pw.reciprocal_vectors(xp)
-        iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
+        dedtaut_full = self._gather_ug_cached(
+            dedtaut_R, self._dedtaut_gather_cache)
+        grid_local = dedtaut_full.desc.new(comm=None, dtype=pw.dtype)
+        mgga_blocksize = (max(1, self.blocksize) if xp is np
+                          else max(1, self.blocksize // 3))
+        plan_key = (3 * mgga_blocksize, grid_local.dtype,
+                    tuple(int(s) for s in grid_local.size_c), xp)
+        if self._mgga_plan_key != plan_key:
+            self._mgga_plan = grid_local.fft_plans(
+                xp=xp, blocksize=3 * mgga_blocksize, flags=MEASURE)
+            self._mgga_plan_key = plan_key
+        mgga_plan = self._mgga_plan
+        assert mgga_plan is not None
 
-        if pw.comm.size == 1 and dedtaut_R.desc.comm.size == 1:
-            dedtaut_data = dedtaut_R.data
-            grid_local = dedtaut_R.desc.new(comm=None, dtype=pw.dtype)
-            batch_bands = max(1, min(nbands, self.blocksize))
-            plan_key = (3 * batch_bands, grid_local.dtype,
-                        tuple(int(s) for s in grid_local.size_c), xp)
-            if self._mgga_plan_key != plan_key:
-                self._mgga_plan = grid_local.fft_plans(
-                    xp=xp, blocksize=3 * batch_bands, flags=MEASURE)
-                self._mgga_plan_key = plan_key
-            mgga_plan = self._mgga_plan
-            assert mgga_plan is not None
-            Q_G = pw.indices(
-                mgga_plan.tmp_Q.shape[-3:], gpu=(xp is not np))
-            nG = pw.myshape[0]
-            needed = 3 * batch_bands * nG
-            if (self._mgga_tmp_buf is None
-                    or self._mgga_tmp_buf.size < needed
-                    or self._mgga_tmp_buf.dtype != psit_nG.data.dtype):
-                self._mgga_tmp_buf = xp.empty(
-                    needed, dtype=psit_nG.data.dtype)
+        dedtaut_data = dedtaut_full.data
+        if np.isrealobj(dedtaut_data):
+            tmp_rdtype = as_real_dtype(mgga_plan.tmp_R.dtype)
+            if dedtaut_data.dtype != tmp_rdtype:
+                dedtaut_data = dedtaut_data.astype(tmp_rdtype, copy=False)
 
-            for n1 in range(0, nbands, batch_bands):
-                n2 = min(n1 + batch_bands, nbands)
+        pw_local, Q_G, iG_vG = self._get_mgga_pw_data(
+            pw, mgga_plan.tmp_Q.shape[-3:], psit_nG.data.dtype, xp)
+        nG_local = pw_local.myshape[0]
+        needed_tmp = 3 * mgga_blocksize * nG_local
+        if (self._mgga_tmp_buf is None
+                or self._mgga_tmp_buf.size < needed_tmp
+                or self._mgga_tmp_buf.dtype != psit_nG.data.dtype):
+            self._mgga_tmp_buf = xp.empty(
+                needed_tmp, dtype=psit_nG.data.dtype)
+
+        if pw.comm.size == 1:
+            for n1 in range(0, nbands, mgga_blocksize):
+                n2 = min(n1 + mgga_blocksize, nbands)
                 ny = n2 - n1
                 ny3 = 3 * ny
-                tmp_3yG = self._mgga_tmp_buf[:ny3 * nG].reshape((3, ny, nG))
+                tmp_3yG = self._mgga_tmp_buf[:ny3 * nG_local].reshape(
+                    (3, ny, nG_local))
                 xp.multiply(psit_nG.data[n1:n2][None, :, :],
                             iG_vG[:, None, :],
                             tmp_3yG)
-                mgga_plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw)
+                mgga_plan.ifft_sphere(
+                    tmp_3yG.reshape((ny3, nG_local)), pw_local)
                 mgga_plan.tmp_R[:ny3] *= dedtaut_data
                 mgga_plan.fft(ny3)
                 scale = ny3 / mgga_plan.tmp_R[:ny3].size
-                vt_3yG = mgga_plan.tmp_Q[:ny3].reshape((3, ny, -1))[:, :, Q_G]
-                vt_3yG *= -0.5 * scale
+                vt_3yG = mgga_plan.tmp_Q[:ny3].reshape(
+                    (3, ny, -1))[:, :, Q_G]
                 vt_3yG *= iG_vG[:, None, :]
-                vt_nG.data[n1:n2] += vt_3yG.sum(axis=0)
+                vt_nG.data[n1:n2] += (-0.5 * scale) * vt_3yG.sum(axis=0)
             return
 
-        grid_local = dedtaut_R.desc.new(comm=None, dtype=pw.dtype)
-        plan3_key = (3, grid_local.dtype,
-                     tuple(int(s) for s in grid_local.size_c), xp)
-        if self._mgga_plan_key != plan3_key:
-            self._mgga_plan = grid_local.fft_plans(
-                xp=xp, blocksize=3, flags=MEASURE)
-            self._mgga_plan_key = plan3_key
-        plan3 = self._mgga_plan
-        assert plan3 is not None
-        dpsit_3R = dedtaut_R.desc.new(dtype=pw.dtype).empty(3, xp=xp)
-        tmp_3G = pw.empty(3, xp=xp)
-        is_master = dpsit_3R.desc.comm.rank == 0
-        Q_G = (pw.indices(plan3.tmp_Q.shape[-3:], gpu=(xp is not np))
-               if is_master else None)
-        scale = 3.0 / plan3.tmp_R.size
-        for psit_G, vt_G in zips(psit_nG, vt_nG):
-            xp.multiply(psit_G.data[None, :], iG_vG, tmp_3G.data)
-            tmp_3G.ifft(out=dpsit_3R, plan=plan3, periodic=True)
-            dpsit_3R.data *= dedtaut_R.data
-            gathered = dpsit_3R.gather()
-            if is_master:
-                assert gathered is not None
-                plan3.tmp_R[:] = gathered.data
-                plan3.fft(3)
-                coefs_3G = plan3.tmp_Q.reshape((3, -1))[:, Q_G] * scale
-                tmp_3G.scatter_from(coefs_3G)
-            else:
-                tmp_3G.scatter_from(None)
-            tmp_3G.data *= 0.5 * iG_vG
-            vt_G.data -= tmp_3G.data.sum(axis=0)
+        need_x = mgga_blocksize * nG_local
+        if (self._psit_xG_buf is None or
+                self._psit_xG_buf.size < need_x or
+                self._psit_xG_buf.dtype != psit_nG.data.dtype):
+            self._psit_xG_buf = xp.empty(
+                need_x, dtype=psit_nG.data.dtype)
+        psit_xG = pw_local.from_data(
+            self._psit_xG_buf[:need_x].reshape(
+                (mgga_blocksize, nG_local)))
+
+        need_out = psit_nG.data.size
+        if (self._mgga_out_buf is not None and
+                self._mgga_out_buf.size >= need_out and
+                self._mgga_out_buf.dtype == psit_nG.data.dtype):
+            out_buf = self._mgga_out_buf
+        else:
+            out_buf = xp.empty(need_out, dtype=psit_nG.data.dtype)
+            if out_buf.nbytes <= 256 * 1024 * 1024:
+                self._mgga_out_buf = out_buf
+        mgga_out_nG = psit_nG.new(data=out_buf)
+
+        for y, psit_yG in psit_nG.fullshape_iter_by_dims(
+                psit_xG, mgga_out_nG):
+            ny = len(y)
+            if ny == 0:
+                continue
+            ny3 = 3 * ny
+            tmp_3yG = self._mgga_tmp_buf[:ny3 * nG_local].reshape(
+                (3, ny, nG_local))
+            xp.multiply(psit_yG.data[None, :, :],
+                        iG_vG[:, None, :],
+                        tmp_3yG)
+            mgga_plan.ifft_sphere(
+                tmp_3yG.reshape((ny3, nG_local)), pw_local)
+            mgga_plan.tmp_R[:ny3] *= dedtaut_data
+            mgga_plan.fft(ny3)
+            scale = ny3 / mgga_plan.tmp_R[:ny3].size
+            vt_3yG = mgga_plan.tmp_Q[:ny3].reshape(
+                (3, ny, -1))[:, :, Q_G]
+            vt_3yG *= iG_vG[:, None, :]
+            vt_3yG.sum(axis=0, out=psit_yG.data)
+            psit_yG.data *= -0.5 * scale
+
+        vt_nG.data += mgga_out_nG.data
 
     def create_preconditioner(self,
                               blocksize: int,

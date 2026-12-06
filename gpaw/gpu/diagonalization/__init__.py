@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from gpaw.core.matrix import Matrix
 
 
+_NVIDIA_GPU_EIGH_MIN_M = 128
 _CPUPY_DIAGONALIZER = CPUPYDiagonalizer()
 _CUPY_DIAGONALIZER: CuPyDiagonalizer | None = None
 _MAGMA_DIAGONALIZER: MagmaDiagonalizer | None = None
@@ -34,8 +35,8 @@ def suggest_diagonalizer(matrix: Matrix) -> tuple[GPUDiagonalizer,
         return _CPUPY_DIAGONALIZER, options
 
     if not is_hip:
-        # NVIDIA GPU. CuPy calls cuSolver which is typically very fast
-        if matrix_size < 128:
+        # NVIDIA GPU. CuPy calls cuSolver which avoids D2H/H2D round-trips
+        if matrix_size < _NVIDIA_GPU_EIGH_MIN_M:
             return _CPUPY_DIAGONALIZER, options
         if _CUPY_DIAGONALIZER is None:
             _CUPY_DIAGONALIZER = CuPyDiagonalizer()
