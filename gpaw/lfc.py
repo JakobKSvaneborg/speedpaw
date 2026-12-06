@@ -1143,6 +1143,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
     def _update(self, spos_ac):
         sdisp_Wc = super()._update(spos_ac)
         self._x_sparse_cache = {}
+        self._h_cv_c = None
 
         if not self.gamma or self.dtype == complex:
             x_W, sdisp_xc = self.create_displacement_arrays(sdisp_Wc)
@@ -1591,6 +1592,35 @@ class BasisFunctions(LocalizedFunctionsCollection):
             self.pos_Wv,
             Mstart,
             Mstop)
+        return self._reduce_force_F_vM(F_vM, Mstart)
+
+    def calculate_force_contribution_x(self, vt_G, rho_pos_xMM, rho_neg_xMM):
+        """Calculate potential force contribution from k-summed rho_xMM."""
+        if self.gamma and self.dtype == float:
+            assert rho_pos_xMM.shape[0] == 1
+            return self.calculate_force_contribution(vt_G, rho_pos_xMM[0], -1)
+        vt_G = np.ascontiguousarray(as_np(vt_G), dtype=float)
+        rho_pos_xMM = np.ascontiguousarray(as_np(rho_pos_xMM), dtype=float)
+        rho_neg_xMM = np.ascontiguousarray(as_np(rho_neg_xMM), dtype=float)
+        assert np.all(vt_G.shape == self.gd.n_c)
+        cspline_M, h_cv = self._get_force_spline_and_h()
+        gd = self.gd
+        Mstart = self.Mstart
+        Mstop = self.Mstop
+        F_vM = np.zeros((3, Mstop - Mstart))
+        assert self.Mmax == rho_pos_xMM.shape[2]
+        assert Mstop - Mstart == rho_pos_xMM.shape[1]
+        x_map = getattr(self, '_x_map', None)
+        if x_map is not None:
+            self.lfc.calculate_potential_matrix_force_contribution_x(
+                vt_G, rho_pos_xMM, rho_neg_xMM, F_vM,
+                self.x_W, h_cv, gd.n_c, cspline_M, gd.beg_c,
+                self.pos_Wv, Mstart, Mstop, x_map)
+        else:
+            self.lfc.calculate_potential_matrix_force_contribution_x(
+                vt_G, rho_pos_xMM, rho_neg_xMM, F_vM,
+                self.x_W, h_cv, gd.n_c, cspline_M, gd.beg_c,
+                self.pos_Wv, Mstart, Mstop)
         return self._reduce_force_F_vM(F_vM, Mstart)
 
 

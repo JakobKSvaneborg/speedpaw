@@ -162,7 +162,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                         nz_idx = nz_entry[1]
                     else:
                         nz_idx = np.flatnonzero(
-                            np.any(V_xMM[1:] != 0.0, axis=(1, 2)))
+                            np.any(as_np(V_xMM[1:]) != 0.0, axis=(1, 2)))
                 if V_MM.xp is np:
                     if V_xN is not None:
                         P_2x = np.empty((2, len(phase_x)), dtype=float)
@@ -191,18 +191,41 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                             V_MM.data.imag += res_2N[1]
                 else:
                     xp = V_MM.xp
-                    V_MM.data[:] = xp.asarray(data)
+                    data_xp = xp.asarray(data)
                     if V_xN is not None:
                         P_2x = np.empty((2, len(phase_x)), dtype=float)
                         P_2x[0] = 2.0 * phase_x.real
                         P_2x[1] = 2.0 * phase_x.imag
                         res_2N = (xp.asarray(P_2x) @ xp.asarray(V_xN)).reshape(
                             (2, myM, M))
-                        V_MM.data += res_2N[0] + 1j * res_2N[1]
+                        V_MM.data.real[:] = data_xp + res_2N[0]
+                        V_MM.data.imag[:] = res_2N[1]
                     else:
+                        V_MM.data.real[:] = data_xp
+                        V_MM.data.imag[:] = 0.0
                         V_rest = V_xMM[1:]
-                        for idx_c, ph in zip(nz_idx, phase_x):
-                            V_MM.data += (2.0 * ph) * xp.asarray(V_rest[idx_c])
+                        row_bytes = max(1, myM * M * V_rest.itemsize)
+                        chunk_x = max(1, (32 * 1024 * 1024) // row_bytes)
+                        for i0 in range(0, len(nz_idx), chunk_x):
+                            sl = slice(i0, min(i0 + chunk_x, len(nz_idx)))
+                            idx_c = nz_idx[sl]
+                            ph_c = phase_x[sl]
+                            P_2c = np.empty((2, len(idx_c)), dtype=float)
+                            P_2c[0] = 2.0 * ph_c.real
+                            P_2c[1] = 2.0 * ph_c.imag
+                            if cupy_is_fake:
+                                V_cN = xp.asarray(
+                                    np.ascontiguousarray(
+                                        V_rest._data[idx_c]).reshape(
+                                            len(idx_c), -1))
+                            else:
+                                V_cN = xp.ascontiguousarray(
+                                    V_rest[xp.asarray(idx_c)]).reshape(
+                                        len(idx_c), -1)
+                            res_2N = (xp.asarray(P_2c) @ V_cN).reshape(
+                                (2, myM, M))
+                            V_MM.data.real += res_2N[0]
+                            V_MM.data.imag += res_2N[1]
             else:
                 V_MM.data.real[:] = V_MM.xp.asarray(data)
                 V_MM.data.imag[:] = 0.0

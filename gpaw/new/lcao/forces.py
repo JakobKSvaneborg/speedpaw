@@ -233,6 +233,7 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
         rhoT_MM = as_np(wfs.calculate_density_matrix(transposed=True))
         erhoT_MM = as_np(
             wfs.calculate_density_matrix(transposed=True, eigs=True))
+        dH_asii_cpu = potential.dH_asii.to_cpu()
         if wfs.ncomponents == 4:
             if wfs.band_comm.size > 1:
                 rhoT_full = Matrix(
@@ -271,22 +272,9 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
                 add_pot_term(potential.vt_sR[s], wfs.basis, q, rhoT_s, F_av)
             add_den_mat_term(erhoT_ovl, dThetadR_vMM[:, m1:m2], F_av, indices,
                              mya, my_row_range)
-            for a, dPdR_vMi in dPdR_avMi.items():
-                dO_ii = setups[a].dO_ii
-                if is_sparse_p:
-                    P_Mi, col_idx = wfs.P_aMi.get_sparse(a)
-                    col_idx = as_np(col_idx)
-                else:
-                    P_Mi = wfs.P_aMi[a]
-                    col_idx = None
-                add_den_mat_paw_term(a, dO_ii, P_Mi, dPdR_vMi, erhoT_ovl,
-                                     indices, F_av, my_row_range,
-                                     col_idx=col_idx)
-                for s, rhoT_s in spin_rho_pairs:
-                    dH_ii = potential.dH_asii[a][s]
-                    add_atomic_density_term(a, dH_ii, P_Mi, dPdR_vMi, rhoT_s,
-                                            indices, F_av, my_row_range,
-                                            col_idx=col_idx)
+            _add_paw_terms_cached(
+                wfs, setups, dH_asii_cpu, dPdR_avMi, erhoT_ovl,
+                spin_rho_pairs, indices, F_av, my_row_range, is_sparse_p)
             return
 
         # Non-collinear streaming fallback (ncomponents == 4)
@@ -352,7 +340,7 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
                     dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
                     net_mi = erhoP_mi @ dO_ii.T
                     for s, rhoP_mi in rhoP_s_mi:
-                        dH_ii = as_np(potential.dH_asii[b][s]).astype(
+                        dH_ii = as_np(dH_asii_cpu[b][s]).astype(
                             dtype, copy=False)
                         net_mi -= rhoP_mi @ dH_ii.T
                     for a in a1a2.get_neighbors(b):
@@ -382,7 +370,7 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
                     dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
                     net_mi = erhoP_mI[:, I1:I2] @ dO_ii.T
                     for s, rhoP_mI in rhoP_s_mI:
-                        dH_ii = as_np(potential.dH_asii[b][s]).astype(
+                        dH_ii = as_np(dH_asii_cpu[b][s]).astype(
                             dtype, copy=False)
                         net_mi -= rhoP_mI[:, I1:I2] @ dH_ii.T
                     for a in a1a2.get_neighbors(b):
@@ -573,6 +561,223 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
                     F_av[b] += dE_v
 
 
+def _einsum_vmm_real(A_vmm: np.ndarray, B_mm: np.ndarray) -> np.ndarray:
+    """Compute Re(sum_{m,M} A_vmm[:, m, M] * B_mm[m, M]) for (3, m, M)."""
+    if A_vmm.size == 0 or B_mm.size == 0:
+        return np.zeros(3, dtype=float)
+    if A_vmm.shape == (3, *B_mm.shape) and A_vmm.flags.c_contiguous:
+        if not np.iscomplexobj(A_vmm):
+            A_2d = A_vmm.reshape(3, -1)
+            B_1d = np.ascontiguousarray(B_mm.real).ravel()
+            return A_2d @ B_1d
+        if not np.iscomplexobj(B_mm):
+            B_1d = np.ascontiguousarray(B_mm).ravel()
+            return np.ascontiguousarray(A_vmm.real).reshape(3, -1) @ B_1d
+        return (A_vmm.reshape(3, -1) @ B_mm.reshape(-1)).real
+    return np.einsum('vmM, mM -> v', A_vmm, B_mm).real
+
+
+def _add_paw_terms_cached(wfs: LCAOWaveFunctions,
+                          setups,
+                          dH_asii_cpu,
+                          dPdR_avMi: dict[int, Array3D],
+                          erhoT_ovl: np.ndarray,
+                          spin_rho_pairs: list[tuple[int, np.ndarray]],
+                          indices: list[tuple[int, int, int]],
+                          F_av: Array2D,
+                          my_row_range: tuple[int, int],
+                          is_sparse_p: bool) -> None:
+    """Batch PAW overlap and atomic-density force terms across local atoms."""
+    m1, m2 = my_row_range
+    if m2 <= m1 or not dPdR_avMi:
+        return
+
+    if is_sparse_p:
+        for b, dPdR_vMi in dPdR_avMi.items():
+            P_Mi, col_idx = wfs.P_aMi.get_sparse(b)
+            col_idx = as_np(col_idx)
+            if len(col_idx) == 0:
+                continue
+            P_conj = as_np(P_Mi).conj()
+            dtype = P_conj.dtype
+            erho_loc = erhoT_ovl[:, col_idx].astype(dtype, copy=False)
+            net_mi = (erho_loc @ P_conj) @ setups[b].dO_ii.astype(
+                dtype, copy=False).T
+            for s, rhoT_s in spin_rho_pairs:
+                rho_loc = rhoT_s[:, col_idx].astype(dtype, copy=False)
+                dH_ii = as_np(dH_asii_cpu[b][s]).astype(dtype, copy=False)
+                net_mi -= (rho_loc @ P_conj) @ dH_ii.T
+            ZE_vM = np.einsum('vmi, mi -> vm',
+                              dPdR_vMi[:, m1:m2], net_mi).real
+            for a, M1, M2 in indices:
+                if M2 > m1 and M1 < m2:
+                    am1 = max(M1, m1) - m1
+                    am2 = min(M2, m2) - m1
+                    dE_v = 2 * ZE_vM[:, am1:am2].sum(axis=1)
+                    F_av[a] -= dE_v
+                    F_av[b] += dE_v
+        return
+
+    if wfs.P_aMi.data.size == 0:
+        return
+    P_aMi_conj = as_np(wfs.P_aMi.data).conj()
+    dtype = P_aMi_conj.dtype
+    erhoP_mI = erhoT_ovl.astype(dtype, copy=False) @ P_aMi_conj
+    rhoP_s_mI = [(s, rhoT_s.astype(dtype, copy=False) @ P_aMi_conj)
+                 for s, rhoT_s in spin_rho_pairs]
+    my_i_range = {b: (I1, I2) for b, I1, I2 in wfs.P_aMi.layout.myindices}
+
+    for b, dPdR_vMi in dPdR_avMi.items():
+        if b in my_i_range:
+            I1, I2 = my_i_range[b]
+            dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+            net_mi = erhoP_mI[:, I1:I2] @ dO_ii.T
+            for s, rhoP_mI in rhoP_s_mI:
+                dH_ii = as_np(dH_asii_cpu[b][s]).astype(dtype, copy=False)
+                net_mi -= rhoP_mI[:, I1:I2] @ dH_ii.T
+        else:
+            P_conj = as_np(wfs.P_aMi[b]).conj()
+            dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+            net_mi = (erhoT_ovl.astype(dtype, copy=False) @ P_conj) @ dO_ii.T
+            for s, rhoT_s in spin_rho_pairs:
+                dH_ii = as_np(dH_asii_cpu[b][s]).astype(dtype, copy=False)
+                net_mi -= (
+                    rhoT_s.astype(dtype, copy=False) @ P_conj) @ dH_ii.T
+        ZE_vM = np.einsum('vmi, mi -> vm', dPdR_vMi[:, m1:m2], net_mi).real
+        for a, M1, M2 in indices:
+            if M2 > m1 and M1 < m2:
+                am1 = max(M1, m1) - m1
+                am2 = min(M2, m2) - m1
+                dE_v = 2 * ZE_vM[:, am1:am2].sum(axis=1)
+                F_av[a] -= dE_v
+                F_av[b] += dE_v
+
+
+def add_force_contributions_ibz(ibzwfs,
+                                potential: Potential,
+                                F_av: Array2D) -> None:
+    """Compute local k-point/spin force contributions across ibzwfs."""
+    wfs_list = list(ibzwfs)
+    if not wfs_list:
+        return
+
+    wfs0 = wfs_list[0]
+    nao = wfs0.tci_derivatives.nao
+    nq = wfs0.tci_derivatives.manytci.nq
+    setups = wfs0.setups
+    nI = sum(setup.ni for setup in setups)
+    itemsize = 16 if np.issubdtype(wfs0.dtype, np.complexfloating) else 8
+    est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
+    if wfs0.ncomponents == 4 or est_bytes > _MAX_TCI_CACHE_BYTES:
+        for wfs in wfs_list:
+            add_force_contributions(wfs, potential, F_av)
+        return
+
+    import gpaw.lfc as lfc_mod
+
+    basis = wfs0.basis
+    indices = []
+    M1 = 0
+    for a, sphere in enumerate(basis.sphere_a):
+        M2 = M1 + sphere.Mmax
+        indices.append((a, M1, M2))
+        M1 = M2
+
+    dH_asii_cpu = potential.dH_asii.to_cpu()
+    vt_cpu_by_s: dict[int, np.ndarray] = {}
+
+    wfs_by_spin: dict[int, list[LCAOWaveFunctions]] = {}
+    for wfs in wfs_list:
+        wfs_by_spin.setdefault(wfs.spin, []).append(wfs)
+
+    Mloc = basis.Mstop - basis.Mstart
+    Mmax = basis.Mmax
+    sdisp_xc = getattr(basis, 'sdisp_xc', None)
+    can_pot_x = (
+        sdisp_xc is not None and
+        hasattr(basis, 'calculate_force_contribution_x') and
+        not (getattr(basis, 'gamma', True) and
+             getattr(basis, 'dtype', float) == float) and
+        len(sdisp_xc) > 0 and
+        max(0, len(sdisp_xc) - 1) * Mloc * Mmax * 8 <=
+        lfc_mod._MAX_DENSE_VXMM_BYTES)
+    row_bytes = max(1, Mloc * Mmax * 8)
+    chunk_x = max(1, (16 * 1024 * 1024) // row_bytes)
+
+    for s, spin_wfs in wfs_by_spin.items():
+        if s not in vt_cpu_by_s:
+            vt_cpu_by_s[s] = np.ascontiguousarray(
+                as_np(potential.vt_sR[s].data))
+        vt_cpu = vt_cpu_by_s[s]
+        batch_pot = can_pot_x and (len(spin_wfs) > 1 or Mmax <= 320)
+        if batch_pot and Mloc > 0 and Mmax > 0:
+            n_x = len(sdisp_xc)
+            C_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
+            S_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
+            has_complex = False
+        else:
+            C_xMM = S_xMM = None
+            has_complex = False
+
+        for wfs in spin_wfs:
+            my_row_range = wfs.T_MM.dist.my_row_range()
+            m1, m2 = my_row_range
+            tci_deriv = wfs.tci_derivatives
+            q = wfs.q
+            mya = set(wfs.atomdist.indices)
+            is_sparse_p = isinstance(wfs.P_aMi, SparseAtomProjectors)
+
+            rhoT_MM = as_np(wfs.calculate_density_matrix(transposed=True))
+            erhoT_MM = as_np(
+                wfs.calculate_density_matrix(transposed=True, eigs=True))
+
+            dThetadR_vMM, dTdR_vMM, dPdR_avMi = (
+                tci_deriv.calculate_derivatives(q))
+            add_kinetic_term(rhoT_MM, dTdR_vMM[:, m1:m2], F_av, indices, mya,
+                             my_row_range)
+            add_den_mat_term(erhoT_MM, dThetadR_vMM[:, m1:m2], F_av, indices,
+                             mya, my_row_range)
+            _add_paw_terms_cached(
+                wfs, setups, dH_asii_cpu, dPdR_avMi, erhoT_MM,
+                [(s, rhoT_MM)], indices, F_av, my_row_range, is_sparse_p)
+
+            if batch_pot:
+                if Mloc > 0 and Mmax > 0:
+                    phases_x = np.exp(2j * np.pi * (sdisp_xc @ wfs.kpt_c))
+                    P_cos = np.ascontiguousarray(phases_x.real[:, None])
+                    rho_re = np.ascontiguousarray(rhoT_MM.real).reshape(1, -1)
+                    for x0 in range(0, len(sdisp_xc), chunk_x):
+                        x1 = min(x0 + chunk_x, len(sdisp_xc))
+                        C_xMM[x0:x1].reshape(x1 - x0, -1)[:] += (
+                            P_cos[x0:x1] @ rho_re)
+                    if np.iscomplexobj(rhoT_MM):
+                        has_complex = True
+                        P_sin = np.ascontiguousarray(phases_x.imag[:, None])
+                        rho_im = np.ascontiguousarray(
+                            rhoT_MM.imag).reshape(1, -1)
+                        for x0 in range(0, len(sdisp_xc), chunk_x):
+                            x1 = min(x0 + chunk_x, len(sdisp_xc))
+                            S_xMM[x0:x1].reshape(x1 - x0, -1)[:] += (
+                                P_sin[x0:x1] @ rho_im)
+            else:
+                F_av += wfs.basis.calculate_force_contribution(
+                    vt_cpu, rhoT_MM, q)
+
+        if batch_pot and Mloc > 0 and Mmax > 0:
+            if not has_complex:
+                del S_xMM
+                F_av += basis.calculate_force_contribution_x(
+                    vt_cpu, C_xMM, C_xMM)
+                del C_xMM
+            else:
+                rho_pos_xMM = C_xMM - S_xMM
+                S_xMM += C_xMM  # S_xMM is now rho_neg = C + S
+                del C_xMM
+                F_av += basis.calculate_force_contribution_x(
+                    vt_cpu, rho_pos_xMM, S_xMM)
+                del rho_pos_xMM, S_xMM
+
+
 def add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range):
     """Calculate Kinetic energy term in LCAO
 
@@ -591,9 +796,8 @@ def add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range):
         if a in mya and M2 > my_row_range[0] and M1 < my_row_range[1]:
             m1 = max(M1, my_row_range[0]) - my_row_range[0]
             m2 = min(M2, my_row_range[1]) - my_row_range[0]
-            F_av[a, :] += 2 * np.einsum('vmM, mM -> v',
-                                        dTdR_vMM[:, m1:m2],
-                                        rhoT_MM[m1:m2]).real
+            F_av[a, :] += 2 * _einsum_vmm_real(
+                dTdR_vMM[:, m1:m2], rhoT_MM[m1:m2])
 
 
 def add_pot_term(vt_R: UGArray,
@@ -632,9 +836,8 @@ def add_den_mat_term(erhoT_MM, dThetadR_vMM, F_av, indices, mya, my_row_range):
         if a in mya and M2 > my_row_range[0] and M1 < my_row_range[1]:
             m1 = max(M1, my_row_range[0]) - my_row_range[0]
             m2 = min(M2, my_row_range[1]) - my_row_range[0]
-            F_av[a, :] -= 2 * np.einsum('vmM, mM -> v',
-                                        dThetadR_vMM[:, m1:m2],
-                                        erhoT_MM[m1:m2]).real
+            F_av[a, :] -= 2 * _einsum_vmm_real(
+                dThetadR_vMM[:, m1:m2], erhoT_MM[m1:m2])
 
 
 def add_den_mat_paw_term(b, dO_ii, P_Mi, dPdR_vMi, erhoT_MM,
