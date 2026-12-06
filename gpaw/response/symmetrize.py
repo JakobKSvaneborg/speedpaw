@@ -1,5 +1,6 @@
 import numpy as np
 
+import gpaw.cgpaw as cgpaw
 from gpaw.cgpaw import GG_shuffle
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.symmetry import QSymmetries
@@ -33,10 +34,21 @@ class BodySymmetryOperators:
         self.G_sG = initialize_G_maps(symmetries, qpd)
         self.sign_s = symmetries.sign_s
         self.nsym = len(symmetries)
+        self._G_sG_i32 = np.ascontiguousarray(self.G_sG, dtype=np.int32)
+        self._sign_s_i32 = np.ascontiguousarray(self.sign_s, dtype=np.int32)
 
     def symmetrize_wGG(self, A_wGG):
         """Symmetrize an array in GG'."""
         if len(A_wGG) == 0 or (self.nsym == 1 and self.sign_s[0] == 1):
+            return
+        batch_fn = getattr(cgpaw, 'symmetrize_wGG_batch', None)
+        if (batch_fn is not None
+                and isinstance(A_wGG, np.ndarray)
+                and A_wGG.ndim == 3
+                and A_wGG.dtype == np.complex128
+                and A_wGG.flags.c_contiguous
+                and A_wGG.flags.writeable):
+            batch_fn(A_wGG, self._G_sG_i32, self._sign_s_i32)
             return
         tmp_GG = np.empty_like(A_wGG[0], order='C')
         inv_nsym = 1.0 / self.nsym
@@ -124,9 +136,8 @@ def initialize_v_maps(symmetries: QSymmetries,
 def initialize_G_maps(symmetries: QSymmetries, qpd: SingleQPWDescriptor):
     """Calculate the Gvector mappings."""
     assert np.allclose(symmetries.q_c, qpd.q_c)
-    B_cv = 2.0 * np.pi * qpd.gd.icell_cv
     G_Gv = qpd.get_reciprocal_vectors(add_q=False)
-    G_Gc = np.dot(G_Gv, np.linalg.inv(B_cv))
+    G_Gc = np.dot(G_Gv, qpd.gd.cell_cv.T / (2.0 * np.pi))
     Q_G = qpd.Q_qG[0]
 
     nQ = int(np.prod(qpd.gd.N_c))

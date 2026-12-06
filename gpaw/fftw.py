@@ -23,10 +23,12 @@ ESTIMATE = 64
 MEASURE = 0
 PATIENT = 32
 EXHAUSTIVE = 8
+WISDOM_ONLY = 2097152
 
 _MAX_PLAN_CACHE = 16
 _MAX_STRONG_PLAN_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_PLAN_BYTES = 128 * 1024 * 1024
+_MAX_WISDOM_BYTES = 4 * 1024 * 1024
 _MAX_CUFFT_PLAN_CACHE = 64
 _MAX_CUFFT_PLAN_CACHE_BYTES = 256 * 1024 * 1024
 _plan_cache: OrderedDict[tuple, FFTPlans] = OrderedDict()
@@ -69,6 +71,27 @@ def clear_plan_cache() -> None:
 def have_fftw() -> bool:
     """Did we compile with FFTW?"""
     return hasattr(cgpaw, 'FFTWPlan')
+
+
+def export_wisdom() -> str:
+    """Export current in-process FFTW wisdom as a string."""
+    fn = getattr(cgpaw, 'FFTWExportWisdom', None)
+    if fn is None:
+        return ''
+    with _plan_cache_lock:
+        return fn()
+
+
+def import_wisdom(wisdom: str, *,
+                  max_bytes: int = _MAX_WISDOM_BYTES) -> bool:
+    """Import FFTW wisdom string subject to a size cap."""
+    fn = getattr(cgpaw, 'FFTWImportWisdom', None)
+    if fn is None or not isinstance(wisdom, str) or not wisdom:
+        return False
+    if len(wisdom.encode('utf-8')) > max_bytes:
+        return False
+    with _plan_cache_lock:
+        return bool(fn(wisdom))
 
 
 def check_fft_size(n: int, factors=[2, 3, 5, 7]) -> bool:
@@ -136,7 +159,8 @@ def create_plans(size_c: IntVector,
         npts = norm_size[0] * norm_size[1] * norm_size[2]
         if FFTWPlans._overwrite_flags is not None:
             effective_flags = FFTWPlans._overwrite_flags
-        elif flags == MEASURE and npts <= 4096:
+        elif flags == MEASURE and (
+                npts <= 4096 or (blocksize is None and npts <= 16384)):
             effective_flags = ESTIMATE
         else:
             effective_flags = flags
@@ -146,7 +170,20 @@ def create_plans(size_c: IntVector,
     tid = threading.get_ident()
     dev = (int(xp.cuda.runtime.getDevice())
            if (xp is not np and xp is not cpupy and not cupy_is_fake) else 0)
-    key = (norm_size, norm_dtype, effective_flags, xp, dev, tid, blocksize)
+    key = (norm_size, norm_dtype, flags, effective_flags,
+           xp, dev, tid, blocksize)
+
+    def _insert_strong(k, p, nb: int) -> None:
+        global _plan_cache_bytes
+        while (_plan_cache and
+               (len(_plan_cache) >= _MAX_PLAN_CACHE or
+                _plan_cache_bytes + nb > _MAX_TOTAL_PLAN_BYTES)):
+            ev_key, evicted = _plan_cache.popitem(last=False)
+            _plan_cache_bytes = max(
+                0, _plan_cache_bytes - int(evicted.tmp_Q.nbytes))
+            _weak_plan_cache[ev_key] = evicted
+        _plan_cache[k] = p
+        _plan_cache_bytes += nb
 
     with _plan_cache_lock:
         plan = _plan_cache.get(key)
@@ -155,6 +192,10 @@ def create_plans(size_c: IntVector,
             return plan
         plan = _weak_plan_cache.get(key)
         if plan is not None:
+            nbytes = int(plan.tmp_Q.nbytes)
+            if (isinstance(plan, (FFTWPlans, CuPyFFTPlans)) and
+                    nbytes <= _MAX_STRONG_PLAN_BYTES):
+                _insert_strong(key, plan, nbytes)
             return plan
 
         # Create new plan while holding lock so FFTW planner calls are
@@ -170,14 +211,7 @@ def create_plans(size_c: IntVector,
         nbytes = int(plan.tmp_Q.nbytes)
         if (isinstance(plan, (FFTWPlans, CuPyFFTPlans)) and
                 nbytes <= _MAX_STRONG_PLAN_BYTES):
-            while (_plan_cache and
-                   (len(_plan_cache) >= _MAX_PLAN_CACHE or
-                    _plan_cache_bytes + nbytes > _MAX_TOTAL_PLAN_BYTES)):
-                _, evicted = _plan_cache.popitem(last=False)
-                _plan_cache_bytes = max(
-                    0, _plan_cache_bytes - int(evicted.tmp_Q.nbytes))
-            _plan_cache[key] = plan
-            _plan_cache_bytes += nbytes
+            _insert_strong(key, plan, nbytes)
         else:
             _weak_plan_cache[key] = plan
         return plan
@@ -288,46 +322,111 @@ class FFTWPlans(FFTPlans):
         if self._overwrite_flags is not None:
             flags = self._overwrite_flags
         self._flags = flags
-        self._subplans: dict[int, tuple[int, int]] = {}
+        self._fftplan: int | None = None
+        self._ifftplan: int | None = None
+        self._subplans_fft: dict[int, int] = {}
+        self._subplans_ifft: dict[int, int] = {}
 
         assert self.tmp_R.dtype != np.complex64
         assert self.tmp_R.dtype != np.float32
-        self._fftplan = cgpaw.FFTWPlan(self.tmp_R, self.tmp_Q, -1, flags)
-        self._ifftplan = cgpaw.FFTWPlan(self.tmp_Q, self.tmp_R, 1, flags)
+
+    def _ensure_fftplan(self, preserve_buffers: bool = True) -> int:
+        plan = self._fftplan
+        if plan is None:
+            with _plan_cache_lock:
+                plan = self._fftplan
+                if plan is None:
+                    saved = None
+                    if preserve_buffers and not (self._flags & ESTIMATE):
+                        saved = self.tmp_R.copy()
+                    plan = cgpaw.FFTWPlan(
+                        self.tmp_R, self.tmp_Q, -1, self._flags)
+                    if saved is not None:
+                        self.tmp_R[:] = saved
+                    if not plan:
+                        raise RuntimeError(
+                            'FFTW failed to create forward plan.')
+                    self._fftplan = plan
+        return plan
+
+    def _ensure_ifftplan(self, preserve_buffers: bool = True) -> int:
+        plan = self._ifftplan
+        if plan is None:
+            with _plan_cache_lock:
+                plan = self._ifftplan
+                if plan is None:
+                    saved = None
+                    if preserve_buffers and not (self._flags & ESTIMATE):
+                        saved = self.tmp_Q.copy()
+                    plan = cgpaw.FFTWPlan(
+                        self.tmp_Q, self.tmp_R, 1, self._flags)
+                    if saved is not None:
+                        self.tmp_Q[:] = saved
+                    if not plan:
+                        raise RuntimeError(
+                            'FFTW failed to create inverse plan.')
+                    self._ifftplan = plan
+        return plan
+
+    def _get_subplan_fft(self, n: int) -> int:
+        plan = self._subplans_fft.get(n)
+        if plan is None:
+            assert self.blocksize is not None and 0 < n < self.blocksize
+            with _plan_cache_lock:
+                plan = self._subplans_fft.get(n)
+                if plan is None:
+                    # FFTW_ESTIMATE does not overwrite input/output arrays.
+                    plan = cgpaw.FFTWPlan(
+                        self.tmp_R[:n], self.tmp_Q[:n], -1, ESTIMATE)
+                    if not plan:
+                        raise RuntimeError(
+                            'FFTW failed to create forward subplan.')
+                    self._subplans_fft[n] = plan
+        return plan
+
+    def _get_subplan_ifft(self, n: int) -> int:
+        plan = self._subplans_ifft.get(n)
+        if plan is None:
+            assert self.blocksize is not None and 0 < n < self.blocksize
+            with _plan_cache_lock:
+                plan = self._subplans_ifft.get(n)
+                if plan is None:
+                    # FFTW_ESTIMATE does not overwrite input/output arrays.
+                    plan = cgpaw.FFTWPlan(
+                        self.tmp_Q[:n], self.tmp_R[:n], 1, ESTIMATE)
+                    if not plan:
+                        raise RuntimeError(
+                            'FFTW failed to create inverse subplan.')
+                    self._subplans_ifft[n] = plan
+        return plan
 
     def _get_subplan(self, n: int) -> tuple[int, int]:
-        plans = self._subplans.get(n)
-        if plans is None:
-            assert self.blocksize is not None and 0 < n < self.blocksize
-            saved_R = self.tmp_R[:n].copy()
-            saved_Q = self.tmp_Q[:n].copy()
-            fftplan = cgpaw.FFTWPlan(self.tmp_R[:n], self.tmp_Q[:n],
-                                     -1, ESTIMATE)
-            ifftplan = cgpaw.FFTWPlan(self.tmp_Q[:n], self.tmp_R[:n],
-                                      1, ESTIMATE)
-            self.tmp_R[:n] = saved_R
-            self.tmp_Q[:n] = saved_Q
-            plans = (fftplan, ifftplan)
-            self._subplans[n] = plans
-        return plans
+        return (self._get_subplan_fft(n), self._get_subplan_ifft(n))
 
     def fft(self, n: int | None = None):
         if n is None or self.blocksize is None or n == self.blocksize:
-            cgpaw.FFTWExecute(self._fftplan)
+            plan = self._fftplan
+            if plan is None:
+                plan = self._ensure_fftplan(preserve_buffers=True)
+            cgpaw.FFTWExecute(plan)
         else:
-            cgpaw.FFTWExecute(self._get_subplan(n)[0])
+            cgpaw.FFTWExecute(self._get_subplan_fft(n))
 
     def ifft(self, n: int | None = None):
         if n is None or self.blocksize is None or n == self.blocksize:
-            cgpaw.FFTWExecute(self._ifftplan)
+            plan = self._ifftplan
+            if plan is None:
+                plan = self._ensure_ifftplan(preserve_buffers=True)
+            cgpaw.FFTWExecute(plan)
         else:
-            cgpaw.FFTWExecute(self._get_subplan(n)[1])
+            cgpaw.FFTWExecute(self._get_subplan_ifft(n))
 
     def apply_local_potential(self, psit_bG, out_bG, Q_G, ekin_G, vt_R,
                               is_real: bool, batched: bool = False) -> None:
         if not batched or psit_bG.ndim != 2:
             if self.blocksize is None or self.blocksize == 1:
-                fftplan, ifftplan = self._fftplan, self._ifftplan
+                fftplan = self._ensure_fftplan(preserve_buffers=False)
+                ifftplan = self._ensure_ifftplan(preserve_buffers=False)
             else:
                 fftplan, ifftplan = self._get_subplan(1)
             cgpaw.FFTWExecute(ifftplan, fftplan, psit_bG, out_bG, Q_G, ekin_G,
@@ -338,7 +437,9 @@ class FFTWPlans(FFTPlans):
         if ny == 0:
             return
         if self.blocksize is None or self.blocksize == 1:
-            cgpaw.FFTWExecute(self._ifftplan, self._fftplan,
+            fftplan = self._ensure_fftplan(preserve_buffers=False)
+            ifftplan = self._ensure_ifftplan(preserve_buffers=False)
+            cgpaw.FFTWExecute(ifftplan, fftplan,
                               psit_bG, out_bG, Q_G, ekin_G,
                               vt_R, self.tmp_Q, int(is_real), 0)
             return
@@ -350,7 +451,8 @@ class FFTWPlans(FFTPlans):
                     vt_R, is_real, batched=True)
             return
         if ny == self.blocksize:
-            fftplan, ifftplan = self._fftplan, self._ifftplan
+            fftplan = self._ensure_fftplan(preserve_buffers=False)
+            ifftplan = self._ensure_ifftplan(preserve_buffers=False)
         else:
             fftplan, ifftplan = self._get_subplan(ny)
         cgpaw.FFTWExecute(ifftplan, fftplan, psit_bG, out_bG, Q_G, ekin_G,
@@ -360,9 +462,9 @@ class FFTWPlans(FFTPlans):
                    is_real: bool, batched: bool = False) -> None:
         if not batched or a_bG.ndim != 2:
             if self.blocksize is None or self.blocksize == 1:
-                ifftplan = self._ifftplan
+                ifftplan = self._ensure_ifftplan(preserve_buffers=False)
             else:
-                ifftplan = self._get_subplan(1)[1]
+                ifftplan = self._get_subplan_ifft(1)
             cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q, out_R,
                               int(is_real), 0)
             return
@@ -371,7 +473,8 @@ class FFTWPlans(FFTPlans):
         if ny == 0:
             return
         if self.blocksize is None or self.blocksize == 1:
-            cgpaw.FFTWExecute(self._ifftplan, a_bG, Q_G, weights, self.tmp_Q,
+            ifftplan = self._ensure_ifftplan(preserve_buffers=False)
+            cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q,
                               out_R, int(is_real), 0)
             return
         if ny > self.blocksize:
@@ -381,22 +484,26 @@ class FFTWPlans(FFTPlans):
                                 out_R, is_real, batched=True)
             return
         if ny == self.blocksize:
-            ifftplan = self._ifftplan
+            ifftplan = self._ensure_ifftplan(preserve_buffers=False)
         else:
-            ifftplan = self._get_subplan(ny)[1]
+            ifftplan = self._get_subplan_ifft(ny)
         cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q, out_R,
                           int(is_real), 1)
 
     def __del__(self):
         # Attributes will not exist if execution stops during FFTW planning
-        if hasattr(self, '_fftplan'):
-            cgpaw.FFTWDestroy(self._fftplan)
-        if hasattr(self, '_ifftplan'):
-            cgpaw.FFTWDestroy(self._ifftplan)
-        if hasattr(self, '_subplans'):
-            for fp, ip in self._subplans.values():
-                cgpaw.FFTWDestroy(fp)
-                cgpaw.FFTWDestroy(ip)
+        fp = getattr(self, '_fftplan', None)
+        if fp is not None:
+            cgpaw.FFTWDestroy(fp)
+        ip = getattr(self, '_ifftplan', None)
+        if ip is not None:
+            cgpaw.FFTWDestroy(ip)
+        for p in getattr(self, '_subplans_fft', {}).values():
+            if p is not None:
+                cgpaw.FFTWDestroy(p)
+        for p in getattr(self, '_subplans_ifft', {}).values():
+            if p is not None:
+                cgpaw.FFTWDestroy(p)
 
 
 class NumpyFFTPlans(FFTPlans):

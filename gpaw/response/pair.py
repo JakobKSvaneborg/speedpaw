@@ -1,5 +1,6 @@
 import numpy as np
 
+import gpaw.cgpaw as cgpaw
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.pw_parallelization import block_partition
 from gpaw.utilities.blas import mmm
@@ -154,7 +155,7 @@ class ActualPairDensityCalculator:
         self.ut_sKnvR = None  # gradient of wave functions for optical limit
         self._deriv_range = None
         self._work_bufs: dict[str, np.ndarray] = {}
-        self._inv_cell_T = np.linalg.inv(self.gs.gd.cell_cv).T
+        self._inv_cell_T = self.gs.gd.icell_cv
 
     def _get_work_buf(self, key: str, shape: tuple[int, ...],
                       dtype) -> np.ndarray:
@@ -232,19 +233,23 @@ class ActualPairDensityCalculator:
             return n_nmG
 
         n_idx = n_n - kpt1.na
+        n_is_slice = (
+            Bn == 1 or (
+                n_idx[-1] - n_idx[0] + 1 == Bn
+                and bool(np.all(n_idx[1:] - n_idx[:-1] == 1))))
+        n_slice = (slice(int(n_idx[0]), int(n_idx[-1]) + 1)
+                   if n_is_slice else None)
         myblocksize = kpt2.nb - kpt2.na
         use_block_gather = block and self.blockcomm.size > 1
         if use_block_gather:
             n_local_nmG = self._get_work_buf(
                 'local_nmG', (Bn, kpt2.blocksize, nG), qpd.dtype)
-            if n_local_nmG.size:
-                n_local_nmG.fill(0.0)
-        elif n_nmG.flags.c_contiguous:
-            n_local_nmG = n_nmG
-            if n_local_nmG.size:
-                n_local_nmG.fill(0.0)
+            if myblocksize < kpt2.blocksize and n_local_nmG.size:
+                n_local_nmG[:, myblocksize:].fill(0.0)
         else:
-            n_local_nmG = np.zeros((Bn, Bm, nG), dtype=qpd.dtype)
+            n_local_nmG = n_nmG
+            if myblocksize == 0 and n_local_nmG.size:
+                n_local_nmG.fill(0.0)
 
         with self.context.timer('Calculate pair-densities'):
             if myblocksize > 0 and nG > 0:
@@ -254,7 +259,20 @@ class ActualPairDensityCalculator:
                     and hasattr(qpd, '_get_batch_fftplans')
                     and hasattr(qpd, 'max_fft_batch_size'))
                 with self.context.timer('conj'):
-                    ut1cc_nR = kpt1.ut_nR[n_idx].conj()
+                    if n_slice is not None:
+                        ut1_view = kpt1.ut_nR[n_slice]
+                        ut1cc_nR = self._get_work_buf(
+                            'ut1cc', ut1_view.shape, ut1_view.dtype)
+                        np.conj(ut1_view, out=ut1cc_nR)
+                    else:
+                        ut1cc_nR = kpt1.ut_nR[n_idx].conj()
+                dv = float(qpd.gd.dv)
+                gather_fn = getattr(cgpaw, 'gather_fft_scaled', None)
+                Q_G_arr = np.ascontiguousarray(Q_G)
+                use_c_gather = (
+                    gather_fn is not None
+                    and qpd.dtype == np.complex128
+                    and Q_G_arr.dtype in (np.int32, np.int64))
                 if use_direct_fft:
                     max_batch = qpd.max_fft_batch_size()
                     if max_batch > 1:
@@ -265,6 +283,10 @@ class ActualPairDensityCalculator:
                         plans = qpd._get_batch_fftplans(None)
                         tmp_R = plans.tmp_R[np.newaxis]
                         tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
+                    use_c_gather = (
+                        use_c_gather
+                        and tmp_Q_2d.dtype == np.complex128
+                        and tmp_Q_2d.flags.c_contiguous)
                     if myblocksize <= max_batch:
                         n_chunk = max(1, max_batch // myblocksize)
                         for j0 in range(0, Bn, n_chunk):
@@ -281,9 +303,14 @@ class ActualPairDensityCalculator:
                                     plans.fft(cnt)
                                 else:
                                     plans.fft()
-                            n_local_nmG[j0:j1, :myblocksize] = (
-                                tmp_Q_2d[:cnt, Q_G].reshape(
-                                    j1 - j0, myblocksize, nG))
+                            if use_c_gather:
+                                gather_fn(
+                                    tmp_Q_2d[:cnt], Q_G_arr, dv,
+                                    n_local_nmG[j0:j1, :myblocksize])
+                            else:
+                                n_local_nmG[j0:j1, :myblocksize] = (
+                                    tmp_Q_2d[:cnt, Q_G].reshape(
+                                        j1 - j0, myblocksize, nG) * dv)
                     else:
                         for j in range(Bn):
                             ut1cc_R = ut1cc_nR[j]
@@ -298,7 +325,13 @@ class ActualPairDensityCalculator:
                                         plans.fft(cnt)
                                     else:
                                         plans.fft()
-                                n_local_nmG[j, m0:m1] = tmp_Q_2d[:cnt, Q_G]
+                                if use_c_gather:
+                                    gather_fn(
+                                        tmp_Q_2d[:cnt], Q_G_arr, dv,
+                                        n_local_nmG[j, m0:m1])
+                                else:
+                                    n_local_nmG[j, m0:m1] = (
+                                        tmp_Q_2d[:cnt, Q_G] * dv)
                 else:
                     bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
                     max_pairs = max(
@@ -320,7 +353,7 @@ class ActualPairDensityCalculator:
                             with self.context.timer('fft'):
                                 n_local_nmG[j0:j1, :myblocksize] = (
                                     qpd.fft_many(buf[:cnt], 0, Q_G).reshape(
-                                        j1 - j0, myblocksize, nG))
+                                        j1 - j0, myblocksize, nG) * dv)
                     else:
                         buf = self._get_work_buf(
                             'fft', (max_pairs, *qpd.gd.N_c), complex)
@@ -332,13 +365,15 @@ class ActualPairDensityCalculator:
                                 np.multiply(
                                     ut1cc_R, kpt2.ut_nR[m0:m1], out=bview)
                                 with self.context.timer('fft'):
-                                    n_local_nmG[j, m0:m1] = qpd.fft_many(
-                                        bview, 0, Q_G)
-                n_local_nmG[:, :myblocksize] *= qpd.gd.dv
+                                    n_local_nmG[j, m0:m1] = (
+                                        qpd.fft_many(bview, 0, Q_G) * dv)
 
             if myblocksize > 0 and nG > 0 and len(kpt1.P_ani) > 0:
                 with self.context.timer('gemm'):
-                    P1_sub_ani = [P_ni[n_idx] for P_ni in kpt1.P_ani]
+                    if n_slice is not None:
+                        P1_sub_ani = [P_ni[n_slice] for P_ni in kpt1.P_ani]
+                    else:
+                        P1_sub_ani = [P_ni[n_idx] for P_ni in kpt1.P_ani]
                     pawcorr.contract(
                         P1_sub_ani, kpt2.P_ani, n_local_nmG[:, :myblocksize])
 
@@ -400,7 +435,7 @@ class ActualPairDensityCalculator:
             n_n, kpt1, kpt2, block=block)
         eps1_n = kpt1.eps_n[n_n - kpt1.n1]
         deps_nm = (eps1_n[:, np.newaxis]
-                   - kpt2.eps_n[np.newaxis, m_m - kpt2.n1]).copy()
+                   - kpt2.eps_n[np.newaxis, m_m - kpt2.n1])
         deps_nm[deps_nm == 0.0] = np.inf
         smallness_nmv = np.abs(-1e-3 * n0_nmv / deps_nm[:, :, np.newaxis])
         inds_nmv = np.logical_and(np.inf > smallness_nmv,
@@ -748,7 +783,7 @@ class ActualPairDensityCalculator:
         ibz2bz = gs.ibz2bz[K]
         U_cc = ibz2bz.U_cc
         A_cv = gs.gd.cell_cv
-        M_vv = np.dot(np.dot(A_cv.T, U_cc.T), np.linalg.inv(A_cv).T)
+        M_vv = np.dot(np.dot(A_cv.T, U_cc.T), self._inv_cell_T)
         ik = gs.kd.bz2ibz_k[K]
         assert gs.kd.comm.size == 1
         kpt = gs.kpt_ks[ik][s]
@@ -756,21 +791,27 @@ class ActualPairDensityCalculator:
         iG_Gv = 1j * gs.pd.get_reciprocal_vectors(q=ik, add_q=False)
         iGM_vG = np.ascontiguousarray((iG_Gv @ M_vv).T)
         ut_dtype = gs.pd.dtype
-        ut_nvR = gs.gd.zeros((n2 - n1, 3), ut_dtype)
+        ut_nvR = gs.gd.empty((n2 - n1, 3), ut_dtype)
         if n2 <= n1:
             return ut_nvR
         bytes_per_band = max(
             1, int(np.prod(gs.gd.N_c)) * 3 * np.dtype(ut_dtype).itemsize)
         bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
+        is_id = bool(
+            getattr(ibz2bz, '_is_identity', False)
+            and not ibz2bz.time_reversal)
         for b0 in range(n1, n2, bchunk):
             b1 = min(b0 + bchunk, n2)
             bc = b1 - b0
             psit_bG = np.asarray(psit_nG[b0:b1], dtype=complex)
             dpsit_bvG = (psit_bG[:, np.newaxis, :]
                          * iGM_vG[np.newaxis, :, :]).reshape((bc * 3, -1))
-            ut_bR = gs.pd.ifft_many(dpsit_bvG, ik)
-            ut_nvR[b0 - n1:b1 - n1] = ibz2bz.map_pseudo_waves(
-                ut_bR).reshape((bc, 3, *gs.gd.N_c))
+            dst_view = ut_nvR[b0 - n1:b1 - n1].reshape((bc * 3, *gs.gd.N_c))
+            if is_id:
+                gs.pd.ifft_many(dpsit_bvG, ik, out=dst_view)
+            else:
+                ut_bR = gs.pd.ifft_many(dpsit_bvG, ik)
+                ibz2bz.map_pseudo_waves(ut_bR, out=dst_view)
 
         return ut_nvR
 
@@ -811,7 +852,7 @@ def phase_shifted_fft_indices(k1_c, k2_c, qpd, coordinate_transformation=None):
     return Q_G
 
 
-def get_gs_and_context(calc, txt, world, timer):
+def get_gs_and_context(calc, txt, world, timer, lazy=False):
     """Interface to initialize gs and context from old input arguments.
     Should be phased out in the future!"""
     from gpaw.new.ase_interface import ASECalculator as NewGPAW
@@ -823,6 +864,6 @@ def get_gs_and_context(calc, txt, world, timer):
         assert calc.wfs.world.size == 1
         gs = calc.gs_adapter()
     else:
-        gs = ResponseGroundStateAdapter.from_gpw_file(gpw=calc)
+        gs = ResponseGroundStateAdapter.from_gpw_file(gpw=calc, lazy=lazy)
 
     return gs, context
