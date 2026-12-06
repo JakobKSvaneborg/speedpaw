@@ -593,3 +593,376 @@ def evaluate_scan_nspins1_gpu(e_r,
          sigma_xr.ravel(), dedsigma_xr.ravel(),
          tau_sr.ravel(), dedtau_sr.ravel(), np.int64(ng)))
     return True
+
+
+_PAW_GGA_CUDA_SRC = r"""
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+__device__ __forceinline__ double gpaw_atomic_add_f64(double* addr, double val)
+{
+    unsigned long long int* addr_as_ull = (unsigned long long int*)addr;
+    unsigned long long int old = *addr_as_ull, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(
+            addr_as_ull, assumed,
+            __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+    return __longlong_as_double(old);
+}
+#else
+__device__ __forceinline__ double gpaw_atomic_add_f64(double* addr, double val)
+{
+    return atomicAdd(addr, val);
+}
+#endif
+
+extern "C" __global__ void gpaw_paw_add_core_radial_deriv_f64(
+        const double* __restrict__ saLg_sALG,
+        const double* __restrict__ core_sg,
+        const double* __restrict__ dr_g,
+        double* __restrict__ saLg_LsAG,
+        double* __restrict__ deriv_LsAG,
+        int nspins, int natoms, int nL, int nG)
+{
+    int row = blockIdx.x;
+    int nSA = nspins * natoms;
+    int nrows = nSA * nL;
+    if (row >= nrows || nG < 2)
+        return;
+
+    int l = row / nSA;
+    int sa = row - l * nSA;
+    int s = sa / natoms;
+    const double* v_in = saLg_sALG + (long long)(sa * nL + l) * nG;
+    double* v_out = saLg_LsAG + (long long)row * nG;
+    double* d = deriv_LsAG + (long long)row * nG;
+
+    if (l == 0 && core_sg != nullptr) {
+        const double* c = core_sg + (long long)s * nG;
+        for (int g = threadIdx.x; g < nG; g += blockDim.x) {
+            v_out[g] = v_in[g] + c[g];
+        }
+    } else {
+        for (int g = threadIdx.x; g < nG; g += blockDim.x) {
+            v_out[g] = v_in[g];
+        }
+    }
+    __syncthreads();
+
+    for (int g = threadIdx.x; g < nG; g += blockDim.x) {
+        if (g == 0) {
+            d[0] = (v_out[1] - v_out[0]) / dr_g[0];
+        } else if (g == nG - 1) {
+            d[g] = (v_out[g] - v_out[g - 1]) / dr_g[g];
+        } else {
+            d[g] = 0.5 * (v_out[g + 1] - v_out[g - 1]) / dr_g[g];
+        }
+    }
+}
+
+extern "C" __global__ void gpaw_paw_gga_forward_sigma_f64(
+        const double* __restrict__ dt,
+        const double* __restrict__ rad,
+        const double* __restrict__ ir2,
+        double* __restrict__ dens,
+        double* __restrict__ sig,
+        double* __restrict__ tau,
+        const double* __restrict__ tauc,
+        int nspins, int natoms, int nN, int nC, int nG, int has_tau)
+{
+    long long nAN = (long long)natoms * nN;
+    long long spin_ang = nAN * nG;
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= spin_ang)
+        return;
+
+    int g = (int)(tid % nG);
+    long long an = tid / nG;
+    int a = (int)(an / nN);
+    int n = (int)(an - (long long)a * nN);
+    long long nSAG = (long long)nspins * natoms * nG;
+    long long nAG = (long long)natoms * nG;
+    long long s0_g = (long long)a * nG + g;
+    long long t_row0 = nN + (long long)n * nC;
+    double ir2v = ir2[g];
+
+    if (nspins == 1) {
+        dens[tid] = dt[(long long)n * nSAG + s0_g];
+        double tt = 0.0;
+        for (int v = 0; v < nC; ++v) {
+            double tv = dt[(t_row0 + v) * nSAG + s0_g];
+            tt += tv * tv;
+        }
+        double rv = rad[(long long)n * nSAG + s0_g];
+        sig[tid] = rv * rv + tt * ir2v;
+        if (has_tau) {
+            tau[tid] += tauc[g];
+        }
+    } else {
+        long long s1_g = nAG + s0_g;
+        dens[tid] = dt[(long long)n * nSAG + s0_g];
+        dens[spin_ang + tid] = dt[(long long)n * nSAG + s1_g];
+        double ta2 = 0.0, tab = 0.0, tb2 = 0.0;
+        for (int v = 0; v < nC; ++v) {
+            long long base = (t_row0 + v) * nSAG;
+            double av = dt[base + s0_g];
+            double bv = dt[base + s1_g];
+            ta2 += av * av;
+            tab += av * bv;
+            tb2 += bv * bv;
+        }
+        double rav = rad[(long long)n * nSAG + s0_g];
+        double rbv = rad[(long long)n * nSAG + s1_g];
+        sig[tid] = rav * rav + ta2 * ir2v;
+        sig[spin_ang + tid] = rav * rbv + tab * ir2v;
+        sig[2 * spin_ang + tid] = rbv * rbv + tb2 * ir2v;
+        if (has_tau) {
+            double tc = tauc[g];
+            tau[tid] += tc;
+            tau[spin_ang + tid] += tc;
+        }
+    }
+}
+
+extern "C" __global__ void gpaw_paw_gga_backward_prep_f64(
+        const double* __restrict__ enr,
+        const double* __restrict__ pot,
+        const double* __restrict__ dsig,
+        const double* __restrict__ quad,
+        const double* __restrict__ ir2,
+        const double* __restrict__ rad,
+        const double* __restrict__ dt,
+        double* __restrict__ ddt,
+        double* __restrict__ drad,
+        double* __restrict__ ena,
+        const double* __restrict__ dtau_in,
+        double* __restrict__ dtau_out,
+        int nspins, int natoms, int nN, int nC, int nG, int has_tau)
+{
+    __shared__ double sdata[256];
+    int a = blockIdx.y;
+    if (a >= natoms)
+        return;
+
+    long long nNG = (long long)nN * nG;
+    long long tid_in_atom = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    double esum = 0.0;
+
+    if (tid_in_atom < nNG) {
+        int n = (int)(tid_in_atom / nG);
+        int g = (int)(tid_in_atom - (long long)n * nG);
+        double q = quad[tid_in_atom];
+        long long ang_off = (long long)a * nNG + tid_in_atom;
+        esum = enr[ang_off] * q;
+
+        long long spin_ang = (long long)natoms * nNG;
+        long long nSAG = (long long)nspins * natoms * nG;
+        long long nAG = (long long)natoms * nG;
+        long long s0_g = (long long)a * nG + g;
+        long long t_row0 = nN + (long long)n * nC;
+        double ir2v = ir2[g];
+
+        if (nspins == 1) {
+            ddt[(long long)n * nSAG + s0_g] = pot[ang_off] * q;
+            double ds2 = 2.0 * dsig[ang_off] * q;
+            double ds2_r2 = ds2 * ir2v;
+            long long nsag_idx = (long long)n * nSAG + s0_g;
+            drad[nsag_idx] = ds2 * rad[nsag_idx];
+            for (int v = 0; v < nC; ++v) {
+                long long idx = (t_row0 + v) * nSAG + s0_g;
+                ddt[idx] = ds2_r2 * dt[idx];
+            }
+            if (has_tau) {
+                dtau_out[ang_off] = dtau_in[ang_off] * q;
+            }
+        } else {
+            long long s1_g = nAG + s0_g;
+            ddt[(long long)n * nSAG + s0_g] = pot[ang_off] * q;
+            ddt[(long long)n * nSAG + s1_g] = pot[spin_ang + ang_off] * q;
+            double daa = dsig[ang_off] * q;
+            double dab = dsig[spin_ang + ang_off] * q;
+            double dbb = dsig[2 * spin_ang + ang_off] * q;
+            double rav = rad[(long long)n * nSAG + s0_g];
+            double rbv = rad[(long long)n * nSAG + s1_g];
+            drad[(long long)n * nSAG + s0_g] = 2.0 * daa * rav + dab * rbv;
+            drad[(long long)n * nSAG + s1_g] = 2.0 * dbb * rbv + dab * rav;
+            double daa2 = 2.0 * daa * ir2v;
+            double dab_r = dab * ir2v;
+            double dbb2 = 2.0 * dbb * ir2v;
+            for (int v = 0; v < nC; ++v) {
+                long long base = (t_row0 + v) * nSAG;
+                double tav = dt[base + s0_g];
+                double tbv = dt[base + s1_g];
+                ddt[base + s0_g] = daa2 * tav + dab_r * tbv;
+                ddt[base + s1_g] = dbb2 * tbv + dab_r * tav;
+            }
+            if (has_tau) {
+                dtau_out[ang_off] = dtau_in[ang_off] * q;
+                dtau_out[spin_ang + ang_off] = dtau_in[spin_ang + ang_off] * q;
+            }
+        }
+    }
+
+    sdata[threadIdx.x] = esum;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        gpaw_atomic_add_f64(ena + a, sdata[0]);
+    }
+}
+
+extern "C" __global__ void gpaw_paw_radial_deriv_backward_f64(
+        const double* __restrict__ dderiv_LsAG,
+        const double* __restrict__ dsaLg_LsAG,
+        const double* __restrict__ dr_g,
+        double* __restrict__ dsaLg_sALG,
+        int nspins, int natoms, int nL, int nG)
+{
+    long long nSA = (long long)nspins * natoms;
+    long long total = nSA * nL * nG;
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= total || nG < 2)
+        return;
+
+    int g = (int)(tid % nG);
+    long long row = tid / nG;
+    long long l = row / nSA;
+    long long sa = row - l * nSA;
+    const double* d = dderiv_LsAG + row * nG;
+    double acc = 0.0;
+
+    if (nG == 2) {
+        double t = d[0] / dr_g[0] + d[1] / dr_g[1];
+        acc = (g == 0) ? -t : t;
+    } else if (nG == 3) {
+        if (g == 0) {
+            acc = -d[0] / dr_g[0] - 0.5 * d[1] / dr_g[1];
+        } else if (g == 1) {
+            acc = d[0] / dr_g[0] - d[2] / dr_g[2];
+        } else {
+            acc = 0.5 * d[1] / dr_g[1] + d[2] / dr_g[2];
+        }
+    } else {
+        if (g == 0) {
+            acc = -d[0] / dr_g[0] - 0.5 * d[1] / dr_g[1];
+        } else if (g == 1) {
+            acc = d[0] / dr_g[0] - 0.5 * d[2] / dr_g[2];
+        } else if (g == nG - 2) {
+            acc = 0.5 * d[nG - 3] / dr_g[nG - 3] - d[nG - 1] / dr_g[nG - 1];
+        } else if (g == nG - 1) {
+            acc = 0.5 * d[nG - 2] / dr_g[nG - 2] + d[nG - 1] / dr_g[nG - 1];
+        } else {
+            acc = 0.5 * (d[g - 1] / dr_g[g - 1] - d[g + 1] / dr_g[g + 1]);
+        }
+    }
+    dsaLg_sALG[(sa * nL + l) * nG + g] = dsaLg_LsAG[tid] + acc;
+}
+"""
+
+_PAW_GGA_GPU_KERNELS: dict[int, tuple[object, object, object, object]] = {}
+
+
+def _get_paw_gga_gpu_kernels(xp):
+    key = id(xp)
+    kernels = _PAW_GGA_GPU_KERNELS.get(key)
+    if kernels is None:
+        kernels = (
+            xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                         'gpaw_paw_add_core_radial_deriv_f64'),
+            xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                         'gpaw_paw_gga_forward_sigma_f64'),
+            xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                         'gpaw_paw_gga_backward_prep_f64'),
+            xp.RawKernel(_PAW_GGA_CUDA_SRC,
+                         'gpaw_paw_radial_deriv_backward_f64'),
+        )
+        _PAW_GGA_GPU_KERNELS[key] = kernels
+    return kernels
+
+
+def paw_gga_add_core_radial_deriv_gpu(saLg_sALG, core_sg, dr_g,
+                                      saLg_LsAG, deriv_LsAG, xp):
+    """Fused GPU core addition, (L,S,A,G) layout, and radial derivative."""
+    nspins, natoms, nL, nG = saLg_sALG.shape
+    nrows = nspins * natoms * nL
+    if nrows == 0 or nG < 2:
+        return
+    k_deriv, _, _, _ = _get_paw_gga_gpu_kernels(xp)
+    threads = 256
+    k_deriv(
+        (nrows,), (threads,),
+        (saLg_sALG.ravel(), core_sg.ravel(), dr_g.ravel(),
+         saLg_LsAG.ravel(), deriv_LsAG.ravel(),
+         np.int32(nspins), np.int32(natoms), np.int32(nL), np.int32(nG)))
+
+
+def paw_gga_forward_sigma_gpu(dt_NVsAG, rad_NsAG, inv_r2_g,
+                              density_sx, sigma_xr, nangular: int,
+                              ncart: int, xp, tau_sang=None, tauc0_g=None):
+    """Fused GPU density extraction, sigma assembly, and optional tau_c add."""
+    _, nspins, natoms, nG = rad_NsAG.shape
+    total = natoms * nangular * nG
+    if total == 0:
+        return
+    _, k_fwd, _, _ = _get_paw_gga_gpu_kernels(xp)
+    threads = 256
+    blocks = (total + threads - 1) // threads
+    has_tau = 1 if (tau_sang is not None and tauc0_g is not None) else 0
+    tau_ptr = tau_sang.ravel() if has_tau else density_sx.ravel()
+    tauc_ptr = tauc0_g.ravel() if has_tau else inv_r2_g.ravel()
+    k_fwd(
+        (blocks,), (threads,),
+        (dt_NVsAG.ravel(), rad_NsAG.ravel(), inv_r2_g.ravel(),
+         density_sx.ravel(), sigma_xr.ravel(), tau_ptr, tauc_ptr,
+         np.int32(nspins), np.int32(natoms), np.int32(nangular),
+         np.int32(ncart), np.int32(nG), np.int32(has_tau)))
+
+
+def paw_gga_backward_prep_gpu(energy_r, potential_sx, sigma_deriv_xr,
+                              quadrature_ng, inv_r2_g, rad_NsAG,
+                              dt_NVsAG, d_dt_NVsAG,
+                              d_rad_NsAG, energy_a, nangular: int,
+                              ncart: int, xp, tau_deriv_sx=None,
+                              d_tau_sang=None):
+    """Fused GPU energy quadrature reduction and backward GGA derivatives."""
+    _, nspins, natoms, nG = rad_NsAG.shape
+    energy_a.fill(0.0)
+    if natoms == 0 or nangular == 0 or nG == 0:
+        return
+    _, _, k_bwd, _ = _get_paw_gga_gpu_kernels(xp)
+    threads = 256
+    nNG = nangular * nG
+    blocks_x = (nNG + threads - 1) // threads
+    has_tau = 1 if (tau_deriv_sx is not None and d_tau_sang is not None) else 0
+    dtau_in_ptr = tau_deriv_sx.ravel() if has_tau else potential_sx.ravel()
+    dtau_out_ptr = d_tau_sang.ravel() if has_tau else d_rad_NsAG.ravel()
+    k_bwd(
+        (blocks_x, natoms), (threads,),
+        (energy_r.ravel(), potential_sx.ravel(), sigma_deriv_xr.ravel(),
+         quadrature_ng.ravel(), inv_r2_g.ravel(), rad_NsAG.ravel(),
+         dt_NVsAG.ravel(), d_dt_NVsAG.ravel(),
+         d_rad_NsAG.ravel(), energy_a.ravel(),
+         dtau_in_ptr, dtau_out_ptr,
+         np.int32(nspins), np.int32(natoms), np.int32(nangular),
+         np.int32(ncart), np.int32(nG), np.int32(has_tau)))
+
+
+def paw_radial_deriv_backward_gpu(d_deriv_LsAG, d_saLg_LsAG, dr_g,
+                                  d_saLg_sALG, xp):
+    """Fused GPU adjoint of radial FD + transpose back to (S,A,L,G)."""
+    nL, nspins, natoms, nG = d_deriv_LsAG.shape
+    total = nspins * natoms * nL * nG
+    if total == 0 or nG < 2:
+        return
+    _, _, _, k_rback = _get_paw_gga_gpu_kernels(xp)
+    threads = 256
+    blocks = (total + threads - 1) // threads
+    k_rback(
+        (blocks,), (threads,),
+        (d_deriv_LsAG.ravel(), d_saLg_LsAG.ravel(), dr_g.ravel(),
+         d_saLg_sALG.ravel(),
+         np.int32(nspins), np.int32(natoms), np.int32(nL), np.int32(nG)))

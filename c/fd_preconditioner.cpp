@@ -447,6 +447,10 @@ static void transapply_worker_f(TransformerObject* self, int nb,
 
 struct PrecondF32Workspace {
     std::vector<float> data;
+    std::vector<double> band_scale;
+    std::vector<double> band_inv_scale;
+    std::vector<char> band_zero;
+    std::vector<double> band_comm;
 };
 static thread_local PrecondF32Workspace g_precond_f32_ws;
 
@@ -737,54 +741,75 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
             ph_f[k] = float_complex((float)ph[k].real(), (float)ph[k].imag());
     }
 
-    std::vector<double> band_scale;
-    std::vector<double> band_inv_scale;
-    std::vector<char> band_zero;
     if (use_fp32 && nin > 0) {
-        band_scale.assign(nin, 1.0);
-        band_inv_scale.assign(nin, 1.0);
-        band_zero.assign(nin, 0);
+        g_precond_f32_ws.band_scale.assign(nin, 1.0);
+        g_precond_f32_ws.band_inv_scale.assign(nin, 1.0);
+        g_precond_f32_ws.band_zero.assign(nin, 0);
+        g_precond_f32_ws.band_comm.assign(2 * nin, 0.0);
+        auto& band_scale = g_precond_f32_ws.band_scale;
+        auto& band_inv_scale = g_precond_f32_ws.band_inv_scale;
+        auto& band_zero = g_precond_f32_ws.band_zero;
+        auto& band_comm = g_precond_f32_ws.band_comm;
         const double* src_scan = nres_base ? nres_base : res_base;
-        std::vector<double> band_comm(2 * nin, 0.0);
         double* band_max = band_comm.data();
         double* band_nan = band_comm.data() + nin;
         if (n0 > 0) {
-            #pragma omp parallel num_threads(safe_threads)
-            {
-#ifdef _OPENMP
-                const int tid = omp_get_thread_num();
-                const int nthreads = omp_get_num_threads();
-#else
-                const int tid = 0;
-                const int nthreads = 1;
-#endif
-                const size_t chunk = (n0 + (size_t)nthreads - 1) / (size_t)nthreads;
-                const size_t i0 = std::min(n0, (size_t)tid * chunk);
-                const size_t i1 = std::min(n0, i0 + chunk);
-                std::vector<double> local_max(nin, 0.0);
-                std::vector<double> local_nan(nin, 0.0);
+            if (safe_threads <= 1) {
                 for (int b = 0; b < nin; b++) {
                     const double* GPAW_RESTRICT sb = src_scan + (size_t)b * n0;
                     double bmax = 0.0;
                     double nsum = 0.0;
-                    #pragma omp simd reduction(max:bmax) reduction(+:nsum)
-                    for (size_t i = i0; i < i1; i++) {
+#ifdef _OPENMP
+#pragma omp simd reduction(max:bmax) reduction(+:nsum)
+#endif
+                    for (size_t i = 0; i < n0; i++) {
                         double v = std::fabs(sb[i]);
                         if (v > bmax)
                             bmax = v;
                         nsum += v;
                     }
-                    local_max[b] = bmax;
+                    band_max[b] = bmax;
                     if (std::isnan(nsum))
-                        local_nan[b] = 1.0;
+                        band_nan[b] = 1.0;
                 }
-                #pragma omp critical
+            } else {
+                #pragma omp parallel num_threads(safe_threads)
                 {
+#ifdef _OPENMP
+                    const int tid = omp_get_thread_num();
+                    const int nthreads = omp_get_num_threads();
+#else
+                    const int tid = 0;
+                    const int nthreads = 1;
+#endif
+                    const size_t chunk = (n0 + (size_t)nthreads - 1) / (size_t)nthreads;
+                    const size_t i0 = std::min(n0, (size_t)tid * chunk);
+                    const size_t i1 = std::min(n0, i0 + chunk);
+                    std::vector<double> local_max(nin, 0.0);
+                    std::vector<double> local_nan(nin, 0.0);
                     for (int b = 0; b < nin; b++) {
-                        if (local_nan[b] > 0.0)
-                            band_nan[b] = 1.0;
-                        if (local_max[b] > band_max[b])
-                            band_max[b] = local_max[b];
+                        const double* GPAW_RESTRICT sb = src_scan + (size_t)b * n0;
+                        double bmax = 0.0;
+                        double nsum = 0.0;
+                        #pragma omp simd reduction(max:bmax) reduction(+:nsum)
+                        for (size_t i = i0; i < i1; i++) {
+                            double v = std::fabs(sb[i]);
+                            if (v > bmax)
+                                bmax = v;
+                            nsum += v;
+                        }
+                        local_max[b] = bmax;
+                        if (std::isnan(nsum))
+                            local_nan[b] = 1.0;
+                    }
+                    #pragma omp critical
+                    {
+                        for (int b = 0; b < nin; b++) {
+                            if (local_nan[b] > 0.0)
+                                band_nan[b] = 1.0;
+                            if (local_max[b] > band_max[b])
+                                band_max[b] = local_max[b];
+                        }
                     }
                 }
             }
@@ -827,6 +852,10 @@ PyObject *fd_precond(PyObject *self, PyObject *args)
 
     constexpr size_t MAX_RETAIN_FLOATS =
         (64ULL * 1024ULL * 1024ULL) / sizeof(float);
+
+    const auto& band_scale = g_precond_f32_ws.band_scale;
+    const auto& band_inv_scale = g_precond_f32_ws.band_inv_scale;
+    const auto& band_zero = g_precond_f32_ws.band_zero;
 
     #pragma omp parallel num_threads(safe_threads)
     {

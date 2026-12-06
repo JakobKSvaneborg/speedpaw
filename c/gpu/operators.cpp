@@ -43,6 +43,8 @@ void operator_alloc_buffers(OperatorObject *self, int blocks)
     size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2] * blocks;
 
     if (ng2 > operator_buf_size) {
+        if (operator_has_last)
+            gpuEventSynchronize(operator_event[2]);
         gpuFree(operator_buf_gpu);
         gpuCheckLastError();
         gpuMalloc(&operator_buf_gpu, sizeof(double) * ng2);
@@ -189,8 +191,9 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
     }
 
     if (gpu_overlap) {
+        gpuEventRecord(operator_event[0], operator_stream[0]);
+        gpuStreamWaitEvent(0, operator_event[0], 0);
         gpuStreamWaitEvent(0, operator_event[1], 0);
-        gpuStreamSynchronize(operator_stream[0]);
     }
     gpuEventRecord(operator_event[2], 0);
     operator_last_stream = 0;
@@ -389,7 +392,6 @@ static void _operator_apply_gpu(OperatorObject *self,
         gpuEventRecord(operator_event[0], operator_stream[0]);
         gpuStreamWaitEvent(caller_stream, operator_event[0], 0);
         gpuStreamWaitEvent(caller_stream, operator_event[1], 0);
-        gpuStreamSynchronize(operator_stream[0]);
     }
     gpuEventRecord(operator_event[2], caller_stream);
     operator_last_stream = caller_stream;

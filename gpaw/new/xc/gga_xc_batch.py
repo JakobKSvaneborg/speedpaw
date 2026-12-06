@@ -6,23 +6,140 @@ See also the LDA XC batch.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from functools import partial
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
+import _gpaw
 from gpaw.gpu import as_np, cpupy, cupy_is_fake
 from gpaw.new.c import evaluate_pbe_gpu
+from gpaw.new.xc.gpu_xc_kernels import (
+    paw_gga_add_core_radial_deriv_gpu,
+    paw_gga_backward_prep_gpu,
+    paw_gga_forward_sigma_gpu,
+    paw_radial_deriv_backward_gpu)
 from gpaw.new.xc.lda_xc_batch import prepare_xc_batch_matrices
 from gpaw.new.xc.paw_xc_batch import PAWXCBatch
+
+_HAS_PAW_GGA_CPU = all(
+    hasattr(_gpaw, name)
+    for name in (
+        'paw_gga_radial_deriv_cpu',
+        'paw_gga_forward_cpu',
+        'paw_gga_backward_cpu',
+        'paw_radial_deriv_backward_cpu',
+    ))
+
+_ANG_STACK_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+_GGA_SCRATCH_CACHE: OrderedDict[tuple, tuple[int, dict]] = OrderedDict()
+_GGA_SCRATCH_BYTES = 0
+_MAX_GGA_SCRATCH_ENTRIES = 8
+_MAX_GGA_SCRATCH_BYTES = 512 * 1024 * 1024
+
+
+def _matmul_out(xp, a, b, out):
+    if xp is cpupy or cupy_is_fake:
+        out[:] = a @ b
+    else:
+        xp.matmul(a, b, out=out)
+    return out
+
+
+def _transpose(xp, a, axes):
+    if xp is cpupy or not hasattr(xp, 'transpose'):
+        return cpupy.ndarray(a._data.transpose(axes))
+    return xp.transpose(a, axes)
+
+
+def _get_gga_scratch(xp, nspins: int, natoms: int, nangular: int,
+                     nangular_L: int, nradial: int, nradial_q: int,
+                     ncart: int, np_packed: int = 0) -> dict:
+    """Return bounded reusable scratch buffers for PAW GGA/MGGA batches."""
+    global _GGA_SCRATCH_BYTES
+
+    key = (nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+           ncart, np_packed > 0, np_packed, id(xp))
+    cached = _GGA_SCRATCH_CACHE.get(key)
+    if cached is not None:
+        _GGA_SCRATCH_CACHE.move_to_end(key)
+        return cached[1]
+
+    nsigma = 1 if nspins == 1 else 3
+    nang_rad = natoms * nangular * nradial
+    nNV = (1 + ncart) * nangular
+
+    scratch = {
+        'D_saLq': xp.empty((nspins, natoms, nangular_L, nradial_q),
+                           dtype=np.float64),
+        'saLg': xp.empty((nspins, natoms, nangular_L, nradial),
+                         dtype=np.float64),
+        'saLg_LsAG': xp.empty((nangular_L, nspins, natoms, nradial),
+                              dtype=np.float64),
+        'derivative_LsAG': xp.empty((nangular_L, nspins, natoms, nradial),
+                                    dtype=np.float64),
+        'dt_NVsAG': xp.empty((nNV, nspins, natoms, nradial),
+                             dtype=np.float64),
+        'rad_NsAG': xp.empty((nangular, nspins, natoms, nradial),
+                             dtype=np.float64),
+        'density_sx': xp.empty((nspins, nang_rad), dtype=np.float64),
+        'potential_sx': xp.empty((nspins, nang_rad), dtype=np.float64),
+        'sigma_xr': xp.empty((nsigma, nang_rad), dtype=np.float64),
+        'sigma_derivative_xr': xp.empty((nsigma, nang_rad), dtype=np.float64),
+        'energy_r': xp.empty((nang_rad,), dtype=np.float64),
+        'd_dt_NVsAG': xp.empty((nNV, nspins, natoms, nradial),
+                               dtype=np.float64),
+        'd_rad_NsAG': xp.empty((nangular, nspins, natoms, nradial),
+                               dtype=np.float64),
+        'd_deriv_LsAG': xp.empty((nangular_L, nspins, natoms, nradial),
+                                 dtype=np.float64),
+        'd_saLg_LsAG': xp.empty((nangular_L, nspins, natoms, nradial),
+                                dtype=np.float64),
+        'd_saLg': xp.empty((nspins, natoms, nangular_L, nradial),
+                           dtype=np.float64),
+        'd_D_ae': xp.empty((nspins, natoms, nangular_L, nradial_q),
+                           dtype=np.float64),
+        'd_D_ps': xp.empty((nspins, natoms, nangular_L, nradial_q),
+                           dtype=np.float64),
+        'energy_ae': xp.empty((natoms,), dtype=np.float64),
+        'energy_ps': xp.empty((natoms,), dtype=np.float64),
+    }
+    if np_packed > 0:
+        scratch['tau_sang'] = xp.empty(
+            (nspins, natoms, nangular, nradial), dtype=np.float64)
+        scratch['tau_derivative_sx'] = xp.empty(
+            (nspins, nang_rad), dtype=np.float64)
+        scratch['d_tau_sang'] = xp.empty(
+            (nspins, natoms, nangular, nradial), dtype=np.float64)
+        scratch['d_tau_ae'] = xp.empty(
+            (nspins, natoms, np_packed), dtype=np.float64)
+        scratch['d_tau_ps'] = xp.empty(
+            (nspins, natoms, np_packed), dtype=np.float64)
+
+    entry_bytes = sum(int(arr.size) * 8 for arr in scratch.values())
+    if entry_bytes <= _MAX_GGA_SCRATCH_BYTES:
+        _GGA_SCRATCH_CACHE[key] = (entry_bytes, scratch)
+        _GGA_SCRATCH_BYTES += entry_bytes
+        while (len(_GGA_SCRATCH_CACHE) > _MAX_GGA_SCRATCH_ENTRIES or
+               _GGA_SCRATCH_BYTES > _MAX_GGA_SCRATCH_BYTES):
+            _, (old_bytes, _) = _GGA_SCRATCH_CACHE.popitem(last=False)
+            _GGA_SCRATCH_BYTES -= old_bytes
+    return scratch
+
+
+def _radial_derivative_into(values, spacing, derivative) -> None:
+    """Write radial finite difference along last axis into ``derivative``."""
+    derivative[..., 0] = (values[..., 1] - values[..., 0]) / spacing[0]
+    derivative[..., 1:-1] = 0.5 * (
+        values[..., 2:] - values[..., :-2]) / spacing[1:-1]
+    derivative[..., -1] = (values[..., -1] - values[..., -2]) / spacing[-1]
 
 
 def _radial_derivative(values, spacing, xp):
     """Radial finite difference along the last axis."""
     derivative = xp.empty_like(values)
-    derivative[..., 0] = (values[..., 1] - values[..., 0]) / spacing[0]
-    derivative[..., 1:-1] = 0.5 * (
-        values[..., 2:] - values[..., :-2]) / spacing[1:-1]
-    derivative[..., -1] = (values[..., -1] - values[..., -2]) / spacing[-1]
+    _radial_derivative_into(values, spacing, derivative)
     return derivative
 
 
@@ -59,11 +176,23 @@ class GGAXCCorrection(PAWXCBatch):
         rnablaY_nLv = setup.xc_correction.rnablaY_nLv
         self.angular_gradient_nLv = xp.asarray(rnablaY_nLv)
         prepare_xc_batch_matrices(self)
-        nangular, nangular_L, ncart = rnablaY_nLv.shape
-        ang_grad_nV_L = rnablaY_nLv.transpose(0, 2, 1).reshape(
-            nangular * ncart, nangular_L)
-        self.ang_grad_nV_L = xp.asarray(ang_grad_nV_L)
-        self.ang_grad_L_nV = xp.asarray(ang_grad_nV_L.T.copy())
+        xcc = setup.xc_correction
+        by_xp = _ANG_STACK_CACHE.setdefault(xcc, {})
+        cached_ang = by_xp.get(id(xp))
+        if cached_ang is None:
+            nangular, nangular_L, ncart = rnablaY_nLv.shape
+            ang_grad_nV_L = rnablaY_nLv.transpose(0, 2, 1).reshape(
+                nangular * ncart, nangular_L)
+            ang_and_grad_NV_L = np.vstack((xcc.Y_nL, ang_grad_nV_L))
+            cached_ang = (
+                xp.asarray(ang_grad_nV_L),
+                xp.asarray(ang_grad_nV_L.T.copy()),
+                xp.asarray(ang_and_grad_NV_L),
+                xp.asarray(ang_and_grad_NV_L.T.copy()),
+            )
+            by_xp[id(xp)] = cached_ang
+        (self.ang_grad_nV_L, self.ang_grad_L_nV,
+         self.ang_and_grad_NV_L, self.ang_and_grad_L_NV) = cached_ang
 
     def _select_xc_evaluator(self):
         from gpaw.xc.libvdwxc import VDWXC
@@ -80,98 +209,287 @@ class GGAXCCorrection(PAWXCBatch):
             return partial(_evaluate_gga_libxc_gpu, kernel)
         return partial(_evaluate_gga_gpu_via_cpu, kernel)
 
-    def _eval_grid_gga(self, D_saLq, radial_qg, radial_gq, core_sg):
+    def _eval_grid_impl(self, D_saLq, radial_qg, radial_gq, core_sg, *,
+                        tau_p_ng=None, tau_ng_p=None, tauc0_g=None,
+                        out_energy_a=None, out_d_D_saLq=None,
+                        out_d_tau_sap=None):
         xp = self.xp
-        saLg = D_saLq @ radial_qg
-        saLg[:, :, 0, :] += core_sg[:, None, :]
-
-        nspins, natoms, nangular_L, nradial = saLg.shape
+        nspins, natoms, nangular_L, nradial_q = D_saLq.shape
+        nradial = radial_qg.shape[1]
         nangular = self.angular_nL.shape[0]
         ncart = self.angular_gradient_nLv.shape[2]
+        is_mgga = tau_p_ng is not None
+        np_packed = self.density_sap.shape[-1] if is_mgga else 0
 
-        density_sang = self.angular_nL @ saLg
-        derivative_saLg = _radial_derivative(saLg, self.radial_spacing_g, xp)
-        radial_sang = self.angular_nL @ derivative_saLg
-        tangent_sanvg = (self.ang_grad_nV_L @ saLg).reshape(
-            (nspins, natoms, nangular, ncart, nradial))
+        energy_a = (out_energy_a if out_energy_a is not None
+                    else xp.empty(natoms, dtype=D_saLq.dtype))
+        d_D_saLq = (out_d_D_saLq if out_d_D_saLq is not None
+                    else xp.empty_like(D_saLq))
+        if natoms == 0 or nangular == 0 or nradial == 0:
+            energy_a.fill(0.0)
+            d_D_saLq.fill(0.0)
+            if is_mgga:
+                d_tau_sap = (out_d_tau_sap if out_d_tau_sap is not None
+                             else xp.zeros((nspins, natoms, np_packed),
+                                           dtype=D_saLq.dtype))
+                d_tau_sap.fill(0.0)
+                return energy_a, d_D_saLq, d_tau_sap
+            return energy_a, d_D_saLq
+
+        scratch = _get_gga_scratch(
+            xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+            ncart, np_packed)
+        saLg = scratch['saLg']
+        saLg_LsAG = scratch['saLg_LsAG']
+        derivative_LsAG = scratch['derivative_LsAG']
+        dt_NVsAG = scratch['dt_NVsAG']
+        rad_NsAG = scratch['rad_NsAG']
+        density_sx = scratch['density_sx']
+        potential_sx = scratch['potential_sx']
+        sigma_xr = scratch['sigma_xr']
+        sigma_derivative_xr = scratch['sigma_derivative_xr']
+        energy_r = scratch['energy_r']
+        d_dt_NVsAG = scratch['d_dt_NVsAG']
+        d_rad_NsAG = scratch['d_rad_NsAG']
+        d_deriv_LsAG = scratch['d_deriv_LsAG']
+        d_saLg_LsAG = scratch['d_saLg_LsAG']
+        d_saLg = scratch['d_saLg']
+
+        _matmul_out(xp, D_saLq, radial_qg, saLg)
+
+        use_cpu_c = (
+            xp is np and _HAS_PAW_GGA_CPU and nradial >= 2
+            and saLg.flags.c_contiguous and core_sg.flags.c_contiguous
+            and self.radial_spacing_g.flags.c_contiguous
+            and self.inverse_radius2_g.flags.c_contiguous
+            and self.quadrature_ng.flags.c_contiguous)
+        use_gpu_cuda = (
+            xp is not np and xp is not cpupy and not cupy_is_fake
+            and nradial >= 2 and hasattr(xp, 'RawKernel'))
+
+        nNV = (1 + ncart) * nangular
+        sag = nspins * natoms * nradial
+
+        if use_cpu_c:
+            _gpaw.paw_gga_radial_deriv_cpu(
+                saLg, self.radial_spacing_g, saLg_LsAG, derivative_LsAG,
+                core_sg)
+        elif use_gpu_cuda:
+            paw_gga_add_core_radial_deriv_gpu(
+                saLg, core_sg, self.radial_spacing_g,
+                saLg_LsAG, derivative_LsAG, xp)
+        else:
+            saLg[:, :, 0, :] += core_sg[:, None, :]
+            saLg_LsAG[:] = _transpose(xp, saLg, (2, 0, 1, 3))
+            _radial_derivative_into(
+                saLg_LsAG, self.radial_spacing_g, derivative_LsAG)
+
+        _matmul_out(
+            xp, self.ang_and_grad_NV_L,
+            saLg_LsAG.reshape((nangular_L, sag)),
+            dt_NVsAG.reshape((nNV, sag)))
+        _matmul_out(
+            xp, self.angular_nL,
+            derivative_LsAG.reshape((nangular_L, sag)),
+            rad_NsAG.reshape((nangular, sag)))
+
+        if is_mgga:
+            tau_sang = scratch['tau_sang']
+            _matmul_out(
+                xp, self.density_sap, tau_p_ng,
+                tau_sang.reshape((nspins, natoms, nangular * nradial)))
+        else:
+            tau_sang = None
 
         inv_r2_g = self.inverse_radius2_g
-        if not self.spinpol:
-            tangent2_sang = (tangent_sanvg * tangent_sanvg).sum(axis=-2)
-            sigma_xang = (radial_sang * radial_sang +
-                          tangent2_sang * inv_r2_g)
+        if use_cpu_c:
+            _gpaw.paw_gga_forward_cpu(
+                dt_NVsAG, rad_NsAG, inv_r2_g,
+                density_sx, sigma_xr, nangular, ncart,
+                tau_sang if is_mgga else None,
+                tauc0_g if is_mgga else None)
+        elif use_gpu_cuda:
+            paw_gga_forward_sigma_gpu(
+                dt_NVsAG, rad_NsAG, inv_r2_g,
+                density_sx, sigma_xr, nangular, ncart, xp,
+                tau_sang=tau_sang if is_mgga else None,
+                tauc0_g=tauc0_g if is_mgga else None)
         else:
-            r_a, r_b = radial_sang[0], radial_sang[1]
-            t_a, t_b = tangent_sanvg[0], tangent_sanvg[1]
-            sigma_aa = r_a * r_a + (t_a * t_a).sum(axis=-2) * inv_r2_g
-            sigma_ab = r_a * r_b + (t_a * t_b).sum(axis=-2) * inv_r2_g
-            sigma_bb = r_b * r_b + (t_b * t_b).sum(axis=-2) * inv_r2_g
-            sigma_xang = xp.stack((sigma_aa, sigma_ab, sigma_bb), axis=0)
+            density_sang = _transpose(xp, dt_NVsAG[:nangular], (1, 2, 0, 3))
+            tangent_sanvg = _transpose(
+                xp,
+                dt_NVsAG[nangular:].reshape(
+                    (nangular, ncart, nspins, natoms, nradial)),
+                (2, 3, 0, 1, 4))
+            radial_sang = _transpose(xp, rad_NsAG, (1, 2, 0, 3))
+            density_sx[:] = density_sang.reshape((nspins, -1))
+            sigma_xang = sigma_xr.reshape(
+                (sigma_xr.shape[0], natoms, nangular, nradial))
+            if not self.spinpol:
+                tangent2_sang = (tangent_sanvg * tangent_sanvg).sum(axis=-2)
+                sigma_xang[0] = (radial_sang[0] * radial_sang[0] +
+                                 tangent2_sang[0] * inv_r2_g)
+            else:
+                r_a, r_b = radial_sang[0], radial_sang[1]
+                t_a, t_b = tangent_sanvg[0], tangent_sanvg[1]
+                sigma_xang[0] = (r_a * r_a +
+                                 (t_a * t_a).sum(axis=-2) * inv_r2_g)
+                sigma_xang[1] = (r_a * r_b +
+                                 (t_a * t_b).sum(axis=-2) * inv_r2_g)
+                sigma_xang[2] = (r_b * r_b +
+                                 (t_b * t_b).sum(axis=-2) * inv_r2_g)
+            if is_mgga:
+                tau_sang += tauc0_g[None, None, None, :]
 
-        density_sx = density_sang.reshape((nspins, -1))
-        sigma_xr = sigma_xang.reshape((sigma_xang.shape[0], -1))
-        potential_sx = xp.zeros_like(density_sx)
-        sigma_derivative_xr = xp.zeros_like(sigma_xr)
-        energy_r = xp.zeros(density_sx.shape[1:], density_sang.dtype)
-        self.evaluate_xc(density_sx, potential_sx, energy_r,
-                         sigma_xr, sigma_derivative_xr)
-
-        energy_ang = energy_r.reshape((natoms, nangular, nradial))
-        energy_a = (energy_ang * self.quadrature_ng).sum(axis=(-2, -1))
-
-        quad = self.quadrature_ng[None, None, :, :]
-        d_density_sang = potential_sx.reshape(density_sang.shape) * quad
-        d_sigma_xang = sigma_derivative_xr.reshape(sigma_xang.shape) * quad
-
-        if not self.spinpol:
-            d_radial_sang = 2.0 * d_sigma_xang * radial_sang
-            d_tangent_sanvg = (
-                (2.0 * d_sigma_xang * inv_r2_g)[:, :, :, None, :] *
-                tangent_sanvg)
+        potential_sx.fill(0.0)
+        sigma_derivative_xr.fill(0.0)
+        energy_r.fill(0.0)
+        if is_mgga:
+            tau_sx = tau_sang.reshape((nspins, -1))
+            tau_derivative_sx = scratch['tau_derivative_sx']
+            tau_derivative_sx.fill(0.0)
+            self.evaluate_xc(density_sx, potential_sx, energy_r,
+                             sigma_xr, sigma_derivative_xr,
+                             tau_sx, tau_derivative_sx)
+            d_tau_sang = scratch['d_tau_sang']
         else:
-            d_aa = d_sigma_xang[0]
-            d_ab = d_sigma_xang[1]
-            d_bb = d_sigma_xang[2]
-            d_radial_sang = xp.empty_like(radial_sang)
-            d_radial_sang[0] = 2.0 * d_aa * r_a + d_ab * r_b
-            d_radial_sang[1] = 2.0 * d_bb * r_b + d_ab * r_a
+            tau_derivative_sx = None
+            d_tau_sang = None
+            self.evaluate_xc(density_sx, potential_sx, energy_r,
+                             sigma_xr, sigma_derivative_xr)
 
-            d_aa_r2 = (d_aa * inv_r2_g)[:, :, None, :]
-            d_ab_r2 = (d_ab * inv_r2_g)[:, :, None, :]
-            d_bb_r2 = (d_bb * inv_r2_g)[:, :, None, :]
-            d_tangent_sanvg = xp.empty_like(tangent_sanvg)
-            d_tangent_sanvg[0] = 2.0 * d_aa_r2 * t_a + d_ab_r2 * t_b
-            d_tangent_sanvg[1] = 2.0 * d_bb_r2 * t_b + d_ab_r2 * t_a
+        if use_cpu_c:
+            _gpaw.paw_gga_backward_cpu(
+                energy_r, potential_sx, sigma_derivative_xr,
+                self.quadrature_ng, inv_r2_g, rad_NsAG,
+                dt_NVsAG, d_dt_NVsAG,
+                d_rad_NsAG, energy_a, nangular, ncart,
+                tau_derivative_sx, d_tau_sang)
+        elif use_gpu_cuda:
+            paw_gga_backward_prep_gpu(
+                energy_r, potential_sx, sigma_derivative_xr,
+                self.quadrature_ng, inv_r2_g, rad_NsAG,
+                dt_NVsAG, d_dt_NVsAG,
+                d_rad_NsAG, energy_a, nangular, ncart, xp,
+                tau_deriv_sx=tau_derivative_sx, d_tau_sang=d_tau_sang)
+        else:
+            energy_ang = energy_r.reshape((natoms, nangular, nradial))
+            energy_a[:] = (energy_ang * self.quadrature_ng).sum(axis=(-2, -1))
+            quad = self.quadrature_ng[None, None, :, :]
+            d_dt_NVsAG[:nangular] = _transpose(
+                xp,
+                potential_sx.reshape((nspins, natoms, nangular, nradial))
+                * quad, (2, 0, 1, 3))
+            d_sigma_xang = sigma_derivative_xr.reshape(
+                (sigma_xr.shape[0], natoms, nangular, nradial)) * quad
+            radial_sang = _transpose(xp, rad_NsAG, (1, 2, 0, 3))
+            tangent_sanvg = _transpose(
+                xp,
+                dt_NVsAG[nangular:].reshape(
+                    (nangular, ncart, nspins, natoms, nradial)),
+                (2, 3, 0, 1, 4))
+            if not self.spinpol:
+                d_rad_NsAG[:] = _transpose(
+                    xp,
+                    2.0 * d_sigma_xang[0] * radial_sang[0],
+                    (1, 0, 2))[:, None, :, :]
+                d_tang = (
+                    (2.0 * d_sigma_xang[0] * inv_r2_g)[:, :, None, :] *
+                    tangent_sanvg[0])
+                d_dt_NVsAG[nangular:] = _transpose(
+                    xp, d_tang, (1, 2, 0, 3)).reshape(
+                        (nangular * ncart, 1, natoms, nradial))
+            else:
+                d_aa = d_sigma_xang[0]
+                d_ab = d_sigma_xang[1]
+                d_bb = d_sigma_xang[2]
+                r_a, r_b = radial_sang[0], radial_sang[1]
+                t_a, t_b = tangent_sanvg[0], tangent_sanvg[1]
+                d_rad0 = 2.0 * d_aa * r_a + d_ab * r_b
+                d_rad1 = 2.0 * d_bb * r_b + d_ab * r_a
+                d_rad_NsAG[:, 0] = _transpose(xp, d_rad0, (1, 0, 2))
+                d_rad_NsAG[:, 1] = _transpose(xp, d_rad1, (1, 0, 2))
+                d_aa_r2 = (d_aa * inv_r2_g)[:, :, None, :]
+                d_ab_r2 = (d_ab * inv_r2_g)[:, :, None, :]
+                d_bb_r2 = (d_bb * inv_r2_g)[:, :, None, :]
+                d_t0 = 2.0 * d_aa_r2 * t_a + d_ab_r2 * t_b
+                d_t1 = 2.0 * d_bb_r2 * t_b + d_ab_r2 * t_a
+                d_dt_NVsAG[nangular:, 0] = _transpose(
+                    xp, d_t0, (1, 2, 0, 3)).reshape(
+                        (nangular * ncart, natoms, nradial))
+                d_dt_NVsAG[nangular:, 1] = _transpose(
+                    xp, d_t1, (1, 2, 0, 3)).reshape(
+                        (nangular * ncart, natoms, nradial))
+            if is_mgga:
+                d_tau_sang[:] = tau_derivative_sx.reshape(
+                    (nspins, natoms, nangular, nradial)) * quad
 
-        d_saLg = self.angular_Ln @ d_density_sang
-        d_saLg += self.ang_grad_L_nV @ d_tangent_sanvg.reshape(
-            (nspins, natoms, nangular * ncart, nradial))
-        d_derivative_saLg = self.angular_Ln @ d_radial_sang
-        _radial_derivative_backward(
-            d_derivative_saLg, self.radial_spacing_g, d_saLg)
-        d_D_saLq = d_saLg @ radial_gq
+        _matmul_out(
+            xp, self.ang_and_grad_L_NV,
+            d_dt_NVsAG.reshape((nNV, sag)),
+            d_saLg_LsAG.reshape((nangular_L, sag)))
+        _matmul_out(
+            xp, self.angular_Ln,
+            d_rad_NsAG.reshape((nangular, sag)),
+            d_deriv_LsAG.reshape((nangular_L, sag)))
+        if use_cpu_c:
+            _gpaw.paw_radial_deriv_backward_cpu(
+                d_deriv_LsAG, d_saLg_LsAG, self.radial_spacing_g, d_saLg)
+        elif use_gpu_cuda:
+            paw_radial_deriv_backward_gpu(
+                d_deriv_LsAG, d_saLg_LsAG, self.radial_spacing_g, d_saLg, xp)
+        else:
+            _radial_derivative_backward(
+                d_deriv_LsAG, self.radial_spacing_g, d_saLg_LsAG)
+            d_saLg[:] = _transpose(xp, d_saLg_LsAG, (1, 2, 0, 3))
+        _matmul_out(xp, d_saLg, radial_gq, d_D_saLq)
+        if is_mgga:
+            d_tau_sap = (out_d_tau_sap if out_d_tau_sap is not None
+                         else xp.empty((nspins, natoms, np_packed),
+                                       dtype=D_saLq.dtype))
+            _matmul_out(
+                xp, d_tau_sang.reshape((nspins, natoms, nangular * nradial)),
+                tau_ng_p, d_tau_sap)
+            return energy_a, d_D_saLq, d_tau_sap
         return energy_a, d_D_saLq
+
+    def _eval_grid_gga(self, D_saLq, radial_qg, radial_gq, core_sg,
+                       out_energy_a=None, out_d_D_saLq=None):
+        return self._eval_grid_impl(
+            D_saLq, radial_qg, radial_gq, core_sg,
+            out_energy_a=out_energy_a, out_d_D_saLq=out_d_D_saLq)
 
     def evaluate(self):
         if self.setup.xc_correction is None:
             return super().evaluate()
 
+        xp = self.xp
         nspins, natoms, _ = self.density_sap.shape
         _, nradial_q, nangular_L = self.basis_pqL.shape
-        D_saLq = (self.density_sap @ self.basis_p_Lq).reshape(
-            (nspins, natoms, nangular_L, nradial_q))
+        nangular = self.angular_nL.shape[0]
+        nradial = self.ae_radial_qg.shape[1]
+        ncart = self.angular_gradient_nLv.shape[2]
+        scratch = _get_gga_scratch(
+            xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+            ncart)
+        D_saLq = scratch['D_saLq']
+        _matmul_out(
+            xp, self.density_sap, self.basis_p_Lq,
+            D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)))
 
         ae_energy_a, d_D_ae = self._eval_grid_gga(
-            D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg)
+            D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
+            out_energy_a=scratch['energy_ae'], out_d_D_saLq=scratch['d_D_ae'])
         ps_energy_a, d_D_ps = self._eval_grid_gga(
             D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
-            self.nct0_sg)
+            self.nct0_sg,
+            out_energy_a=scratch['energy_ps'], out_d_D_saLq=scratch['d_D_ps'])
 
         energy_a = ae_energy_a - ps_energy_a - self.reference_energy
-        d_D_saLq = d_D_ae - d_D_ps
-        self.gradient_sap[:] = (
-            d_D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)) @
-            self.basis_Lq_p)
+        d_D_ae -= d_D_ps
+        _matmul_out(
+            xp, d_D_ae.reshape((nspins, natoms, nangular_L * nradial_q)),
+            self.basis_Lq_p, self.gradient_sap)
         return energy_a, self.gradient_sap
 
 
