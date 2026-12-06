@@ -319,6 +319,7 @@ def test_gpu_lfc_dispatch_mock(monkeypatch):
             self.dtype = self._arr.dtype
             self.shape = self._arr.shape
             self.ndim = self._arr.ndim
+            self.size = self._arr.size
             self.flags = self._arr.flags
 
         def __getitem__(self, item):
