@@ -56,7 +56,7 @@ typedef struct
   bool bloch_boundary_conditions;  // Gamma-point calculation?
   double_complex* phase_kW;  // phase factors: exp(ik.R)
   double_complex* phase_i;   // phase factors for current volumes
-  LFCPlanCache* plan_cache;  // lazily built cached volume/batch plans
+  LFCPlanCache* plan_cache;  // lazily built cached volume/batch/panel/dA plans
 
 #ifdef GPAW_GPU
   int use_gpu;

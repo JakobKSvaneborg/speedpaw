@@ -111,12 +111,103 @@ struct LFCBatchPlan {
   std::vector<LFCBatchDesc> batches;
 };
 
+struct LFCXGroup {
+  int x_val;
+  int w_beg;
+  int w_end;
+  int c_off;
+  int c_len;
+  int r_off;
+  int r_len;
+};
+
+struct LFCBatchWInfo {
+  int W;
+  int M;
+  int nm;
+  int c2;
+  int r1;
+  int M1p;
+  int nm1p;
+  int m1s;
+};
+
+struct LFCSegCopyMeta {
+  int g_cur;
+  int nG;
+  int Ga;
+  int item_beg;
+  int item_end;
+};
+
+struct LFCItemCopyMeta {
+  const double* A_gm;
+  int W;
+  int nm;
+  int c2;
+  int r1;
+  int m1s;
+  int nm1p;
+};
+
+struct LFCPanelBatch {
+  int seg_beg;
+  int seg_end;
+  int batch_G;
+  int NW;
+  int NW1;
+  bool same_A1;
+  std::vector<LFCBatchWInfo> batch_w;
+  std::vector<LFCXGroup> x_groups;
+  std::vector<LFCSegCopyMeta> seg_meta;
+  std::vector<LFCItemCopyMeta> item_meta;
+  std::vector<double> A_batch;
+  std::vector<double> A1_batch;
+};
+
+struct LFCPanelPlanKey {
+  int B_G;
+  int MAX_NW;
+  int Mstart;
+  int Mstop;
+  bool has_row_filter;
+  uint64_t x_W_hash;
+  int x_W_len;
+  bool operator==(const LFCPanelPlanKey& o) const {
+    return B_G == o.B_G && MAX_NW == o.MAX_NW &&
+           has_row_filter == o.has_row_filter &&
+           (!has_row_filter || (Mstart == o.Mstart && Mstop == o.Mstop)) &&
+           x_W_hash == o.x_W_hash && x_W_len == o.x_W_len;
+  }
+};
+
+struct LFCPanelPlan {
+  LFCPanelPlanKey key;
+  std::vector<int> x_W_copy;
+  std::vector<LFCPanelBatch> batches;
+  bool panels_cached = false;
+  size_t panel_bytes = 0;
+};
+
 struct LFCPlanCache {
   bool vol_built = false;
   std::vector<LFCVolSeg> vol_segs;
   std::vector<LFCVolTile> vol_tiles;
   std::vector<int> vol_tile_off;
   std::deque<LFCBatchPlan> batch_plans;
+  std::deque<LFCPanelPlan> panel_plans;
+  size_t total_panel_bytes = 0;
+
+  bool dA_valid = false;
+  bool force_seen = false;
+  size_t dA_bytes = 0;
+  std::vector<double> dA_data;
+  std::vector<size_t> dA_off_W;
+  long dA_n_c[3] = {0, 0, 0};
+  long dA_beg_c[3] = {0, 0, 0};
+  double dA_h_cv[9] = {0.0};
+  std::vector<double> dA_pos_Wc;
+  std::vector<const SplineObject*> dA_splines;
 };
 
 static const LFCPlanCache& ensure_vol_plan(LFCObject* lfc)
@@ -225,6 +316,8 @@ PyObject* calculate_potential_matrix_force_contribution(LFCObject *self,
                                                         PyObject *args);
 PyObject* calculate_potential_matrix_force_contribution_cf(LFCObject *self,
                                                            PyObject *args);
+PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *self,
+                                                          PyObject *args);
 PyObject* second_derivative(LFCObject *self, PyObject *args);
 PyObject* add_derivative(LFCObject *self, PyObject *args);
 
@@ -272,6 +365,8 @@ static PyMethodDef lfc_methods[] = {
      (PyCFunction)calculate_potential_matrix_force_contribution, METH_VARARGS, 0},
     {"calculate_potential_matrix_force_contribution_cf",
      (PyCFunction)calculate_potential_matrix_force_contribution_cf, METH_VARARGS, 0},
+    {"calculate_potential_matrix_force_contribution_x",
+     (PyCFunction)calculate_potential_matrix_force_contribution_x, METH_VARARGS, 0},
     {"second_derivative",
      (PyCFunction)second_derivative, METH_VARARGS, 0},
     {"add_derivative",
@@ -739,6 +834,220 @@ static const LFCBatchPlan& get_or_build_batch_plan(
                      plan.batches.push_back({sb, se, bg});
                    });
   return plan;
+}
+
+static inline uint64_t lfc_hash_ints(const int* data, int n)
+{
+  uint64_t h = 14695981039346656037ULL;
+  for (int i = 0; i < n; i++) {
+    h ^= (uint64_t)(uint32_t)data[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static const size_t LFC_MAX_PANEL_CACHE_BYTES = 128ULL * 1024ULL * 1024ULL;
+
+static const LFCPanelPlan& get_or_build_panel_plan(
+    LFCObject* lfc, int B_G, int MAX_NW,
+    const uint8_t* has_row_W, int Mstart, int Mstop,
+    const int* x_W)
+{
+  const int nW = lfc->nW;
+  const uint64_t xh = lfc_hash_ints(x_W, nW);
+  const LFCPanelPlanKey key{
+      B_G, MAX_NW, Mstart, Mstop, has_row_W != nullptr, xh, nW};
+  if (!lfc->plan_cache)
+    lfc->plan_cache = new LFCPlanCache();
+  LFCPlanCache* cache = lfc->plan_cache;
+
+  for (size_t i = 0; i < cache->panel_plans.size(); i++) {
+    const LFCPanelPlan& cand = cache->panel_plans[i];
+    if (cand.key == key &&
+        cand.x_W_copy.size() == (size_t)nW &&
+        (nW == 0 || std::memcmp(cand.x_W_copy.data(), x_W,
+                                (size_t)nW * sizeof(int)) == 0)) {
+      if (i + 1 < cache->panel_plans.size()) {
+        LFCPanelPlan found = std::move(cache->panel_plans[i]);
+        cache->panel_plans.erase(cache->panel_plans.begin() + (ptrdiff_t)i);
+        cache->panel_plans.push_back(std::move(found));
+      }
+      return cache->panel_plans.back();
+    }
+  }
+
+  const LFCBatchPlan& bplan = get_or_build_batch_plan(
+      lfc, B_G, MAX_NW, has_row_W, Mstart, Mstop);
+  const LFVolume* vol_W = lfc->volume_W;
+
+  if (cache->panel_plans.size() >= 8) {
+    cache->total_panel_bytes -= cache->panel_plans.front().panel_bytes;
+    cache->panel_plans.pop_front();
+  }
+
+  cache->panel_plans.emplace_back();
+  LFCPanelPlan& pplan = cache->panel_plans.back();
+  pplan.key = key;
+  pplan.x_W_copy.assign(x_W, x_W + nW);
+  pplan.batches.resize(bplan.batches.size());
+
+  std::vector<int> stamp_W(nW, -1);
+  std::vector<int> col2_W(nW, 0);
+  std::vector<int> row1_W(nW, -1);
+  std::vector<int> tmp_W;
+  size_t est_panel_bytes = 0;
+
+  for (size_t b = 0; b < bplan.batches.size(); b++) {
+    const LFCBatchDesc& batch = bplan.batches[b];
+    LFCPanelBatch& pb = pplan.batches[b];
+    pb.seg_beg = batch.seg_beg;
+    pb.seg_end = batch.seg_end;
+    pb.batch_G = batch.batch_G;
+
+    tmp_W.clear();
+    const int mark = (int)b;
+    for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+      const LFCSegRef& seg = bplan.segs[s];
+      for (int k = 0; k < seg.ni; k++) {
+        int W = bplan.items[seg.item_off + k].W;
+        if (stamp_W[W] != mark) {
+          stamp_W[W] = mark;
+          tmp_W.push_back(W);
+        }
+      }
+    }
+
+    if (tmp_W.empty()) {
+      pb.NW = 0;
+      pb.NW1 = 0;
+      pb.same_A1 = true;
+      continue;
+    }
+
+    std::sort(tmp_W.begin(), tmp_W.end(), [&](int a, int b_w) {
+      int xa = x_W[a], xb = x_W[b_w];
+      if (xa != xb)
+        return xa < xb;
+      return vol_W[a].M < vol_W[b_w].M;
+    });
+
+    pb.batch_w.reserve(tmp_W.size());
+    int NW = 0, NW1 = 0;
+    bool all_same = true;
+    for (size_t idx = 0; idx < tmp_W.size();) {
+      int x_val = x_W[tmp_W[idx]];
+      size_t end = idx;
+      int c_start = NW;
+      int r_start = NW1;
+      while (end < tmp_W.size() && x_W[tmp_W[end]] == x_val) {
+        int W = tmp_W[end];
+        int M1 = vol_W[W].M;
+        int nm = vol_W[W].nm;
+        int c2 = NW;
+        col2_W[W] = c2;
+        NW += nm;
+        int M1p = MAX(M1, Mstart);
+        int nm1p = MIN(M1 + nm, Mstop) - M1p;
+        int m1s = M1p - M1;
+        int r1 = -1;
+        if (nm1p > 0) {
+          r1 = NW1;
+          NW1 += nm1p;
+          if (r1 != c2 || m1s != 0 || nm1p != nm)
+            all_same = false;
+        } else {
+          all_same = false;
+        }
+        row1_W[W] = r1;
+        pb.batch_w.push_back({W, M1, nm, c2, r1, M1p, nm1p, m1s});
+        end++;
+      }
+      pb.x_groups.push_back({x_val, (int)idx, (int)end,
+                             c_start, NW - c_start,
+                             r_start, NW1 - r_start});
+      idx = end;
+    }
+
+    pb.NW = NW;
+    pb.NW1 = NW1;
+    pb.same_A1 = all_same && (NW == NW1);
+
+    if (NW > 0 && NW1 > 0) {
+      pb.seg_meta.reserve((size_t)(batch.seg_end - batch.seg_beg));
+      int g_cur = 0;
+      for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+        const LFCSegRef& seg = bplan.segs[s];
+        int item_beg = (int)pb.item_meta.size();
+        for (int k = 0; k < seg.ni; k++) {
+          const LFCSegItem& it = bplan.items[seg.item_off + k];
+          int W = it.W;
+          int M1 = vol_W[W].M;
+          int nm = vol_W[W].nm;
+          int M1p = MAX(M1, Mstart);
+          int nm1p = MIN(M1 + nm, Mstop) - M1p;
+          pb.item_meta.push_back({
+              it.A_gm, W, nm, col2_W[W], row1_W[W], M1p - M1, nm1p});
+        }
+        int item_end = (int)pb.item_meta.size();
+        pb.seg_meta.push_back({g_cur, seg.nG, seg.Ga, item_beg, item_end});
+        g_cur += seg.nG;
+      }
+      est_panel_bytes += (size_t)pb.batch_G * NW * sizeof(double);
+      if (!pb.same_A1)
+        est_panel_bytes += (size_t)pb.batch_G * NW1 * sizeof(double);
+    }
+  }
+
+  if (est_panel_bytes <= LFC_MAX_PANEL_CACHE_BYTES) {
+    for (size_t i = 0;
+         i + 1 < cache->panel_plans.size() &&
+         cache->total_panel_bytes + est_panel_bytes > LFC_MAX_PANEL_CACHE_BYTES;
+         i++) {
+      LFCPanelPlan& old = cache->panel_plans[i];
+      if (old.panels_cached) {
+        for (auto& opb : old.batches) {
+          std::vector<double>().swap(opb.A_batch);
+          std::vector<double>().swap(opb.A1_batch);
+        }
+        cache->total_panel_bytes -= old.panel_bytes;
+        old.panel_bytes = 0;
+        old.panels_cached = false;
+      }
+    }
+
+    for (auto& pb : pplan.batches) {
+      if (pb.NW <= 0 || pb.NW1 <= 0)
+        continue;
+      const int K = pb.batch_G;
+      pb.A_batch.assign((size_t)K * pb.NW, 0.0);
+      if (!pb.same_A1)
+        pb.A1_batch.assign((size_t)K * pb.NW1, 0.0);
+      for (const auto& sm : pb.seg_meta) {
+        for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+          const LFCItemCopyMeta& im = pb.item_meta[idx];
+          for (int g = 0; g < sm.nG; g++) {
+            std::memcpy(
+                pb.A_batch.data() + (size_t)(sm.g_cur + g) * pb.NW + im.c2,
+                im.A_gm + (size_t)g * im.nm,
+                (size_t)im.nm * sizeof(double));
+          }
+          if (!pb.same_A1 && im.r1 >= 0) {
+            for (int g = 0; g < sm.nG; g++) {
+              std::memcpy(
+                  pb.A1_batch.data() + (size_t)(sm.g_cur + g) * pb.NW1 + im.r1,
+                  im.A_gm + (size_t)g * im.nm + im.m1s,
+                  (size_t)im.nm1p * sizeof(double));
+            }
+          }
+        }
+      }
+    }
+    pplan.panels_cached = true;
+    pplan.panel_bytes = est_panel_bytes;
+    cache->total_panel_bytes += est_panel_bytes;
+  }
+
+  return pplan;
 }
 
 static inline void lfc_lock_x_row_range(
@@ -1469,6 +1778,8 @@ static PyObject* calculate_potential_matrices_impl(
     double dv = lfc->dv;
     double* work_gm = lfc->work_gm;
     int Mloc = Mstop - Mstart;
+    if (Mloc <= 0 || nM <= 0 || n_x_out <= 0)
+        Py_RETURN_NONE;
 #ifndef GPAW_WITHOUT_BLAS
     size_t xstride = (size_t)Mloc * nM;
     const int nW = lfc->nW;
@@ -1478,19 +1789,8 @@ static PyObject* calculate_potential_matrices_impl(
 #endif
     const int B_G = 64;
     const int MAX_NW = (nM > 512) ? 512 : 720;
-    struct XGroup {
-        int x_val;
-        size_t w_beg;
-        size_t w_end;
-        int c_off;
-        int c_len;
-        int r_off;
-        int r_len;
-    };
     struct PotMatWS {
-        std::vector<int> col2_W, row1_W, batch_W;
-        std::vector<XGroup> x_groups;
-        std::vector<double> A_batch, W_batch, B_buf;
+        std::vector<double> A_batch, W_batch, B_buf, vtdv_vec;
     };
 
     std::vector<uint8_t> has_row_W(nW, 0);
@@ -1500,227 +1800,178 @@ static PyObject* calculate_potential_matrices_impl(
         has_row_W[W] = (MIN(M + nm, Mstop) > MAX(M, Mstart)) ? 1 : 0;
     }
 
-    const LFVolume* vol_W = lfc->volume_W;
-    const LFCBatchPlan& plan = get_or_build_batch_plan(
-        lfc, B_G, MAX_NW, has_row_W.data(), Mstart, Mstop);
-    const std::vector<LFCSegRef>& segs = plan.segs;
-    const std::vector<LFCSegItem>& items = plan.items;
-    const std::vector<LFCBatchDesc>& batches = plan.batches;
+    const LFCPanelPlan& plan = get_or_build_panel_plan(
+        lfc, B_G, MAX_NW, has_row_W.data(), Mstart, Mstop, x_W);
+    const std::vector<LFCPanelBatch>& batches = plan.batches;
+    const bool panels_cached = plan.panels_cached;
 
-    auto process_pot_mat_batch = [&](const LFCBatchDesc& batch, PotMatWS& ws,
+    auto process_pot_mat_batch = [&](const LFCPanelBatch& pb, PotMatWS& ws,
                                      LFCLock* locks, int nlocks) {
-        if (ws.col2_W.size() != (size_t)nW) {
-            ws.col2_W.assign(nW, 0);
-            ws.row1_W.assign(nW, -1);
-        }
-        ws.batch_W.clear();
-        for (int s = batch.seg_beg; s < batch.seg_end; s++) {
-            const LFCSegRef& seg = segs[s];
-            for (int k = 0; k < seg.ni; k++) {
-                int W = items[seg.item_off + k].W;
-                if (ws.row1_W[W] != -2) {
-                    ws.row1_W[W] = -2;
-                    ws.batch_W.push_back(W);
-                }
-            }
-        }
-        if (ws.batch_W.empty())
+        if (pb.NW1 <= 0 || pb.NW <= 0)
             return;
 
-        std::sort(ws.batch_W.begin(), ws.batch_W.end(), [&](int a, int b) {
-            int xa = x_W[a], xb = x_W[b];
-            if (xa != xb)
-                return xa < xb;
-            return vol_W[a].M < vol_W[b].M;
-        });
+        int NW = pb.NW;
+        int NW1 = pb.NW1;
+        int K_len = pb.batch_G;
+        const double* A_ptr = nullptr;
 
-        ws.x_groups.clear();
-        int NW = 0, NW1 = 0;
-        for (size_t idx = 0; idx < ws.batch_W.size();) {
-            int x_val = x_W[ws.batch_W[idx]];
-            size_t end = idx;
-            int c_start = NW;
-            int r_start = NW1;
-            while (end < ws.batch_W.size() && x_W[ws.batch_W[end]] == x_val) {
-                int W = ws.batch_W[end];
-                int M1 = vol_W[W].M;
-                int nm = vol_W[W].nm;
-                ws.col2_W[W] = NW;
-                NW += nm;
-                int M1p = MAX(M1, Mstart);
-                int nm1p = MIN(M1 + nm, Mstop) - M1p;
-                if (nm1p > 0) {
-                    ws.row1_W[W] = NW1;
-                    NW1 += nm1p;
-                } else {
-                    ws.row1_W[W] = -1;
-                }
-                end++;
+        if (panels_cached) {
+            A_ptr = pb.A_batch.data();
+            const double* A1_ptr = pb.same_A1 ? pb.A_batch.data()
+                                              : pb.A1_batch.data();
+            double vtdv_stack[64];
+            double* vtdv = vtdv_stack;
+            if (K_len > 64) {
+                ws.vtdv_vec.resize(K_len);
+                vtdv = ws.vtdv_vec.data();
             }
-            ws.x_groups.push_back({x_val, idx, end, c_start, NW - c_start,
-                                   r_start, NW1 - r_start});
-            idx = end;
-        }
-
-        if (NW1 > 0 && NW > 0) {
-            ws.A_batch.assign((size_t)batch.batch_G * NW, 0.0);
-            ws.W_batch.assign((size_t)batch.batch_G * NW1, 0.0);
-            int g_cur = 0;
-            for (int s = batch.seg_beg; s < batch.seg_end; s++) {
-                const LFCSegRef& seg = segs[s];
-                for (int k = 0; k < seg.ni; k++) {
-                    const LFCSegItem& it = items[seg.item_off + k];
-                    int W = it.W;
-                    int M1 = vol_W[W].M;
-                    int nm = vol_W[W].nm;
-                    int c2 = ws.col2_W[W];
-                    const double* A_gm = it.A_gm;
-                    for (int g = 0; g < seg.nG; g++) {
-                        std::memcpy(ws.A_batch.data() + (size_t)(g_cur + g) * NW + c2,
-                                    A_gm + (size_t)g * nm, nm * sizeof(double));
+            for (const auto& sm : pb.seg_meta) {
+                for (int g = 0; g < sm.nG; g++)
+                    vtdv[sm.g_cur + g] = vt_G[sm.Ga + g] * dv;
+            }
+            ws.W_batch.resize((size_t)K_len * NW1);
+            for (int g = 0; g < K_len; g++) {
+                const double s = vtdv[g];
+                const double* a1 = A1_ptr + (size_t)g * NW1;
+                double* w = ws.W_batch.data() + (size_t)g * NW1;
+                for (int j = 0; j < NW1; j++)
+                    w[j] = s * a1[j];
+            }
+        } else {
+            ws.A_batch.assign((size_t)K_len * NW, 0.0);
+            ws.W_batch.assign((size_t)K_len * NW1, 0.0);
+            for (const auto& sm : pb.seg_meta) {
+                for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+                    const LFCItemCopyMeta& im = pb.item_meta[idx];
+                    for (int g = 0; g < sm.nG; g++) {
+                        std::memcpy(ws.A_batch.data() +
+                                        (size_t)(sm.g_cur + g) * NW + im.c2,
+                                    im.A_gm + (size_t)g * im.nm,
+                                    (size_t)im.nm * sizeof(double));
                     }
-                    int r1 = ws.row1_W[W];
-                    if (r1 >= 0) {
-                        int M1p = MAX(M1, Mstart);
-                        int nm1p = MIN(M1 + nm, Mstop) - M1p;
-                        int m1s = M1p - M1;
-                        for (int g = 0; g < seg.nG; g++) {
-                            double vtdv = vt_G[seg.Ga + g] * dv;
-                            const double* a_g = A_gm + (size_t)g * nm + m1s;
-                            double* w_g = ws.W_batch.data() + (size_t)(g_cur + g) * NW1 + r1;
-                            for (int m1 = 0; m1 < nm1p; m1++)
+                    if (im.r1 >= 0) {
+                        for (int g = 0; g < sm.nG; g++) {
+                            double vtdv = vt_G[sm.Ga + g] * dv;
+                            const double* a_g = im.A_gm + (size_t)g * im.nm + im.m1s;
+                            double* w_g = ws.W_batch.data() +
+                                          (size_t)(sm.g_cur + g) * NW1 + im.r1;
+                            for (int m1 = 0; m1 < im.nm1p; m1++)
                                 w_g[m1] = vtdv * a_g[m1];
                         }
                     }
                 }
-                g_cur += seg.nG;
             }
-            const int n_xg = (int)ws.x_groups.size();
-            int n_slices = (n_xg >= 6 && batch.batch_G >= 24 && (ptrdiff_t)NW1 * NW >= 16384) ? 3 : 1;
-            int s_beg[4] = {0, 0, 0, n_xg};
-            if (n_slices == 3) {
-                int target1 = NW / 3;
-                int target2 = (2 * NW) / 3;
-                int s1 = 1;
-                while (s1 < n_xg - 2 && ws.x_groups[s1].c_off < target1)
-                    s1++;
-                int s2 = s1 + 1;
-                while (s2 < n_xg - 1 && ws.x_groups[s2].c_off < target2)
-                    s2++;
-                s_beg[1] = s1;
-                s_beg[2] = s2;
-            } else {
-                s_beg[1] = n_xg;
-            }
-            double one = 1.0, zero = 0.0;
-            int K_len = batch.batch_G;
-            for (int sl1 = 0; sl1 < n_slices; sl1++) {
-                int gb1 = s_beg[sl1], ge1 = s_beg[sl1 + 1];
-                int r_off0 = ws.x_groups[gb1].r_off;
-                int r_tot = (ws.x_groups[ge1 - 1].r_off + ws.x_groups[ge1 - 1].r_len) - r_off0;
-                if (r_tot <= 0)
+            A_ptr = ws.A_batch.data();
+        }
+        const int n_xg = (int)pb.x_groups.size();
+        int n_slices = (n_xg >= 6 && K_len >= 24 && (ptrdiff_t)NW1 * NW >= 16384) ? 3 : 1;
+        int s_beg[4] = {0, 0, 0, n_xg};
+        if (n_slices == 3) {
+            int target1 = NW / 3;
+            int target2 = (2 * NW) / 3;
+            int s1 = 1;
+            while (s1 < n_xg - 2 && pb.x_groups[s1].c_off < target1)
+                s1++;
+            int s2 = s1 + 1;
+            while (s2 < n_xg - 1 && pb.x_groups[s2].c_off < target2)
+                s2++;
+            s_beg[1] = s1;
+            s_beg[2] = s2;
+        } else {
+            s_beg[1] = n_xg;
+        }
+        double one = 1.0, zero = 0.0;
+        for (int sl1 = 0; sl1 < n_slices; sl1++) {
+            int gb1 = s_beg[sl1], ge1 = s_beg[sl1 + 1];
+            int r_off0 = pb.x_groups[gb1].r_off;
+            int r_tot = (pb.x_groups[ge1 - 1].r_off + pb.x_groups[ge1 - 1].r_len) - r_off0;
+            if (r_tot <= 0)
+                continue;
+            for (int sl2 = sl1; sl2 < n_slices; sl2++) {
+                int gb2 = s_beg[sl2], ge2 = s_beg[sl2 + 1];
+                int c_off0 = pb.x_groups[gb2].c_off;
+                int c_tot = (pb.x_groups[ge2 - 1].c_off + pb.x_groups[ge2 - 1].c_len) - c_off0;
+                if (c_tot <= 0)
                     continue;
-                for (int sl2 = sl1; sl2 < n_slices; sl2++) {
-                    int gb2 = s_beg[sl2], ge2 = s_beg[sl2 + 1];
-                    int c_off0 = ws.x_groups[gb2].c_off;
-                    int c_tot = (ws.x_groups[ge2 - 1].c_off + ws.x_groups[ge2 - 1].c_len) - c_off0;
-                    if (c_tot <= 0)
+                ws.B_buf.resize((size_t)r_tot * c_tot);
+                dgemm_("N", "T", &c_tot, &r_tot, &K_len, &one,
+                       A_ptr + c_off0, &NW,
+                       ws.W_batch.data() + r_off0, &NW1,
+                       &zero, ws.B_buf.data(), &c_tot);
+                for (int gx1 = gb1; gx1 < ge1; gx1++) {
+                    const LFCXGroup& g1 = pb.x_groups[gx1];
+                    if (g1.r_len <= 0)
                         continue;
-                    ws.B_buf.resize((size_t)r_tot * c_tot);
-                    dgemm_("N", "T", &c_tot, &r_tot, &K_len, &one,
-                           ws.A_batch.data() + c_off0, &NW,
-                           ws.W_batch.data() + r_off0, &NW1,
-                           &zero, ws.B_buf.data(), &c_tot);
-                    for (int gx1 = gb1; gx1 < ge1; gx1++) {
-                        const XGroup& g1 = ws.x_groups[gx1];
-                        if (g1.r_len <= 0)
+                    int gx2_start = (sl1 == sl2) ? gx1 : gb2;
+                    for (int gx2 = gx2_start; gx2 < ge2; gx2++) {
+                        const LFCXGroup& g2 = pb.x_groups[gx2];
+                        ptrdiff_t x_raw = (ptrdiff_t)g2.x_val - (ptrdiff_t)g1.x_val;
+                        ptrdiff_t x_pt = x_raw;
+                        if (x_map != nullptr) {
+                            if (x_raw < 0 || x_raw >= n_x_map)
+                                continue;
+                            x_pt = x_map[x_raw];
+                        }
+                        if (x_pt < 0 || x_pt >= n_x_out)
                             continue;
-                        int gx2_start = (sl1 == sl2) ? gx1 : gb2;
-                        for (int gx2 = gx2_start; gx2 < ge2; gx2++) {
-                            const XGroup& g2 = ws.x_groups[gx2];
-                            ptrdiff_t x_raw = (ptrdiff_t)g2.x_val - (ptrdiff_t)g1.x_val;
-                            ptrdiff_t x_pt = x_raw;
-                            if (x_map != nullptr) {
-                                if (x_raw < 0 || x_raw >= n_x_map)
-                                    continue;
-                                x_pt = x_map[x_raw];
-                            }
-                            if (x_pt < 0 || x_pt >= n_x_out)
+                        int x = (int)x_pt;
+                        bool sparse_x = (Vt_xMM == nullptr && x > 0);
+                        double* Vt_x = (Vt_xMM != nullptr)
+                            ? (Vt_xMM + (size_t)x * xstride)
+                            : ((x == 0) ? Vt_0 : V_sub_ptrs[x]);
+                        if (!Vt_x)
+                            continue;
+                        const int* rmap = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
+                        const int* cmap = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
+                        const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
+                        const int sub_nc = sparse_x ? sub_ncols[x] : nM;
+                        for (int k1 = g1.w_beg; k1 < g1.w_end; k1++) {
+                            const LFCBatchWInfo& w1 = pb.batch_w[k1];
+                            if (w1.r1 < 0 || w1.nm1p <= 0)
                                 continue;
-                            int x = (int)x_pt;
-                            bool sparse_x = (Vt_xMM == nullptr && x > 0);
-                            double* Vt_x = (Vt_xMM != nullptr)
-                                ? (Vt_xMM + (size_t)x * xstride)
-                                : ((x == 0) ? Vt_0 : V_sub_ptrs[x]);
-                            if (!Vt_x)
-                                continue;
-                            const int* rmap = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
-                            const int* cmap = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
-                            const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
-                            const int sub_nc = sparse_x ? sub_ncols[x] : nM;
-                            for (size_t k1 = g1.w_beg; k1 < g1.w_end; k1++) {
-                                int W1 = ws.batch_W[k1];
-                                int r1 = ws.row1_W[W1];
-                                if (r1 < 0)
-                                    continue;
-                                int M1 = vol_W[W1].M;
-                                int nm1 = vol_W[W1].nm;
-                                int M1p = MAX(M1, Mstart);
-                                int nm1p = MIN(M1 + nm1, Mstop) - M1p;
-                                if (nm1p <= 0)
-                                    continue;
-                                if (locks)
-                                    lfc_lock_x_row_range(locks, nlocks, x, M1p, nm1p, true);
-                                const double* B_row0 = ws.B_buf.data() + (size_t)(r1 - r_off0) * c_tot;
-                                if (!sparse_x) {
-                                    double* Vt_row0 = Vt_x + (size_t)(M1p - Mstart) * nM;
-                                    for (size_t k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-                                        int W2 = ws.batch_W[k2];
-                                        int M2 = vol_W[W2].M;
-                                        int nm2 = vol_W[W2].nm;
-                                        int c2 = ws.col2_W[W2];
-                                        double* Vt_mm = Vt_row0 + M2;
-                                        const double* B_mm = B_row0 + (c2 - c_off0);
-                                        for (int m1 = 0; m1 < nm1p; m1++) {
-                                            double* dst = Vt_mm + (size_t)m1 * nM;
-                                            const double* src = B_mm + (size_t)m1 * c_tot;
-                                            for (int m2 = 0; m2 < nm2; m2++)
-                                                dst[m2] += src[m2];
-                                        }
+                            if (locks)
+                                lfc_lock_x_row_range(locks, nlocks, x, w1.M1p, w1.nm1p, true);
+                            const double* B_row0 = ws.B_buf.data() + (size_t)(w1.r1 - r_off0) * c_tot;
+                            if (!sparse_x) {
+                                double* Vt_row0 = Vt_x + (size_t)(w1.M1p - Mstart) * nM;
+                                for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
+                                    const LFCBatchWInfo& w2 = pb.batch_w[k2];
+                                    double* Vt_mm = Vt_row0 + w2.M;
+                                    const double* B_mm = B_row0 + (w2.c2 - c_off0);
+                                    for (int m1 = 0; m1 < w1.nm1p; m1++) {
+                                        double* dst = Vt_mm + (size_t)m1 * nM;
+                                        const double* src = B_mm + (size_t)m1 * c_tot;
+                                        for (int m2 = 0; m2 < w2.nm; m2++)
+                                            dst[m2] += src[m2];
                                     }
-                                } else {
-                                    const int r_off_local = M1p - Mstart;
-                                    for (size_t k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-                                        int W2 = ws.batch_W[k2];
-                                        int M2 = vol_W[W2].M;
-                                        int nm2 = vol_W[W2].nm;
-                                        int c2 = ws.col2_W[W2];
-                                        const double* B_mm = B_row0 + (c2 - c_off0);
-                                        const int* cm2 = cmap + M2;
-                                        for (int m1 = 0; m1 < nm1p; m1++) {
-                                            int rm = rmap[r_off_local + m1];
-                                            if ((unsigned)rm >= (unsigned)sub_nr)
-                                                continue;
-                                            double* dst = Vt_x + (size_t)rm * sub_nc;
-                                            const double* src = B_mm + (size_t)m1 * c_tot;
-                                            for (int m2 = 0; m2 < nm2; m2++) {
-                                                int cm = cm2[m2];
-                                                if ((unsigned)cm < (unsigned)sub_nc)
-                                                    dst[cm] += src[m2];
-                                            }
+                                }
+                            } else {
+                                const int r_off_local = w1.M1p - Mstart;
+                                for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
+                                    const LFCBatchWInfo& w2 = pb.batch_w[k2];
+                                    const double* B_mm = B_row0 + (w2.c2 - c_off0);
+                                    const int* cm2 = cmap + w2.M;
+                                    for (int m1 = 0; m1 < w1.nm1p; m1++) {
+                                        int rm = rmap[r_off_local + m1];
+                                        if ((unsigned)rm >= (unsigned)sub_nr)
+                                            continue;
+                                        double* dst = Vt_x + (size_t)rm * sub_nc;
+                                        const double* src = B_mm + (size_t)m1 * c_tot;
+                                        for (int m2 = 0; m2 < w2.nm; m2++) {
+                                            int cm = cm2[m2];
+                                            if ((unsigned)cm < (unsigned)sub_nc)
+                                                dst[cm] += src[m2];
                                         }
                                     }
                                 }
-                                if (locks)
-                                    lfc_lock_x_row_range(locks, nlocks, x, M1p, nm1p, false);
                             }
+                            if (locks)
+                                lfc_lock_x_row_range(locks, nlocks, x, w1.M1p, w1.nm1p, false);
                         }
                     }
                 }
             }
         }
-        for (int W : ws.batch_W)
-            ws.row1_W[W] = -1;
     };
 
     int nb = (int)batches.size();
@@ -3157,18 +3408,7 @@ static PyObject* construct_density_x_impl(
   const int B_G = 64;
   const int MAX_NW = (nM > 512) ? 512 : 720;
 
-  struct XGroup {
-    int x_val;
-    size_t w_beg;
-    size_t w_end;
-    int c_off;
-    int c_len;
-    int r_off;
-    int r_len;
-  };
   struct DenXWS {
-    std::vector<int> col2_W, row1_W, batch_W;
-    std::vector<XGroup> x_groups;
     std::vector<double> A_batch, A1_batch, W_acc, R_sub;
   };
 
@@ -3179,227 +3419,157 @@ static PyObject* construct_density_x_impl(
     has_row_W[W] = (MIN(M + nm, Mstop) > MAX(M, Mstart)) ? 1 : 0;
   }
 
-  const LFVolume* vol_W = lfc->volume_W;
-  const LFCBatchPlan& plan = get_or_build_batch_plan(
-      lfc, B_G, MAX_NW, has_row_W.data(), Mstart, Mstop);
-  const std::vector<LFCSegRef>& segs = plan.segs;
-  const std::vector<LFCSegItem>& items = plan.items;
-  const std::vector<LFCBatchDesc>& batches = plan.batches;
+  const LFCPanelPlan& plan = get_or_build_panel_plan(
+      lfc, B_G, MAX_NW, has_row_W.data(), Mstart, Mstop, x_W);
+  const std::vector<LFCPanelBatch>& batches = plan.batches;
+  const bool panels_cached = plan.panels_cached;
 
-  auto process_density_x_batch = [&](const LFCBatchDesc& batch, DenXWS& ws) {
-    if (ws.col2_W.size() != (size_t)nW) {
-      ws.col2_W.assign(nW, 0);
-      ws.row1_W.assign(nW, -1);
-    }
-    ws.batch_W.clear();
-    for (int s = batch.seg_beg; s < batch.seg_end; s++) {
-      const LFCSegRef& seg = segs[s];
-      for (int k = 0; k < seg.ni; k++) {
-        int W = items[seg.item_off + k].W;
-        if (ws.row1_W[W] != -2) {
-          ws.row1_W[W] = -2;
-          ws.batch_W.push_back(W);
-        }
-      }
-    }
-    if (ws.batch_W.empty())
+  auto process_density_x_batch = [&](const LFCPanelBatch& pb, DenXWS& ws) {
+    if (pb.NW1 <= 0 || pb.NW <= 0)
       return;
 
-    std::sort(ws.batch_W.begin(), ws.batch_W.end(), [&](int a, int b) {
-      int xa = x_W[a], xb = x_W[b];
-      if (xa != xb)
-        return xa < xb;
-      return vol_W[a].M < vol_W[b].M;
-    });
+    int K = pb.batch_G;
+    int NW = pb.NW;
+    int NW1 = pb.NW1;
+    const double* A_ptr = nullptr;
+    const double* A1_ptr = nullptr;
 
-    ws.x_groups.clear();
-    int NW = 0, NW1 = 0;
-    for (size_t idx = 0; idx < ws.batch_W.size();) {
-      int x_val = x_W[ws.batch_W[idx]];
-      size_t end = idx;
-      int c_start = NW;
-      int r_start = NW1;
-      while (end < ws.batch_W.size() && x_W[ws.batch_W[end]] == x_val) {
-        int W = ws.batch_W[end];
-        int M1 = vol_W[W].M;
-        int nm = vol_W[W].nm;
-        ws.col2_W[W] = NW;
-        NW += nm;
-        int M1p = MAX(M1, Mstart);
-        int nm1p = MIN(M1 + nm, Mstop) - M1p;
-        if (nm1p > 0) {
-          ws.row1_W[W] = NW1;
-          NW1 += nm1p;
-        } else {
-          ws.row1_W[W] = -1;
-        }
-        end++;
-      }
-      ws.x_groups.push_back({x_val, idx, end, c_start, NW - c_start,
-                             r_start, NW1 - r_start});
-      idx = end;
-    }
-
-    if (NW1 > 0 && NW > 0) {
-      int K = batch.batch_G;
+    if (panels_cached) {
+      A_ptr = pb.A_batch.data();
+      A1_ptr = pb.same_A1 ? pb.A_batch.data() : pb.A1_batch.data();
+    } else {
       ws.A_batch.assign((size_t)K * NW, 0.0);
-      ws.A1_batch.assign((size_t)K * NW1, 0.0);
-      int g_cur = 0;
-      for (int s = batch.seg_beg; s < batch.seg_end; s++) {
-        const LFCSegRef& seg = segs[s];
-        for (int k = 0; k < seg.ni; k++) {
-          const LFCSegItem& it = items[seg.item_off + k];
-          int W = it.W;
-          int M1 = vol_W[W].M;
-          int nm = vol_W[W].nm;
-          int c2 = ws.col2_W[W];
-          const double* A_gm = it.A_gm;
-          for (int g = 0; g < seg.nG; g++) {
-            std::memcpy(ws.A_batch.data() + (size_t)(g_cur + g) * NW + c2,
-                        A_gm + (size_t)g * nm, (size_t)nm * sizeof(double));
+      if (!pb.same_A1)
+        ws.A1_batch.assign((size_t)K * NW1, 0.0);
+      for (const auto& sm : pb.seg_meta) {
+        for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+          const LFCItemCopyMeta& im = pb.item_meta[idx];
+          for (int g = 0; g < sm.nG; g++) {
+            std::memcpy(ws.A_batch.data() + (size_t)(sm.g_cur + g) * NW + im.c2,
+                        im.A_gm + (size_t)g * im.nm, (size_t)im.nm * sizeof(double));
           }
-          int r1 = ws.row1_W[W];
-          if (r1 >= 0) {
-            int M1p = MAX(M1, Mstart);
-            int nm1p = MIN(M1 + nm, Mstop) - M1p;
-            int m1s = M1p - M1;
-            for (int g = 0; g < seg.nG; g++) {
-              std::memcpy(ws.A1_batch.data() + (size_t)(g_cur + g) * NW1 + r1,
-                          A_gm + (size_t)g * nm + m1s,
-                          (size_t)nm1p * sizeof(double));
+          if (!pb.same_A1 && im.r1 >= 0) {
+            for (int g = 0; g < sm.nG; g++) {
+              std::memcpy(ws.A1_batch.data() + (size_t)(sm.g_cur + g) * NW1 + im.r1,
+                          im.A_gm + (size_t)g * im.nm + im.m1s,
+                          (size_t)im.nm1p * sizeof(double));
             }
           }
         }
-        g_cur += seg.nG;
       }
+      A_ptr = ws.A_batch.data();
+      A1_ptr = pb.same_A1 ? ws.A_batch.data() : ws.A1_batch.data();
+    }
 
-      ws.W_acc.assign((size_t)K * NW, 0.0);
-      const int n_xg = (int)ws.x_groups.size();
-      double one = 1.0;
-      for (int gx1 = 0; gx1 < n_xg; gx1++) {
-        const XGroup& g1 = ws.x_groups[gx1];
-        if (g1.r_len <= 0)
+    ws.W_acc.assign((size_t)K * NW, 0.0);
+    const int n_xg = (int)pb.x_groups.size();
+    double one = 1.0;
+    for (int gx1 = 0; gx1 < n_xg; gx1++) {
+      const LFCXGroup& g1 = pb.x_groups[gx1];
+      if (g1.r_len <= 0)
+        continue;
+      for (int gx2 = 0; gx2 <= gx1; gx2++) {
+        const LFCXGroup& g2 = pb.x_groups[gx2];
+        ptrdiff_t x_raw = (ptrdiff_t)g1.x_val - (ptrdiff_t)g2.x_val;
+        if (x_raw < 0)
           continue;
-        for (int gx2 = 0; gx2 <= gx1; gx2++) {
-          const XGroup& g2 = ws.x_groups[gx2];
-          ptrdiff_t x_raw = (ptrdiff_t)g1.x_val - (ptrdiff_t)g2.x_val;
-          if (x_raw < 0)
+        ptrdiff_t x_pt = x_raw;
+        if (x_map != nullptr) {
+          if (x_raw >= n_x_map)
             continue;
-          ptrdiff_t x_pt = x_raw;
-          if (x_map != nullptr) {
-            if (x_raw >= n_x_map)
-              continue;
-            x_pt = x_map[x_raw];
-          }
-          if (x_pt < 0 || x_pt >= n_x_out)
-            continue;
-          int x = (int)x_pt;
-          bool sparse_x = (rho_xMM == nullptr && x > 0);
-          const double* R_x = (rho_xMM != nullptr)
-              ? (rho_xMM + (size_t)x * xstride)
-              : ((x == 0) ? rho_0 : R_sub_ptrs[x]);
-          if (!R_x)
-            continue;
-          double factor = (x_raw == 0) ? 1.0 : 2.0;
+          x_pt = x_map[x_raw];
+        }
+        if (x_pt < 0 || x_pt >= n_x_out)
+          continue;
+        int x = (int)x_pt;
+        bool sparse_x = (rho_xMM == nullptr && x > 0);
+        const double* R_x = (rho_xMM != nullptr)
+            ? (rho_xMM + (size_t)x * xstride)
+            : ((x == 0) ? rho_0 : R_sub_ptrs[x]);
+        if (!R_x)
+          continue;
+        double factor = (x_raw == 0) ? 1.0 : 2.0;
 
-          int r_len = g1.r_len;
-          int c_len = g2.c_len;
-          ws.R_sub.resize((size_t)r_len * c_len);
-          const int* rmap_x = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
-          const int* cmap_x = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
-          const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
-          const int sub_nc = sparse_x ? sub_ncols[x] : nM;
+        int r_len = g1.r_len;
+        int c_len = g2.c_len;
+        ws.R_sub.resize((size_t)r_len * c_len);
+        const int* rmap_x = sparse_x ? (row_map_xM + (size_t)x * Mloc) : nullptr;
+        const int* cmap_x = sparse_x ? (col_map_xM + (size_t)x * nM) : nullptr;
+        const int sub_nr = sparse_x ? sub_nrows[x] : Mloc;
+        const int sub_nc = sparse_x ? sub_ncols[x] : nM;
 
-          for (size_t k1 = g1.w_beg; k1 < g1.w_end; k1++) {
-            int W1 = ws.batch_W[k1];
-            int r1 = ws.row1_W[W1];
-            if (r1 < 0)
-              continue;
-            int M1 = vol_W[W1].M;
-            int nm1 = vol_W[W1].nm;
-            int M1p = MAX(M1, Mstart);
-            int nm1p = MIN(M1 + nm1, Mstop) - M1p;
-            if (nm1p <= 0)
-              continue;
-            int r_sub_off = r1 - g1.r_off;
-            if (!sparse_x) {
-              const double* R_row0 = R_x + (ptrdiff_t)(M1p - Mstart) * nM;
-              for (size_t k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-                int W2 = ws.batch_W[k2];
-                int M2 = vol_W[W2].M;
-                int nm2 = vol_W[W2].nm;
-                int c_sub_off = ws.col2_W[W2] - g2.c_off;
-                const double* src_mm = R_row0 + M2;
-                double* dst_mm = ws.R_sub.data() + (size_t)r_sub_off * c_len + c_sub_off;
-                for (int m1 = 0; m1 < nm1p; m1++) {
-                  std::memcpy(dst_mm + (size_t)m1 * c_len,
-                              src_mm + (ptrdiff_t)m1 * nM,
-                              (size_t)nm2 * sizeof(double));
-                }
+        for (int k1 = g1.w_beg; k1 < g1.w_end; k1++) {
+          const LFCBatchWInfo& w1 = pb.batch_w[k1];
+          if (w1.r1 < 0 || w1.nm1p <= 0)
+            continue;
+          int r_sub_off = w1.r1 - g1.r_off;
+          if (!sparse_x) {
+            const double* R_row0 = R_x + (ptrdiff_t)(w1.M1p - Mstart) * nM;
+            for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
+              const LFCBatchWInfo& w2 = pb.batch_w[k2];
+              int c_sub_off = w2.c2 - g2.c_off;
+              const double* src_mm = R_row0 + w2.M;
+              double* dst_mm = ws.R_sub.data() + (size_t)r_sub_off * c_len + c_sub_off;
+              for (int m1 = 0; m1 < w1.nm1p; m1++) {
+                std::memcpy(dst_mm + (size_t)m1 * c_len,
+                            src_mm + (ptrdiff_t)m1 * nM,
+                            (size_t)w2.nm * sizeof(double));
               }
-            } else {
-              const int* rmap = rmap_x + (M1p - Mstart);
-              for (size_t k2 = g2.w_beg; k2 < g2.w_end; k2++) {
-                int W2 = ws.batch_W[k2];
-                int M2 = vol_W[W2].M;
-                int nm2 = vol_W[W2].nm;
-                int c_sub_off = ws.col2_W[W2] - g2.c_off;
-                const int* cm2 = cmap_x + M2;
-                for (int m1 = 0; m1 < nm1p; m1++) {
-                  double* dst = ws.R_sub.data() +
-                      (size_t)(r_sub_off + m1) * c_len + c_sub_off;
-                  int rm = rmap[m1];
-                  if ((unsigned)rm >= (unsigned)sub_nr) {
-                    std::memset(dst, 0, (size_t)nm2 * sizeof(double));
-                  } else {
-                    const double* src = R_x + (size_t)rm * sub_nc;
-                    for (int m2 = 0; m2 < nm2; m2++) {
-                      int cm = cm2[m2];
-                      dst[m2] = ((unsigned)cm < (unsigned)sub_nc) ? src[cm] : 0.0;
-                    }
+            }
+          } else {
+            const int* rmap = rmap_x + (w1.M1p - Mstart);
+            for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
+              const LFCBatchWInfo& w2 = pb.batch_w[k2];
+              int c_sub_off = w2.c2 - g2.c_off;
+              const int* cm2 = cmap_x + w2.M;
+              for (int m1 = 0; m1 < w1.nm1p; m1++) {
+                double* dst = ws.R_sub.data() +
+                    (size_t)(r_sub_off + m1) * c_len + c_sub_off;
+                int rm = rmap[m1];
+                if ((unsigned)rm >= (unsigned)sub_nr) {
+                  std::memset(dst, 0, (size_t)w2.nm * sizeof(double));
+                } else {
+                  const double* src = R_x + (size_t)rm * sub_nc;
+                  for (int m2 = 0; m2 < w2.nm; m2++) {
+                    int cm = cm2[m2];
+                    dst[m2] = ((unsigned)cm < (unsigned)sub_nc) ? src[cm] : 0.0;
                   }
                 }
               }
             }
           }
+        }
 
-          if ((ptrdiff_t)K * r_len * c_len >= 512) {
-            dgemm_("N", "N", &c_len, &K, &r_len, &factor,
-                   ws.R_sub.data(), &c_len,
-                   ws.A1_batch.data() + g1.r_off, &NW1,
-                   &one, ws.W_acc.data() + g2.c_off, &NW);
-          } else {
-            for (int g = 0; g < K; g++) {
-              const double* a1_g = ws.A1_batch.data() + (size_t)g * NW1 + g1.r_off;
-              double* w_g = ws.W_acc.data() + (size_t)g * NW + g2.c_off;
-              for (int r = 0; r < r_len; r++) {
-                double a1 = factor * a1_g[r];
-                const double* r_row = ws.R_sub.data() + (size_t)r * c_len;
-                for (int c = 0; c < c_len; c++)
-                  w_g[c] += a1 * r_row[c];
-              }
+        if ((ptrdiff_t)K * r_len * c_len >= 512) {
+          dgemm_("N", "N", &c_len, &K, &r_len, &factor,
+                 ws.R_sub.data(), &c_len,
+                 A1_ptr + g1.r_off, &NW1,
+                 &one, ws.W_acc.data() + g2.c_off, &NW);
+        } else {
+          for (int g = 0; g < K; g++) {
+            const double* a1_g = A1_ptr + (size_t)g * NW1 + g1.r_off;
+            double* w_g = ws.W_acc.data() + (size_t)g * NW + g2.c_off;
+            for (int r = 0; r < r_len; r++) {
+              double a1 = factor * a1_g[r];
+              const double* r_row = ws.R_sub.data() + (size_t)r * c_len;
+              for (int c = 0; c < c_len; c++)
+                w_g[c] += a1 * r_row[c];
             }
           }
         }
       }
-
-      g_cur = 0;
-      for (int s = batch.seg_beg; s < batch.seg_end; s++) {
-        const LFCSegRef& seg = segs[s];
-        for (int g = 0; g < seg.nG; g++) {
-          const double* w_g = ws.W_acc.data() + (size_t)(g_cur + g) * NW;
-          const double* a_g = ws.A_batch.data() + (size_t)(g_cur + g) * NW;
-          double nt = 0.0;
-          for (int c = 0; c < NW; c++)
-            nt += w_g[c] * a_g[c];
-          nt_G[seg.Ga + g] += nt;
-        }
-        g_cur += seg.nG;
-      }
     }
 
-    for (int W : ws.batch_W)
-      ws.row1_W[W] = -1;
+    for (const auto& sm : pb.seg_meta) {
+      for (int g = 0; g < sm.nG; g++) {
+        const double* w_g = ws.W_acc.data() + (size_t)(sm.g_cur + g) * NW;
+        const double* a_g = A_ptr + (size_t)(sm.g_cur + g) * NW;
+        double nt = 0.0;
+        for (int c = 0; c < NW; c++)
+          nt += w_g[c] * a_g[c];
+        nt_G[sm.Ga + g] += nt;
+      }
+    }
   };
 
   int nb = (int)batches.size();
@@ -5084,6 +5254,219 @@ static inline void force_eval_comp_v1(
     F_M[moff + m1] += f_loc[m1];
 }
 
+#ifndef GPAW_WITHOUT_BLAS
+static const size_t LFC_MAX_DA_CACHE_BYTES = 64ULL * 1024ULL * 1024ULL;
+
+static bool get_or_build_dA_cache(
+    LFCObject* lfc,
+    const SplineObject* const* spline_obj_M,
+    const double (*pos_Wc)[3],
+    const double* h_cv,
+    const long* n_c,
+    const long* beg_c,
+    int req_M,
+    bool allow_build,
+    const double*& dA_ptr,
+    const size_t*& dA_off_ptr)
+{
+  dA_ptr = nullptr;
+  dA_off_ptr = nullptr;
+  if (!lfc->plan_cache)
+    lfc->plan_cache = new LFCPlanCache();
+  LFCPlanCache* cache = lfc->plan_cache;
+  const int nW = lfc->nW;
+
+  if (cache->dA_valid &&
+      cache->dA_n_c[0] == n_c[0] && cache->dA_n_c[1] == n_c[1] &&
+      cache->dA_n_c[2] == n_c[2] &&
+      cache->dA_beg_c[0] == beg_c[0] && cache->dA_beg_c[1] == beg_c[1] &&
+      cache->dA_beg_c[2] == beg_c[2] &&
+      std::memcmp(cache->dA_h_cv, h_cv, 9 * sizeof(double)) == 0 &&
+      cache->dA_pos_Wc.size() == (size_t)3 * nW &&
+      (nW == 0 || std::memcmp(cache->dA_pos_Wc.data(), pos_Wc,
+                              (size_t)3 * nW * sizeof(double)) == 0) &&
+      (int)cache->dA_splines.size() >= req_M &&
+      (req_M == 0 || std::memcmp(cache->dA_splines.data(), spline_obj_M,
+                                 (size_t)req_M * sizeof(const SplineObject*)) == 0)) {
+    dA_ptr = cache->dA_data.data();
+    dA_off_ptr = cache->dA_off_W.data();
+    return true;
+  }
+
+  if (!allow_build) {
+    cache->force_seen = true;
+    return false;
+  }
+
+  std::vector<size_t> off_W(nW, 0);
+  size_t total_doubles = 0;
+  for (int W = 0; W < nW; W++) {
+    off_W[W] = total_doubles;
+    total_doubles += 3 * (size_t)lfc->ngm_W[W];
+  }
+  size_t bytes = total_doubles * sizeof(double);
+  if (total_doubles == 0 || bytes > LFC_MAX_DA_CACHE_BYTES) {
+    cache->force_seen = true;
+    return false;
+  }
+
+  cache->dA_valid = false;
+  cache->dA_off_W = std::move(off_W);
+  cache->dA_data.assign(total_doubles, 0.0);
+
+  const LFCBatchPlan& bplan = get_or_build_batch_plan(
+      lfc, 128, 1024, nullptr, 0, req_M);
+  const LFVolume* vol_W = lfc->volume_W;
+  const ptrdiff_t nc12 = (ptrdiff_t)n_c[2] * n_c[1];
+  const int nb = (int)bplan.batches.size();
+  int max_threads = 1;
+#ifdef _OPENMP
+  max_threads = omp_get_max_threads();
+#endif
+
+  auto fill_dA_batch = [&](int b,
+                           std::vector<int>& grp_head,
+                           std::vector<int>& grp_next,
+                           std::vector<int>& grp_W,
+                           std::vector<int>& grp_items) {
+    const LFCBatchDesc& batch = bplan.batches[b];
+    for (int s = batch.seg_beg; s < batch.seg_end; s++) {
+      const LFCSegRef& seg = bplan.segs[s];
+      int iza = seg.Ga % n_c[2] + beg_c[2];
+      int iy = (seg.Ga / n_c[2]) % n_c[1] + beg_c[1];
+      int ix = (int)(seg.Ga / nc12) + beg_c[0];
+      double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
+      double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
+      double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
+
+      grp_head.clear();
+      grp_next.clear();
+      grp_W.clear();
+      grp_items.clear();
+      for (int it_k = 0; it_k < seg.ni; it_k++) {
+        int it_idx = seg.item_off + it_k;
+        int W = bplan.items[it_idx].W;
+        const double* p = pos_Wc[W];
+        int pg = -1;
+        for (size_t q = 0; q < grp_W.size(); q++) {
+          const double* pq = pos_Wc[grp_W[q]];
+          if (pq[0] == p[0] && pq[1] == p[1] && pq[2] == p[2]) {
+            pg = (int)q;
+            break;
+          }
+        }
+        int idx = (int)grp_items.size();
+        if (pg < 0) {
+          pg = (int)grp_W.size();
+          grp_W.push_back(W);
+          grp_head.push_back(idx);
+          grp_next.push_back(-1);
+        } else {
+          grp_next.push_back(grp_head[pg]);
+          grp_head[pg] = idx;
+        }
+        grp_items.push_back(it_idx);
+      }
+
+      for (size_t pg = 0; pg < grp_head.size(); pg++) {
+        const double* pos_c = pos_Wc[grp_W[pg]];
+        double x = xG0 - pos_c[0];
+        double y = yG0 - pos_c[1];
+        double z = zG0 - pos_c[2];
+        for (int g = 0; g < seg.nG; g++) {
+          double r2 = x * x + y * y + z * z;
+          double r = sqrt(r2);
+          uint8_t l_done[5] = {0, 0, 0, 0, 0};
+          double dYx[5][9], dYy[5][9], dYz[5][9], rlY[5][9];
+          for (int idx = grp_head[pg]; idx >= 0; idx = grp_next[idx]) {
+            const LFCSegItem& it = bplan.items[grp_items[idx]];
+            int W = it.W;
+            const LFVolume* v1 = &vol_W[W];
+            int nm = v1->nm;
+            int l = (nm - 1) / 2;
+            const bmgsspline* spline =
+                (const bmgsspline*)(&(spline_obj_M[v1->M]->spline));
+            double f, dfdr;
+            bmgs_get_value_and_derivative(spline, r, &f, &dfdr);
+            double dfdr_over_r = (r > 1e-15) ? (dfdr / r) : 0.0;
+            size_t ngm = (size_t)lfc->ngm_W[W];
+            size_t gm_off = (size_t)(it.A_gm - v1->A_gm) + (size_t)g * nm;
+            double* dAx = cache->dA_data.data() + cache->dA_off_W[W] + gm_off;
+            double* dAy = dAx + ngm;
+            double* dAz = dAy + ngm;
+            if (l == 0) {
+              double c0 = dfdr_over_r * 0.28209479177387814;
+              dAx[0] = c0 * x;
+              dAy[0] = c0 * y;
+              dAz[0] = c0 * z;
+            } else if (l <= 4) {
+              if (!l_done[l]) {
+                spherical_harmonics_derivative_x(l, 1.0, x, y, z, r2, dYx[l]);
+                spherical_harmonics_derivative_y(l, 1.0, x, y, z, r2, dYy[l]);
+                spherical_harmonics_derivative_z(l, 1.0, x, y, z, r2, dYz[l]);
+                spherical_harmonics(l, 1.0, x, y, z, r2, rlY[l]);
+                l_done[l] = 1;
+              }
+              for (int m = 0; m < nm; m++) {
+                double rls = dfdr_over_r * rlY[l][m];
+                dAx[m] = f * dYx[l][m] + rls * x;
+                dAy[m] = f * dYy[l][m] + rls * y;
+                dAz[m] = f * dYz[l][m] + rls * z;
+              }
+            } else {
+              std::vector<double> dx(nm), dy(nm), dz(nm), rly(nm);
+              spherical_harmonics_derivative_x(l, 1.0, x, y, z, r2, dx.data());
+              spherical_harmonics_derivative_y(l, 1.0, x, y, z, r2, dy.data());
+              spherical_harmonics_derivative_z(l, 1.0, x, y, z, r2, dz.data());
+              spherical_harmonics(l, 1.0, x, y, z, r2, rly.data());
+              for (int m = 0; m < nm; m++) {
+                double rls = dfdr_over_r * rly[m];
+                dAx[m] = f * dx[m] + rls * x;
+                dAy[m] = f * dy[m] + rls * y;
+                dAz[m] = f * dz[m] + rls * z;
+              }
+            }
+          }
+          x += h_cv[6];
+          y += h_cv[7];
+          z += h_cv[8];
+        }
+      }
+    }
+  };
+
+  if (nb > 0) {
+    if (max_threads <= 1 || lfc->nB < 16) {
+      std::vector<int> grp_head, grp_next, grp_W, grp_items;
+      for (int b = 0; b < nb; b++)
+        fill_dA_batch(b, grp_head, grp_next, grp_W, grp_items);
+    } else {
+      #pragma omp parallel
+      {
+        std::vector<int> grp_head, grp_next, grp_W, grp_items;
+        #pragma omp for schedule(dynamic, 1)
+        for (int b = 0; b < nb; b++)
+          fill_dA_batch(b, grp_head, grp_next, grp_W, grp_items);
+      }
+    }
+  }
+
+  for (int i = 0; i < 3; i++) {
+    cache->dA_n_c[i] = n_c[i];
+    cache->dA_beg_c[i] = beg_c[i];
+  }
+  std::memcpy(cache->dA_h_cv, h_cv, 9 * sizeof(double));
+  cache->dA_pos_Wc.assign(&pos_Wc[0][0], &pos_Wc[0][0] + (size_t)3 * nW);
+  cache->dA_splines.assign(spline_obj_M, spline_obj_M + req_M);
+  cache->dA_bytes = bytes;
+  cache->dA_valid = true;
+  cache->force_seen = true;
+  dA_ptr = cache->dA_data.data();
+  dA_off_ptr = cache->dA_off_W.data();
+  return true;
+}
+#endif
+
 // Batched, folded, atom-grouped, OpenMP-parallel force contribution
 static PyObject* calculate_potential_matrix_force_contribution_impl(
     LFCObject *lfc,
@@ -5123,10 +5506,13 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
   }
 
   std::vector<uint8_t> has_row_W(lfc->nW, 0);
+  int req_M = 0;
   for (int W = 0; W < lfc->nW; W++) {
     int M = lfc->volume_W[W].M;
     int nm = lfc->volume_W[W].nm;
     has_row_W[W] = (MIN(M + nm, Mstop) > MAX(M, Mstart)) ? 1 : 0;
+    if (M + nm > req_M)
+      req_M = M + nm;
   }
 
 #ifndef GPAW_WITHOUT_BLAS
@@ -5141,6 +5527,18 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
     max_threads = omp_get_max_threads();
 #endif
 
+    const double* dA_ptr = nullptr;
+    const size_t* dA_off_ptr = nullptr;
+    bool have_dA = false;
+    if (c == -1) {
+      bool allow_build =
+          (bloch && lfc->nk > 1) ||
+          (lfc->plan_cache && lfc->plan_cache->force_seen);
+      have_dA = get_or_build_dA_cache(
+          lfc, spline_obj_M, pos_Wc, h_cv, n_c, beg_c, req_M,
+          allow_build, dA_ptr, dA_off_ptr);
+    }
+
     if (!use_cf && nM <= 320 && max_threads <= 1) {
       int B_G_dense = std::max(32, std::min(128, 16384 / std::max(1, nM_i)));
       struct ForceSegRec {
@@ -5153,11 +5551,209 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
       };
       struct ForceSegItem {
         const LFVolume* v;
+        size_t gm_off;
         double_complex phase;
       };
       std::vector<ForceSegRec> batch_segs;
       std::vector<ForceSegItem> batch_items;
+      std::vector<int> grp_head, grp_next, grp_W, grp_act;
       int batch_len = 0;
+
+      auto eval_dense_seg_grouped = [&](const ForceSegRec& seg,
+                                        const void* W_seg,
+                                        bool is_bloch) {
+        if (have_dA) {
+          for (int i1 = 0; i1 < seg.ni; i1++) {
+            const ForceSegItem& it = batch_items[seg.item_off + i1];
+            const LFVolume* v1 = it.v;
+            int W = v1->W;
+            if (!has_row_W[W])
+              continue;
+            int M1 = v1->M;
+            int nm1 = v1->nm;
+            int M1p = MAX(M1, Mstart);
+            int nm1p = MIN(M1 + nm1, Mstop) - M1p;
+            if (nm1p <= 0)
+              continue;
+            int m1start = M1p - M1;
+            int moff = M1p - Mstart;
+            size_t ngm = (size_t)lfc->ngm_W[W];
+            const double* dAx_base = dA_ptr + dA_off_ptr[W] + it.gm_off + m1start;
+            const double* dAy_base = dAx_base + ngm;
+            const double* dAz_base = dAy_base + ngm;
+            double p1r = creal(it.phase), p1i = cimag(it.phase);
+            double f0_loc[32], f1_loc[32], f2_loc[32];
+            std::vector<double> f_heap;
+            double *f0 = f0_loc, *f1 = f1_loc, *f2 = f2_loc;
+            if (nm1p > 32) {
+              f_heap.assign(3 * (size_t)nm1p, 0.0);
+              f0 = f_heap.data();
+              f1 = f0 + nm1p;
+              f2 = f1 + nm1p;
+            } else {
+              for (int m1 = 0; m1 < nm1p; m1++) {
+                f0[m1] = 0.0;
+                f1[m1] = 0.0;
+                f2[m1] = 0.0;
+              }
+            }
+            for (int g = 0; g < seg.nG; g++) {
+              double vtdv = vt_G[seg.Ga + g] * dv;
+              const double* dAx = dAx_base + (size_t)g * nm1;
+              const double* dAy = dAy_base + (size_t)g * nm1;
+              const double* dAz = dAz_base + (size_t)g * nm1;
+              if (!is_bloch) {
+                const double* W_g = static_cast<const double*>(W_seg) +
+                                    (size_t)g * Mloc + moff;
+                for (int m1 = 0; m1 < nm1p; m1++) {
+                  double wv = vtdv * W_g[m1];
+                  f0[m1] += wv * dAx[m1];
+                  f1[m1] += wv * dAy[m1];
+                  f2[m1] += wv * dAz[m1];
+                }
+              } else {
+                const double_complex* W_g =
+                    static_cast<const double_complex*>(W_seg) +
+                    (size_t)g * Mloc + moff;
+                for (int m1 = 0; m1 < nm1p; m1++) {
+                  double_complex wc = W_g[m1];
+                  double wv = vtdv * (p1r * creal(wc) + p1i * cimag(wc));
+                  f0[m1] += wv * dAx[m1];
+                  f1[m1] += wv * dAy[m1];
+                  f2[m1] += wv * dAz[m1];
+                }
+              }
+            }
+            for (int m1 = 0; m1 < nm1p; m1++) {
+              F0[moff + m1] += f0[m1];
+              F1[moff + m1] += f1[m1];
+              F2[moff + m1] += f2[m1];
+            }
+          }
+          return;
+        }
+
+        grp_head.clear();
+        grp_next.clear();
+        grp_W.clear();
+        grp_act.clear();
+        for (int i1 = 0; i1 < seg.ni; i1++) {
+          int it_idx = seg.item_off + i1;
+          const LFVolume* v1 = batch_items[it_idx].v;
+          if (!has_row_W[v1->W])
+            continue;
+          const double* p = pos_Wc[v1->W];
+          int pg = -1;
+          for (size_t q = 0; q < grp_W.size(); q++) {
+            const double* pq = pos_Wc[grp_W[q]];
+            if (pq[0] == p[0] && pq[1] == p[1] && pq[2] == p[2]) {
+              pg = (int)q;
+              break;
+            }
+          }
+          int idx = (int)grp_act.size();
+          if (pg < 0) {
+            pg = (int)grp_W.size();
+            grp_W.push_back(v1->W);
+            grp_head.push_back(idx);
+            grp_next.push_back(-1);
+          } else {
+            grp_next.push_back(grp_head[pg]);
+            grp_head[pg] = idx;
+          }
+          grp_act.push_back(it_idx);
+        }
+
+        for (size_t pg = 0; pg < grp_head.size(); pg++) {
+          const double* pos_c = pos_Wc[grp_W[pg]];
+          double x = seg.xG0 - pos_c[0];
+          double y = seg.yG0 - pos_c[1];
+          double z = seg.zG0 - pos_c[2];
+          for (int g = 0; g < seg.nG; g++) {
+            double vtdv = vt_G[seg.Ga + g] * dv;
+            double r2 = x * x + y * y + z * z;
+            double r = sqrt(r2);
+            uint8_t l_done[5] = {0, 0, 0, 0, 0};
+            double dYx[5][9], dYy[5][9], dYz[5][9], rlY[5][9];
+            const double* W_g = !is_bloch
+                ? (static_cast<const double*>(W_seg) + (size_t)g * Mloc)
+                : nullptr;
+            const double_complex* Wc_g = is_bloch
+                ? (static_cast<const double_complex*>(W_seg) + (size_t)g * Mloc)
+                : nullptr;
+            for (int idx = grp_head[pg]; idx >= 0; idx = grp_next[idx]) {
+              const ForceSegItem& it = batch_items[grp_act[idx]];
+              const LFVolume* v1 = it.v;
+              int M1 = v1->M;
+              int nm1 = v1->nm;
+              int M1p = MAX(M1, Mstart);
+              int nm1p = MIN(M1 + nm1, Mstop) - M1p;
+              int m1start = M1p - M1;
+              int moff = M1p - Mstart;
+              int l = (nm1 - 1) / 2;
+              const bmgsspline* spline =
+                  (const bmgsspline*)(&(spline_obj_M[M1]->spline));
+              double f, dfdr;
+              bmgs_get_value_and_derivative(spline, r, &f, &dfdr);
+              double dfdr_over_r = (r > 1e-15) ? (dfdr / r) : 0.0;
+              double p1r = creal(it.phase), p1i = cimag(it.phase);
+              if (l == 0) {
+                double w = !is_bloch
+                    ? W_g[moff]
+                    : (p1r * creal(Wc_g[moff]) + p1i * cimag(Wc_g[moff]));
+                double wdf = vtdv * w * dfdr_over_r * 0.28209479177387814;
+                F0[moff] += wdf * x;
+                F1[moff] += wdf * y;
+                F2[moff] += wdf * z;
+              } else if (l <= 4) {
+                if (!l_done[l]) {
+                  spherical_harmonics_derivative_x(l, 1.0, x, y, z, r2, dYx[l]);
+                  spherical_harmonics_derivative_y(l, 1.0, x, y, z, r2, dYy[l]);
+                  spherical_harmonics_derivative_z(l, 1.0, x, y, z, r2, dYz[l]);
+                  spherical_harmonics(l, 1.0, x, y, z, r2, rlY[l]);
+                  l_done[l] = 1;
+                }
+                for (int m1 = 0; m1 < nm1p; m1++) {
+                  int mi = m1 + m1start;
+                  double w = !is_bloch
+                      ? W_g[moff + m1]
+                      : (p1r * creal(Wc_g[moff + m1]) + p1i * cimag(Wc_g[moff + m1]));
+                  double wv = vtdv * w;
+                  double rls = dfdr_over_r * rlY[l][mi];
+                  F0[moff + m1] += wv * (f * dYx[l][mi] + rls * x);
+                  F1[moff + m1] += wv * (f * dYy[l][mi] + rls * y);
+                  F2[moff + m1] += wv * (f * dYz[l][mi] + rls * z);
+                }
+              } else {
+                std::vector<double> dx(nm1), dy(nm1), dz(nm1), rly(nm1);
+                spherical_harmonics_derivative_x(l, 1.0, x, y, z, r2, dx.data());
+                spherical_harmonics_derivative_y(l, 1.0, x, y, z, r2, dy.data());
+                spherical_harmonics_derivative_z(l, 1.0, x, y, z, r2, dz.data());
+                spherical_harmonics(l, 1.0, x, y, z, r2, rly.data());
+                for (int m1 = 0; m1 < nm1p; m1++) {
+                  int mi = m1 + m1start;
+                  double w = !is_bloch
+                      ? W_g[moff + m1]
+                      : (p1r * creal(Wc_g[moff + m1]) + p1i * cimag(Wc_g[moff + m1]));
+                  double wv = vtdv * w;
+                  double rls = dfdr_over_r * rly[mi];
+                  F0[moff + m1] += wv * (f * dx[mi] + rls * x);
+                  F1[moff + m1] += wv * (f * dy[mi] + rls * y);
+                  F2[moff + m1] += wv * (f * dz[mi] + rls * z);
+                }
+              }
+            }
+            x += h_cv[6];
+            y += h_cv[7];
+            z += h_cv[8];
+          }
+        }
+      };
+
+      const LFCBatchPlan& dense_plan = get_or_build_batch_plan(
+          lfc, B_G_dense, 1000000, has_row_W.data(), Mstart, Mstop);
+      const ptrdiff_t nc12 = (ptrdiff_t)n_c[2] * n_c[1];
+      const double_complex* phase_W = bloch ? (lfc->phase_kW + k * lfc->nW) : nullptr;
 
       if (!bloch) {
         const double* rho_MM = (const double*)rho_MM_data;
@@ -5174,18 +5770,14 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
                  &zero, W_buf.data(), &Mloc);
           for (const auto& seg : batch_segs) {
             const double* W_seg = W_buf.data() + (size_t)seg.g_off_batch * Mloc;
-            for (int i1 = 0; i1 < seg.ni; i1++) {
-              const LFVolume* v1 = batch_items[seg.item_off + i1].v;
-              if (!has_row_W[v1->W])
-                continue;
-              int M1p = MAX(v1->M, Mstart);
-              if (c == -1) {
-                force_eval_fused_v1<false>(
-                    v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv,
-                    seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
-                    Mstart, Mstop, M1p - Mstart, Mloc, W_seg, 1.0,
-                    F0, F1, F2);
-              } else {
+            if (c == -1) {
+              eval_dense_seg_grouped(seg, W_seg, false);
+            } else {
+              for (int i1 = 0; i1 < seg.ni; i1++) {
+                const LFVolume* v1 = batch_items[seg.item_off + i1].v;
+                if (!has_row_W[v1->W])
+                  continue;
+                int M1p = MAX(v1->M, Mstart);
                 force_eval_comp_v1<false>(
                     v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv, c,
                     seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
@@ -5199,52 +5791,39 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
           batch_items.clear();
         };
 
-        GRID_LOOP_START(lfc, k_arg, 0) {
-          bool any_row = false;
-          for (int i = 0; i < ni; i++) {
-            if (has_row_W[volume_i[i]->W]) {
-              any_row = true;
-              break;
-            }
-          }
-          if (any_row) {
-            int iza = Ga % n_c[2] + beg_c[2];
-            int iy = (Ga / n_c[2]) % n_c[1] + beg_c[1];
-            int ix = Ga / (n_c[2] * n_c[1]) + beg_c[0];
+        for (const auto& bdesc : dense_plan.batches) {
+          for (int s = bdesc.seg_beg; s < bdesc.seg_end; s++) {
+            const LFCSegRef& seg = dense_plan.segs[s];
+            if (batch_len + seg.nG > B_G_dense)
+              flush_force_real();
+            int iza = seg.Ga % n_c[2] + beg_c[2];
+            int iy = (seg.Ga / n_c[2]) % n_c[1] + beg_c[1];
+            int ix = (int)(seg.Ga / nc12) + beg_c[0];
             double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
             double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
             double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
-            int g_off = 0;
-            while (g_off < nG) {
-              if (batch_len == B_G_dense)
-                flush_force_real();
-              int chunk = std::min(nG - g_off, B_G_dense - batch_len);
-              std::memset(Phi_buf.data() + (size_t)batch_len * nM_i, 0,
-                          (size_t)chunk * nM_i * sizeof(double));
-              int item_off = (int)batch_items.size();
-              for (int i = 0; i < ni; i++) {
-                LFVolume* v = volume_i[i];
-                int M = v->M;
-                int nm = v->nm;
-                const double* A_gm = v->A_gm + (size_t)g_off * nm;
-                for (int g = 0; g < chunk; g++) {
-                  double* dst = Phi_buf.data() + (size_t)(batch_len + g) * nM_i + M;
-                  const double* src = A_gm + (size_t)g * nm;
-                  for (int m = 0; m < nm; m++)
-                    dst[m] += src[m];
-                }
-                batch_items.push_back({v, 1.0});
+            std::memset(Phi_buf.data() + (size_t)batch_len * nM_i, 0,
+                        (size_t)seg.nG * nM_i * sizeof(double));
+            int item_off = (int)batch_items.size();
+            for (int k_i = 0; k_i < seg.ni; k_i++) {
+              const LFCSegItem& it = dense_plan.items[seg.item_off + k_i];
+              const LFVolume* v = &vol_W[it.W];
+              int M = v->M;
+              int nm = v->nm;
+              const double* A_gm = it.A_gm;
+              for (int g = 0; g < seg.nG; g++) {
+                double* dst = Phi_buf.data() + (size_t)(batch_len + g) * nM_i + M;
+                const double* src = A_gm + (size_t)g * nm;
+                for (int m = 0; m < nm; m++)
+                  dst[m] += src[m];
               }
-              batch_segs.push_back({
-                  Ga + g_off, chunk, batch_len,
-                  xG0 + g_off * h_cv[6], yG0 + g_off * h_cv[7], zG0 + g_off * h_cv[8],
-                  item_off, ni});
-              batch_len += chunk;
-              g_off += chunk;
+              batch_items.push_back({v, (size_t)(A_gm - v->A_gm), 1.0});
             }
+            batch_segs.push_back({
+                seg.Ga, seg.nG, batch_len, xG0, yG0, zG0, item_off, seg.ni});
+            batch_len += seg.nG;
           }
         }
-        GRID_LOOP_STOP(lfc, k_arg, 0);
         flush_force_real();
       } else {
         const double_complex* rho_MM = (const double_complex*)rho_MM_data;
@@ -5261,19 +5840,15 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
                   &zero, W_c.data(), &Mloc);
           for (const auto& seg : batch_segs) {
             const double_complex* W_seg = W_c.data() + (size_t)seg.g_off_batch * Mloc;
-            for (int i1 = 0; i1 < seg.ni; i1++) {
-              const ForceSegItem& it = batch_items[seg.item_off + i1];
-              const LFVolume* v1 = it.v;
-              if (!has_row_W[v1->W])
-                continue;
-              int M1p = MAX(v1->M, Mstart);
-              if (c == -1) {
-                force_eval_fused_v1<true>(
-                    v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv,
-                    seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
-                    Mstart, Mstop, M1p - Mstart, Mloc, W_seg, it.phase,
-                    F0, F1, F2);
-              } else {
+            if (c == -1) {
+              eval_dense_seg_grouped(seg, W_seg, true);
+            } else {
+              for (int i1 = 0; i1 < seg.ni; i1++) {
+                const ForceSegItem& it = batch_items[seg.item_off + i1];
+                const LFVolume* v1 = it.v;
+                if (!has_row_W[v1->W])
+                  continue;
+                int M1p = MAX(v1->M, Mstart);
                 force_eval_comp_v1<true>(
                     v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv, c,
                     seg.Ga, seg.nG, seg.xG0, seg.yG0, seg.zG0,
@@ -5287,60 +5862,49 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
           batch_items.clear();
         };
 
-        GRID_LOOP_START(lfc, k_arg, 0) {
-          bool any_row = false;
-          for (int i = 0; i < ni; i++) {
-            if (has_row_W[volume_i[i]->W]) {
-              any_row = true;
-              break;
-            }
-          }
-          if (any_row) {
-            int iza = Ga % n_c[2] + beg_c[2];
-            int iy = (Ga / n_c[2]) % n_c[1] + beg_c[1];
-            int ix = Ga / (n_c[2] * n_c[1]) + beg_c[0];
+        for (const auto& bdesc : dense_plan.batches) {
+          for (int s = bdesc.seg_beg; s < bdesc.seg_end; s++) {
+            const LFCSegRef& seg = dense_plan.segs[s];
+            if (batch_len + seg.nG > B_G_dense)
+              flush_force_complex();
+            int iza = seg.Ga % n_c[2] + beg_c[2];
+            int iy = (seg.Ga / n_c[2]) % n_c[1] + beg_c[1];
+            int ix = (int)(seg.Ga / nc12) + beg_c[0];
             double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
             double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
             double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
-            int g_off = 0;
-            while (g_off < nG) {
-              if (batch_len == B_G_dense)
-                flush_force_complex();
-              int chunk = std::min(nG - g_off, B_G_dense - batch_len);
-              std::memset(reinterpret_cast<double*>(Phi_c.data() + (size_t)batch_len * nM_i), 0,
-                          2 * (size_t)chunk * nM_i * sizeof(double));
-              int item_off = (int)batch_items.size();
-              for (int i = 0; i < ni; i++) {
-                LFVolume* v = volume_i[i];
-                int M = v->M;
-                int nm = v->nm;
-                double pr = creal(phase_i[i]);
-                double pi = cimag(phase_i[i]);
-                const double* A_gm = v->A_gm + (size_t)g_off * nm;
-                for (int g = 0; g < chunk; g++) {
-                  double* dst = reinterpret_cast<double*>(
-                      Phi_c.data() + (size_t)(batch_len + g) * nM_i + M);
-                  const double* src = A_gm + (size_t)g * nm;
-                  for (int m = 0; m < nm; m++) {
-                    double a = src[m];
-                    dst[2 * m] += pr * a;
-                    dst[2 * m + 1] += pi * a;
-                  }
+            std::memset(reinterpret_cast<double*>(Phi_c.data() + (size_t)batch_len * nM_i), 0,
+                        2 * (size_t)seg.nG * nM_i * sizeof(double));
+            int item_off = (int)batch_items.size();
+            for (int k_i = 0; k_i < seg.ni; k_i++) {
+              const LFCSegItem& it = dense_plan.items[seg.item_off + k_i];
+              const LFVolume* v = &vol_W[it.W];
+              int M = v->M;
+              int nm = v->nm;
+              double_complex ph = phase_W[v->W];
+              double pr = creal(ph);
+              double pi = cimag(ph);
+              const double* A_gm = it.A_gm;
+              for (int g = 0; g < seg.nG; g++) {
+                double* dst = reinterpret_cast<double*>(
+                    Phi_c.data() + (size_t)(batch_len + g) * nM_i + M);
+                const double* src = A_gm + (size_t)g * nm;
+                for (int m = 0; m < nm; m++) {
+                  double a = src[m];
+                  dst[2 * m] += pr * a;
+                  dst[2 * m + 1] += pi * a;
                 }
-                batch_items.push_back({v, phase_i[i]});
               }
-              batch_segs.push_back({
-                  Ga + g_off, chunk, batch_len,
-                  xG0 + g_off * h_cv[6], yG0 + g_off * h_cv[7], zG0 + g_off * h_cv[8],
-                  item_off, ni});
-              batch_len += chunk;
-              g_off += chunk;
+              batch_items.push_back({v, (size_t)(A_gm - v->A_gm), ph});
             }
+            batch_segs.push_back({
+                seg.Ga, seg.nG, batch_len, xG0, yG0, zG0, item_off, seg.ni});
+            batch_len += seg.nG;
           }
         }
-        GRID_LOOP_STOP(lfc, k_arg, 0);
         flush_force_complex();
       }
+      (void)k_arg;
       Py_RETURN_NONE;
     }
 
@@ -5582,7 +6146,75 @@ static PyObject* calculate_potential_matrix_force_contribution_impl(
         double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
         double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
 
-        if (c == -1) {
+        if (c == -1 && have_dA) {
+          for (int it_k = 0; it_k < seg.ni; it_k++) {
+            int it_idx = seg.item_off + it_k;
+            int u = ws.item_u[it_idx - base_item];
+            int nm1p = ws.uniq_nm1p[u];
+            if (nm1p <= 0)
+              continue;
+            const LFCSegItem& it = items[it_idx];
+            int W = it.W;
+            const LFVolume* v1 = &vol_W[W];
+            int M1 = v1->M;
+            int nm1 = v1->nm;
+            int M1p = MAX(M1, Mstart);
+            int m1start = M1p - M1;
+            int moff = M1p - Mstart;
+            int r1 = ws.uniq_r1[u];
+            size_t ngm = (size_t)lfc->ngm_W[W];
+            size_t gm_off = (size_t)(it.A_gm - v1->A_gm) + (size_t)m1start;
+            const double* dAx_base = dA_ptr + dA_off_ptr[W] + gm_off;
+            const double* dAy_base = dAx_base + ngm;
+            const double* dAz_base = dAy_base + ngm;
+            double_complex ph = bloch ? phase_W[W] : double_complex(1.0, 0.0);
+            double p1r = creal(ph), p1i = cimag(ph);
+            double f0_loc[32], f1_loc[32], f2_loc[32];
+            std::vector<double> f_heap;
+            double *f0 = f0_loc, *f1 = f1_loc, *f2 = f2_loc;
+            if (nm1p > 32) {
+              f_heap.assign(3 * (size_t)nm1p, 0.0);
+              f0 = f_heap.data();
+              f1 = f0 + nm1p;
+              f2 = f1 + nm1p;
+            } else {
+              for (int m1 = 0; m1 < nm1p; m1++) {
+                f0[m1] = 0.0;
+                f1[m1] = 0.0;
+                f2[m1] = 0.0;
+              }
+            }
+            for (int g = 0; g < seg.nG; g++) {
+              double vtdv = vt_G[seg.Ga + g] * dv;
+              const double* dAx = dAx_base + (size_t)g * nm1;
+              const double* dAy = dAy_base + (size_t)g * nm1;
+              const double* dAz = dAz_base + (size_t)g * nm1;
+              if (!bloch) {
+                const double* W_g = ws.W_buf.data() + (size_t)(g_cur + g) * Nu1 + r1;
+                for (int m1 = 0; m1 < nm1p; m1++) {
+                  double wv = vtdv * W_g[m1];
+                  f0[m1] += wv * dAx[m1];
+                  f1[m1] += wv * dAy[m1];
+                  f2[m1] += wv * dAz[m1];
+                }
+              } else {
+                const double_complex* Wc_g = ws.Wc_buf.data() + (size_t)(g_cur + g) * Nu1 + r1;
+                for (int m1 = 0; m1 < nm1p; m1++) {
+                  double_complex wc = Wc_g[m1];
+                  double wv = vtdv * (p1r * creal(wc) + p1i * cimag(wc));
+                  f0[m1] += wv * dAx[m1];
+                  f1[m1] += wv * dAy[m1];
+                  f2[m1] += wv * dAz[m1];
+                }
+              }
+            }
+            for (int m1 = 0; m1 < nm1p; m1++) {
+              dst_F0[moff + m1] += f0[m1];
+              dst_F1[moff + m1] += f1[m1];
+              dst_F2[moff + m1] += f2[m1];
+            }
+          }
+        } else if (c == -1) {
           act_vols.clear();
           grp_head.clear();
           grp_next.clear();
@@ -6250,6 +6882,511 @@ PyObject* calculate_potential_matrix_force_contribution_cf(LFCObject *lfc, PyObj
       (const double (*)[3])PyArray_DATA(pos_Wc_obj),
       Mstart, Mstop,
       PyArray_DIMS(C_occ_obj)[1]);
+}
+
+PyObject* calculate_potential_matrix_force_contribution_x(LFCObject *lfc, PyObject *args)
+{
+  PyArrayObject* vt_G_obj;
+  PyArrayObject* rho_pos_obj;
+  PyArrayObject* rho_neg_obj;
+  PyArrayObject* F_M_obj;
+  PyArrayObject* x_W_obj;
+  PyArrayObject* h_cv_obj;
+  PyArrayObject* n_c_obj;
+  PyArrayObject* spline_obj_M_obj;
+  PyArrayObject* beg_c_obj;
+  PyArrayObject* pos_Wc_obj;
+  int Mstart, Mstop;
+  PyObject* x_map_obj = Py_None;
+
+  if (!PyArg_ParseTuple(args, "OOOOOOOOOOii|O",
+                        &vt_G_obj, &rho_pos_obj, &rho_neg_obj, &F_M_obj,
+                        &x_W_obj, &h_cv_obj, &n_c_obj,
+                        &spline_obj_M_obj, &beg_c_obj, &pos_Wc_obj,
+                        &Mstart, &Mstop, &x_map_obj))
+    return NULL;
+
+  if (!PyArray_Check(vt_G_obj) || !PyArray_ISCARRAY_RO(vt_G_obj) ||
+      !PyArray_Check(rho_pos_obj) || !PyArray_ISCARRAY_RO(rho_pos_obj) ||
+      !PyArray_Check(rho_neg_obj) || !PyArray_ISCARRAY_RO(rho_neg_obj) ||
+      !PyArray_Check(F_M_obj) || !PyArray_ISCARRAY(F_M_obj) ||
+      !PyArray_Check(x_W_obj) || !PyArray_ISCARRAY_RO(x_W_obj) ||
+      !PyArray_Check(h_cv_obj) || !PyArray_ISCARRAY_RO(h_cv_obj) ||
+      !PyArray_Check(n_c_obj) || !PyArray_ISCARRAY_RO(n_c_obj) ||
+      !PyArray_Check(beg_c_obj) || !PyArray_ISCARRAY_RO(beg_c_obj) ||
+      !PyArray_Check(spline_obj_M_obj) || !PyArray_ISCARRAY_RO(spline_obj_M_obj) ||
+      !PyArray_Check(pos_Wc_obj) || !PyArray_ISCARRAY_RO(pos_Wc_obj)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "calculate_potential_matrix_force_contribution_x expects contiguous NumPy arrays.");
+    return NULL;
+  }
+
+  const int* x_map = nullptr;
+  int n_x_map = 0;
+  if (x_map_obj != Py_None) {
+    if (!PyArray_Check(x_map_obj) || !PyArray_ISCARRAY_RO((PyArrayObject*)x_map_obj) ||
+        PyArray_TYPE((PyArrayObject*)x_map_obj) != NPY_INT ||
+        PyArray_NDIM((PyArrayObject*)x_map_obj) != 1) {
+      PyErr_SetString(PyExc_TypeError,
+                      "x_map must be a 1D contiguous intc array.");
+      return NULL;
+    }
+    x_map = (const int*)PyArray_DATA((PyArrayObject*)x_map_obj);
+    n_x_map = (int)PyArray_SIZE((PyArrayObject*)x_map_obj);
+  }
+
+  if (PyArray_TYPE(vt_G_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(rho_pos_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(rho_neg_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(F_M_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(x_W_obj) != NPY_INT ||
+      PyArray_TYPE(h_cv_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(n_c_obj) != NPY_LONG ||
+      PyArray_TYPE(beg_c_obj) != NPY_LONG ||
+      PyArray_TYPE(pos_Wc_obj) != NPY_DOUBLE ||
+      PyArray_TYPE(spline_obj_M_obj) != NPY_OBJECT ||
+      PyArray_NDIM(rho_pos_obj) != 3 ||
+      PyArray_NDIM(rho_neg_obj) != 3 ||
+      PyArray_NDIM(F_M_obj) != 2 ||
+      PyArray_NDIM(x_W_obj) != 1) {
+    PyErr_SetString(PyExc_TypeError,
+                    "Invalid array shape/dtype in calculate_potential_matrix_force_contribution_x.");
+    return NULL;
+  }
+
+  int n_x_out = (int)PyArray_DIMS(rho_pos_obj)[0];
+  int Mloc = Mstop - Mstart;
+  npy_intp nM = PyArray_DIMS(rho_pos_obj)[2];
+  if (Mstart < 0 || Mstop < Mstart ||
+      PyArray_DIMS(rho_pos_obj)[1] != Mloc ||
+      PyArray_DIMS(rho_neg_obj)[0] != n_x_out ||
+      PyArray_DIMS(rho_neg_obj)[1] != Mloc ||
+      PyArray_DIMS(rho_neg_obj)[2] != nM ||
+      PyArray_DIMS(F_M_obj)[0] < 3 ||
+      PyArray_DIMS(F_M_obj)[1] < Mloc ||
+      PyArray_SIZE(x_W_obj) < lfc->nW) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Invalid bounds/shapes in calculate_potential_matrix_force_contribution_x.");
+    return NULL;
+  }
+
+  if (Mloc <= 0 || nM <= 0 || n_x_out <= 0)
+    Py_RETURN_NONE;
+
+  npy_intp req_G = (lfc->nB > 0) ? (npy_intp)lfc->G_B[lfc->nB - 1] : 0;
+  npy_intp req_M = 0;
+  for (int W = 0; W < lfc->nW; W++) {
+    npy_intp end_M = (npy_intp)lfc->volume_W[W].M + lfc->volume_W[W].nm;
+    if (end_M > req_M)
+      req_M = end_M;
+  }
+  if (PyArray_SIZE(h_cv_obj) < 9 ||
+      PyArray_SIZE(n_c_obj) < 3 ||
+      PyArray_SIZE(beg_c_obj) < 3 ||
+      PyArray_SIZE(pos_Wc_obj) < (npy_intp)3 * lfc->nW ||
+      PyArray_SIZE(vt_G_obj) < req_G ||
+      nM < req_M ||
+      PyArray_SIZE(spline_obj_M_obj) < req_M) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Array bounds too small in calculate_potential_matrix_force_contribution_x.");
+    return NULL;
+  }
+  PyObject** sp_objs = (PyObject**)PyArray_DATA(spline_obj_M_obj);
+  for (npy_intp M = 0; M < req_M; M++) {
+    if (!sp_objs[M] || !PyObject_TypeCheck(sp_objs[M], &SplineType)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "spline_obj_M must contain Spline instances.");
+      return NULL;
+    }
+  }
+
+  const double* vt_G = (const double*)PyArray_DATA(vt_G_obj);
+  const double* rho_pos = (const double*)PyArray_DATA(rho_pos_obj);
+  const double* rho_neg = (const double*)PyArray_DATA(rho_neg_obj);
+  double* F_M = (double*)PyArray_DATA(F_M_obj);
+  npy_intp F_stride = PyArray_DIMS(F_M_obj)[1];
+  double* F0 = F_M;
+  double* F1 = F_M + F_stride;
+  double* F2 = F_M + 2 * F_stride;
+  const int* x_W = (const int*)PyArray_DATA(x_W_obj);
+  const double* h_cv = (const double*)PyArray_DATA(h_cv_obj);
+  const long* n_c = (const long*)PyArray_DATA(n_c_obj);
+  const SplineObject** spline_obj_M =
+      (const SplineObject**)PyArray_DATA(spline_obj_M_obj);
+  const long* beg_c = LONGP(beg_c_obj);
+  const double (*pos_Wc)[3] = (const double (*)[3])PyArray_DATA(pos_Wc_obj);
+  double dv = lfc->dv;
+  const int nW = lfc->nW;
+  const LFVolume* vol_W = lfc->volume_W;
+
+#ifndef GPAW_WITHOUT_BLAS
+  const int B_G = 64;
+  const int MAX_NW = (nM > 512) ? 512 : 720;
+  size_t xstride = (size_t)Mloc * nM;
+  int max_threads = 1;
+#ifdef _OPENMP
+  max_threads = omp_get_max_threads();
+#endif
+
+  std::vector<uint8_t> has_row_W(nW, 0);
+  for (int W = 0; W < nW; W++) {
+    int M = vol_W[W].M;
+    int nm = vol_W[W].nm;
+    has_row_W[W] = (MIN(M + nm, Mstop) > MAX(M, Mstart)) ? 1 : 0;
+  }
+
+  const LFCPanelPlan& plan = get_or_build_panel_plan(
+      lfc, B_G, MAX_NW, has_row_W.data(), Mstart, Mstop, x_W);
+  const std::vector<LFCPanelBatch>& batches = plan.batches;
+  const bool panels_cached = plan.panels_cached;
+
+  const double* dA_ptr = nullptr;
+  const size_t* dA_off_ptr = nullptr;
+  bool have_dA = get_or_build_dA_cache(
+      lfc, spline_obj_M, pos_Wc, h_cv, n_c, beg_c, (int)req_M,
+      /*allow_build=*/false, dA_ptr, dA_off_ptr);
+  const ptrdiff_t nc12 = (ptrdiff_t)n_c[2] * n_c[1];
+
+  struct ForceXWS {
+    std::vector<double> A_batch, W_batch, R_sub;
+    std::vector<int> grp_head, grp_next, grp_W, grp_items;
+  };
+
+  auto process_force_x_batch = [&](
+      const LFCPanelBatch& pb, ForceXWS& ws,
+      double* dst_F0, double* dst_F1, double* dst_F2) {
+    if (pb.NW1 <= 0 || pb.NW <= 0)
+      return;
+
+    int K = pb.batch_G;
+    int NW = pb.NW;
+    int NW1 = pb.NW1;
+    const double* A_ptr = nullptr;
+
+    if (panels_cached) {
+      A_ptr = pb.A_batch.data();
+    } else {
+      ws.A_batch.assign((size_t)K * NW, 0.0);
+      for (const auto& sm : pb.seg_meta) {
+        for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+          const LFCItemCopyMeta& im = pb.item_meta[idx];
+          for (int g = 0; g < sm.nG; g++) {
+            std::memcpy(ws.A_batch.data() + (size_t)(sm.g_cur + g) * NW + im.c2,
+                        im.A_gm + (size_t)g * im.nm,
+                        (size_t)im.nm * sizeof(double));
+          }
+        }
+      }
+      A_ptr = ws.A_batch.data();
+    }
+
+    ws.W_batch.assign((size_t)K * NW1, 0.0);
+    const int n_xg = (int)pb.x_groups.size();
+    double one = 1.0;
+
+    for (int gx1 = 0; gx1 < n_xg; gx1++) {
+      const LFCXGroup& g1 = pb.x_groups[gx1];
+      if (g1.r_len <= 0)
+        continue;
+      int r_len = g1.r_len;
+      for (int gx2 = 0; gx2 < n_xg; gx2++) {
+        const LFCXGroup& g2 = pb.x_groups[gx2];
+        int c_len = g2.c_len;
+        ptrdiff_t d = (ptrdiff_t)g2.x_val - (ptrdiff_t)g1.x_val;
+        ptrdiff_t x_raw = (d >= 0) ? d : -d;
+        ptrdiff_t x_pt = x_raw;
+        if (x_map != nullptr) {
+          if (x_raw >= n_x_map)
+            continue;
+          x_pt = x_map[x_raw];
+        }
+        if (x_pt < 0 || x_pt >= n_x_out)
+          continue;
+        const double* R_x = ((d >= 0) ? rho_pos : rho_neg) + (size_t)x_pt * xstride;
+
+        ws.R_sub.resize((size_t)r_len * c_len);
+        for (int k1 = g1.w_beg; k1 < g1.w_end; k1++) {
+          const LFCBatchWInfo& w1 = pb.batch_w[k1];
+          if (w1.r1 < 0 || w1.nm1p <= 0)
+            continue;
+          int r_sub_off = w1.r1 - g1.r_off;
+          const double* R_row0 = R_x + (ptrdiff_t)(w1.M1p - Mstart) * nM;
+          for (int k2 = g2.w_beg; k2 < g2.w_end; k2++) {
+            const LFCBatchWInfo& w2 = pb.batch_w[k2];
+            int c_sub_off = w2.c2 - g2.c_off;
+            const double* src_mm = R_row0 + w2.M;
+            double* dst_mm = ws.R_sub.data() + (size_t)r_sub_off * c_len + c_sub_off;
+            for (int m1 = 0; m1 < w1.nm1p; m1++) {
+              std::memcpy(dst_mm + (size_t)m1 * c_len,
+                          src_mm + (ptrdiff_t)m1 * nM,
+                          (size_t)w2.nm * sizeof(double));
+            }
+          }
+        }
+
+        if ((ptrdiff_t)K * r_len * c_len >= 512) {
+          dgemm_("T", "N", &r_len, &K, &c_len, &one,
+                 ws.R_sub.data(), &c_len,
+                 A_ptr + g2.c_off, &NW,
+                 &one, ws.W_batch.data() + g1.r_off, &NW1);
+        } else {
+          for (int g = 0; g < K; g++) {
+            const double* a_g = A_ptr + (size_t)g * NW + g2.c_off;
+            double* w_g = ws.W_batch.data() + (size_t)g * NW1 + g1.r_off;
+            for (int r = 0; r < r_len; r++) {
+              const double* r_row = ws.R_sub.data() + (size_t)r * c_len;
+              double sum = 0.0;
+              for (int c2 = 0; c2 < c_len; c2++)
+                sum += r_row[c2] * a_g[c2];
+              w_g[r] += sum;
+            }
+          }
+        }
+      }
+    }
+
+    for (const auto& sm : pb.seg_meta) {
+      if (have_dA) {
+        for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+          const LFCItemCopyMeta& im = pb.item_meta[idx];
+          if (im.r1 < 0 || im.nm1p <= 0)
+            continue;
+          int W = im.W;
+          const LFVolume* v1 = &vol_W[W];
+          int M1p = v1->M + im.m1s;
+          int moff = M1p - Mstart;
+          size_t ngm = (size_t)lfc->ngm_W[W];
+          size_t gm_off = (size_t)(im.A_gm - v1->A_gm) + (size_t)im.m1s;
+          const double* dAx_base = dA_ptr + dA_off_ptr[W] + gm_off;
+          const double* dAy_base = dAx_base + ngm;
+          const double* dAz_base = dAy_base + ngm;
+          double f0_loc[32], f1_loc[32], f2_loc[32];
+          std::vector<double> f_heap;
+          double *f0 = f0_loc, *f1 = f1_loc, *f2 = f2_loc;
+          if (im.nm1p > 32) {
+            f_heap.assign(3 * (size_t)im.nm1p, 0.0);
+            f0 = f_heap.data();
+            f1 = f0 + im.nm1p;
+            f2 = f1 + im.nm1p;
+          } else {
+            for (int m1 = 0; m1 < im.nm1p; m1++) {
+              f0[m1] = 0.0;
+              f1[m1] = 0.0;
+              f2[m1] = 0.0;
+            }
+          }
+          for (int g = 0; g < sm.nG; g++) {
+            double vtdv = vt_G[sm.Ga + g] * dv;
+            const double* W_g = ws.W_batch.data() + (size_t)(sm.g_cur + g) * NW1 + im.r1;
+            const double* dAx = dAx_base + (size_t)g * im.nm;
+            const double* dAy = dAy_base + (size_t)g * im.nm;
+            const double* dAz = dAz_base + (size_t)g * im.nm;
+            for (int m1 = 0; m1 < im.nm1p; m1++) {
+              double wv = vtdv * W_g[m1];
+              f0[m1] += wv * dAx[m1];
+              f1[m1] += wv * dAy[m1];
+              f2[m1] += wv * dAz[m1];
+            }
+          }
+          for (int m1 = 0; m1 < im.nm1p; m1++) {
+            dst_F0[moff + m1] += f0[m1];
+            dst_F1[moff + m1] += f1[m1];
+            dst_F2[moff + m1] += f2[m1];
+          }
+        }
+        continue;
+      }
+
+      int iza = sm.Ga % n_c[2] + beg_c[2];
+      int iy = (sm.Ga / n_c[2]) % n_c[1] + beg_c[1];
+      int ix = (int)(sm.Ga / nc12) + beg_c[0];
+      double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
+      double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
+      double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
+
+      ws.grp_head.clear();
+      ws.grp_next.clear();
+      ws.grp_W.clear();
+      ws.grp_items.clear();
+      for (int idx = sm.item_beg; idx < sm.item_end; idx++) {
+        const LFCItemCopyMeta& im = pb.item_meta[idx];
+        if (im.r1 < 0 || im.nm1p <= 0)
+          continue;
+        const double* p = pos_Wc[im.W];
+        int pg = -1;
+        for (size_t q = 0; q < ws.grp_W.size(); q++) {
+          const double* pq = pos_Wc[ws.grp_W[q]];
+          if (pq[0] == p[0] && pq[1] == p[1] && pq[2] == p[2]) {
+            pg = (int)q;
+            break;
+          }
+        }
+        int gidx = (int)ws.grp_items.size();
+        if (pg < 0) {
+          pg = (int)ws.grp_W.size();
+          ws.grp_W.push_back(im.W);
+          ws.grp_head.push_back(gidx);
+          ws.grp_next.push_back(-1);
+        } else {
+          ws.grp_next.push_back(ws.grp_head[pg]);
+          ws.grp_head[pg] = gidx;
+        }
+        ws.grp_items.push_back(idx);
+      }
+
+      for (size_t pg = 0; pg < ws.grp_head.size(); pg++) {
+        const double* pos_c = pos_Wc[ws.grp_W[pg]];
+        double x = xG0 - pos_c[0];
+        double y = yG0 - pos_c[1];
+        double z = zG0 - pos_c[2];
+        for (int g = 0; g < sm.nG; g++) {
+          double vtdv = vt_G[sm.Ga + g] * dv;
+          double r2 = x * x + y * y + z * z;
+          double r = sqrt(r2);
+          uint8_t l_done[5] = {0, 0, 0, 0, 0};
+          double dYx[5][9], dYy[5][9], dYz[5][9], rlY[5][9];
+          const double* W_g = ws.W_batch.data() + (size_t)(sm.g_cur + g) * NW1;
+          for (int gidx = ws.grp_head[pg]; gidx >= 0; gidx = ws.grp_next[gidx]) {
+            const LFCItemCopyMeta& im = pb.item_meta[ws.grp_items[gidx]];
+            const LFVolume* v1 = &vol_W[im.W];
+            int M1 = v1->M;
+            int nm1 = im.nm;
+            int l = (nm1 - 1) / 2;
+            const bmgsspline* spline =
+                (const bmgsspline*)(&(spline_obj_M[M1]->spline));
+            double f, dfdr;
+            bmgs_get_value_and_derivative(spline, r, &f, &dfdr);
+            double dfdr_over_r = (r > 1e-15) ? (dfdr / r) : 0.0;
+            int moff = (M1 + im.m1s) - Mstart;
+            if (l == 0) {
+              double wdf = vtdv * W_g[im.r1] * dfdr_over_r * 0.28209479177387814;
+              dst_F0[moff] += wdf * x;
+              dst_F1[moff] += wdf * y;
+              dst_F2[moff] += wdf * z;
+            } else if (l <= 4) {
+              if (!l_done[l]) {
+                spherical_harmonics_derivative_x(l, 1.0, x, y, z, r2, dYx[l]);
+                spherical_harmonics_derivative_y(l, 1.0, x, y, z, r2, dYy[l]);
+                spherical_harmonics_derivative_z(l, 1.0, x, y, z, r2, dYz[l]);
+                spherical_harmonics(l, 1.0, x, y, z, r2, rlY[l]);
+                l_done[l] = 1;
+              }
+              for (int m1 = 0; m1 < im.nm1p; m1++) {
+                int mi = m1 + im.m1s;
+                double wv = vtdv * W_g[im.r1 + m1];
+                double rls = dfdr_over_r * rlY[l][mi];
+                dst_F0[moff + m1] += wv * (f * dYx[l][mi] + rls * x);
+                dst_F1[moff + m1] += wv * (f * dYy[l][mi] + rls * y);
+                dst_F2[moff + m1] += wv * (f * dYz[l][mi] + rls * z);
+              }
+            } else {
+              std::vector<double> dx(nm1), dy(nm1), dz(nm1), rly(nm1);
+              spherical_harmonics_derivative_x(l, 1.0, x, y, z, r2, dx.data());
+              spherical_harmonics_derivative_y(l, 1.0, x, y, z, r2, dy.data());
+              spherical_harmonics_derivative_z(l, 1.0, x, y, z, r2, dz.data());
+              spherical_harmonics(l, 1.0, x, y, z, r2, rly.data());
+              for (int m1 = 0; m1 < im.nm1p; m1++) {
+                int mi = m1 + im.m1s;
+                double wv = vtdv * W_g[im.r1 + m1];
+                double rls = dfdr_over_r * rly[mi];
+                dst_F0[moff + m1] += wv * (f * dx[mi] + rls * x);
+                dst_F1[moff + m1] += wv * (f * dy[mi] + rls * y);
+                dst_F2[moff + m1] += wv * (f * dz[mi] + rls * z);
+              }
+            }
+          }
+          x += h_cv[6];
+          y += h_cv[7];
+          z += h_cv[8];
+        }
+      }
+    }
+  };
+
+  int nb = (int)batches.size();
+  if (nb > 0) {
+    if (max_threads <= 1 || lfc->nB < 16) {
+      ForceXWS ws;
+      for (int b = 0; b < nb; b++)
+        process_force_x_batch(batches[b], ws, F0, F1, F2);
+    } else {
+      #pragma omp parallel
+      {
+        ForceXWS ws;
+        std::vector<double> F_loc(3 * (size_t)Mloc, 0.0);
+        double* l0 = F_loc.data();
+        double* l1 = l0 + Mloc;
+        double* l2 = l1 + Mloc;
+        #pragma omp for schedule(dynamic, 1)
+        for (int b = 0; b < nb; b++)
+          process_force_x_batch(batches[b], ws, l0, l1, l2);
+        #pragma omp critical
+        {
+          for (int m = 0; m < Mloc; m++) {
+            F0[m] += l0[m];
+            F1[m] += l1[m];
+            F2[m] += l2[m];
+          }
+        }
+      }
+    }
+  }
+#else
+  size_t xstride = (size_t)Mloc * nM;
+  GRID_LOOP_START(lfc, -1, 0) {
+    int iza = Ga % n_c[2] + beg_c[2];
+    int iy = (Ga / n_c[2]) % n_c[1] + beg_c[1];
+    int ix = (int)(Ga / ((ptrdiff_t)n_c[2] * n_c[1])) + beg_c[0];
+    double xG0 = h_cv[0] * ix + h_cv[3] * iy + h_cv[6] * iza;
+    double yG0 = h_cv[1] * ix + h_cv[4] * iy + h_cv[7] * iza;
+    double zG0 = h_cv[2] * ix + h_cv[5] * iy + h_cv[8] * iza;
+    for (int i1 = 0; i1 < ni; i1++) {
+      LFVolume* v1 = volume_i[i1];
+      int M1 = v1->M;
+      int nm1 = v1->nm;
+      int M1p = MAX(M1, Mstart);
+      int nm1p = MIN(M1 + nm1, Mstop) - M1p;
+      if (nm1p <= 0)
+        continue;
+      int m1start = M1p - M1;
+      int x1 = x_W[v1->W];
+      std::vector<double> W_g(nG * nm1p, 0.0);
+      for (int i2 = 0; i2 < ni; i2++) {
+        LFVolume* v2 = volume_i[i2];
+        ptrdiff_t d = (ptrdiff_t)x_W[v2->W] - (ptrdiff_t)x1;
+        ptrdiff_t x_raw = (d >= 0) ? d : -d;
+        ptrdiff_t x_pt = x_raw;
+        if (x_map != nullptr) {
+          if (x_raw >= n_x_map)
+            continue;
+          x_pt = x_map[x_raw];
+        }
+        if (x_pt < 0 || x_pt >= n_x_out)
+          continue;
+        const double* R_x = ((d >= 0) ? rho_pos : rho_neg) + (size_t)x_pt * xstride;
+        int M2 = v2->M;
+        int nm2 = v2->nm;
+        const double* A2_gm = v2->A_gm;
+        const double* R_mm = R_x + (ptrdiff_t)(M1p - Mstart) * nM + M2;
+        for (int g = 0; g < nG; g++) {
+          for (int m1 = 0; m1 < nm1p; m1++) {
+            double s = 0.0;
+            for (int m2 = 0; m2 < nm2; m2++)
+              s += R_mm[(ptrdiff_t)m1 * nM + m2] * A2_gm[(size_t)g * nm2 + m2];
+            W_g[(size_t)g * nm1p + m1] += s;
+          }
+        }
+      }
+      force_eval_fused_v1<false>(
+          v1, spline_obj_M, pos_Wc, h_cv, vt_G, dv,
+          Ga, nG, xG0, yG0, zG0,
+          Mstart, Mstop, 0, nm1p, W_g.data(), 1.0,
+          F0, F1, F2);
+    }
+  }
+  GRID_LOOP_STOP(lfc, -1, 0);
+#endif
+  Py_RETURN_NONE;
 }
 
 

@@ -744,8 +744,27 @@ class Matrix(XP):
         nv = M if n_vecs is None else min(n_vecs, M)
         eig_len = M if n_vecs is None else nv
 
-        if M == 0:
+        if M == 0 or nv <= 0:
             return self.xp.empty(0)
+
+        def _broadcast_eigvecs() -> None:
+            if comm2.size <= 1 or H.data.shape[0] == 0:
+                return
+            if nv < M and self.dist.columns == 1:
+                if comm2.rank == 0:
+                    buf = H.xp.ascontiguousarray(H.data[:, :nv])
+                else:
+                    buf = H.xp.empty((H.data.shape[0], nv), dtype=H.dtype)
+                comm2.broadcast(buf, 0)
+                if comm2.rank != 0:
+                    H.data[:, :nv] = buf
+            elif H.data.flags.c_contiguous:
+                comm2.broadcast(H.data, 0)
+            else:
+                buf = H.xp.ascontiguousarray(H.data)
+                comm2.broadcast(buf, 0)
+                if comm2.rank != 0:
+                    H.data[:] = buf
 
         if self.xp is cp and comm.size == 1:
             if comm2.rank == 0:
@@ -753,7 +772,7 @@ class Matrix(XP):
             else:
                 eig_n = cp.empty(eig_len)
             comm2.broadcast(eig_n, 0)
-            comm2.broadcast(H.data, 0)
+            _broadcast_eigvecs()
             return eig_n
 
         if comm2.rank == 0:
@@ -790,15 +809,19 @@ class Matrix(XP):
                             scalapack=(comm, r, c, b),
                             limit=nv if n_vecs is not None else None)
                 else:
+                    lim = nv if n_vecs is not None else None
                     if comm.rank > 0 and comm.size > 1:
-                        eig_n = H.eigh()
+                        eig_n = H.eigh(limit=lim)
                     elif not H.data.flags.c_contiguous:
                         H_c = H.new(data=np.ascontiguousarray(H.data))
-                        eig_n = H_c.eigh()
-                        H.data[:] = H_c.data
+                        eig_n = H_c.eigh(limit=lim)
+                        if nv < M:
+                            H.data[:nv, :] = H_c.data[:nv, :]
+                        else:
+                            H.data[:] = H_c.data
                     else:
-                        eig_n = H.eigh()
-                    if n_vecs is not None:
+                        eig_n = H.eigh(limit=lim)
+                    if n_vecs is not None and len(eig_n) > nv:
                         eig_n = eig_n[:nv]
                 if comm.rank == 0 and nv > 0:
                     if (H.data.flags.c_contiguous and
@@ -821,8 +844,8 @@ class Matrix(XP):
                     eig_n = H.eigh(scalapack=(comm, r, c, b),
                                    limit=nv if n_vecs is not None else None)
                 else:
-                    eig_n = H.eigh()
-                    if n_vecs is not None:
+                    eig_n = H.eigh(limit=nv if n_vecs is not None else None)
+                    if n_vecs is not None and len(eig_n) > nv:
                         eig_n = eig_n[:nv]
                 use_sub_redist = (
                     nv < M and nv > 0 and self.xp is np and HAS_SCALAPACK and
@@ -864,7 +887,7 @@ class Matrix(XP):
             eig_n = self.xp.empty(eig_len)
 
         comm2.broadcast(eig_n, 0)
-        comm2.broadcast(H.data, 0)
+        _broadcast_eigvecs()
         return eig_n
 
     def complex_conjugate(self) -> None:
@@ -1077,15 +1100,38 @@ class MatrixDistribution:
         if debug:
             H.data[np.triu_indices(H.shape[0], 1)] = 42.0
         if S is None:
-            if limit:
-                eigs[:], evecs = sla.eigh(
+            M = H.shape[0]
+            if limit is not None and 0 < limit < M:
+                is_cplx = np.issubdtype(H.dtype, np.complexfloating)
+                # Empirically tuned evr vs evd crossover (evr wins only for
+                # sufficiently large matrices & low retained-band fractions):
+                use_evr = (
+                    (is_cplx and (
+                        (M >= 256 and limit * 4 <= M) or
+                        (M >= 512 and limit * 2 <= M) or
+                        (M >= 768 and limit * 10 <= 7 * M))) or
+                    (not is_cplx and M >= 512 and limit * 5 <= M))
+                if use_evr:
+                    try:
+                        eigs[:], evecs = sla.eigh(
+                            H.data,
+                            lower=True,
+                            overwrite_a=False,
+                            check_finite=debug,
+                            driver='evr',
+                            subset_by_index=(0, limit - 1))
+                        H.data.T[:, :limit] = evecs
+                        return
+                    except sla.LinAlgError:
+                        pass
+                eig_all, evecs_all = sla.eigh(
                     H.data,
                     lower=True,
                     overwrite_a=True,
                     check_finite=debug,
-                    driver='evr',
-                    subset_by_index=(0, limit - 1))
-                H.data.T[:, :limit] = evecs
+                    driver='evx' if H.data.size == 1 else 'evd')
+                eigs[:] = eig_all[:limit]
+                H.data.T[:, :limit] = evecs_all[:, :limit]
             else:
                 eigs[:], H.data.T[:] = sla.eigh(
                     H.data,
