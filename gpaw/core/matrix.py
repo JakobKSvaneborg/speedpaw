@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import threading
 from types import ModuleType
 from typing import Literal, overload
 
@@ -12,10 +13,12 @@ import scipy.linalg.blas as sblas
 import gpaw.cgpaw as cgpaw
 import gpaw.utilities.blas as blas
 from gpaw import debug
-from gpaw.gpu import XP, cupy_is_fake, cupyx, gpu_gemm, is_hip
+from gpaw.gpu import XP, cupy_is_fake, gpu_gemm, is_hip
 from gpaw.gpu import cupy as cp
 from gpaw.gpu.diagonalization import (_NVIDIA_GPU_EIGH_MIN_M,
                                       suggest_diagonalizer)
+from gpaw.gpu.diagonalization.diagonalizer import (cusolver_eigh_async,
+                                                   cusolver_invcholesky_async)
 from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
                           copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
@@ -27,7 +30,6 @@ HAS_SCALAPACK = compiled_with_sl()
 
 _MULTI_GPU_SCALAPACK_MIN_M = 1024
 _MULTI_GPU_SCALAPACK_MIN_RANKS = 4
-_cpx_linalg = None
 
 _SUPPORTED_DTYPES = frozenset((
     np.dtype(np.float32),
@@ -40,6 +42,66 @@ _SUPPORTED_DTYPES = frozenset((
 @lru_cache(maxsize=16)
 def _tril_mask(xp, n: int):
     return xp.tri(n, k=-1, dtype=bool)
+
+
+_TRIL_TRIU_CACHE_MAX_N = 512
+_PACKED_PINNED_MAX_BYTES = 16 * 1024 * 1024
+_packed_pinned_tls = threading.local()
+
+
+def _get_thread_pinned_staging(shape, dtype, slot: int) -> np.ndarray:
+    """Thread-local bounded pinned host staging buffer (zero cross-thread
+    aliasing)."""
+    dt = np.dtype(dtype)
+    count = 1
+    for s in shape:
+        count *= int(s)
+    nbytes = count * dt.itemsize
+    if nbytes == 0:
+        return np.empty(shape, dtype=dt)
+    if nbytes > _PACKED_PINNED_MAX_BYTES:
+        return np.empty(shape, dtype=dt)
+    slots = getattr(_packed_pinned_tls, 'slots', None)
+    if slots is None:
+        slots = [[None, None, 0, False], [None, None, 0, False]]
+        _packed_pinned_tls.slots = slots
+    entry = slots[slot]
+    use_pinned = not cupy_is_fake and hasattr(cp, 'cuda')
+    if entry[1] is None or entry[2] < nbytes or entry[3] != use_pinned:
+        if use_pinned:
+            try:
+                mem = cp.cuda.alloc_pinned_memory(nbytes)
+                raw = np.frombuffer(mem, dtype=np.uint8, count=nbytes)
+                entry[:] = [mem, raw, nbytes, True]
+            except Exception:
+                raw = np.empty(nbytes, dtype=np.uint8)
+                entry[:] = [None, raw, nbytes, False]
+        else:
+            raw = np.empty(nbytes, dtype=np.uint8)
+            entry[:] = [None, raw, nbytes, False]
+    return entry[1][:nbytes].view(dt).reshape(shape)
+
+
+@lru_cache(maxsize=64)
+def _tril_indices_cpu_cached(n: int):
+    return np.tril_indices(n)
+
+
+def _tril_indices_cpu(n: int):
+    if n <= _TRIL_TRIU_CACHE_MAX_N:
+        return _tril_indices_cpu_cached(n)
+    return np.tril_indices(n)
+
+
+@lru_cache(maxsize=64)
+def _triu_indices_cpu_cached(n: int):
+    return np.triu_indices(n, 1)
+
+
+def _triu_indices_cpu(n: int):
+    if n <= _TRIL_TRIU_CACHE_MAX_N:
+        return _triu_indices_cpu_cached(n)
+    return np.triu_indices(n, 1)
 
 
 _GPU_TRIL2FULL_REAL = None
@@ -446,6 +508,26 @@ class Matrix(XP):
         if info != 0:
             raise ValueError(f'scalapack_inverse error: {info}')
 
+    def _invcholesky_gpu_async(self):
+        """Checked asynchronous in-place GPU inverse Cholesky (serial).
+
+        Returns a 0-d device bool indicating success without syncing to host.
+        """
+        assert self.xp is cp and self.dist.comm.size == 1
+        assert not cupy_is_fake
+        M_loc = self.shape[0]
+        if M_loc == 0:
+            return cp.asarray(True)
+        self.tril2full()
+        if np.issubdtype(self.dtype, np.complexfloating):
+            if self.data.flags.c_contiguous:
+                diag_view = self.data.reshape(-1)[::M_loc + 1]
+                diag_view[:] = diag_view.real
+            else:
+                d_idx = cp.arange(M_loc)
+                self.data[d_idx, d_idx] = self.data[d_idx, d_idx].real
+        return cusolver_invcholesky_async(self.data)
+
     def invcholesky(self) -> None:
         """In-place inverse of Cholesky decomposition.
 
@@ -537,37 +619,23 @@ class Matrix(XP):
                                         overwrite_a=True,
                                         check_finite=debug)
                 else:
-                    S.tril2full()
-                    M_loc = S.shape[0]
-                    if np.issubdtype(S.dtype, np.complexfloating):
-                        if S.data.flags.c_contiguous:
-                            diag_view = S.data.reshape(-1)[::M_loc + 1]
-                            diag_view[:] = diag_view.real
-                        else:
-                            d_idx = cp.arange(M_loc)
-                            S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
                     if not cupy_is_fake:
-                        global _cpx_linalg
-                        if _cpx_linalg is None:
-                            import cupyx.scipy.linalg as _cpx_linalg_mod
-                            _cpx_linalg = _cpx_linalg_mod
-                        ok_dev = cp.isfinite(S.data).all()
-                        if hasattr(cupyx, 'errstate'):
-                            with cupyx.errstate(linalg='raise'):
-                                L_nn = cp.linalg.cholesky(S.data)
-                        else:
-                            L_nn = cp.linalg.cholesky(S.data)
-                            ok_dev = (ok_dev & cp.isfinite(L_nn).all() &
-                                      (cp.diag(L_nn).real > 0).all())
-                        S.data[:] = _cpx_linalg.solve_triangular(
-                            L_nn, cp.eye(M_loc, dtype=S.dtype),
-                            lower=True, overwrite_b=True, check_finite=False)
-                        ok_dev = ok_dev & cp.isfinite(S.data).all()
+                        ok_dev = S._invcholesky_gpu_async()
                         if not bool(ok_dev):
                             raise np.linalg.LinAlgError(
                                 'Matrix is not positive definite or '
                                 'non-finite in invcholesky')
                     else:
+                        S.tril2full()
+                        M_loc = S.shape[0]
+                        if np.issubdtype(S.dtype, np.complexfloating):
+                            if S.data.flags.c_contiguous:
+                                diag_view = S.data.reshape(-1)[::M_loc + 1]
+                                diag_view[:] = diag_view.real
+                            else:
+                                d_idx = cp.arange(M_loc)
+                                S.data[d_idx, d_idx] = (
+                                    S.data[d_idx, d_idx].real)
                         if not bool(cp.isfinite(S.data).all()):
                             raise np.linalg.LinAlgError(
                                 'Non-finite matrix in invcholesky')
@@ -1148,16 +1216,34 @@ class MatrixDistribution:
         else:
             if debug:
                 S.data[np.triu_indices(H.shape[0], 1)] = 42.0
-            eigs[:], evecs = sla.eigh(
-                H.data,
-                S.data,
-                lower=True,
-                overwrite_a=True,
-                overwrite_b=True,
-                check_finite=debug,
-                subset_by_index=(0, limit - 1) if limit else None)
-            limit = limit or len(eigs)
-            H.data.T[:, :limit] = evecs
+            M_loc = H.shape[0]
+            if (limit and limit < M_loc and M_loc >= 64 and
+                    limit * 4 <= M_loc):
+                eigs[:], evecs = sla.eigh(
+                    H.data,
+                    S.data,
+                    lower=True,
+                    overwrite_a=True,
+                    overwrite_b=True,
+                    check_finite=debug,
+                    driver='gvx',
+                    subset_by_index=(0, limit - 1))
+                H.data.T[:, :limit] = evecs
+            else:
+                eig_all, evecs_all = sla.eigh(
+                    H.data,
+                    S.data,
+                    lower=True,
+                    overwrite_a=True,
+                    overwrite_b=True,
+                    check_finite=debug,
+                    driver='gvx' if M_loc == 1 else 'gvd')
+                if limit:
+                    eigs[:] = eig_all[:limit]
+                    H.data.T[:, :limit] = evecs_all[:, :limit]
+                else:
+                    eigs[:] = eig_all
+                    H.data.T[:] = evecs_all
 
     def redist(self, other, m1data, m2data):
         if self.all_data_on_rank_zero and other.all_data_on_rank_zero:
@@ -1605,6 +1691,44 @@ class CuPyDistribution(MatrixDistribution):
         b.add_hermitian_conjugate(scale)
         a.data[:] = b.to_xp(cp).data
 
+    def _eighl_gpu_async(self, H: Matrix, L: Matrix,
+                         n_vecs: int | None = None):
+        """Checked asynchronous GPU eighl (NVIDIA CUDA, serial).
+
+        Returns ``(eig_vals, ok_dev)`` with zero host sync.
+        """
+        assert self.comm.size == 1 and not cupy_is_fake and not is_hip
+        M = H.shape[0]
+        nv = M if n_vecs is None else min(n_vecs, M)
+        tmp = H.new()
+        self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
+        self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
+        eig_M, evecs, ok_dev = cusolver_eigh_async(
+            H.data, 'L', overwrite_a=False)
+        if nv < M:
+            if nv > 0:
+                gpu_gemm('H', 'N', L.data, evecs[:, :nv],
+                         H.data[:, :nv], 1.0, 0.0)
+            return eig_M[:nv], ok_dev
+        gpu_gemm('H', 'N', L.data, evecs, H.data, 1.0, 0.0)
+        return eig_M, ok_dev
+
+    def _eigh_generalized_gpu_async(self, H: Matrix, S: Matrix,
+                                    limit: int | None = None):
+        """Checked asynchronous GPU generalized eigh (NVIDIA CUDA, serial).
+
+        Overwrites ``S`` with ``L = invcholesky(S)`` and ``H.data[:limit]``
+        with transposed eigenvectors (matching ``Matrix.eigh``). Returns
+        ``(eigs, ok_dev)`` with zero host sync.
+        """
+        assert self.comm.size == 1 and not cupy_is_fake and not is_hip
+        ok_chol = S._invcholesky_gpu_async()
+        H.tril2full()
+        lim = limit or self.shape[0]
+        eig_M, ok_eigh = self._eighl_gpu_async(H, S, n_vecs=lim)
+        H.data[:lim] = H.data.T[:lim].copy()
+        return eig_M[:lim], (ok_chol & ok_eigh)
+
     def eigh_serial(self,
                     H: Matrix,
                     S: Matrix | None,
@@ -1616,6 +1740,17 @@ class CuPyDistribution(MatrixDistribution):
             cp.negative(H.data.imag, H.data.imag)
         # Handle generalized eigenproblem
         if S is not None:
+            if (not debug and not cupy_is_fake and not is_hip and
+                    self.comm.size == 1 and
+                    H.shape[0] >= _NVIDIA_GPU_EIGH_MIN_M):
+                eig_lim, ok_dev = self._eigh_generalized_gpu_async(
+                    H, S, limit=limit)
+                if not bool(ok_dev):
+                    raise np.linalg.LinAlgError(
+                        'Generalized GPU eigensolver failed or encountered '
+                        'non-positive-definite overlap')
+                eigs[:] = eig_lim
+                return
             S.invcholesky()
             H.tril2full()
             limit = limit or self.shape[0]
@@ -1626,7 +1761,11 @@ class CuPyDistribution(MatrixDistribution):
         if (not debug and not cupy_is_fake and not is_hip and
                 self.comm.size == 1 and
                 H.shape[0] >= _NVIDIA_GPU_EIGH_MIN_M):
-            eig_all, evecs = cp.linalg.eigh(H.data, 'L')
+            eig_all, evecs, ok_dev = cusolver_eigh_async(
+                H.data, 'L', overwrite_a=False)
+            if not bool(ok_dev):
+                raise np.linalg.LinAlgError(
+                    'cuSOLVER eigensolver failed or returned non-finite data')
             H.data.T[:] = evecs
             eigs[:] = eig_all[:limit] if limit else eig_all
             return
@@ -1648,20 +1787,17 @@ class CuPyDistribution(MatrixDistribution):
         assert self.comm.size == 1
         M = H.shape[0]
         nv = M if n_vecs is None else min(n_vecs, M)
+        if (not debug and not cupy_is_fake and not is_hip and
+                M >= _NVIDIA_GPU_EIGH_MIN_M):
+            eig_out, ok_dev = self._eighl_gpu_async(H, L, n_vecs=n_vecs)
+            if not bool(ok_dev):
+                raise np.linalg.LinAlgError(
+                    'cuSOLVER eigensolver failed in eighl')
+            return eig_out
+
         tmp = H.new()
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
-
-        if (not debug and not cupy_is_fake and not is_hip and
-                M >= _NVIDIA_GPU_EIGH_MIN_M):
-            eig_M, evecs = cp.linalg.eigh(H.data, 'L')
-            if nv < M:
-                if nv > 0:
-                    gpu_gemm('H', 'N', L.data, evecs[:, :nv],
-                             H.data[:, :nv], 1.0, 0.0)
-                return eig_M[:nv]
-            gpu_gemm('H', 'N', L.data, evecs, H.data, 1.0, 0.0)
-            return eig_M
 
         diagonalizer, options = suggest_diagonalizer(H)
         options.inplace = False
@@ -1689,6 +1825,165 @@ class CuPyDistribution(MatrixDistribution):
         self.multiply(1.0, L, 'C', Ct, 'T', 0.0, H)
         # H.complex_conjugate()
         return eig_M
+
+
+def solve_generalized_eigh_packed_cpu(
+    H_bb,
+    S_bb,
+    block: int,
+    *,
+    eps_overlap: float | None = None,
+    inner_finfo_eps: float | None = None,
+    hs_pack_dev=None,
+    out_dtype=None,
+    cmin_dev_buf=None,
+    max_coeff_abs: float = 1e8,
+) -> tuple[np.ndarray, object, int, bool]:
+    """Single-D2H / single-H2D CPU generalized eigensolve for small GPU blocks.
+
+    Scoped to serial callers where ``H_bb`` and ``S_bb`` are scratch buffers
+    with authoritative lower triangles. Packs ``(H_bb, S_bb)`` into one
+    contiguous device buffer, copies both to pinned host memory in a single
+    D2H transfer, optionally checks overlap conditioning (retrying ``3b -> 2b``
+    on the same host copy), solves ``H C = S C Λ`` with SciPy LAPACK, and
+    returns ``(eig_b_host, cmin_dev, eff_nblocks, ok)`` where ``cmin_dev`` has
+    shape ``(block, eff_nblocks)`` with row-wise eigenvectors (conjugated for
+    complex dtypes, matching PPCG's ``cmin`` convention) transferred in a
+    single H2D copy.
+    """
+    nblocks = H_bb.shape[0]
+    dt = np.dtype(H_bb.dtype)
+    rdt = np.dtype(H_bb.real.dtype)
+    out_dt = dt if out_dtype is None else np.dtype(out_dtype)
+    is_complex = np.issubdtype(dt, np.complexfloating)
+    if inner_finfo_eps is None:
+        inner_finfo_eps = float(np.finfo(rdt).eps)
+
+    # Pack (H_bb, S_bb) into one contiguous (2, nblocks, nblocks) device buffer
+    need_pack = 2 * nblocks * nblocks
+    if (hs_pack_dev is not None and
+            hs_pack_dev.size >= need_pack and
+            hs_pack_dev.dtype == dt and
+            hs_pack_dev.flags.c_contiguous):
+        pack_dev = hs_pack_dev.ravel()[:need_pack].reshape(
+            (2, nblocks, nblocks))
+    else:
+        pack_dev = cp.empty((2, nblocks, nblocks), dtype=dt)
+
+    # Avoid device copy if H_bb and S_bb are already slices [0], [1] of
+    # pack_dev
+    already_packed = (
+        not cupy_is_fake and
+        H_bb.flags.c_contiguous and S_bb.flags.c_contiguous and
+        H_bb.data.ptr == pack_dev[0].data.ptr and
+        S_bb.data.ptr == pack_dev[1].data.ptr)
+    if not already_packed:
+        pack_dev[0] = H_bb
+        pack_dev[1] = S_bb
+
+    hs_host = _get_thread_pinned_staging((2, nblocks, nblocks), dt, slot=0)
+    copy_to_host_buffer(pack_dev, hs_host)
+    h_host = hs_host[0]
+    s_host = hs_host[1]
+
+    eff_nblocks = nblocks
+    if eps_overlap is not None and eff_nblocks > 2 * block:
+        # Symmetrize lower -> upper on host for Gershgorin row sums
+        triu_i = _triu_indices_cpu(eff_nblocks)
+        if is_complex:
+            s_host[triu_i] = s_host.T[triu_i].conj()
+        else:
+            s_host[triu_i] = s_host.T[triu_i]
+        diag_s = np.diag(s_host)
+        diag_r = diag_s.real
+        row_abs_sum = np.abs(s_host).sum(axis=1)
+        off_sum = row_abs_sum - np.abs(diag_s)
+        margin = (
+            (eff_nblocks + 2) * inner_finfo_eps * float(np.max(row_abs_sum)))
+        gmin = float(np.min(diag_r - off_sum)) - margin
+        if not np.isfinite(gmin):
+            pos_def = False
+        elif gmin >= eps_overlap:
+            pos_def = True
+        else:
+            try:
+                min_eig = float(sla.eigvalsh(
+                    s_host, lower=True, subset_by_index=[0, 0],
+                    check_finite=False)[0])
+                pos_def = (not np.isnan(min_eig) and min_eig >= eps_overlap)
+            except np.linalg.LinAlgError:
+                pos_def = False
+        if not pos_def:
+            eff_nblocks = 2 * block
+            h_solve = np.ascontiguousarray(h_host[:eff_nblocks, :eff_nblocks])
+            s_solve = np.ascontiguousarray(s_host[:eff_nblocks, :eff_nblocks])
+        else:
+            h_solve = h_host
+            s_solve = s_host
+    else:
+        h_solve = h_host
+        s_solve = s_host
+
+    # Validate authoritative lower triangles on host before calling LAPACK
+    tril_i = _tril_indices_cpu(eff_nblocks)
+    if not (np.isfinite(h_solve[tril_i]).all() and
+            np.isfinite(s_solve[tril_i]).all()):
+        return np.empty(block, dtype=rdt), None, eff_nblocks, False
+
+    if is_complex:
+        # Ensure Hermitian diagonals are strictly real
+        d_h = h_solve.ravel()[::eff_nblocks + 1]
+        d_h[:] = d_h.real
+        d_s = s_solve.ravel()[::eff_nblocks + 1]
+        d_s[:] = d_s.real
+
+    try:
+        if eff_nblocks == 1:
+            eig_all, evecs = sla.eigh(
+                h_solve, s_solve, lower=True,
+                overwrite_a=True, overwrite_b=True,
+                check_finite=False, driver='gvx')
+        elif (block < eff_nblocks and eff_nblocks >= 64 and
+              block * 4 <= eff_nblocks):
+            eig_all, evecs = sla.eigh(
+                h_solve, s_solve, lower=True,
+                overwrite_a=True, overwrite_b=True,
+                check_finite=False, driver='gvx',
+                subset_by_index=(0, block - 1))
+        else:
+            eig_all, evecs = sla.eigh(
+                h_solve, s_solve, lower=True,
+                overwrite_a=True, overwrite_b=True,
+                check_finite=False, driver='gvd')
+    except np.linalg.LinAlgError:
+        return np.empty(block, dtype=rdt), None, eff_nblocks, False
+
+    eig_b = np.array(eig_all[:block], dtype=rdt, copy=True)
+    if is_complex:
+        cmin_raw = evecs[:, :block].T.conj()
+    else:
+        cmin_raw = evecs[:, :block].T
+
+    ok = bool(
+        np.isfinite(eig_b).all() and
+        np.isfinite(cmin_raw).all() and
+        (cmin_raw.size == 0 or float(np.max(np.abs(cmin_raw))) < max_coeff_abs)
+    )
+    if not ok:
+        return eig_b, None, eff_nblocks, False
+
+    c_host = _get_thread_pinned_staging((block, eff_nblocks), out_dt, slot=1)
+    c_host[:] = cmin_raw
+    need_c = block * eff_nblocks
+    if (cmin_dev_buf is not None and
+            cmin_dev_buf.size >= need_c and
+            cmin_dev_buf.dtype == out_dt and
+            cmin_dev_buf.flags.c_contiguous):
+        cmin_dev = cmin_dev_buf.ravel()[:need_c].reshape((block, eff_nblocks))
+    else:
+        cmin_dev = cp.empty((block, eff_nblocks), dtype=out_dt)
+    copy_from_host_buffer(cmin_dev, c_host)
+    return eig_b, cmin_dev, eff_nblocks, True
 
 
 def root_invcholesky(matrix: Matrix, domain_comm) -> None:

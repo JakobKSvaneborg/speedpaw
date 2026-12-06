@@ -5,6 +5,7 @@ from math import pi
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.linalg import solve_banded
 
 import gpaw.cgpaw as cgpaw
 from gpaw.cgpaw import pwlfc_expand_old
@@ -207,6 +208,19 @@ _scratch_global_bytes = 0
 _emigr_lru, _, _ = _init_f_gi_registry()
 _emigr_global_bytes = 0
 _sep_scratch_cache, _, _ = _init_f_gi_registry()
+_ffbt_spline_cache = _weakref_mod.WeakKeyDictionary()
+_spline_deriv_cache = _weakref_mod.WeakKeyDictionary()
+
+
+def _cached_rescaled_ffbt(spline: Spline) -> Spline:
+    s = _ffbt_spline_cache.get(spline)
+    if s is None:
+        s = rescaled_fourier_bessel_transform(spline)
+        try:
+            _ffbt_spline_cache[spline] = s
+        except TypeError:
+            pass
+    return s
 
 
 def _pwlfc_scratch_cap_bytes(xp) -> int:
@@ -484,7 +498,7 @@ class PWLFC:  # (BaseLFC)
             for spline in spline_j:
                 s = splines[spline]  # get spline index
                 if spline not in done:
-                    f = rescaled_fourier_bessel_transform(spline)
+                    f = _cached_rescaled_ffbt(spline)
                     G_G = (2 * self.pw.ekin_G)**0.5
                     self.f_Gs[:, s] = xp.asarray(f.map(G_G))
                     l = spline.get_angular_momentum_number()
@@ -1043,15 +1057,35 @@ class PWLFC:  # (BaseLFC)
         if xp is np:
             if self.emiGR_Ga is not None:
                 _touch_emigr_lru(self._cache_id)
-                emiGR = np.ascontiguousarray(
-                    self.emiGR_Ga[G1:G2, tile.atom_indices])
-                if need_fp64_stage:
-                    self._expand_single_precision_cpu(
-                        self.f_Gs[G1:G2], self.Y_GL[G1:G2],
-                        self.l_s, tile.a_J, tile.s_J, cc, f_GI, emiGR=emiGR)
+                nat_all = self.emiGR_Ga.shape[1]
+                if (len(tile.atom_indices) == nat_all and
+                        np.array_equal(tile.atom_indices,
+                                       np.arange(nat_all))):
+                    emiGR = self.emiGR_Ga[G1:G2]
+                    if need_fp64_stage:
+                        self._expand_single_precision_cpu(
+                            self.f_Gs[G1:G2], self.Y_GL[G1:G2],
+                            self.l_s, tile.a_J, tile.s_J, cc, f_GI,
+                            emiGR=emiGR)
+                    else:
+                        pwlfc_expand_old(self.f_Gs[G1:G2], emiGR,
+                                         self.Y_GL[G1:G2], self.l_s,
+                                         tile.a_J, tile.s_J, cc, f_GI)
                 else:
-                    pwlfc_expand_old(self.f_Gs[G1:G2], emiGR, self.Y_GL[G1:G2],
-                                     self.l_s, tile.a_J, tile.s_J, cc, f_GI)
+                    n_tile_a = len(tile.atom_indices)
+                    with self._acquire_sep_scratch(
+                            G2 - G1, n_tile_a) as (emi_buf, _tmp_buf):
+                        np.take(self.emiGR_Ga[G1:G2], tile.atom_indices,
+                                axis=1, out=emi_buf)
+                        if need_fp64_stage:
+                            self._expand_single_precision_cpu(
+                                self.f_Gs[G1:G2], self.Y_GL[G1:G2],
+                                self.l_s, tile.a_J, tile.s_J, cc, f_GI,
+                                emiGR=emi_buf)
+                        else:
+                            pwlfc_expand_old(self.f_Gs[G1:G2], emi_buf,
+                                             self.Y_GL[G1:G2], self.l_s,
+                                             tile.a_J, tile.s_J, cc, f_GI)
             elif self._can_use_separable_phase():
                 p0, p1, p2 = self._ensure_tile_sep_phase(tile)
                 n_tile_a = len(tile.atom_indices)
@@ -1282,9 +1316,12 @@ class PWLFC:  # (BaseLFC)
                     dbuf = xp.empty(needed, dtype=a_xG.dtype)
             a_vxGz = dbuf[:needed].reshape((3, nx, nG_blk, 2))
             a_xGz = a_xG[:, 2 * G1:2 * G2].reshape((nx, nG_blk, 2))
-            G_vG = G_Gv.T[:, None, :]
-            a_vxGz[..., 0] = a_xGz[None, :, :, 1] * G_vG
-            a_vxGz[..., 1] = a_xGz[None, :, :, 0] * G_vG
+            a_re = a_xGz[:, :, 0]
+            a_im = a_xGz[:, :, 1]
+            for v in range(3):
+                gv = G_Gv[:, v][None, :]
+                xp.multiply(a_im, gv, a_vxGz[v, :, :, 0])
+                xp.multiply(a_re, gv, a_vxGz[v, :, :, 1])
             return a_vxGz.reshape((3 * nx, 2 * nG_blk))
         else:
             needed = 3 * nx * nG_blk
@@ -1304,7 +1341,9 @@ class PWLFC:  # (BaseLFC)
                     self._deriv_buf = None
                     dbuf = xp.empty(needed, dtype=a_xG.dtype)
             a_vxG = dbuf[:needed].reshape((3, nx, nG_blk))
-            a_vxG[:] = a_xG[:, G1:G2][None, :, :] * G_Gv.T[:, None, :]
+            a_sub = a_xG[:, G1:G2]
+            for v in range(3):
+                xp.multiply(a_sub, G_Gv[:, v][None, :], a_vxG[v])
             return a_vxG.reshape((3 * nx, nG_blk))
 
     def _tile_cap_nI(self, *, stress: bool = False,
@@ -1797,13 +1836,11 @@ class PWLFC:  # (BaseLFC)
             x2 = min(x1 + win_nx, nx)
             wnx = x2 - x1
             a_wG = a_2d[x1:x2]
-            cached_a_vxG = (self._prepare_deriv_a(a_wG, 0, nG_total, wnx)
-                            if single_block else None)
-            for tile in tiles:
-                nI_t = tile.nI_tile
-                b_vxI = b_buf[:3 * wnx * nI_t].reshape((3 * wnx, nI_t))
-                beta = 0.0
-                if single_block:
+            if single_block:
+                cached_a_vxG = self._prepare_deriv_a(a_wG, 0, nG_total, wnx)
+                for tile in tiles:
+                    nI_t = tile.nI_tile
+                    b_vxI = b_buf[:3 * wnx * nI_t].reshape((3 * wnx, nI_t))
                     nrows = (2 * nG_total) if self.real else nG_total
                     f_GI = f_buf[:nrows * nI_t].reshape((nrows, nI_t))
                     self._expand_tile(tile, 0, nG_total, True, f_GI)
@@ -1813,50 +1850,100 @@ class PWLFC:  # (BaseLFC)
                     else:
                         _xp_gemm('N', 'N', cached_a_vxG, f_GI, b_vxI,
                                  scale, 0.0)
-                    beta = 1.0
+                    if self.comm.size > 1:
+                        self.comm.sum(b_vxI, root=tile.owner_rank)
+                    if self.comm.rank == tile.owner_rank:
+                        self._scatter_deriv_tile(
+                            b_vxI, tile, c_axiv, xshape, nx, x1, x2, wnx,
+                            win_nx)
+                continue
+
+            # Group tiles under win_max so each G-block's _prepare_deriv_a
+            # is computed once and reused across all tiles in the group,
+            # while preserving exact tile-order MPI reductions.
+            max_group_nI = max(
+                max_tile_nI,
+                win_max // max(1, 3 * wnx * itemsize))
+            tile_groups: list[list[_AtomTile]] = []
+            cur_group: list[_AtomTile] = []
+            cur_nI = 0
+            for tile in tiles:
+                if cur_group and cur_nI + tile.nI_tile > max_group_nI:
+                    tile_groups.append(cur_group)
+                    cur_group = [tile]
+                    cur_nI = tile.nI_tile
                 else:
-                    for G1, G2 in self.block():
-                        nG_blk = G2 - G1
-                        if nG_blk == 0:
-                            continue
-                        nrows = (2 * nG_blk) if self.real else nG_blk
+                    cur_group.append(tile)
+                    cur_nI += tile.nI_tile
+            if cur_group:
+                tile_groups.append(cur_group)
+
+            max_grp_elems = max(
+                sum(3 * wnx * t.nI_tile for t in grp) for grp in tile_groups)
+            if b_buf.size < max_grp_elems:
+                b_buf = xp.empty(max_grp_elems, dtype=self.dtype)
+
+            for grp in tile_groups:
+                grp_views = []
+                off = 0
+                for tile in grp:
+                    cnt = 3 * wnx * tile.nI_tile
+                    grp_views.append(
+                        (tile, b_buf[off:off + cnt].reshape(
+                            (3 * wnx, tile.nI_tile))))
+                    off += cnt
+                beta = 0.0
+                for G1, G2 in self.block():
+                    nG_blk = G2 - G1
+                    if nG_blk == 0:
+                        continue
+                    a_vxG = self._prepare_deriv_a(a_wG, G1, G2, wnx)
+                    nrows = (2 * nG_blk) if self.real else nG_blk
+                    for tile, b_vxI in grp_views:
+                        nI_t = tile.nI_tile
                         f_GI = f_buf[:nrows * nI_t].reshape((nrows, nI_t))
                         self._expand_tile(tile, G1, G2, True, f_GI)
-                        a_vxG = self._prepare_deriv_a(a_wG, G1, G2, wnx)
                         if xp is np:
-                            _cpu_mmm(scale, a_vxG, 'N', f_GI, 'N', beta, b_vxI)
+                            _cpu_mmm(scale, a_vxG, 'N', f_GI, 'N',
+                                     beta, b_vxI)
                         else:
-                            _xp_gemm('N', 'N', a_vxG, f_GI, b_vxI, scale, beta)
-                        beta = 1.0
-                if beta == 0.0:
-                    b_vxI[:] = 0.0
-
-                if self.comm.size > 1:
-                    self.comm.sum(b_vxI, root=tile.owner_rank)
-
-                if self.comm.rank == tile.owner_rank:
-                    if win_nx == nx:
-                        c_vxI_t = b_vxI.reshape((3,) + xshape + (nI_t,))
-                        for v in range(3):
-                            if self.real:
-                                for a, tI1, tI2 in tile.local_indices:
-                                    c_axiv[a][..., v] = (
-                                        c_vxI_t[v, ..., tI1:tI2])
-                            else:
-                                for a, tI1, tI2 in tile.local_indices:
-                                    c_axiv[a][..., v] = (
-                                        1.0j * self.eikR_a[a] *
-                                        c_vxI_t[v, ..., tI1:tI2])
-                    else:
-                        b_3d = b_vxI.reshape((3, wnx, nI_t))
-                        for v in range(3):
-                            for a, tI1, tI2 in tile.local_indices:
-                                dst = c_axiv[a][..., v].reshape((nx, -1))
-                                val = b_3d[v, :, tI1:tI2]
-                                if not self.real:
-                                    val = 1.0j * self.eikR_a[a] * val
-                                dst[x1:x2] = val
+                            _xp_gemm('N', 'N', a_vxG, f_GI, b_vxI,
+                                     scale, beta)
+                    beta = 1.0
+                for tile, b_vxI in grp_views:
+                    if beta == 0.0:
+                        b_vxI[:] = 0.0
+                    if self.comm.size > 1:
+                        self.comm.sum(b_vxI, root=tile.owner_rank)
+                    if self.comm.rank == tile.owner_rank:
+                        self._scatter_deriv_tile(
+                            b_vxI, tile, c_axiv, xshape, nx, x1, x2, wnx,
+                            win_nx)
         return c_axiv
+
+    def _scatter_deriv_tile(self, b_vxI, tile: _AtomTile, c_axiv,
+                            xshape: tuple[int, ...], nx: int,
+                            x1: int, x2: int, wnx: int, win_nx: int) -> None:
+        nI_t = tile.nI_tile
+        if win_nx == nx:
+            c_vxI_t = b_vxI.reshape((3,) + xshape + (nI_t,))
+            for v in range(3):
+                if self.real:
+                    for a, tI1, tI2 in tile.local_indices:
+                        c_axiv[a][..., v] = c_vxI_t[v, ..., tI1:tI2]
+                else:
+                    for a, tI1, tI2 in tile.local_indices:
+                        c_axiv[a][..., v] = (
+                            1.0j * self.eikR_a[a] * c_vxI_t[v, ..., tI1:tI2])
+        else:
+            b_3d = b_vxI.reshape((3, wnx, nI_t))
+            for v in range(3):
+                for a, tI1, tI2 in tile.local_indices:
+                    dst = c_axiv[a][..., v].reshape((nx, -1))
+                    val = b_3d[v, :, tI1:tI2]
+                    if not self.real:
+                        val = 1.0j * self.eikR_a[a] * val
+                    dst[x1:x2] = val
 
     @trace
     def stress_tensor_contribution(self, a_xG, c_axi=1.0):
@@ -1878,7 +1965,7 @@ class PWLFC:  # (BaseLFC)
             tI1 = 0
             for spline in spline_j:
                 if spline not in cache:
-                    s = rescaled_fourier_bessel_transform(spline)
+                    s = _cached_rescaled_ffbt(spline)
                     f_G, dfdGoG_G = _eval_spline_value_and_df_over_g(
                         s, G_G, denom_G)
                     f_G = xp.asarray(f_G)
@@ -2241,35 +2328,50 @@ class PWLFC:  # (BaseLFC)
         return stress_vv
 
 
-def _eval_spline_value_and_df_over_g(
-        s: Spline,
-        G_G: np.ndarray,
-        denom_G: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate spline values and (df/dG)/G in vectorized form."""
+def _get_spline_deriv_coeffs(
+        s: Spline) -> tuple[int, float, np.ndarray, np.ndarray, np.ndarray]:
+    cached = _spline_deriv_cache.get(s)
+    if cached is not None:
+        return cached
     nbins = s.get_npoints() - 1
     rmax = s.get_cutoff()
     dr = rmax / nbins
     fk = s.map(np.linspace(0.0, rmax, nbins + 1))
 
     c = 3.0 / (dr * dr)
-    f2 = np.empty(nbins + 1)
-    u_arr = np.empty(nbins)
-    f2[0] = -0.5
-    u_arr[0] = (fk[1] - fk[0]) * c
-    for b in range(1, nbins):
-        p = 0.5 * f2[b - 1] + 2.0
-        f2[b] = -0.5 / p
-        u_arr[b] = ((fk[b + 1] - 2.0 * fk[b] + fk[b - 1]) * c -
-                    0.5 * u_arr[b - 1]) / p
-    f2[nbins] = ((fk[nbins - 1] * c - 0.5 * u_arr[nbins - 1]) /
-                 (0.5 * f2[nbins - 1] + 1.0))
-    for b in range(nbins - 1, -1, -1):
-        f2[b] = f2[b] * f2[b + 1] + u_arr[b]
+    ab = np.empty((3, nbins + 1), dtype=np.float64)
+    ab[0, 0] = 0.0
+    ab[0, 1:] = 0.5
+    ab[1, 0] = 1.0
+    ab[1, 1:nbins] = 2.0
+    ab[1, nbins] = 1.0
+    ab[2, :-1] = 0.5
+    ab[2, nbins] = 0.0
 
+    rhs = np.empty(nbins + 1, dtype=np.float64)
+    rhs[0] = (fk[1] - fk[0]) * c
+    rhs[1:nbins] = (fk[2:] - 2.0 * fk[1:-1] + fk[:-2]) * c
+    rhs[nbins] = fk[nbins - 1] * c
+
+    f2 = solve_banded((1, 1), ab, rhs, overwrite_ab=True, overwrite_b=True,
+                      check_finite=False)
     c1 = (fk[1:] - fk[:-1]) / dr - (f2[:-1] / 3.0 + f2[1:] / 6.0) * dr
     c2 = 0.5 * f2[:-1]
     c3 = (f2[1:] - f2[:-1]) / (6.0 * dr)
+    coeffs = (nbins, dr, c1, c2, c3)
+    try:
+        _spline_deriv_cache[s] = coeffs
+    except TypeError:
+        pass
+    return coeffs
 
+
+def _eval_spline_value_and_df_over_g(
+        s: Spline,
+        G_G: np.ndarray,
+        denom_G: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate spline values and (df/dG)/G in vectorized form."""
+    nbins, dr, c1, c2, c3 = _get_spline_deriv_coeffs(s)
     f_G = s.map(G_G)
     b_G = (G_G / dr).astype(int)
     mask = b_G < nbins

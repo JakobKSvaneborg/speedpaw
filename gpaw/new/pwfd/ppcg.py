@@ -9,14 +9,15 @@ from ase.units import Ha
 from gpaw import debug
 # from gpaw.typing import Array2D
 from gpaw.core import PWDesc  # , PWArray
-from gpaw.core.matrix import Matrix
-from gpaw.gpu import as_np, cupy as cp, cupy_is_fake, gpu_gemm
+from gpaw.core.matrix import Matrix, solve_generalized_eigh_packed_cpu
+from gpaw.gpu import as_np, cupy as cp, cupy_is_fake, gpu_gemm, is_hip
+from gpaw.gpu.diagonalization import _NVIDIA_GPU_EIGH_MIN_M
 from gpaw.new import prod, tracectx  # , trace
 from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
 from gpaw.new.pwfd.eigensolver import PWFDEigensolver, calculate_residuals
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
-from gpaw.utilities import blas
+from gpaw.utilities import as_real_dtype, blas
 
 
 def _resolve_block_slice(active_indicies, s0: int, s1: int):
@@ -276,6 +277,9 @@ class PPCG(PWFDEigensolver):
         self._rot_X_buf = None
         self._rot_P_buf = None
         self._hs_allreduce_buf = None
+        self._hs_pack_dev = None
+        self._cmin_dev_buf = None
+        self._eig_ok_dev = None
         self._eye_fallback_cache: dict[tuple, object] = {}
         self._block_matrices: dict[tuple[int, int], tuple] = {}
         self._Pbuf_views: dict[tuple[int, int], tuple] = {}
@@ -330,10 +334,10 @@ class PPCG(PWFDEigensolver):
         else:
             inner_dtype = dtype
 
-        self.H_bb = xp.zeros((self.nblocksizes, self.nblocksizes),
-                             dtype=inner_dtype)
-        self.S_bb = xp.zeros((self.nblocksizes, self.nblocksizes),
-                             dtype=inner_dtype)
+        self._hs_bb = xp.zeros((2, self.nblocksizes, self.nblocksizes),
+                               dtype=inner_dtype)
+        self.H_bb = self._hs_bb[0]
+        self.S_bb = self._hs_bb[1]
 
     def _get_block_matrices(self, block: int, nblocks: int, xp):
         key = (block, nblocks)
@@ -536,10 +540,18 @@ class PPCG(PWFDEigensolver):
         if xp is np:
             new_eigs_n = np.zeros_like(wfs.myeig_n)  # New eigenvalues
         else:
+            new_eigs_n = np.zeros_like(wfs.myeig_n)
             myeig_xp = xp.asarray(wfs.myeig_n)
-            new_eigs_xp = xp.zeros_like(myeig_xp)
+            need_eo = b + 1
+            if (self._eig_ok_dev is None or
+                    self._eig_ok_dev.size < need_eo):
+                self._eig_ok_dev = xp.zeros(need_eo, dtype=np.float64)
+            new_eigs_xp = self._eig_ok_dev[:b]
+            new_eigs_xp[:] = 0.0
             all_ok_dev = (True if cupy_is_fake
                           else xp.ones((), dtype=bool))
+        small_gpu_eigh_limit = 400 if is_hip else _NVIDIA_GPU_EIGH_MIN_M
+        cmin_rdtype = as_real_dtype(psit_mat.dtype)
 
         for i in range(self.niter):
             with tracectx('Residual'):
@@ -567,19 +579,20 @@ class PPCG(PWFDEigensolver):
                 else (psit_nX.dims[0] + band_comm.size - 1) // band_comm.size
 
             with tracectx('Block-diagonal Update'):
+                used_gpu_eigs = False
+                host_eig_updates: list[tuple[object, np.ndarray]] = []
                 if xp is np:
                     if i > 0:
                         new_eigs_n[:] = 0.0
-                elif i > 0:
-                    if band_comm.size > 1 or i % self.rr_modulo == 0:
+                else:
+                    if i > 0:
+                        new_eigs_n[:] = 0.0
                         myeig_xp = xp.asarray(wfs.myeig_n)
-                    else:
-                        myeig_xp[:] = new_eigs_xp
-                    new_eigs_xp[:] = 0.0
-                    if cupy_is_fake:
-                        all_ok_dev = True
-                    else:
-                        all_ok_dev.fill(True)
+                        new_eigs_xp[:] = 0.0
+                        if cupy_is_fake:
+                            all_ok_dev = True
+                        else:
+                            all_ok_dev.fill(True)
                 for j in range(0, loop_limit, self.max_blocksize):
                     s0 = min(j, active_bands)
                     s1 = min(j + self.max_blocksize, active_bands)
@@ -700,6 +713,9 @@ class PPCG(PWFDEigensolver):
                     # stability. Here, we use the exponent -0.25, which
                     # makes the diagonal elements closer to 1, by a
                     # factor of sqrt(X), with X being the previous diagonal.
+                    # Fold diag_scale_b into the tiny (block, m) rotation
+                    # matrix cmin instead of scaling full wave-function
+                    # buffers buff_mat, Pbuf_mat, and Hbuff_mat.
                     diag_s = S_bb.ravel()[
                         block * (nblocks + 1)::nblocks + 1].real
                     if xp is np or not cupy_is_fake:
@@ -712,10 +728,6 @@ class PPCG(PWFDEigensolver):
                     S_bb[block:, block:] *= diag_scale_b[None, :]
                     H_bb[block:, :] *= diag_scale_b[:, None]
                     H_bb[block:, block:] *= diag_scale_b[None, :]
-                    if has_X:
-                        buff_mat[block:nblocks, :] *= diag_scale_b[:, None]
-                    if has_P:
-                        Pbuf_mat[block:nblocks, :] *= diag_scale_b[:, None]
 
                     H_bb[:block, :block] = 0
                     if xp is np:
@@ -726,101 +738,144 @@ class PPCG(PWFDEigensolver):
                             myeig_xp[block_slice])
                     S_bb[:block, :block] = 0
                     S_bb.ravel()[:block * nblocks:nblocks + 1] = 1.0
-                    MS_bb.tril2full()
 
-                    if nblocks > 2 * block:
-                        with tracectx('eigvalsh', gpu=xp is not np):
-                            eps = psit_finfo_eps * nblocks**0.5
-                            diag_s_bb = S_bb.ravel()[::nblocks + 1]
-                            diag_r = diag_s_bb.real
-                            row_abs_sum = xp.abs(S_bb).sum(axis=1)
-                            off_sum = row_abs_sum - xp.abs(diag_s_bb)
-                            margin = (
-                                (nblocks + 2) * inner_finfo_eps *
-                                xp.max(row_abs_sum))
-                            gersh_min = xp.min(diag_r - off_sum) - margin
-                            gmin = float(as_np(gersh_min))
-                            if not np.isfinite(gmin):
-                                pos_def = False
-                            elif gmin >= eps:
-                                pos_def = True
-                            else:
-                                try:
-                                    if xp is np:
-                                        min_eig = float(sla.eigvalsh(
-                                            S_bb, subset_by_index=[0, 0],
-                                            check_finite=False)[0])
-                                    else:
-                                        min_eig = float(as_np(
-                                            xp.linalg.eigvalsh(S_bb))[0])
-                                    pos_def = (not np.isnan(min_eig) and
-                                               min_eig >= eps)
-                                except (np.linalg.LinAlgError,
-                                        getattr(xp.linalg, 'LinAlgError',
-                                                np.linalg.LinAlgError)):
+                    use_packed_cpu = (
+                        xp is not np and
+                        (cupy_is_fake or nblocks < small_gpu_eigh_limit))
+                    host_ok_known = False
+
+                    if use_packed_cpu:
+                        eps_ov = (
+                            psit_finfo_eps * nblocks**0.5
+                            if nblocks > 2 * block else None)
+                        hs_pack = (
+                            self._hs_bb
+                            if nblocks == self.nblocksizes
+                            else self._hs_pack_dev)
+                        if hs_pack is None and nblocks != self.nblocksizes:
+                            self._hs_pack_dev = xp.empty(
+                                2 * self.nblocksizes * self.nblocksizes,
+                                dtype=H_bb.dtype)
+                            hs_pack = self._hs_pack_dev
+                        if (self._cmin_dev_buf is None or
+                                self._cmin_dev_buf.size < block * nblocks or
+                                self._cmin_dev_buf.dtype != psit_mat.dtype):
+                            self._cmin_dev_buf = xp.empty(
+                                self.blocksize * self.nblocksizes,
+                                dtype=psit_mat.dtype)
+                        with tracectx('eigh_packed_cpu', gpu=True):
+                            eig_b_host, cmin, nblocks, ok = (
+                                solve_generalized_eigh_packed_cpu(
+                                    H_bb, S_bb, block,
+                                    eps_overlap=eps_ov,
+                                    inner_finfo_eps=inner_finfo_eps,
+                                    hs_pack_dev=hs_pack,
+                                    out_dtype=psit_mat.dtype,
+                                    cmin_dev_buf=self._cmin_dev_buf))
+                        if not ok:
+                            break_after_update = True
+                            prev_eigs = wfs.myeig_n[block_slice]
+                            new_eigs_n[block_slice] = prev_eigs
+                            host_eig_updates.append((block_slice, prev_eigs))
+                            continue
+                        new_eigs_n[block_slice] = eig_b_host
+                        host_eig_updates.append((block_slice, eig_b_host))
+                        host_ok_known = True
+                    else:
+                        MS_bb.tril2full()
+                        solver_ok_dev = None
+                        if nblocks > 2 * block:
+                            with tracectx('eigvalsh', gpu=xp is not np):
+                                eps = psit_finfo_eps * nblocks**0.5
+                                diag_s_bb = S_bb.ravel()[::nblocks + 1]
+                                diag_r = diag_s_bb.real
+                                row_abs_sum = xp.abs(S_bb).sum(axis=1)
+                                off_sum = row_abs_sum - xp.abs(diag_s_bb)
+                                margin = (
+                                    (nblocks + 2) * inner_finfo_eps *
+                                    xp.max(row_abs_sum))
+                                gersh_min = xp.min(diag_r - off_sum) - margin
+                                gmin = float(as_np(gersh_min))
+                                if not np.isfinite(gmin):
                                     pos_def = False
-                        if not pos_def:
-                            # Insufficient numerical precision for CG,
-                            # thus we only do the steepest descent step
-                            nblocks = 2 * block
-                            MH_bb = Matrix(M=nblocks, N=nblocks,
-                                           data=H_bb[:nblocks, :nblocks],
-                                           xp=xp)
-                            MS_bb = Matrix(M=nblocks, N=nblocks,
-                                           data=S_bb[:nblocks, :nblocks],
-                                           xp=xp)
-                            eig_b = MH_bb.eigh(MS_bb)
-                        elif xp is np and is_complex_inner:
+                                elif gmin >= eps:
+                                    pos_def = True
+                                else:
+                                    try:
+                                        if xp is np:
+                                            min_eig = float(sla.eigvalsh(
+                                                S_bb, subset_by_index=[0, 0],
+                                                check_finite=False)[0])
+                                        else:
+                                            min_eig = float(as_np(
+                                                xp.linalg.eigvalsh(S_bb))[0])
+                                        pos_def = (not np.isnan(min_eig) and
+                                                   min_eig >= eps)
+                                    except (np.linalg.LinAlgError,
+                                            getattr(xp.linalg, 'LinAlgError',
+                                                    np.linalg.LinAlgError)):
+                                        pos_def = False
+                            if not pos_def:
+                                # Insufficient numerical precision for CG,
+                                # thus we only do the steepest descent step
+                                nblocks = 2 * block
+                                MH_bb = Matrix(M=nblocks, N=nblocks,
+                                               data=H_bb[:nblocks, :nblocks],
+                                               xp=xp)
+                                MS_bb = Matrix(M=nblocks, N=nblocks,
+                                               data=S_bb[:nblocks, :nblocks],
+                                               xp=xp)
+                        if (xp is not np and not debug and
+                                not cupy_is_fake and not is_hip and
+                                nblocks >= _NVIDIA_GPU_EIGH_MIN_M):
+                            eig_b, solver_ok_dev = (
+                                MH_bb.dist._eigh_generalized_gpu_async(
+                                    MH_bb, MS_bb, limit=block))
+                        elif (xp is np and is_complex_inner and
+                                nblocks > 2 * block):
                             eig_b = MH_bb.eigh(MS_bb, limit=block)
                         else:
                             eig_b = MH_bb.eigh(MS_bb)
-                    else:
-                        eig_b = MH_bb.eigh(MS_bb)
 
-                    if self.promote_inner_dtype:
-                        buffer_bb[:block, :nblocks] = (
-                            H_bb[:block, :nblocks] if is_real_inner
-                            else H_bb[:block, :nblocks].conj())
-                        cmin = buffer_bb[:block, :nblocks]
-                    elif is_real_inner:
-                        cmin = H_bb[:block, :nblocks]
-                    else:
-                        cmin = H_bb[:block, :nblocks].conj()
-
-                    if xp is np:
-                        if not np.isfinite(cmin).all():
-                            break_after_update = True
-                            new_eigs_n[block_slice] = wfs.myeig_n[block_slice]
-                            continue
-                        new_eigs_n[block_slice] = eig_b[:block]
-                    else:
-                        eye_fb = self._get_eye_fallback(
-                            block, nblocks, cmin.dtype, xp)
-                        if cupy_is_fake:
-                            ok = (bool(xp.isfinite(cmin).all()) and
-                                  float(xp.max(xp.abs(cmin))) < 1e8 and
-                                  bool(xp.isfinite(eig_b[:block]).all()))
-                            if not ok:
-                                all_ok_dev = False
-                                new_eigs_xp[block_slice] = (
-                                    myeig_xp[block_slice])
-                                continue
-                            else:
-                                new_eigs_xp[block_slice] = eig_b[:block]
+                        if self.promote_inner_dtype:
+                            buffer_bb[:block, :nblocks] = (
+                                H_bb[:block, :nblocks] if is_real_inner
+                                else H_bb[:block, :nblocks].conj())
+                            cmin = buffer_bb[:block, :nblocks]
+                        elif is_real_inner:
+                            cmin = H_bb[:block, :nblocks]
                         else:
+                            cmin = H_bb[:block, :nblocks].conj()
+
+                        if xp is np:
+                            if not np.isfinite(cmin).all():
+                                break_after_update = True
+                                new_eigs_n[block_slice] = (
+                                    wfs.myeig_n[block_slice])
+                                continue
+                            new_eigs_n[block_slice] = eig_b[:block]
+                        else:
+                            used_gpu_eigs = True
+                            eye_fb = self._get_eye_fallback(
+                                block, nblocks, cmin.dtype, xp)
                             ok_dev = ((xp.max(xp.abs(cmin)) < 1e8) &
                                       xp.isfinite(eig_b[:block].sum()))
+                            if solver_ok_dev is not None:
+                                ok_dev = ok_dev & solver_ok_dev
                             all_ok_dev &= ok_dev
                             cmin = xp.where(ok_dev, cmin, eye_fb)
                             new_eigs_xp[block_slice] = xp.where(
                                 ok_dev, eig_b[:block], myeig_xp[block_slice])
 
+                    scale_r = diag_scale_b[:nblocks - block]
+                    if scale_r.dtype != cmin_rdtype:
+                        scale_r = scale_r.astype(cmin_rdtype)
+                    cmin[:, block:] *= scale_r[None, :]
+
                     update_cg = (
                         self.include_cg and
                         not ((self.allow_dynamic_breakout and
                               break_after_update) or i >= self.niter - 1))
-                    if update_cg and self.maintain_hp and has_X:
-                        Hbuff_mat[:m] *= diag_scale_b[:, None]
                     with tracectx('rotations', gpu=xp is not np):
                         is_slice = isinstance(block_slice, slice)
                         if is_slice and use_direct_mmm:
@@ -856,8 +911,43 @@ class PPCG(PWFDEigensolver):
                                     blas.mmm(1.0, cmin, 'N',
                                              Pbuf_mat[:nblocks], 'N',
                                              0.0, P_mat[block_slice])
+                        elif (is_slice and host_ok_known and
+                                xp is not np and not cupy_is_fake):
+                            if update_cg:
+                                cmin_l = cmin[:, :block]
+                                cmin_r = cmin[:, block:]
+                                if has_X:
+                                    gpu_gemm('N', 'N', cmin_r,
+                                             buff_mat[block:nblocks],
+                                             Pn_mat[block_slice], 1.0, 0.0)
+                                    psit_mat[block_slice] = Pn_mat[block_slice]
+                                    gpu_gemm('N', 'N', cmin_l,
+                                             buff_mat[:block],
+                                             psit_mat[block_slice], 1.0, 1.0)
+                                if has_P:
+                                    gpu_gemm('N', 'N', cmin_r,
+                                             Pbuf_mat[block:nblocks],
+                                             P3_mat[block_slice], 1.0, 0.0)
+                                    P_mat[block_slice] = P3_mat[block_slice]
+                                    gpu_gemm('N', 'N', cmin_l,
+                                             Pbuf_mat[:block],
+                                             P_mat[block_slice], 1.0, 1.0)
+                                if self.maintain_hp and has_X:
+                                    gpu_gemm('N', 'N', cmin_r,
+                                             Hbuff_mat[:nblocks - block],
+                                             HP_mat[block_slice], 1.0, 0.0)
+                            else:
+                                if has_X:
+                                    gpu_gemm('N', 'N', cmin,
+                                             buff_mat[:nblocks],
+                                             psit_mat[block_slice], 1.0, 0.0)
+                                if has_P:
+                                    gpu_gemm('N', 'N', cmin,
+                                             Pbuf_mat[:nblocks],
+                                             P_mat[block_slice], 1.0, 0.0)
                         else:
-                            guard_gpu = (xp is not np and not cupy_is_fake)
+                            guard_gpu = (xp is not np and not cupy_is_fake and
+                                         not host_ok_known)
                             if guard_gpu and is_slice:
                                 x_cols = psit_mat.shape[1]
                                 p_cols = P_mat.shape[1]
@@ -1002,11 +1092,13 @@ class PPCG(PWFDEigensolver):
                                     psit_mat[block_slice] = new_psit
                                     P_mat[block_slice] = new_P
 
-            if xp is not np:
-                new_eigs_n = as_np(new_eigs_xp)
-                ok_final = (all_ok_dev if cupy_is_fake
-                            else bool(as_np(all_ok_dev)))
-                if not ok_final:
+            if xp is not np and used_gpu_eigs:
+                self._eig_ok_dev[b] = all_ok_dev
+                eig_ok_host = as_np(self._eig_ok_dev[:b + 1])
+                new_eigs_n = eig_ok_host[:b].copy()
+                for h_slice, h_eigs in host_eig_updates:
+                    new_eigs_n[h_slice] = h_eigs
+                if not bool(eig_ok_host[b] > 0.5):
                     break_after_update = True
 
             if band_comm.size > 1:
@@ -1016,6 +1108,14 @@ class PPCG(PWFDEigensolver):
             else:
                 wfs.myeig_n[:] = new_eigs_n
             wfs.orthonormalized = False
+            if (self.allow_dynamic_breakout and i < self.niter - 1 and
+                    (band_comm.size > 1 or domain_comm.size > 1)):
+                local_break = 1 if break_after_update else 0
+                if domain_comm.size > 1:
+                    local_break = int(domain_comm.max_scalar(local_break))
+                if band_comm.size > 1:
+                    local_break = int(band_comm.max_scalar(local_break))
+                break_after_update = bool(local_break)
             if (self.allow_dynamic_breakout and break_after_update) or \
                     i >= self.niter - 1:
                 break

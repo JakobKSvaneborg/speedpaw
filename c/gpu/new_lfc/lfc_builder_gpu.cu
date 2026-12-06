@@ -92,6 +92,11 @@ std::unique_ptr<LFCGpu> LFCBuilderGpu::build(LFCBuilder&& cpu_builder, std::shar
         std::vector<double> rcut_sq_h(num_phi);
         for (int64_t i = 0; i < num_phi; ++i)
         {
+            if (phi_data.l_i[i] > 4)
+            {
+                throw std::invalid_argument(
+                    "LFCGpu only supports angular momentum l <= 4");
+            }
             const double rc = lfc->spline_pool->get_cutoff(phi_data.spline_index_i[i]);
             rcut_sq_h[i] = rc * rc;
             const int64_t mu_end_i =

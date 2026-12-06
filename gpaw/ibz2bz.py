@@ -5,12 +5,15 @@ import hashlib
 
 import numpy as np
 
+import gpaw.cgpaw as cgpaw
 from gpaw.old.grid_descriptor import GridDescriptor
 from gpaw.old.projections import Projections
 from gpaw.utilities.blas import gemmdot
 
 
-_MAX_MAP_CACHE = 32
+_MAX_MAP_CACHE = 64
+_MAX_PERM_CACHE = 64
+_MAX_PERM_CACHE_BYTES = 16 * 1024 * 1024
 
 
 class IBZ2BZMaps(Sequence):
@@ -196,12 +199,19 @@ class IBZ2BZMap:
         perm = np.ravel_multi_index(i_cr, N_c, 'wrap')
         if int(np.prod(N_c)) < 2**31:
             perm = perm.astype(np.int32, copy=False)
-        if len(self._perm_cache) >= 8:
-            if isinstance(self._perm_cache, OrderedDict):
-                self._perm_cache.popitem(last=False)
-            else:
-                self._perm_cache.pop(next(iter(self._perm_cache)))
-        self._perm_cache[key] = perm
+        perm = np.ascontiguousarray(perm)
+        perm_bytes = int(perm.nbytes)
+        if perm_bytes <= _MAX_PERM_CACHE_BYTES:
+            total_bytes = sum(int(p.nbytes) for p in self._perm_cache.values())
+            while (self._perm_cache and (
+                    len(self._perm_cache) >= _MAX_PERM_CACHE
+                    or total_bytes + perm_bytes > _MAX_PERM_CACHE_BYTES)):
+                if isinstance(self._perm_cache, OrderedDict):
+                    _, ev = self._perm_cache.popitem(last=False)
+                else:
+                    ev = self._perm_cache.pop(next(iter(self._perm_cache)))
+                total_bytes -= int(ev.nbytes)
+            self._perm_cache[key] = perm
         return perm
 
     def map_kpoint(self):
@@ -241,17 +251,69 @@ class IBZ2BZMap:
 
         return utout_R
 
-    def map_pseudo_waves(self, ut_nR):
-        """Batch-map periodic parts of pseudo waves from IBZ -> K."""
+    def map_pseudo_waves(self, ut_nR, *, out=None, allow_view: bool = False):
+        """Batch-map periodic parts of pseudo waves from IBZ -> K.
+
+        By default returns a fresh array (preserving the public fresh-result
+        contract). Internal callers may pass ``out=`` to write directly into a
+        destination buffer or ``allow_view=True`` to permit a zero-copy view
+        for identity maps without time reversal.
+        """
         if len(ut_nR) == 0:
-            return ut_nR.copy()
-        if not self._is_identity:
-            N_c = ut_nR.shape[1:]
-            i = self._get_grid_permutation(N_c)
-            utout_nR = ut_nR.reshape((ut_nR.shape[0], -1))[:, i].reshape(
-                ut_nR.shape)
+            if out is not None:
+                assert out.shape == ut_nR.shape
+                return out
+            return ut_nR if allow_view else ut_nR.copy()
+
+        if self._is_identity:
+            if not self.time_reversal:
+                if out is not None:
+                    if out is not ut_nR:
+                        np.copyto(out, ut_nR)
+                    return out
+                return ut_nR if allow_view else ut_nR.copy()
+            if out is not None:
+                np.conj(ut_nR, out=out)
+                return out
+            return np.conj(ut_nR)
+
+        N_c = ut_nR.shape[1:]
+        i = self._get_grid_permutation(N_c)
+        n = ut_nR.shape[0]
+        if out is None:
+            utout_nR = np.empty_like(ut_nR, order='C')
         else:
-            utout_nR = ut_nR.copy()
+            assert out.shape == ut_nR.shape
+            if np.shares_memory(ut_nR, out):
+                ut_nR = ut_nR.copy()
+            utout_nR = out
+
+        gather_fn = getattr(cgpaw, 'map_pseudo_waves_gather', None)
+        if (gather_fn is not None
+                and ut_nR.flags.c_contiguous
+                and utout_nR.flags.c_contiguous
+                and ut_nR.flags.aligned
+                and utout_nR.flags.aligned
+                and i.flags.c_contiguous
+                and i.flags.aligned
+                and ut_nR.dtype.isnative
+                and utout_nR.dtype.isnative
+                and i.dtype.isnative
+                and ut_nR.dtype == utout_nR.dtype
+                and ut_nR.dtype in (np.complex128, np.float64)
+                and i.dtype in (np.int32, np.int64)
+                and not np.shares_memory(ut_nR, utout_nR)
+                and not np.shares_memory(i, utout_nR)):
+            gather_fn(
+                ut_nR.reshape((n, -1)), i, utout_nR.reshape((n, -1)),
+                int(bool(self.time_reversal)))
+            return utout_nR
+
+        src_2d = ut_nR.reshape((n, -1))
+        if utout_nR.flags.c_contiguous:
+            np.take(src_2d, i, axis=1, out=utout_nR.reshape((n, -1)))
+        else:
+            utout_nR[:] = src_2d[:, i].reshape(ut_nR.shape)
         if self.time_reversal:
             np.conj(utout_nR, out=utout_nR)
         return utout_nR

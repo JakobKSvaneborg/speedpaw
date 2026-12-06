@@ -30,6 +30,21 @@ def _estimate_local_ranks() -> int:
     return 1
 
 
+class _RunEntry:
+    """Owned contiguous real-space band run stored in FixedStrideIFFTCache."""
+
+    __slots__ = ('run_id', 'arr', 'keys', 'nbytes', 'is_bz', 'live_count')
+
+    def __init__(self, run_id: int, arr: np.ndarray, keys: list[tuple],
+                 is_bz: bool):
+        self.run_id = run_id
+        self.arr = arr
+        self.keys = keys
+        self.nbytes = int(arr.nbytes)
+        self.is_bz = is_bz
+        self.live_count = len(keys)
+
+
 class FixedStrideIFFTCache:
     """Bounded byte-LRU cache for fixed-stride real-space band blocks.
 
@@ -40,8 +55,9 @@ class FixedStrideIFFTCache:
     where ``sym_rep`` is ``(sym_idx, time_reversal)`` for BZ-mapped blocks
     and ``None`` for the raw IBZ real-space block before symmetry mapping.
     With the default ``stride=1``, unaligned or MPI-partitioned band slices
-    compute and cache only the exact requested bands in batched ``ifft_many``
-    and ``map_pseudo_waves`` calls while preserving raw IBZ reuse across
+    compute and cache owned contiguous runs directly (charging each backing
+    allocation once and evicting at the allocation level so single-band
+    views never pin uncharged batches), while preserving raw IBZ reuse across
     symmetry-related BZ k-points.
     """
 
@@ -62,8 +78,11 @@ class FixedStrideIFFTCache:
             stride = 1
         self.stride = max(1, int(stride))
 
-        self._cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
-        self._bz_keys: OrderedDict[tuple, None] = OrderedDict()
+        # Allocation-level LRU runs + canonical 5-tuple band/block lookup
+        self._runs: OrderedDict[int, _RunEntry] = OrderedDict()
+        self._bz_runs: OrderedDict[int, None] = OrderedDict()
+        self._cache: dict[tuple, tuple[int, int]] = {}
+        self._run_counter = itertools.count(1)
         self._bytes = 0
         self._ibz_key_map: dict[tuple[int, int, int, int], tuple] = {}
 
@@ -78,45 +97,97 @@ class FixedStrideIFFTCache:
         return self._bytes
 
     def clear(self) -> None:
+        self._runs.clear()
+        self._bz_runs.clear()
         self._cache.clear()
-        self._bz_keys.clear()
         self._ibz_key_map.clear()
         self._bytes = 0
 
-    def _evict_key(self, ev_key: tuple) -> None:
-        ev_arr = self._cache.pop(ev_key)
-        self._bz_keys.pop(ev_key, None)
-        self._bytes -= int(ev_arr.nbytes)
-        ibz_tag = (ev_key[0], ev_key[1], ev_key[2], ev_key[4])
-        if self._ibz_key_map.get(ibz_tag) == ev_key:
-            self._ibz_key_map.pop(ibz_tag, None)
+    def _evict_run(self, run_id: int) -> None:
+        run = self._runs.pop(run_id, None)
+        if run is None:
+            return
+        self._bz_runs.pop(run_id, None)
+        self._bytes -= run.nbytes
+        for ev_key in run.keys:
+            cur = self._cache.get(ev_key)
+            if cur is not None and cur[0] == run_id:
+                del self._cache[ev_key]
+            ibz_tag = (ev_key[0], ev_key[1], ev_key[2], ev_key[4])
+            if self._ibz_key_map.get(ibz_tag) == ev_key:
+                self._ibz_key_map.pop(ibz_tag, None)
 
-    def _touch(self, key: tuple) -> None:
-        self._cache.move_to_end(key)
-        if key[3] is not None:
-            self._bz_keys.move_to_end(key)
+    def _touch_run(self, run_id: int) -> None:
+        run = self._runs.get(run_id)
+        if run is not None:
+            self._runs.move_to_end(run_id)
+            if run.is_bz:
+                self._bz_runs.move_to_end(run_id)
 
-    def _put(self, key: tuple, arr: np.ndarray) -> bool:
+    def _put_run(self, keys: list[tuple], arr: np.ndarray, *,
+                 is_bz: bool,
+                 register_ibz: bool = False) -> bool:
+        """Store an owned contiguous run array and index all its keys."""
+        if not keys:
+            return False
         nbytes = int(arr.nbytes)
         if self.max_bytes <= 0 or nbytes <= 0 or nbytes > self.max_bytes:
             return False
-        if key in self._cache:
-            old = self._cache.pop(key)
-            self._bz_keys.pop(key, None)
-            self._bytes -= int(old.nbytes)
-        if self._bytes + nbytes > self.max_bytes and key[3] is not None:
-            # Prefer evicting BZ-mapped entries before raw IBZ entries so
+        # Ensure the cached run owns its backing buffer (never pins a larger
+        # uncharged parent allocation) and cannot be mutated via returned
+        # read-only views.
+        if arr.base is not None or not arr.flags.c_contiguous:
+            arr = arr.copy()
+            nbytes = int(arr.nbytes)
+        arr.setflags(write=False)
+
+        # Detach any overwritten keys from older runs; drop older runs that
+        # become completely shadowed so memory stays tightly accounted.
+        for key in keys:
+            old = self._cache.get(key)
+            if old is not None:
+                old_rid = old[0]
+                old_run = self._runs.get(old_rid)
+                if old_run is not None:
+                    old_run.live_count -= 1
+                    if old_run.live_count <= 0:
+                        self._evict_run(old_rid)
+
+        if self._bytes + nbytes > self.max_bytes and is_bz:
+            # Prefer evicting BZ-mapped runs before raw IBZ runs so
             # downstream symmetry-related BZ k-points still reuse iFFTs.
-            while self._bz_keys and self._bytes + nbytes > self.max_bytes:
-                self._evict_key(next(iter(self._bz_keys)))
-        while self._cache and self._bytes + nbytes > self.max_bytes:
-            ev_key = next(iter(self._cache))
-            self._evict_key(ev_key)
-        self._cache[key] = arr
-        if key[3] is not None:
-            self._bz_keys[key] = None
-        self._bytes += nbytes
+            while self._bz_runs and self._bytes + nbytes > self.max_bytes:
+                self._evict_run(next(iter(self._bz_runs)))
+        while self._runs and self._bytes + nbytes > self.max_bytes:
+            self._evict_run(next(iter(self._runs)))
+
+        run_id = next(self._run_counter)
+        run = _RunEntry(run_id, arr, list(keys), is_bz=is_bz)
+        self._runs[run_id] = run
+        if is_bz:
+            self._bz_runs[run_id] = None
+        self._bytes += run.nbytes
+        for off, key in enumerate(keys):
+            self._cache[key] = (run_id, off)
+            if register_ibz:
+                self._ibz_key_map[(key[0], key[1], key[2], key[4])] = key
         return True
+
+    def _put(self, key: tuple, arr: np.ndarray) -> bool:
+        return self._put_run(
+            [key], arr, is_bz=(key[3] is not None), register_ibz=False)
+
+    def _lookup_band(self, key: tuple) -> tuple[int, int, np.ndarray] | None:
+        loc = self._cache.get(key)
+        if loc is None:
+            return None
+        run_id, off = loc
+        run = self._runs.get(run_id)
+        if run is None:
+            self._cache.pop(key, None)
+            return None
+        self._touch_run(run_id)
+        return run_id, off, run.arr
 
     @staticmethod
     def _sym_rep(ibz2bz):
@@ -151,14 +222,10 @@ class FixedStrideIFFTCache:
                 r1 = b + 1
         yield (r0, r1)
 
-    def _store_band(self, key: tuple, arr: np.ndarray) -> bool:
-        entry = (arr if (arr.base is None and arr.flags.c_contiguous)
-                 else arr.copy())
-        return self._put(key, entry)
-
     def _fetch_missing_bands(self, gs, spin: int, ik: int,
                              ibz2bz, sym_rep, is_identity: bool,
-                             miss_bands: list[int]) -> np.ndarray:
+                             miss_bands: list[int],
+                             out: np.ndarray | None = None) -> np.ndarray:
         """Compute BZ-mapped real-space arrays for missing bands in batch."""
         n_miss = len(miss_bands)
         ibz_cached: dict[int, np.ndarray] = {}
@@ -166,67 +233,105 @@ class FixedStrideIFFTCache:
         for b in miss_bands:
             ibz_tag = (self.state_id, spin, ik, b)
             ibz_key = self._ibz_key_map.get(ibz_tag)
-            entry = self._cache.get(ibz_key) if ibz_key is not None else None
-            if entry is not None:
-                self._touch(ibz_key)
-                ibz_cached[b] = entry
-            else:
-                need_ifft.append(b)
+            if ibz_key is not None:
+                found = self._lookup_band(ibz_key)
+                if found is not None:
+                    _, off, run_arr = found
+                    ibz_cached[b] = run_arr[off]
+                    continue
+            need_ifft.append(b)
 
         kpt = gs.kpt_ks[ik][spin]
-        fresh_ibz: dict[int, np.ndarray] = {}
-        ut_ibz_miss: np.ndarray | None = None
+        bz_keys = [(self.state_id, spin, ik, sym_rep, b) for b in miss_bands]
 
-        if (len(need_ifft) == n_miss
-                and need_ifft[-1] - need_ifft[0] + 1 == n_miss):
-            ut_ibz_miss = gs.pd.ifft_many(
-                as_np(kpt.psit_nG[need_ifft[0]:need_ifft[-1] + 1]), ik)
-            self.ifft_calls += 1
-        else:
-            for r0, r1 in self._contiguous_runs(need_ifft):
-                ut_run = gs.pd.ifft_many(as_np(kpt.psit_nG[r0:r1]), ik)
-                self.ifft_calls += 1
-                is_single_run = (r1 - r0 == 1)
-                for off, b in enumerate(range(r0, r1)):
-                    fresh_ibz[b] = (ut_run if is_single_run
-                                    else ut_run[off:off + 1])
+        # Fast path 1: all missing bands also miss IBZ cache
+        if len(need_ifft) == n_miss:
+            if is_identity:
+                ut_bz_miss = gs.gd.empty(n_miss, gs.dtype)
+                pos = 0
+                for r0, r1 in self._contiguous_runs(need_ifft):
+                    cnt = r1 - r0
+                    gs.pd.ifft_many(
+                        as_np(kpt.psit_nG[r0:r1]), ik,
+                        out=ut_bz_miss[pos:pos + cnt])
+                    self.ifft_calls += 1
+                    pos += cnt
+                self._put_run(
+                    bz_keys, ut_bz_miss, is_bz=True, register_ibz=True)
+                if out is not None:
+                    out[:n_miss] = ut_bz_miss
+                    return out[:n_miss]
+                return ut_bz_miss
+
             ut_ibz_miss = gs.gd.empty(n_miss, gs.dtype)
-            for idx, b in enumerate(miss_bands):
-                if b in ibz_cached:
-                    ut_ibz_miss[idx] = ibz_cached[b][0]
-                else:
-                    ut_ibz_miss[idx] = fresh_ibz[b][0]
+            pos = 0
+            for r0, r1 in self._contiguous_runs(need_ifft):
+                cnt = r1 - r0
+                gs.pd.ifft_many(
+                    as_np(kpt.psit_nG[r0:r1]), ik,
+                    out=ut_ibz_miss[pos:pos + cnt])
+                self.ifft_calls += 1
+                pos += cnt
+            ibz_keys = [(self.state_id, spin, ik, None, b) for b in need_ifft]
+            self._put_run(
+                ibz_keys, ut_ibz_miss, is_bz=False, register_ibz=True)
 
-        if is_identity:
-            ut_bz_miss = ut_ibz_miss
-            for idx, b in enumerate(miss_bands):
-                bz_key = (self.state_id, spin, ik, sym_rep, b)
-                arr_b = ut_bz_miss if n_miss == 1 else ut_bz_miss[idx:idx + 1]
-                if self._store_band(bz_key, arr_b):
-                    self._ibz_key_map[(self.state_id, spin, ik, b)] = bz_key
+            ut_bz_miss = gs.gd.empty(n_miss, gs.dtype)
+            ibz2bz.map_pseudo_waves(ut_ibz_miss, out=ut_bz_miss)
+            self.map_calls += 1
+            self._put_run(bz_keys, ut_bz_miss, is_bz=True, register_ibz=False)
+            if out is not None:
+                out[:n_miss] = ut_bz_miss
+                return out[:n_miss]
             return ut_bz_miss
 
-        # Cache raw IBZ entries before BZ entries so IBZ survival is
-        # prioritized.
-        if fresh_ibz:
-            for b in need_ifft:
-                ibz_key = (self.state_id, spin, ik, None, b)
-                if self._store_band(ibz_key, fresh_ibz[b]):
-                    self._ibz_key_map[(self.state_id, spin, ik, b)] = ibz_key
-        else:
-            for idx, b in enumerate(need_ifft):
-                ibz_key = (self.state_id, spin, ik, None, b)
-                arr_b = (ut_ibz_miss if n_miss == 1
-                         else ut_ibz_miss[idx:idx + 1])
-                if self._store_band(ibz_key, arr_b):
-                    self._ibz_key_map[(self.state_id, spin, ik, b)] = ibz_key
+        # Mixed path: some or all missing BZ bands are already in IBZ cache
+        fresh_arr: np.ndarray | None = None
+        fresh_pos: dict[int, int] = {}
+        if need_ifft:
+            fresh_arr = gs.gd.empty(len(need_ifft), gs.dtype)
+            pos = 0
+            for r0, r1 in self._contiguous_runs(need_ifft):
+                cnt = r1 - r0
+                gs.pd.ifft_many(
+                    as_np(kpt.psit_nG[r0:r1]), ik,
+                    out=fresh_arr[pos:pos + cnt])
+                self.ifft_calls += 1
+                for off_i, b in enumerate(range(r0, r1)):
+                    fresh_pos[b] = pos + off_i
+                pos += cnt
 
-        ut_bz_miss = ibz2bz.map_pseudo_waves(ut_ibz_miss)
-        self.map_calls += 1
+        if is_identity:
+            ut_bz_miss = gs.gd.empty(n_miss, gs.dtype)
+            for idx, b in enumerate(miss_bands):
+                if b in ibz_cached:
+                    ut_bz_miss[idx] = ibz_cached[b]
+                else:
+                    ut_bz_miss[idx] = fresh_arr[fresh_pos[b]]
+            self._put_run(bz_keys, ut_bz_miss, is_bz=True, register_ibz=True)
+            if out is not None:
+                out[:n_miss] = ut_bz_miss
+                return out[:n_miss]
+            return ut_bz_miss
+
+        if fresh_arr is not None:
+            ibz_keys = [(self.state_id, spin, ik, None, b) for b in need_ifft]
+            self._put_run(ibz_keys, fresh_arr, is_bz=False, register_ibz=True)
+
+        ut_ibz_miss = gs.gd.empty(n_miss, gs.dtype)
         for idx, b in enumerate(miss_bands):
-            bz_key = (self.state_id, spin, ik, sym_rep, b)
-            arr_b = ut_bz_miss if n_miss == 1 else ut_bz_miss[idx:idx + 1]
-            self._store_band(bz_key, arr_b)
+            if b in ibz_cached:
+                ut_ibz_miss[idx] = ibz_cached[b]
+            else:
+                ut_ibz_miss[idx] = fresh_arr[fresh_pos[b]]
+
+        ut_bz_miss = gs.gd.empty(n_miss, gs.dtype)
+        ibz2bz.map_pseudo_waves(ut_ibz_miss, out=ut_bz_miss)
+        self.map_calls += 1
+        self._put_run(bz_keys, ut_bz_miss, is_bz=True, register_ibz=False)
+        if out is not None:
+            out[:n_miss] = ut_bz_miss
+            return out[:n_miss]
         return ut_bz_miss
 
     def get_block(self, gs, spin: int, K: int, block_idx: int) -> np.ndarray:
@@ -237,19 +342,24 @@ class FixedStrideIFFTCache:
         ik, ibz2bz, sym_rep, is_identity = self._resolve_kpoint(gs, K)
         key = (self.state_id, spin, ik, sym_rep, block_idx)
 
-        entry = self._cache.get(key)
-        if entry is not None:
-            self._touch(key)
+        found = self._lookup_band(key)
+        if found is not None:
             self.hits += 1
-            return entry
+            _, off, arr = found
+            if self.stride == 1:
+                return arr[off:off + 1]
+            return arr
 
         self.misses += 1
         ibz_tag = (self.state_id, spin, ik, block_idx)
         ibz_key = self._ibz_key_map.get(ibz_tag)
-        ut_ibz = self._cache.get(ibz_key) if ibz_key is not None else None
+        found_ibz = (self._lookup_band(ibz_key)
+                     if ibz_key is not None else None)
 
-        if ut_ibz is not None:
-            self._touch(ibz_key)
+        if found_ibz is not None:
+            _, ibz_off, ibz_arr = found_ibz
+            ut_ibz = (ibz_arr[ibz_off:ibz_off + 1]
+                      if self.stride == 1 else ibz_arr)
         else:
             kpt = gs.kpt_ks[ik][spin]
             nbands_tot = len(kpt.eps_n)
@@ -261,17 +371,22 @@ class FixedStrideIFFTCache:
             self.ifft_calls += 1
             if not is_identity:
                 ibz_store_key = (self.state_id, spin, ik, None, block_idx)
-                if self._put(ibz_store_key, ut_ibz):
-                    self._ibz_key_map[ibz_tag] = ibz_store_key
+                self._put_run(
+                    [ibz_store_key], ut_ibz, is_bz=False, register_ibz=True)
 
         if is_identity:
             ut_bz = ut_ibz
-            if self._put(key, ut_bz):
-                self._ibz_key_map[ibz_tag] = key
+            if found_ibz is not None and self.stride == 1:
+                stored = self._put_run(
+                    [key], ut_bz, is_bz=True, register_ibz=True)
+                if stored:
+                    return self._lookup_band(key)[2]
+            else:
+                self._put_run([key], ut_bz, is_bz=True, register_ibz=True)
         else:
             ut_bz = ibz2bz.map_pseudo_waves(ut_ibz)
             self.map_calls += 1
-            self._put(key, ut_bz)
+            self._put_run([key], ut_bz, is_bz=True, register_ibz=False)
         return ut_bz
 
     def get_band_slice(self, gs, spin: int, K: int,
@@ -288,14 +403,13 @@ class FixedStrideIFFTCache:
             K = int(K)
             ik, ibz2bz, sym_rep, is_identity = self._resolve_kpoint(gs, K)
             n = nb - na
-            hits_by_band: dict[int, np.ndarray] = {}
+            hits_by_band: dict[int, tuple[int, int, np.ndarray]] = {}
             miss_bands: list[int] = []
             for b in range(na, nb):
                 key = (self.state_id, spin, ik, sym_rep, b)
-                entry = self._cache.get(key)
-                if entry is not None:
-                    self._touch(key)
-                    hits_by_band[b] = entry
+                found = self._lookup_band(key)
+                if found is not None:
+                    hits_by_band[b] = found
                 else:
                     miss_bands.append(b)
 
@@ -304,23 +418,34 @@ class FixedStrideIFFTCache:
             self.misses += len(miss_bands)
 
             if not miss_bands:
-                if n == 1:
-                    return hits_by_band[na]
+                if out is None:
+                    # Zero-copy fast path when all requested bands reside
+                    # contiguously in a single cached run.
+                    first_rid, first_off, first_arr = hits_by_band[na]
+                    if (n == 1 or all(
+                            hits_by_band[na + idx][0] == first_rid
+                            and hits_by_band[na + idx][1] == first_off + idx
+                            for idx in range(1, n))):
+                        return first_arr[first_off:first_off + n]
                 dst_arr = (out[:n] if out is not None and out.shape[0] >= n
                            else gs.gd.empty(n, gs.dtype))
                 for idx, b in enumerate(range(na, nb)):
-                    dst_arr[idx] = hits_by_band[b][0]
+                    _, off, run_arr = hits_by_band[b]
+                    dst_arr[idx] = run_arr[off]
                 return dst_arr
+
+            if len(miss_bands) == n:
+                return self._fetch_missing_bands(
+                    gs, spin, ik, ibz2bz, sym_rep, is_identity, miss_bands,
+                    out=(out[:n] if out is not None and out.shape[0] >= n
+                         else None))
 
             ut_bz_miss = self._fetch_missing_bands(
                 gs, spin, ik, ibz2bz, sym_rep, is_identity, miss_bands)
-            if len(miss_bands) == n:
-                return ut_bz_miss
-
             dst_arr = (out[:n] if out is not None and out.shape[0] >= n
                        else gs.gd.empty(n, gs.dtype))
-            for b, entry in hits_by_band.items():
-                dst_arr[b - na] = entry[0]
+            for b, (_, off, run_arr) in hits_by_band.items():
+                dst_arr[b - na] = run_arr[off]
             for m_idx, b in enumerate(miss_bands):
                 dst_arr[b - na] = ut_bz_miss[m_idx]
             return dst_arr
@@ -330,6 +455,9 @@ class FixedStrideIFFTCache:
         if b_start == b_stop:
             block = self.get_block(gs, spin, K, b_start)
             off0 = na - b_start * self.stride
+            if out is not None and out.shape[0] >= (nb - na):
+                out[:nb - na] = block[off0:off0 + (nb - na)]
+                return out[:nb - na]
             return block[off0:off0 + (nb - na)]
 
         n = nb - na
@@ -375,10 +503,10 @@ class FixedStrideIFFTCache:
                 miss_bands: list[int] = []
                 for b in ubands:
                     key = (self.state_id, spin, ik, sym_rep, b)
-                    entry = self._cache.get(key)
-                    if entry is not None:
-                        self._touch(key)
-                        bz_map[b] = entry[0]
+                    found = self._lookup_band(key)
+                    if found is not None:
+                        _, off, run_arr = found
+                        bz_map[b] = run_arr[off]
                     else:
                         miss_bands.append(b)
                 self.hits += len(ubands) - len(miss_bands)

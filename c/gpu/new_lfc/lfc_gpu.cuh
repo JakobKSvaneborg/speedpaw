@@ -156,6 +156,26 @@ public:
                              int64_t mu_start,
                              int64_t mu_end) const;
 
+    /* Real-Gamma local-potential force contribution on device:
+    *  vt_G: 3D real potential, rhoT_MM: 2D (Mloc, Mmax),
+    *  out_F_vM: 2D (3, Mloc) accumulated in-place.
+    */
+    void calculate_force_contribution(const gpaw::PyDeviceArray& vt_G,
+                                      const gpaw::PyDeviceArray& rhoT_MM,
+                                      gpaw::PyDeviceArray& out_F_vM,
+                                      int64_t mu_start,
+                                      int64_t mu_end,
+                                      std::uintptr_t stream = 0) const;
+
+    /* LCAO-to-grid deployment on device (real or complex):
+    *  C_nM: 2D (nbands, Mmax), psit_nG: 4D (nbands, nx, ny, nz) accumulated in-place,
+    *  conjphase_i: optional 1D complex (num_phi,) device array (nullptr if none).
+    */
+    void lcao_to_grid(const gpaw::PyDeviceArray& C_nM,
+                      gpaw::PyDeviceArray& psit_nG,
+                      const gpaw::PyDeviceArray* conjphase_i = nullptr,
+                      std::uintptr_t stream = 0) const;
+
 
     // FIXME the _impl function need access to these but ideally these would be kept private.
     PhiDataGpu phi_data;

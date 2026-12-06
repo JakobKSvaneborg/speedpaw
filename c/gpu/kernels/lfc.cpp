@@ -13,6 +13,8 @@
 #include <sys/time.h>
 #include <cassert>
 #include <cstddef>
+#include <new>
+#include <unordered_map>
 #include <vector>
 
 #ifndef GPU_USE_COMPLEX
@@ -39,7 +41,12 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
                                  int nM, gpuDoubleComplex *phase_i,
                                  int max_k, int q, int nB_gpu)
 {
-    int G = threadIdx.x;
+    (void)nimax;
+    (void)phase_i;
+    (void)max_k;
+#ifndef GPU_USE_COMPLEX
+    (void)q;
+#endif
     int B = blockIdx.x * blockDim.y + threadIdx.y;
     if (B >= nB_gpu)
         return;
@@ -76,8 +83,7 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
                 IADD(avv, MULTD(c_Mt[m+1], A_gm[0]));
             }
 #ifdef GPU_USE_COMPLEX
-            avv = MULTT(avv,
-                        gpuConj(phase_i[max_k * nimax * B + q * nimax + i]));
+            avv = MULTT(avv, gpuConj(v->phase_k[q]));
 #endif
             IADD(av, avv);
         }
@@ -93,14 +99,15 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
 void lfc_dealloc_gpu(LFCObject *self)
 {
     if (self->use_gpu) {
-        for (int W=0; W < self->nW; W++) {
-            LFVolume_gpu* volume_gpu = &self->volume_W_gpu_host[W];
-            gpuFree(volume_gpu->A_gm);
-            gpuFree(volume_gpu->GB1);
-            gpuFree(volume_gpu->nGBcum);
-            gpuFree(volume_gpu->phase_k);
+        if (self->nW > 0 && self->volume_W_gpu_host != NULL) {
+            LFVolume_gpu* base = &self->volume_W_gpu_host[0];
+            gpuFree(base->A_gm);
+            gpuFree(base->GB1);
+            gpuFree(base->nGBcum);
+            gpuFree(base->phase_k);
         }
         free(self->volume_W_gpu_host);
+        self->volume_W_gpu_host = NULL;
         gpuFree(self->volume_W_gpu);
         gpuFree(self->G_B1_gpu);
         gpuFree(self->G_B2_gpu);
@@ -109,54 +116,18 @@ void lfc_dealloc_gpu(LFCObject *self)
         gpuFree(self->volume_WMi_gpu);
         gpuFree(self->WMi_gpu);
         gpuFree(self->ni_gpu);
+        gpuFree(self->phase_i_gpu);
+        self->volume_W_gpu = NULL;
+        self->G_B1_gpu = NULL;
+        self->G_B2_gpu = NULL;
+        self->volume_i_gpu = NULL;
+        self->A_gm_i_gpu = NULL;
+        self->volume_WMi_gpu = NULL;
+        self->WMi_gpu = NULL;
+        self->ni_gpu = NULL;
+        self->phase_i_gpu = NULL;
         gpuCheckLastError();
     }
-}
-
-void *transp(void *matrix, int rows, int cols, size_t item_size)
-{
-#define ALIGNMENT 16    /* power of 2 >= minimum array boundary alignment;
-                       maybe unnecessary but machine dependent */
-
-    char *cursor;
-    char carry[ALIGNMENT];
-    size_t block_size, remaining_size;
-    size_t nadir, lag, orbit, ents;
-
-    if (rows == 1 || cols == 1)
-        return matrix;
-
-    ents = (size_t)rows * (size_t)cols;
-    cursor = (char *) matrix;
-    remaining_size = item_size;
-    while ((block_size = ALIGNMENT < remaining_size ? ALIGNMENT
-                                                    : remaining_size)) {
-        nadir = 1;
-        /* first and last entries are always fixed points so aren't
-           visited */
-        while (nadir + 1 < ents) {
-            memcpy(carry, &cursor[(lag = nadir) * item_size], block_size);
-            /* follow a complete cycle */
-            while ((orbit = lag / rows + cols * (lag % rows)) > nadir) {
-                memcpy(&cursor[lag * item_size],
-                       &cursor[orbit * item_size], block_size);
-                lag = orbit;
-            }
-            memcpy(&cursor[lag * item_size], carry, block_size);
-            orbit = nadir++;
-            /* find the next unvisited index by an exhaustive search */
-            while (orbit < nadir && nadir + 1 < ents) {
-                orbit = nadir;
-                while ((orbit = orbit / rows + cols * (orbit % rows))
-                       > nadir);
-                if (orbit < nadir)
-                    nadir++;
-            }
-        }
-        cursor += block_size;
-        remaining_size -= block_size;
-    }
-    return matrix;
 }
 
 PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
@@ -177,273 +148,448 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
     if (!use_gpu)
         return (PyObject*) self;
 
-    int nimax = self->nimax;
-    int max_k = 0;
-    std::vector<int*> GB2s(self->nW, nullptr);
-
-    LFVolume_gpu* volume_W_gpu;
-    volume_W_gpu = GPAW_MALLOC(LFVolume_gpu, self->nW);
-
-    if (self->bloch_boundary_conditions) {
-        max_k = PyArray_DIMS(phase_kW_obj)[0];
-    }
-    self->max_k = max_k;
+    self->volume_W_gpu = NULL;
+    self->volume_W_gpu_host = NULL;
+    self->nB_gpu = 0;
+    self->G_B1_gpu = NULL;
+    self->G_B2_gpu = NULL;
     self->max_len_A_gm = 0;
     self->max_nG = 0;
-    for (int W=0; W < self->nW; W++) {
-        LFVolume_gpu* v_gpu = &volume_W_gpu[W];
-        LFVolume* v = &self->volume_W[W];
+    self->phase_i_gpu = NULL;
+    self->max_k = 0;
+    self->volume_i_gpu = NULL;
+    self->A_gm_i_gpu = NULL;
+    self->ni_gpu = NULL;
+    self->Mcount = 0;
+    self->volume_WMi_gpu = NULL;
+    self->WMi_gpu = NULL;
+    self->WMimax = 0;
+    self->use_gpu = true;
 
-        PyArrayObject* A_gm_obj =
-            (PyArrayObject*) PyList_GetItem(A_Wgm_obj, W);
-
-        double *work_A_gm = GPAW_MALLOC(double, self->ngm_W[W]);
-        gpuMalloc(&(v_gpu->A_gm), sizeof(double) * self->ngm_W[W]);
-
-        memcpy(work_A_gm, v->A_gm, sizeof(double) * self->ngm_W[W]);
-        transp(work_A_gm, PyArray_DIMS(A_gm_obj)[0],
-               PyArray_DIMS(A_gm_obj)[1], sizeof(double));
-        gpuMemcpy(v_gpu->A_gm, work_A_gm, sizeof(double) * self->ngm_W[W],
-                  gpuMemcpyHostToDevice);
-        free(work_A_gm);
-
-        v_gpu->nm = v->nm;
-        v_gpu->M = v->M;
-        v_gpu->W = v->W;
-        v_gpu->len_A_gm = 0;
-        v_gpu->GB1 = GPAW_MALLOC(int, self->ngm_W[W]);
-        GB2s[W] = GPAW_MALLOC(int, self->ngm_W[W]);
-        v_gpu->nGBcum = GPAW_MALLOC(int, self->ngm_W[W] + 1);
-        v_gpu->nB = 0;
-        v_gpu->phase_k = NULL;
-    }
-
-    gpuMalloc(&(self->volume_W_gpu), sizeof(LFVolume_gpu) * self->nW);
-
-    int* i_W = self->i_W;
-    LFVolume_gpu** volume_i = GPAW_MALLOC(LFVolume_gpu*, nimax);
-    int Ga = 0;
-    int ni = 0;
-    LFVolume_gpu **volume_i_gpu = GPAW_MALLOC(LFVolume_gpu*,
-                                              (size_t)self->nB * nimax);
-    int *A_gm_i_gpu = GPAW_MALLOC(int, (size_t)self->nB * nimax);
-    int *ni_gpu = GPAW_MALLOC(int, self->nB);
-    int *G_B1_gpu = GPAW_MALLOC(int, self->nB);
-    int *G_B2_gpu = GPAW_MALLOC(int, self->nB);
-
-    gpuDoubleComplex *phase_i_gpu = NULL;
-    gpuDoubleComplex *phase_i = NULL;
-
+    int nimax = self->nimax;
+    int max_k = 0;
     if (self->bloch_boundary_conditions) {
-        phase_i_gpu = GPAW_MALLOC(gpuDoubleComplex,
-                                  (size_t)max_k * self->nB * nimax);
-        phase_i = GPAW_MALLOC(gpuDoubleComplex, (size_t)max_k * nimax);
+        max_k = (int)PyArray_DIMS(phase_kW_obj)[0];
+    }
+    self->max_k = max_k;
+
+    if (self->nW <= 0) {
+        if (PyErr_Occurred())
+            return NULL;
+        return (PyObject*) self;
     }
 
-    int nB_gpu=0;
+    double* A_gm_arena = NULL;
+    int* GB1_arena = NULL;
+    int* nGBcum_arena = NULL;
+    gpuDoubleComplex* phase_k_arena = NULL;
 
-    for (int B=0; B < self->nB; B++) {
-        int Gb = self->G_B[B];
-        int nG = Gb - Ga;
+    auto cleanup = [&]() {
+        if (A_gm_arena != NULL) {
+            gpuFree(A_gm_arena);
+            A_gm_arena = NULL;
+        }
+        if (GB1_arena != NULL) {
+            gpuFree(GB1_arena);
+            GB1_arena = NULL;
+        }
+        if (nGBcum_arena != NULL) {
+            gpuFree(nGBcum_arena);
+            nGBcum_arena = NULL;
+        }
+        if (phase_k_arena != NULL) {
+            gpuFree(phase_k_arena);
+            phase_k_arena = NULL;
+        }
+        if (self->volume_W_gpu_host != NULL) {
+            free(self->volume_W_gpu_host);
+            self->volume_W_gpu_host = NULL;
+        }
+        if (self->volume_W_gpu != NULL) {
+            gpuFree(self->volume_W_gpu);
+            self->volume_W_gpu = NULL;
+        }
+        if (self->G_B1_gpu != NULL) {
+            gpuFree(self->G_B1_gpu);
+            self->G_B1_gpu = NULL;
+        }
+        if (self->G_B2_gpu != NULL) {
+            gpuFree(self->G_B2_gpu);
+            self->G_B2_gpu = NULL;
+        }
+        if (self->volume_i_gpu != NULL) {
+            gpuFree(self->volume_i_gpu);
+            self->volume_i_gpu = NULL;
+        }
+        if (self->A_gm_i_gpu != NULL) {
+            gpuFree(self->A_gm_i_gpu);
+            self->A_gm_i_gpu = NULL;
+        }
+        if (self->volume_WMi_gpu != NULL) {
+            gpuFree(self->volume_WMi_gpu);
+            self->volume_WMi_gpu = NULL;
+        }
+        if (self->WMi_gpu != NULL) {
+            gpuFree(self->WMi_gpu);
+            self->WMi_gpu = NULL;
+        }
+        if (self->ni_gpu != NULL) {
+            gpuFree(self->ni_gpu);
+            self->ni_gpu = NULL;
+        }
+        if (self->phase_i_gpu != NULL) {
+            gpuFree(self->phase_i_gpu);
+            self->phase_i_gpu = NULL;
+        }
+        self->nB_gpu = 0;
+        self->Mcount = 0;
+        self->WMimax = 0;
+        self->max_len_A_gm = 0;
+        self->max_nG = 0;
+        self->max_k = 0;
+        self->use_gpu = false;
+    };
 
-        if ((nG > 0) && (ni > 0)) {
-            for (int i=0; i < ni; i++) {
-                LFVolume_gpu* v = volume_i[i];
-                volume_i_gpu[nB_gpu * nimax + i] = self->volume_W_gpu
-                                                 + (v - volume_W_gpu);
-                A_gm_i_gpu[nB_gpu * nimax + i] = v->len_A_gm;
-                if (self->bloch_boundary_conditions) {
-                    for (int kk=0; kk < max_k; kk++){
-                        phase_i_gpu[i + nB_gpu * nimax * max_k
-                                    + kk * nimax]
-                            = phase_i[i + kk * nimax];
+#define LFC_GPU_CHECK(call) \
+    do { \
+        if ((call) != gpuSuccess) { \
+            cleanup(); \
+            return NULL; \
+        } \
+    } while (0)
+
+    try {
+        LFVolume_gpu* volume_W_gpu =
+            (LFVolume_gpu*)calloc((size_t)self->nW, sizeof(LFVolume_gpu));
+        if (volume_W_gpu == NULL) {
+            cleanup();
+            return PyErr_NoMemory();
+        }
+        self->volume_W_gpu_host = volume_W_gpu;
+
+        // Pack all real spline volumes into a single contiguous GPU arena using
+        // a byte-bounded host staging buffer and direct out-of-place transpose.
+        std::vector<size_t> A_off((size_t)self->nW, 0);
+        size_t total_A_gm = 0;
+        for (int W = 0; W < self->nW; W++) {
+            A_off[W] = total_A_gm;
+            total_A_gm += (size_t)self->ngm_W[W];
+        }
+
+        if (total_A_gm > 0) {
+            LFC_GPU_CHECK(gpuMalloc(&A_gm_arena, sizeof(double) * total_A_gm));
+            constexpr size_t MAX_STAGE_DOUBLES =
+                (16ULL * 1024ULL * 1024ULL) / sizeof(double);
+            std::vector<double> stage_A_gm;
+            int W = 0;
+            while (W < self->nW) {
+                size_t chunk_start = A_off[W];
+                size_t chunk_elems = 0;
+                int W_end = W;
+                while (W_end < self->nW) {
+                    size_t elems = (size_t)self->ngm_W[W_end];
+                    if (chunk_elems > 0 && chunk_elems + elems > MAX_STAGE_DOUBLES)
+                        break;
+                    chunk_elems += elems;
+                    W_end++;
+                }
+                if (chunk_elems > 0) {
+                    stage_A_gm.resize(chunk_elems);
+                    for (int w = W; w < W_end; w++) {
+                        PyArrayObject* A_gm_obj =
+                            (PyArrayObject*)PyList_GetItem(A_Wgm_obj, w);
+                        const int ng = (int)PyArray_DIMS(A_gm_obj)[0];
+                        const int nm = (int)PyArray_DIMS(A_gm_obj)[1];
+                        const double* src = self->volume_W[w].A_gm;
+                        double* dst =
+                            stage_A_gm.data() + (A_off[w] - chunk_start);
+                        if (nm == 1) {
+                            memcpy(dst, src, (size_t)ng * sizeof(double));
+                        } else {
+                            for (int g = 0; g < ng; g++) {
+                                const double* srow = src + (size_t)g * nm;
+                                for (int m = 0; m < nm; m++) {
+                                    dst[(size_t)m * ng + g] = srow[m];
+                                }
+                            }
+                        }
+                    }
+                    LFC_GPU_CHECK(gpuMemcpy(
+                        A_gm_arena + chunk_start, stage_A_gm.data(),
+                        sizeof(double) * chunk_elems, gpuMemcpyHostToDevice));
+                }
+                W = W_end;
+            }
+        }
+
+        for (int W = 0; W < self->nW; W++) {
+            LFVolume_gpu* v_gpu = &volume_W_gpu[W];
+            LFVolume* v = &self->volume_W[W];
+            v_gpu->A_gm = A_gm_arena ? (A_gm_arena + A_off[W]) : NULL;
+            v_gpu->nm = v->nm;
+            v_gpu->M = v->M;
+            v_gpu->W = v->W;
+            v_gpu->len_A_gm = 0;
+            v_gpu->nB = 0;
+            v_gpu->GB1 = NULL;
+            v_gpu->nGBcum = NULL;
+            v_gpu->phase_k = NULL;
+        }
+
+        LFC_GPU_CHECK(gpuMalloc(
+            &(self->volume_W_gpu), sizeof(LFVolume_gpu) * (size_t)self->nW));
+
+        int* i_W = self->i_W;
+        std::vector<LFVolume_gpu*> volume_i((size_t)nimax, nullptr);
+        std::vector<std::vector<int>> GB1_vecs((size_t)self->nW);
+        std::vector<std::vector<int>> nGBcum_vecs((size_t)self->nW);
+        std::vector<int> last_GB2((size_t)self->nW, -1);
+
+        std::vector<LFVolume_gpu*> volume_i_row(
+            (size_t)self->nB * (size_t)nimax, nullptr);
+        std::vector<int> A_gm_i_row((size_t)self->nB * (size_t)nimax, 0);
+        std::vector<int> ni_host((size_t)self->nB, 0);
+        std::vector<int> G_B1_host((size_t)self->nB, 0);
+        std::vector<int> G_B2_host((size_t)self->nB, 0);
+
+        int Ga = 0;
+        int ni = 0;
+        int nB_gpu = 0;
+
+        for (int B = 0; B < self->nB; B++) {
+            int Gb = self->G_B[B];
+            int nG = Gb - Ga;
+
+            if ((nG > 0) && (ni > 0)) {
+                for (int i = 0; i < ni; i++) {
+                    LFVolume_gpu* v = volume_i[i];
+                    int W_idx = (int)(v - volume_W_gpu);
+                    volume_i_row[(size_t)nB_gpu * nimax + i] =
+                        self->volume_W_gpu + W_idx;
+                    A_gm_i_row[(size_t)nB_gpu * nimax + i] = v->len_A_gm;
+                    v->len_A_gm += nG;
+                    if ((v->nB > 0) && (last_GB2[W_idx] == Ga)) {
+                        last_GB2[W_idx] = Gb;
+                        nGBcum_vecs[W_idx].back() += nG;
+                    } else {
+                        GB1_vecs[W_idx].push_back(Ga);
+                        last_GB2[W_idx] = Gb;
+                        if (v->nB == 0)
+                            nGBcum_vecs[W_idx].push_back(0);
+                        nGBcum_vecs[W_idx].push_back(
+                            nG + nGBcum_vecs[W_idx].back());
+                        v->nB++;
                     }
                 }
-                v->len_A_gm += nG;
-                int *GB2 = GB2s[v - volume_W_gpu];
-                if ((v->nB > 0) && (GB2[v->nB - 1] == Ga)) {
-                    GB2[v->nB - 1] = Gb;
-                    v->nGBcum[v->nB] += nG;
-                } else {
-                    v->GB1[v->nB] = Ga;
-                    GB2[v->nB] = Gb;
-
-                    if (v->nB == 0)
-                        v->nGBcum[v->nB] = 0;
-                    v->nGBcum[v->nB + 1] = nG + v->nGBcum[v->nB];
-
-                    v->nB++;
-                }
+                self->max_nG = MAX(self->max_nG, nG);
+                G_B1_host[nB_gpu] = Ga;
+                G_B2_host[nB_gpu] = Gb;
+                ni_host[nB_gpu] = ni;
+                nB_gpu++;
             }
-            self->max_nG = MAX(self->max_nG, nG);
-            G_B1_gpu[nB_gpu] = Ga;
-            G_B2_gpu[nB_gpu] = Gb;
-            ni_gpu[nB_gpu] = ni;
-            nB_gpu++;
-        }
-        int Wnew = self->W_B[B];
-        if (Wnew >= 0) {
-            /* Entering new sphere: */
-            volume_i[ni] = &volume_W_gpu[Wnew];
-            if (self->bloch_boundary_conditions) {
-                for (int i=0; i < max_k; i++) {
-                    phase_i[ni + i * nimax].x = creal(
-                            self->phase_kW[Wnew + i * self->nW]);
-                    phase_i[ni + i * nimax].y = cimag(
-                            self->phase_kW[Wnew + i * self->nW]);
-                }
-            }
-            i_W[Wnew] = ni;
-            ni++;
-        } else {
-            /* Leaving sphere: */
-            int Wold = -1 - Wnew;
-            int iold = i_W[Wold];
-            volume_W_gpu[Wold].len_A_gm = volume_i[iold]->len_A_gm;
-            ni--;
-            volume_i[iold] = volume_i[ni];
-            if (self->bloch_boundary_conditions) {
-                for (int i=0; i < max_k; i++) {
-                    phase_i[iold + i * nimax] = phase_i[ni + i * nimax];
-                }
-            }
-            int Wlast = volume_i[iold]->W;
-            i_W[Wlast] = iold;
-        }
-        Ga = Gb;
-    }
-    for (int W=0; W < self->nW; W++) {
-        LFVolume_gpu* v = &volume_W_gpu[W];
-        self->max_len_A_gm = MAX(self->max_len_A_gm, v->len_A_gm);
-
-        int *GB_gpu;
-        gpuMalloc(&(GB_gpu), sizeof(int) * v->nB);
-        gpuMemcpy(GB_gpu, v->GB1, sizeof(int) * v->nB, gpuMemcpyHostToDevice);
-        free(v->GB1);
-        v->GB1 = GB_gpu;
-        free(GB2s[W]);
-
-        gpuMalloc(&(GB_gpu), sizeof(int) * (v->nB + 1));
-        gpuMemcpy(GB_gpu, v->nGBcum, sizeof(int) * (v->nB + 1),
-                  gpuMemcpyHostToDevice);
-        free(v->nGBcum);
-        v->nGBcum = GB_gpu;
-
-        if (self->bloch_boundary_conditions) {
-            std::vector<gpuDoubleComplex> phase_k(max_k);
-            for (int q=0; q < max_k; q++) {
-                phase_k[q].x = creal(self->phase_kW[self->nW*q+W]);
-                phase_k[q].y = cimag(self->phase_kW[self->nW*q+W]);
-            }
-            gpuMalloc(&(v->phase_k), sizeof(gpuDoubleComplex) * max_k);
-            gpuMemcpy(v->phase_k, phase_k.data(),
-                      sizeof(gpuDoubleComplex) * max_k,
-                      gpuMemcpyHostToDevice);
-        }
-    }
-
-    int WMimax = 0;
-    int *WMi_gpu = GPAW_MALLOC(int, self->nW);
-    // Initialize this to 0 to avoid -Wmaybe-uninitialized in the complicated loop below
-    int *volume_WMi_gpu = (int*)calloc((size_t)self->nW * self->nW, sizeof(int));
-    assert(volume_WMi_gpu);
-    //int *volume_WMi_gpu = GPAW_MALLOC(int, self->nW * self->nW);
-
-    self->Mcount = 0;
-    for (int W=0; W < self->nW; W++) {
-        WMi_gpu[W] = 0;
-    }
-    for (int W=0; W < self->nW; W++) {
-        LFVolume_gpu* v = &volume_W_gpu[W];
-        int M = v->M;
-
-        for (int W2=0; W2 <= W; W2++) {
-            if (WMi_gpu[W2] > 0) {
-                LFVolume_gpu* v2 = &volume_W_gpu[volume_WMi_gpu[W2 * self->nW]];
-                if (v2->M == M) {
-                    volume_WMi_gpu[W2 * self->nW + WMi_gpu[W2]] = W;
-                    WMi_gpu[W2]++;
-                    WMimax = MAX(WMi_gpu[W2], WMimax);
-                    break;
-                }
+            int Wnew = self->W_B[B];
+            if (Wnew >= 0) {
+                /* Entering new sphere: */
+                volume_i[ni] = &volume_W_gpu[Wnew];
+                i_W[Wnew] = ni;
+                ni++;
             } else {
-                volume_WMi_gpu[W2*self->nW] = W;
-                WMi_gpu[W2]++;
-                self->Mcount++;
-                WMimax = MAX(WMi_gpu[W2], WMimax);
-                break;
+                /* Leaving sphere: */
+                int Wold = -1 - Wnew;
+                int iold = i_W[Wold];
+                volume_W_gpu[Wold].len_A_gm = volume_i[iold]->len_A_gm;
+                ni--;
+                volume_i[iold] = volume_i[ni];
+                int Wlast = volume_i[iold]->W;
+                i_W[Wlast] = iold;
+            }
+            Ga = Gb;
+        }
+
+        // Pack per-volume GB1, nGBcum, and phase_k into contiguous GPU arenas.
+        std::vector<size_t> GB1_off((size_t)self->nW, 0);
+        std::vector<size_t> nGBcum_off((size_t)self->nW, 0);
+        size_t total_GB1 = 0;
+        size_t total_nGBcum = 0;
+        for (int W = 0; W < self->nW; W++) {
+            LFVolume_gpu* v = &volume_W_gpu[W];
+            self->max_len_A_gm = MAX(self->max_len_A_gm, v->len_A_gm);
+            if (nGBcum_vecs[W].empty())
+                nGBcum_vecs[W].push_back(0);
+            GB1_off[W] = total_GB1;
+            total_GB1 += (size_t)v->nB;
+            nGBcum_off[W] = total_nGBcum;
+            total_nGBcum += (size_t)(v->nB + 1);
+        }
+
+        if (total_GB1 > 0) {
+            std::vector<int> host_GB1(total_GB1);
+            for (int W = 0; W < self->nW; W++) {
+                if (!GB1_vecs[W].empty()) {
+                    memcpy(host_GB1.data() + GB1_off[W], GB1_vecs[W].data(),
+                           GB1_vecs[W].size() * sizeof(int));
+                }
+            }
+            LFC_GPU_CHECK(gpuMalloc(&GB1_arena, sizeof(int) * total_GB1));
+            LFC_GPU_CHECK(gpuMemcpy(GB1_arena, host_GB1.data(),
+                                    sizeof(int) * total_GB1,
+                                    gpuMemcpyHostToDevice));
+        }
+
+        if (total_nGBcum > 0) {
+            std::vector<int> host_nGBcum(total_nGBcum);
+            for (int W = 0; W < self->nW; W++) {
+                memcpy(host_nGBcum.data() + nGBcum_off[W],
+                       nGBcum_vecs[W].data(),
+                       nGBcum_vecs[W].size() * sizeof(int));
+            }
+            LFC_GPU_CHECK(gpuMalloc(
+                &nGBcum_arena, sizeof(int) * total_nGBcum));
+            LFC_GPU_CHECK(gpuMemcpy(nGBcum_arena, host_nGBcum.data(),
+                                    sizeof(int) * total_nGBcum,
+                                    gpuMemcpyHostToDevice));
+        }
+
+        if (self->bloch_boundary_conditions && max_k > 0) {
+            size_t total_phase_k = (size_t)self->nW * (size_t)max_k;
+            std::vector<gpuDoubleComplex> host_phase_k(total_phase_k);
+            for (int W = 0; W < self->nW; W++) {
+                for (int q = 0; q < max_k; q++) {
+                    double_complex ph =
+                        self->phase_kW[(size_t)self->nW * q + W];
+                    host_phase_k[(size_t)W * max_k + q].x = creal(ph);
+                    host_phase_k[(size_t)W * max_k + q].y = cimag(ph);
+                }
+            }
+            LFC_GPU_CHECK(gpuMalloc(
+                &phase_k_arena, sizeof(gpuDoubleComplex) * total_phase_k));
+            LFC_GPU_CHECK(gpuMemcpy(phase_k_arena, host_phase_k.data(),
+                                    sizeof(gpuDoubleComplex) * total_phase_k,
+                                    gpuMemcpyHostToDevice));
+        }
+
+        for (int W = 0; W < self->nW; W++) {
+            LFVolume_gpu* v = &volume_W_gpu[W];
+            v->GB1 = GB1_arena ? (GB1_arena + GB1_off[W]) : NULL;
+            v->nGBcum = nGBcum_arena ? (nGBcum_arena + nGBcum_off[W]) : NULL;
+            v->phase_k = phase_k_arena
+                ? (phase_k_arena + (size_t)W * (size_t)max_k) : NULL;
+        }
+
+        // Linear-space grouping of volumes by projector offset M (preserves
+        // first-seen M ordering without an O(nW^2) temporary matrix).
+        std::unordered_map<int, int> M_to_group;
+        M_to_group.reserve((size_t)self->nW * 2);
+        std::vector<std::vector<int>> groups;
+        groups.reserve((size_t)self->nW);
+        int WMimax = 0;
+        for (int W = 0; W < self->nW; W++) {
+            int M = volume_W_gpu[W].M;
+            auto it = M_to_group.find(M);
+            int grp;
+            if (it == M_to_group.end()) {
+                grp = (int)groups.size();
+                M_to_group.emplace(M, grp);
+                groups.emplace_back();
+            } else {
+                grp = it->second;
+            }
+            groups[grp].push_back(W);
+            if ((int)groups[grp].size() > WMimax)
+                WMimax = (int)groups[grp].size();
+        }
+        self->Mcount = (int)groups.size();
+        self->WMimax = WMimax;
+
+        if (self->Mcount > 0) {
+            std::vector<int> WMi_host((size_t)self->Mcount);
+            std::vector<int> volume_WMi_host(
+                (size_t)self->Mcount * (size_t)WMimax, 0);
+            for (int g = 0; g < self->Mcount; g++) {
+                WMi_host[g] = (int)groups[g].size();
+                for (int j = 0; j < WMi_host[g]; j++) {
+                    volume_WMi_host[(size_t)g * WMimax + j] = groups[g][j];
+                }
+            }
+            LFC_GPU_CHECK(gpuMalloc(
+                &(self->WMi_gpu), sizeof(int) * (size_t)self->Mcount));
+            LFC_GPU_CHECK(gpuMemcpy(
+                self->WMi_gpu, WMi_host.data(),
+                sizeof(int) * (size_t)self->Mcount, gpuMemcpyHostToDevice));
+
+            LFC_GPU_CHECK(gpuMalloc(
+                &(self->volume_WMi_gpu),
+                sizeof(int) * (size_t)self->Mcount * (size_t)WMimax));
+            LFC_GPU_CHECK(gpuMemcpy(
+                self->volume_WMi_gpu, volume_WMi_host.data(),
+                sizeof(int) * (size_t)self->Mcount * (size_t)WMimax,
+                gpuMemcpyHostToDevice));
+        }
+
+        self->nB_gpu = nB_gpu;
+        if (nB_gpu > 0) {
+            LFC_GPU_CHECK(gpuMalloc(
+                &(self->G_B1_gpu), sizeof(int) * (size_t)nB_gpu));
+            LFC_GPU_CHECK(gpuMemcpy(
+                self->G_B1_gpu, G_B1_host.data(),
+                sizeof(int) * (size_t)nB_gpu, gpuMemcpyHostToDevice));
+
+            LFC_GPU_CHECK(gpuMalloc(
+                &(self->G_B2_gpu), sizeof(int) * (size_t)nB_gpu));
+            LFC_GPU_CHECK(gpuMemcpy(
+                self->G_B2_gpu, G_B2_host.data(),
+                sizeof(int) * (size_t)nB_gpu, gpuMemcpyHostToDevice));
+
+            LFC_GPU_CHECK(gpuMalloc(
+                &(self->ni_gpu), sizeof(int) * (size_t)nB_gpu));
+            LFC_GPU_CHECK(gpuMemcpy(
+                self->ni_gpu, ni_host.data(),
+                sizeof(int) * (size_t)nB_gpu, gpuMemcpyHostToDevice));
+
+            if (nimax > 0) {
+                size_t total_bi = (size_t)nB_gpu * (size_t)nimax;
+                std::vector<LFVolume_gpu*> volume_i_col(total_bi, nullptr);
+                std::vector<int> A_gm_i_col(total_bi, 0);
+                for (int b = 0; b < nB_gpu; b++) {
+                    const int nii = ni_host[b];
+                    for (int i = 0; i < nii; i++) {
+                        volume_i_col[(size_t)i * nB_gpu + b] =
+                            volume_i_row[(size_t)b * nimax + i];
+                        A_gm_i_col[(size_t)i * nB_gpu + b] =
+                            A_gm_i_row[(size_t)b * nimax + i];
+                    }
+                }
+                LFC_GPU_CHECK(gpuMalloc(
+                    &(self->volume_i_gpu), sizeof(LFVolume_gpu*) * total_bi));
+                LFC_GPU_CHECK(gpuMemcpy(
+                    self->volume_i_gpu, volume_i_col.data(),
+                    sizeof(LFVolume_gpu*) * total_bi, gpuMemcpyHostToDevice));
+
+                LFC_GPU_CHECK(gpuMalloc(
+                    &(self->A_gm_i_gpu), sizeof(int) * total_bi));
+                LFC_GPU_CHECK(gpuMemcpy(
+                    self->A_gm_i_gpu, A_gm_i_col.data(),
+                    sizeof(int) * total_bi, gpuMemcpyHostToDevice));
             }
         }
-    }
-    int *volume_WMi_gpu2 = GPAW_MALLOC(int, (size_t)WMimax * self->nW);
-    for (int W=0; W < self->Mcount; W++) {
-        for (int W2=0; W2 < WMi_gpu[W]; W2++) {
-            volume_WMi_gpu2[W * WMimax + W2]
-                = volume_WMi_gpu[W * self->nW + W2];
-        }
-    }
-    self->WMimax = WMimax;
 
-    gpuMalloc(&(self->WMi_gpu), sizeof(int) * self->Mcount);
-    gpuMemcpy(self->WMi_gpu, WMi_gpu, sizeof(int) * self->Mcount,
-              gpuMemcpyHostToDevice);
-
-    gpuMalloc(&(self->volume_WMi_gpu), sizeof(int) * self->Mcount * WMimax);
-    gpuMemcpy(self->volume_WMi_gpu, volume_WMi_gpu2,
-              sizeof(int) * self->Mcount * WMimax, gpuMemcpyHostToDevice);
-
-    self->nB_gpu = nB_gpu;
-
-    gpuMalloc(&(self->G_B1_gpu), sizeof(int) * nB_gpu);
-    gpuMemcpy(self->G_B1_gpu, G_B1_gpu, sizeof(int) * nB_gpu,
-              gpuMemcpyHostToDevice);
-
-    gpuMalloc(&(self->G_B2_gpu), sizeof(int) * nB_gpu);
-    gpuMemcpy(self->G_B2_gpu, G_B2_gpu, sizeof(int) * nB_gpu,
-              gpuMemcpyHostToDevice);
-
-    gpuMalloc(&(self->ni_gpu), sizeof(int) * nB_gpu);
-    gpuMemcpy(self->ni_gpu, ni_gpu, sizeof(int) * nB_gpu,
-              gpuMemcpyHostToDevice);
-
-    transp(volume_i_gpu, nB_gpu, nimax, sizeof(LFVolume_gpu*));
-    gpuMalloc(&(self->volume_i_gpu), sizeof(LFVolume_gpu*) * nB_gpu * nimax);
-    gpuMemcpy(self->volume_i_gpu, volume_i_gpu,
-              sizeof(LFVolume_gpu*) * nB_gpu * nimax, gpuMemcpyHostToDevice);
-
-    transp(A_gm_i_gpu, nB_gpu, nimax, sizeof(int));
-    gpuMalloc(&(self->A_gm_i_gpu), sizeof(int) * nB_gpu * nimax);
-    gpuMemcpy(self->A_gm_i_gpu, A_gm_i_gpu, sizeof(int) * nB_gpu * nimax,
-              gpuMemcpyHostToDevice);
-
-    if (self->bloch_boundary_conditions) {
-        gpuMalloc(&(self->phase_i_gpu),
-                  sizeof(gpuDoubleComplex) * max_k * nB_gpu * nimax);
-        gpuMemcpy(self->phase_i_gpu, phase_i_gpu,
-                  sizeof(gpuDoubleComplex) * max_k * nB_gpu * nimax,
-                  gpuMemcpyHostToDevice);
-    }
-    self->volume_W_gpu_host = volume_W_gpu;
-
-    gpuMemcpy(self->volume_W_gpu, volume_W_gpu,
-              sizeof(LFVolume_gpu) * self->nW, gpuMemcpyHostToDevice);
-    free(volume_i);
-    free(volume_i_gpu);
-    free(A_gm_i_gpu);
-    free(volume_WMi_gpu);
-    free(volume_WMi_gpu2);
-    free(WMi_gpu);
-    free(ni_gpu);
-    free(G_B1_gpu);
-    free(G_B2_gpu);
-    if (self->bloch_boundary_conditions) {
-        free(phase_i_gpu);
-        free(phase_i);
-    }
-    if (PyErr_Occurred())
+        LFC_GPU_CHECK(gpuMemcpy(
+            self->volume_W_gpu, volume_W_gpu,
+            sizeof(LFVolume_gpu) * (size_t)self->nW, gpuMemcpyHostToDevice));
+        gpuCheckLastError();
+    } catch (const std::bad_alloc&) {
+        cleanup();
+        PyErr_NoMemory();
         return NULL;
-    else
-        return (PyObject*) self;
+    }
+
+#undef LFC_GPU_CHECK
+
+    if (PyErr_Occurred()) {
+        cleanup();
+        return NULL;
+    }
+    return (PyObject*) self;
 }
 
 
@@ -480,7 +626,7 @@ PyObject* integrate_gpu(LFCObject *lfc, PyObject *args)
     int c_nd = PyTuple_Size(c_shape);
     int nM = (int) PyLong_AsLong(PyTuple_GetItem(c_shape, c_nd - 1));
 
-    if (nM > 0) {
+    if (nM > 0 && nx > 0 && lfc->Mcount > 0 && lfc->max_len_A_gm > 0) {
         if (!lfc->bloch_boundary_conditions) {
             const double* a_G = (const double*) a_xG_gpu;
             double* c_M = (double*) c_xM_gpu;
@@ -488,6 +634,12 @@ PyObject* integrate_gpu(LFCObject *lfc, PyObject *args)
             lfc_reducemap(lfc, a_G, nG, c_M, nM, nx, q);
             gpuCheckLastError();
         } else {
+            if (q < 0 || q >= lfc->max_k) {
+                PyErr_Format(PyExc_IndexError,
+                             "LFC GPU k-point index q=%d out of range [0, %d)",
+                             q, lfc->max_k);
+                return NULL;
+            }
             const gpuDoubleComplex* a_G = (const gpuDoubleComplex*) a_xG_gpu;
             gpuDoubleComplex* c_M = (gpuDoubleComplex*) c_xM_gpu;
 
@@ -520,7 +672,7 @@ PyObject* add_gpu(LFCObject *lfc, PyObject *args)
     int c_nd = PyTuple_Size(c_shape);
     int nM = (int) PyLong_AsLong(PyTuple_GetItem(c_shape, c_nd - 1));
 
-    if (nM > 0) {
+    if (nM > 0 && nx > 0 && lfc->nB_gpu > 0) {
         if (!lfc->bloch_boundary_conditions) {
             double* a_G = (double*) a_xG_gpu;
             const double* c_M = (const double*) c_xM_gpu;
@@ -537,6 +689,12 @@ PyObject* add_gpu(LFCObject *lfc, PyObject *args)
                     lfc->nB_gpu);
             gpuCheckLastError();
         } else {
+            if (q < 0 || q >= lfc->max_k) {
+                PyErr_Format(PyExc_IndexError,
+                             "LFC GPU k-point index q=%d out of range [0, %d)",
+                             q, lfc->max_k);
+                return NULL;
+            }
             gpuDoubleComplex* a_G = (gpuDoubleComplex*) a_xG_gpu;
             const gpuDoubleComplex* c_M = (const gpuDoubleComplex*) c_xM_gpu;
 

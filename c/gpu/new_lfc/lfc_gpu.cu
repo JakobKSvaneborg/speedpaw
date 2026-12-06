@@ -1,6 +1,7 @@
 #include "device_arrays/device_array.hpp"
 #include "lfc_gpu_impl.cuh"
 #include "lfc_gpu.cuh"
+#include <complex>
 #include <cstdint>
 #include <stdexcept>
 
@@ -246,6 +247,168 @@ void LFCGpu::construct_density_x(
     case py::dtype::num_of<double>():
         lfc_gpu_impl::launch_construct_density_x<double>(
             *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end);
+        break;
+    default:
+        throw std::runtime_error("Unsupported dtype");
+    }
+}
+
+void LFCGpu::calculate_force_contribution(
+    const gpaw::PyDeviceArray& vt_G,
+    const gpaw::PyDeviceArray& rhoT_MM,
+    gpaw::PyDeviceArray& out_F_vM,
+    int64_t mu_start,
+    int64_t mu_end,
+    std::uintptr_t stream) const
+{
+    if (!vt_G.c_contiguous || vt_G.ndim() != 3)
+    {
+        throw std::invalid_argument("vt_G must be 3D and C-contiguous");
+    }
+    if (!rhoT_MM.c_contiguous || rhoT_MM.ndim() != 2)
+    {
+        throw std::invalid_argument("rhoT_MM must be 2D and C-contiguous");
+    }
+    if (!out_F_vM.c_contiguous || out_F_vM.ndim() != 2 || out_F_vM.shape[0] != 3)
+    {
+        throw std::invalid_argument("out_F_vM must be 2D (3, Mloc) and C-contiguous");
+    }
+    if (!vt_G.dtype.is(rhoT_MM.dtype) || !vt_G.dtype.is(out_F_vM.dtype))
+    {
+        throw std::invalid_argument("dtype mismatch in calculate_force_contribution");
+    }
+    const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
+    const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
+    const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
+    if (vt_G.shape[0] != nx || vt_G.shape[1] != ny || vt_G.shape[2] != nz)
+    {
+        throw std::invalid_argument("vt_G grid shape does not match LFCGpu grid");
+    }
+    if (mu_start < 0 || mu_end < mu_start)
+    {
+        throw std::invalid_argument("Invalid mu_start / mu_end range");
+    }
+    const int64_t mu_loc = mu_end - mu_start;
+    if (rhoT_MM.shape[0] < mu_loc || out_F_vM.shape[1] < mu_loc)
+    {
+        throw std::invalid_argument("rhoT_MM / out_F_vM orbital dimension smaller than mu_end - mu_start");
+    }
+    if (mu_loc > 0 && rhoT_MM.shape[1] < phi_data.max_mu)
+    {
+        throw std::invalid_argument("rhoT_MM column dimension smaller than max_mu");
+    }
+    if (spline_pool->get_device_deriv_splines() == nullptr)
+    {
+        throw std::runtime_error("Device derivative splines are not initialized");
+    }
+    const int64_t threads_per_block =
+        static_cast<int64_t>(block_data.block_shape.x) *
+        static_cast<int64_t>(block_data.block_shape.y) *
+        static_cast<int64_t>(block_data.block_shape.z);
+#ifdef GPAW_CUDA
+    constexpr int64_t warp_sz = 32;
+#else
+    constexpr int64_t warp_sz = 64;
+#endif
+    if (threads_per_block <= 0 ||
+        (threads_per_block % warp_sz) != 0 ||
+        (threads_per_block / warp_sz) > kernel_utils::MAX_WARPS_PER_BLOCK)
+    {
+        throw std::invalid_argument(
+            "LFCGpu block_shape must be a non-empty multiple of warpSize for force reduction");
+    }
+
+    const py::dtype dtype = vt_G.dtype;
+    switch (dtype.normalized_num())
+    {
+    case py::dtype::num_of<float>():
+        lfc_gpu_impl::launch_calculate_force_contribution<float>(
+            *this, vt_G, rhoT_MM, out_F_vM, mu_start, mu_end, stream);
+        break;
+    case py::dtype::num_of<double>():
+        lfc_gpu_impl::launch_calculate_force_contribution<double>(
+            *this, vt_G, rhoT_MM, out_F_vM, mu_start, mu_end, stream);
+        break;
+    default:
+        throw std::runtime_error("Unsupported dtype");
+    }
+}
+
+void LFCGpu::lcao_to_grid(
+    const gpaw::PyDeviceArray& C_nM,
+    gpaw::PyDeviceArray& psit_nG,
+    const gpaw::PyDeviceArray* conjphase_i,
+    std::uintptr_t stream) const
+{
+    if (!C_nM.c_contiguous || C_nM.ndim() != 2)
+    {
+        throw std::invalid_argument("C_nM must be 2D and C-contiguous");
+    }
+    if (!psit_nG.c_contiguous || psit_nG.ndim() != 4)
+    {
+        throw std::invalid_argument("psit_nG must be 4D and C-contiguous");
+    }
+    if (!C_nM.dtype.is(psit_nG.dtype))
+    {
+        throw std::invalid_argument("dtype mismatch: C_nM and psit_nG must have same dtype");
+    }
+    if (C_nM.shape[0] != psit_nG.shape[0])
+    {
+        throw std::invalid_argument("Batch size mismatch between C_nM and psit_nG");
+    }
+    const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
+    const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
+    const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
+    if (psit_nG.shape[1] != nx || psit_nG.shape[2] != ny || psit_nG.shape[3] != nz)
+    {
+        throw std::invalid_argument("psit_nG grid shape does not match LFCGpu grid");
+    }
+    if (C_nM.shape[0] > 0 && C_nM.shape[1] < phi_data.max_mu)
+    {
+        throw std::invalid_argument("C_nM orbital dimension smaller than max_mu");
+    }
+    const bool has_phase = (conjphase_i != nullptr && conjphase_i->shape[0] > 0);
+    if (conjphase_i != nullptr)
+    {
+        if (!conjphase_i->c_contiguous || conjphase_i->ndim() != 1)
+        {
+            throw std::invalid_argument("conjphase_i must be 1D and C-contiguous");
+        }
+        if (has_phase)
+        {
+            if (conjphase_i->shape[0] < phi_data.num_phi)
+            {
+                throw std::invalid_argument("conjphase_i length smaller than num_phi");
+            }
+            if (!conjphase_i->dtype.is(C_nM.dtype))
+            {
+                throw std::invalid_argument("conjphase_i dtype must match C_nM dtype");
+            }
+        }
+    }
+
+    const py::dtype dtype = C_nM.dtype;
+    switch (dtype.normalized_num())
+    {
+    case py::dtype::num_of<float>():
+        if (has_phase)
+        {
+            throw std::invalid_argument("Real lcao_to_grid does not accept complex phases");
+        }
+        lfc_gpu_impl::launch_lcao_to_grid_real<float>(*this, C_nM, psit_nG, stream);
+        break;
+    case py::dtype::num_of<double>():
+        if (has_phase)
+        {
+            throw std::invalid_argument("Real lcao_to_grid does not accept complex phases");
+        }
+        lfc_gpu_impl::launch_lcao_to_grid_real<double>(*this, C_nM, psit_nG, stream);
+        break;
+    case py::dtype::num_of<std::complex<float>>():
+        lfc_gpu_impl::launch_lcao_to_grid_complex<float>(*this, C_nM, psit_nG, conjphase_i, stream);
+        break;
+    case py::dtype::num_of<std::complex<double>>():
+        lfc_gpu_impl::launch_lcao_to_grid_complex<double>(*this, C_nM, psit_nG, conjphase_i, stream);
         break;
     default:
         throw std::runtime_error("Unsupported dtype");

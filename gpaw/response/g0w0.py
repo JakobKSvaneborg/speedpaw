@@ -218,6 +218,9 @@ class G0W0Outputs:
         return results
 
 
+_ICELL_CACHE: dict[bytes, np.ndarray] = {}
+
+
 class QSymmetryOp:
     def __init__(self, symno, U_cc, sign):
         self.symno = symno
@@ -231,10 +234,17 @@ class QSymmetryOp:
         d_c = self.apply(q_c) - Q_c
         assert np.allclose(d_c.round(), d_c)
 
-    def get_M_vv(self, cell_cv):
-        # We'll be inverting these cells a lot.
-        # Should have an object with the cell and its inverse which does this.
-        return cell_cv.T @ self.U_cc.T @ np.linalg.inv(cell_cv).T
+    def get_M_vv(self, cell_cv, icell_cv=None):
+        if icell_cv is None:
+            cell_arr = np.ascontiguousarray(cell_cv, dtype=float)
+            key = cell_arr.tobytes()
+            icell_cv = _ICELL_CACHE.get(key)
+            if icell_cv is None:
+                icell_cv = np.linalg.inv(cell_arr).T
+                if len(_ICELL_CACHE) >= 32:
+                    _ICELL_CACHE.pop(next(iter(_ICELL_CACHE)))
+                _ICELL_CACHE[key] = icell_cv
+        return cell_cv.T @ self.U_cc.T @ icell_cv
 
     @classmethod
     def get_symops(cls, qd, iq, q_c):
@@ -285,7 +295,7 @@ class QSymmetryOp:
                                         coordinate_transformation=self.apply)
 
         qG_Gv = qpd.get_reciprocal_vectors(add_q=True)
-        M_vv = self.get_M_vv(qpd.gd.cell_cv)
+        M_vv = self.get_M_vv(qpd.gd.cell_cv, icell_cv=qpd.gd.icell_cv)
         mypawcorr = pawcorr.remap_by_symop(self, qG_Gv, M_vv)
 
         return mypawcorr, Q_G
@@ -1229,11 +1239,12 @@ class G0W0Calculator:
                                      f'larger number of bands ({m2})'
                                      f' than there are bands '
                                      f'({self.nbands}).')
+            is_final = (ie == len(self.ecut_e) - 1)
             qpdi, Wdict, blocks1d, pawcorr = self.calculate_w(
                 chi0calc, q_c, chi0,
-                m1, m2, ecut, iq)
+                m1, m2, ecut, iq, is_final=is_final)
             m1 = m2
-            if ie == len(self.ecut_e) - 1:
+            if is_final:
                 chi0 = None
 
             self.context.timer.stop('W')
@@ -1243,7 +1254,9 @@ class G0W0Calculator:
                     self.wcalc.qd, iq, q_c)):
                 mypawcorr = (
                     pawcorr.remap_by_symop(
-                        symop, qG_Gv, symop.get_M_vv(qpdi.gd.cell_cv))
+                        symop, qG_Gv,
+                        symop.get_M_vv(
+                            qpdi.gd.cell_cv, icell_cv=qpdi.gd.icell_cv))
                     if pawcorr is not None else None)
 
                 for (progress, kpt1, kpt2)\
@@ -1277,12 +1290,14 @@ class G0W0Calculator:
     @timer('calculate_w')
     def calculate_w(self, chi0calc, q_c, chi0,
                     m1, m2, ecut,
-                    iq):
+                    iq, *, is_final: bool = False):
         """Calculates the screened potential for a specified q-point."""
 
         chi0calc.chi0_body_calc.print_info(chi0.qpd)
+        keep_wGG = (is_final and ecut == chi0.qpd.ecut)
         chi0calc.update_chi0(chi0, m1=m1, m2=m2,
-                             spins=range(self.wcalc.gs.nspins))
+                             spins=range(self.wcalc.gs.nspins),
+                             keep_wGG=keep_wGG)
 
         Wdict = {}
 
@@ -1293,18 +1308,23 @@ class G0W0Calculator:
             rqpd = chi0.qpd.copy_with(ecut=ecut)  # reduced qpd
             rchi0 = chi0.copy_with_reduced_pd(rqpd)
 
-        for fxc_mode in self.fxc_modes:
-            Wdict[fxc_mode] = self.wcalc.get_HW_model(rchi0,
-                                                      fxc_mode=fxc_mode)
-            if (chi0calc.chi0_body_calc.pawcorr is not None and
-                    rqpd.ecut < chi0.qpd.ecut):
-                pw_map = PWMapping(rqpd, chi0.qpd)
+        try:
+            for fxc_mode in self.fxc_modes:
+                Wdict[fxc_mode] = self.wcalc.get_HW_model(
+                    rchi0, fxc_mode=fxc_mode)
+                if (chi0calc.chi0_body_calc.pawcorr is not None and
+                        rqpd.ecut < chi0.qpd.ecut):
+                    pw_map = PWMapping(rqpd, chi0.qpd)
 
-                """This is extremely bad behaviour! G0W0Calculator
-                   should not change properties on the
-                   Chi0BodyCalculator! Change in the future! XXX"""
-                chi0calc.chi0_body_calc.pawcorr = \
-                    chi0calc.chi0_body_calc.pawcorr.reduce_ecut(pw_map.G2_G1)
+                    """This is extremely bad behaviour! G0W0Calculator
+                       should not change properties on the
+                       Chi0BodyCalculator! Change in the future! XXX"""
+                    chi0calc.chi0_body_calc.pawcorr = \
+                        chi0calc.chi0_body_calc.pawcorr.reduce_ecut(
+                            pw_map.G2_G1)
+        finally:
+            if hasattr(rchi0.body, '_pre_sym_wGG'):
+                rchi0.body._pre_sym_wGG = None
         del rchi0
 
         # Create a blocks1d for the reduced plane-wave description
