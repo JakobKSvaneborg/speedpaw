@@ -123,6 +123,8 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
 
     int blocks = 1;
     operator_alloc_buffers(self, blocks);
+    if (operator_has_last && operator_last_stream != 0)
+        gpuStreamWaitEvent(0, operator_event[2], 0);
 
     int boundary = 0;
     if (bc->sendproc[0][0] != DO_NOTHING)
@@ -190,6 +192,9 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
         gpuStreamWaitEvent(0, operator_event[1], 0);
         gpuStreamSynchronize(operator_stream[0]);
     }
+    gpuEventRecord(operator_event[2], 0);
+    operator_last_stream = 0;
+    operator_has_last = 1;
 }
 
 /*

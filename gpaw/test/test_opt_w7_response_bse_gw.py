@@ -531,9 +531,10 @@ def test_w7_haydock_bse_nc1_parity_and_q0corr(in_tmp_dir, mpi):
 
 
 def test_w7_as_np_cpupy_unwrap_and_ifft_cache_stride1_ibz_lru(gpw_files):
-    """Verify as_np unwraps cpupy arrays and stride=1 cache avoids waste."""
+    """Verify as_np, _ScaledArrayProxy, and stride=1 cache."""
     from gpaw.gpu import as_np
     from gpaw.gpu.cpupy import asarray as cpupy_asarray
+    from gpaw.new.backwards_compatibility import _ScaledArrayProxy
 
     rng = np.random.default_rng(707)
     arr = rng.normal(size=(4, 5)) + 1j * rng.normal(size=(4, 5))
@@ -541,6 +542,14 @@ def test_w7_as_np_cpupy_unwrap_and_ifft_cache_stride1_ibz_lru(gpw_files):
     out = as_np(cp_arr)
     assert type(out) is np.ndarray
     assert np.allclose(out, arr, atol=1e-15)
+
+    scaled = _ScaledArrayProxy(cp_arr, 2.5)
+    sub = scaled[1:3]
+    full = np.asarray(scaled)
+    assert type(sub) is np.ndarray
+    assert type(full) is np.ndarray
+    assert np.allclose(sub, arr[1:3] * 2.5, atol=1e-15)
+    assert np.allclose(full, arr * 2.5, atol=1e-15)
 
     gs = ResponseGroundStateAdapter.from_gpw_file(
         gpw_files['si_pw'], lazy=True)
