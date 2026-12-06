@@ -13,6 +13,7 @@ PyObject* scal_gpu(PyObject *self, PyObject *args);
 PyObject* multi_scal_gpu(PyObject *self, PyObject *args);
 PyObject* mmm_gpu(PyObject *self, PyObject *args);
 PyObject* gemm_gpu(PyObject *self, PyObject *args);
+PyObject* trmm_gpu(PyObject *self, PyObject *args);
 PyObject* gemv_gpu(PyObject *self, PyObject *args);
 PyObject* rk_gpu(PyObject *self, PyObject *args);
 PyObject* axpy_gpu(PyObject *self, PyObject *args);

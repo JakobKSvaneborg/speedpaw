@@ -8,8 +8,8 @@ from weakref import WeakKeyDictionary
 import numpy as np
 
 from gpaw.gpu import as_np, cpupy, cupy as cp, cupy_is_fake
-from gpaw.new.xc.gga_xc_batch import (GGAXCCorrection, _radial_derivative,
-                                      _radial_derivative_backward)
+from gpaw.new.xc.gga_xc_batch import (GGAXCCorrection, _lease_gga_scratch,
+                                      _matmul_out)
 
 _TAU_TABLE_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -77,113 +77,57 @@ class MGGAXCCorrection(GGAXCCorrection):
         return partial(_evaluate_mgga_gpu_via_cpu, kernel)
 
     def _eval_grid_mgga(self, D_saLq, radial_qg, radial_gq, core_sg,
-                        tau_p_ng, tau_ng_p, tauc0_g):
-        xp = self.xp
-        saLg = D_saLq @ radial_qg
-        saLg[:, :, 0, :] += core_sg[:, None, :]
-
-        nspins, natoms, _, nradial = saLg.shape
-        nangular = self.angular_nL.shape[0]
-        ncart = self.angular_gradient_nLv.shape[2]
-
-        density_sang = self.angular_nL @ saLg
-        derivative_saLg = _radial_derivative(saLg, self.radial_spacing_g, xp)
-        radial_sang = self.angular_nL @ derivative_saLg
-        tangent_sanvg = (self.ang_grad_nV_L @ saLg).reshape(
-            (nspins, natoms, nangular, ncart, nradial))
-
-        inv_r2_g = self.inverse_radius2_g
-        if not self.spinpol:
-            tangent2_sang = (tangent_sanvg * tangent_sanvg).sum(axis=-2)
-            sigma_xang = (radial_sang * radial_sang +
-                          tangent2_sang * inv_r2_g)
-        else:
-            r_a, r_b = radial_sang[0], radial_sang[1]
-            t_a, t_b = tangent_sanvg[0], tangent_sanvg[1]
-            sigma_aa = r_a * r_a + (t_a * t_a).sum(axis=-2) * inv_r2_g
-            sigma_ab = r_a * r_b + (t_a * t_b).sum(axis=-2) * inv_r2_g
-            sigma_bb = r_b * r_b + (t_b * t_b).sum(axis=-2) * inv_r2_g
-            sigma_xang = xp.stack((sigma_aa, sigma_ab, sigma_bb), axis=0)
-
-        tau_sang = (
-            (self.density_sap @ tau_p_ng).reshape(
-                (nspins, natoms, nangular, nradial)) +
-            tauc0_g[None, None, None, :])
-
-        density_sx = density_sang.reshape((nspins, -1))
-        sigma_xr = sigma_xang.reshape((sigma_xang.shape[0], -1))
-        tau_sx = tau_sang.reshape((nspins, -1))
-        potential_sx = xp.zeros_like(density_sx)
-        sigma_derivative_xr = xp.zeros_like(sigma_xr)
-        tau_derivative_sx = xp.zeros_like(tau_sx)
-        energy_r = xp.zeros(density_sx.shape[1:], density_sang.dtype)
-
-        self.evaluate_xc(density_sx, potential_sx, energy_r,
-                         sigma_xr, sigma_derivative_xr,
-                         tau_sx, tau_derivative_sx)
-
-        energy_ang = energy_r.reshape((natoms, nangular, nradial))
-        energy_a = (energy_ang * self.quadrature_ng).sum(axis=(-2, -1))
-
-        quad = self.quadrature_ng[None, None, :, :]
-        d_density_sang = potential_sx.reshape(density_sang.shape) * quad
-        d_sigma_xang = sigma_derivative_xr.reshape(sigma_xang.shape) * quad
-        d_tau_sang = tau_derivative_sx.reshape(tau_sang.shape) * quad
-
-        if not self.spinpol:
-            d_radial_sang = 2.0 * d_sigma_xang * radial_sang
-            d_tangent_sanvg = (
-                (2.0 * d_sigma_xang * inv_r2_g)[:, :, :, None, :] *
-                tangent_sanvg)
-        else:
-            d_aa = d_sigma_xang[0]
-            d_ab = d_sigma_xang[1]
-            d_bb = d_sigma_xang[2]
-            d_radial_sang = xp.empty_like(radial_sang)
-            d_radial_sang[0] = 2.0 * d_aa * r_a + d_ab * r_b
-            d_radial_sang[1] = 2.0 * d_bb * r_b + d_ab * r_a
-
-            d_aa_r2 = (d_aa * inv_r2_g)[:, :, None, :]
-            d_ab_r2 = (d_ab * inv_r2_g)[:, :, None, :]
-            d_bb_r2 = (d_bb * inv_r2_g)[:, :, None, :]
-            d_tangent_sanvg = xp.empty_like(tangent_sanvg)
-            d_tangent_sanvg[0] = 2.0 * d_aa_r2 * t_a + d_ab_r2 * t_b
-            d_tangent_sanvg[1] = 2.0 * d_bb_r2 * t_b + d_ab_r2 * t_a
-
-        d_saLg = self.angular_Ln @ d_density_sang
-        d_saLg += self.ang_grad_L_nV @ d_tangent_sanvg.reshape(
-            (nspins, natoms, nangular * ncart, nradial))
-        d_derivative_saLg = self.angular_Ln @ d_radial_sang
-        _radial_derivative_backward(
-            d_derivative_saLg, self.radial_spacing_g, d_saLg)
-        d_D_saLq = d_saLg @ radial_gq
-        d_tau_sap = (
-            d_tau_sang.reshape((nspins, natoms, nangular * nradial)) @
-            tau_ng_p)
-        return energy_a, d_D_saLq, d_tau_sap
+                        tau_p_ng, tau_ng_p, tauc0_g,
+                        out_energy_a=None, out_d_D_saLq=None,
+                        out_d_tau_sap=None, scratch=None):
+        return self._eval_grid_impl(
+            D_saLq, radial_qg, radial_gq, core_sg,
+            tau_p_ng=tau_p_ng, tau_ng_p=tau_ng_p, tauc0_g=tauc0_g,
+            out_energy_a=out_energy_a, out_d_D_saLq=out_d_D_saLq,
+            out_d_tau_sap=out_d_tau_sap, scratch=scratch)
 
     def evaluate(self):
         if self.setup.xc_correction is None:
             return super(GGAXCCorrection, self).evaluate()
 
-        nspins, natoms, _ = self.density_sap.shape
+        xp = self.xp
+        nspins, natoms, np_packed = self.density_sap.shape
         _, nradial_q, nangular_L = self.basis_pqL.shape
-        D_saLq = (self.density_sap @ self.basis_p_Lq).reshape(
-            (nspins, natoms, nangular_L, nradial_q))
+        nangular = self.angular_nL.shape[0]
+        nradial = self.ae_radial_qg.shape[1]
+        ncart = self.angular_gradient_nLv.shape[2]
+        with _lease_gga_scratch(
+                xp, nspins, natoms, nangular, nangular_L, nradial, nradial_q,
+                ncart, np_packed) as scratch:
+            D_saLq = scratch['D_saLq']
+            _matmul_out(
+                xp, self.density_sap, self.basis_p_Lq,
+                D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)))
 
-        ae_energy_a, d_D_ae, d_tau_ae = self._eval_grid_mgga(
-            D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
-            self.ae_tau_p_ng, self.ae_tau_ng_p, self.tauc0_g)
-        ps_energy_a, d_D_ps, d_tau_ps = self._eval_grid_mgga(
-            D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
-            self.nct0_sg, self.ps_tau_p_ng, self.ps_tau_ng_p, self.tauct0_g)
+            ae_energy_a, d_D_ae, d_tau_ae = self._eval_grid_mgga(
+                D_saLq, self.ae_radial_qg, self.ae_radial_gq, self.nc0_sg,
+                self.ae_tau_p_ng, self.ae_tau_ng_p, self.tauc0_g,
+                out_energy_a=scratch['energy_ae'],
+                out_d_D_saLq=scratch['d_D_ae'],
+                out_d_tau_sap=scratch['d_tau_ae'],
+                scratch=scratch)
+            ps_energy_a, d_D_ps, d_tau_ps = self._eval_grid_mgga(
+                D_saLq, self.pseudo_radial_qg, self.pseudo_radial_gq,
+                self.nct0_sg, self.ps_tau_p_ng, self.ps_tau_ng_p,
+                self.tauct0_g,
+                out_energy_a=scratch['energy_ps'],
+                out_d_D_saLq=scratch['d_D_ps'],
+                out_d_tau_sap=scratch['d_tau_ps'],
+                scratch=scratch)
 
-        energy_a = ae_energy_a - ps_energy_a - self.reference_energy
-        d_D_saLq = d_D_ae - d_D_ps
-        self.gradient_sap[:] = (
-            d_D_saLq.reshape((nspins, natoms, nangular_L * nradial_q)) @
-            self.basis_Lq_p) + (d_tau_ae - d_tau_ps)
-        return energy_a, self.gradient_sap
+            energy_a = ae_energy_a - ps_energy_a - self.reference_energy
+            d_D_ae -= d_D_ps
+            d_tau_ae -= d_tau_ps
+            _matmul_out(
+                xp, d_D_ae.reshape((nspins, natoms, nangular_L * nradial_q)),
+                self.basis_Lq_p, self.gradient_sap)
+            self.gradient_sap += d_tau_ae
+            return energy_a, self.gradient_sap
 
 
 def _evaluate_mgga_cpu(kernel,

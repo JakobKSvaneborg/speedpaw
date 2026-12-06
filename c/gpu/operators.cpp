@@ -43,6 +43,8 @@ void operator_alloc_buffers(OperatorObject *self, int blocks)
     size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2] * blocks;
 
     if (ng2 > operator_buf_size) {
+        if (operator_has_last)
+            gpuEventSynchronize(operator_event[2]);
         gpuFree(operator_buf_gpu);
         gpuCheckLastError();
         gpuMalloc(&operator_buf_gpu, sizeof(double) * ng2);
@@ -111,7 +113,8 @@ void operator_dealloc_gpu(int force)
  */
 static void _operator_relax_gpu(OperatorObject* self, int relax_method,
                                 double *fun, const double *src,
-                                int nrelax, double w)
+                                int nrelax, double w,
+                                gpuStream_t caller_stream)
 {
     boundary_conditions* bc = self->bc;
 
@@ -123,8 +126,8 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
 
     int blocks = 1;
     operator_alloc_buffers(self, blocks);
-    if (operator_has_last && operator_last_stream != 0)
-        gpuStreamWaitEvent(0, operator_event[2], 0);
+    if (operator_has_last && operator_last_stream != caller_stream)
+        gpuStreamWaitEvent(caller_stream, operator_event[2], 0);
 
     int boundary = 0;
     if (bc->sendproc[0][0] != DO_NOTHING)
@@ -151,7 +154,7 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
     }
     gpu_overlap &= (nsendrecvs > GPU_OVERLAP_SIZE);
     if (gpu_overlap)
-        gpuEventRecord(operator_event[1], 0);
+        gpuEventRecord(operator_event[1], caller_stream);
 
     for (int n=0; n < nrelax; n++ ) {
         if (gpu_overlap) {
@@ -177,23 +180,24 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
             gpuEventRecord(operator_event[1], operator_stream[1]);
         } else {
             bc_unpack_paste_gpu(bc, fun, operator_buf_gpu, recvreq,
-                                0, 1);
+                                caller_stream, 1);
             for (int i=0; i < 3; i++) {
                 bc_unpack_gpu(bc, operator_buf_gpu, i,
-                              recvreq, sendreq[i], ph + 2 * i, 0, 1);
+                              recvreq, sendreq[i], ph + 2 * i, caller_stream, 1);
             }
             bmgs_relax_gpu(relax_method, &self->stencil_gpu,
                            operator_buf_gpu, fun, src, w,
-                           GPAW_BOUNDARY_NORMAL, 0);
+                           GPAW_BOUNDARY_NORMAL, caller_stream);
         }
     }
 
     if (gpu_overlap) {
-        gpuStreamWaitEvent(0, operator_event[1], 0);
-        gpuStreamSynchronize(operator_stream[0]);
+        gpuEventRecord(operator_event[0], operator_stream[0]);
+        gpuStreamWaitEvent(caller_stream, operator_event[0], 0);
+        gpuStreamWaitEvent(caller_stream, operator_event[1], 0);
     }
-    gpuEventRecord(operator_event[2], 0);
-    operator_last_stream = 0;
+    gpuEventRecord(operator_event[2], caller_stream);
+    operator_last_stream = caller_stream;
     operator_has_last = 1;
 }
 
@@ -207,6 +211,7 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
  *   source_gpu   -- pointer to device memory (GPUArray.gpudata)
  *   nrelax       -- number of iterations (int)
  *   w            -- weight (float)
+ *   stream       -- optional GPU stream pointer (defaults to 0)
  */
 PyObject* Operator_relax_gpu(OperatorObject* self, PyObject* args)
 {
@@ -215,15 +220,24 @@ PyObject* Operator_relax_gpu(OperatorObject* self, PyObject* args)
     void *source_gpu;
     double w = 1.0;
     int nrelax;
+    PyObject* stream_obj = Py_None;
 
-    if (!PyArg_ParseTuple(args, "inni|d", &relax_method, &func_gpu,
-                          &source_gpu, &nrelax, &w))
+    if (!PyArg_ParseTuple(args, "inni|dO", &relax_method, &func_gpu,
+                          &source_gpu, &nrelax, &w, &stream_obj))
         return NULL;
+
+    gpuStream_t caller_stream = 0;
+    if (stream_obj != NULL && stream_obj != Py_None) {
+        caller_stream = (gpuStream_t) PyLong_AsVoidPtr(stream_obj);
+        if (PyErr_Occurred())
+            return NULL;
+    }
 
     double *fun = (double*) func_gpu;
     const double *src = (double*) source_gpu;
 
-    _operator_relax_gpu(self, relax_method, fun, src, nrelax, w);
+    _operator_relax_gpu(self, relax_method, fun, src, nrelax, w,
+                        caller_stream);
 
     if (PyErr_Occurred())
         return NULL;
@@ -389,7 +403,6 @@ static void _operator_apply_gpu(OperatorObject *self,
         gpuEventRecord(operator_event[0], operator_stream[0]);
         gpuStreamWaitEvent(caller_stream, operator_event[0], 0);
         gpuStreamWaitEvent(caller_stream, operator_event[1], 0);
-        gpuStreamSynchronize(operator_stream[0]);
     }
     gpuEventRecord(operator_event[2], caller_stream);
     operator_last_stream = caller_stream;

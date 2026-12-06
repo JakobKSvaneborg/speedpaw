@@ -892,7 +892,7 @@ class Preconditioner:
         else:
             out_arr[:] = w
 
-    def _call_gpu_fp32(self, residuals, d0, phases):
+    def _call_gpu_fp32(self, residuals, d0, phases, *, aliased: bool = False):
         xp = self.xp
         st = self._gpu_fp32_state
         is_real = st['is_real']
@@ -1069,9 +1069,6 @@ class Preconditioner:
             pad1_i, plan_i1, st['comm1'], phases, is_real,
             phases_f32=phases_f32)
 
-        shares_fn = getattr(xp, 'shares_memory', None)
-        aliased = (d0 is residuals) or (
-            shares_fn is not None and bool(shares_fn(d0, residuals)))
         work_d0 = d0_buf if aliased else d0
         self._fp32_interpolate(
             pad1_i, work_d0, st['skip0_i1'], band_max=band_max, to_f64=True)
@@ -1104,10 +1101,14 @@ class Preconditioner:
 
         nb = len(residuals)  # number of bands
         nb0 = self.scratch0.shape[1]
+        shares_fn = getattr(self.xp, 'shares_memory', None)
         if nb > nb0:
             assert out is not None
+            aliased = (out is residuals) or (
+                shares_fn is not None and bool(shares_fn(out, residuals)))
+            src_all = residuals.copy() if aliased else residuals
             for n1 in range(0, nb, nb0):
-                self(residuals[n1:n1 + nb0], kpt, out=out[n1:n1 + nb0],
+                self(src_all[n1:n1 + nb0], kpt, out=out[n1:n1 + nb0],
                      phases=phases)
             return out
 
@@ -1115,7 +1116,6 @@ class Preconditioner:
         d0_buf = self.scratch0[0, :nb]
         q0 = self.scratch0[1, :nb]
         d0 = d0_buf if out is None else out
-        shares_fn = getattr(self.xp, 'shares_memory', None)
         aliased = (d0 is residuals) or (
             shares_fn is not None and bool(shares_fn(d0, residuals)))
         if (self.use_c_precond and self.xp is np and self._c_args is not None
@@ -1140,7 +1140,8 @@ class Preconditioner:
                 and residuals.dtype == self.scratch0.dtype
                 and d0.dtype == residuals.dtype
                 and d0.dtype in (np.float64, np.complex128)):
-            return self._call_gpu_fp32(residuals, d0, phases)
+            src_r = residuals.copy() if aliased else residuals
+            return self._call_gpu_fp32(src_r, d0, phases, aliased=False)
 
         d0_buf, q0, r1, d1, q1, r2, d2, q2 = self._get_scratch_views(nb)
         self.restrictor0(residuals, r1, phases)

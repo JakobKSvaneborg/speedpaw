@@ -16,7 +16,8 @@ from gpaw.core.matrix import root_invcholesky
 from gpaw.core.plane_waves import PWArray
 from gpaw.core.uniform_grid import UGArray, UGDesc
 from gpaw.fftw import get_efficient_fft_size
-from gpaw.gpu import XP, as_np, cupy_is_fake
+from gpaw.gpu import XP, as_np, cupy as cp, cupy_is_fake, is_hip
+import gpaw.cgpaw as cgpaw
 from gpaw.mpi import MPIComm, receive, send, serial_comm
 from gpaw.new import prod, trace, zips
 from gpaw.new.potential import Potential
@@ -28,6 +29,82 @@ from gpaw.utilities import as_complex_dtype, as_real_dtype
 _P_WORK_MAX_ENTRIES = 2
 _P_WORK_MAX_BYTES = 256 * 1024 * 1024
 _P_work_cache: OrderedDict[tuple, list[AtomArrays]] = OrderedDict()
+
+_HOST_ONE_F64 = np.ones(1, dtype=np.float64)
+_HOST_ONE_C128 = np.ones(1, dtype=np.complex128)
+
+
+def _get_gpu_trmm(dtype):
+    """Return TRMM dispatcher tuple if native/cuBLAS GPU trmm is usable."""
+    if cupy_is_fake or dtype not in (np.float64, np.complex128):
+        return None
+    itemsize = 8 if dtype == np.float64 else 16
+    trmm_gpu = getattr(cgpaw, 'trmm_gpu', None)
+    if trmm_gpu is not None:
+        return ('cgpaw', trmm_gpu, itemsize)
+    cuda_mod = getattr(cp, 'cuda', None)
+    cublas = getattr(cuda_mod, 'cublas', None)
+    if cublas is None:
+        return None
+    fn_name = 'dtrmm' if dtype == np.float64 else 'ztrmm'
+    trmm_fn = getattr(cublas, fn_name, None)
+    if trmm_fn is None:
+        return None
+    one = _HOST_ONE_F64 if dtype == np.float64 else _HOST_ONE_C128
+    return ('cublas', cublas, trmm_fn, one)
+
+
+def _gpu_trmm_left(trmm_info, L_mat, B_mat, C_mat=None) -> None:
+    """Compute C_mat = L_mat @ B_mat on GPU via native or cuBLAS dtrmm/ztrmm.
+
+    L_mat is row-major lower-triangular (nb, nb); B_mat and C_mat are
+    row-major (nb, ncols) C-contiguous arrays.  C_mat may alias B_mat
+    when in-place CUDA execution is requested.
+    """
+    nb, ncols = B_mat.shape
+    if nb <= 0 or ncols <= 0:
+        return
+    if C_mat is None:
+        C_mat = B_mat
+    if trmm_info[0] == 'cgpaw':
+        _, trmm_gpu, itemsize = trmm_info
+        stream_ptr = None
+        try:
+            stream_ptr = int(cp.cuda.get_current_stream().ptr)
+        except Exception:
+            stream_ptr = None
+        trmm_gpu(
+            ncols, nb,
+            L_mat.data.ptr, nb,
+            B_mat.data.ptr, ncols,
+            C_mat.data.ptr, ncols,
+            'R', 'U', 'N', 'N',
+            itemsize, stream_ptr)
+        return
+
+    _, cublas, trmm_fn, one = trmm_info
+    handle = cp.cuda.device.get_cublas_handle()
+    orig_mode = cublas.getPointerMode(handle)
+    cublas.setPointerMode(handle, cublas.CUBLAS_POINTER_MODE_HOST)
+    try:
+        trmm_fn(
+            handle,
+            cublas.CUBLAS_SIDE_RIGHT,
+            cublas.CUBLAS_FILL_MODE_UPPER,
+            cublas.CUBLAS_OP_N,
+            cublas.CUBLAS_DIAG_NON_UNIT,
+            ncols,
+            nb,
+            one.ctypes.data,
+            L_mat.data.ptr,
+            nb,
+            B_mat.data.ptr,
+            ncols,
+            C_mat.data.ptr,
+            ncols,
+        )
+    finally:
+        cublas.setPointerMode(handle, orig_mode)
 
 
 def _p_work_device_and_stream(xp, data) -> tuple[int, int]:
@@ -337,6 +414,10 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                 domain_comm.broadcast(S.data, 0)
             # S now contains L^*
 
+            gpu_trmm = (_get_gpu_trmm(S.data.dtype)
+                        if (psit_nX.comm.size == 1 and self.xp is cp and
+                            S.data.flags.c_contiguous)
+                        else None)
             trmm = (dtrmm if S.data.dtype == np.float64
                     else (ztrmm if S.data.dtype == np.complex128 else None))
             if (psit_nX.comm.size == 1 and self.xp is np and
@@ -358,6 +439,53 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                     if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
                         trmm(1.0, S.data.T, P_mat.T, side=1, lower=0,
                              trans_a=0, diag=0, overwrite_b=1)
+                elif P_ani.data.size > 0:
+                    S.multiply(P_ani, out=P2_ani)
+                    P_ani.data[:] = P2_ani.data
+            elif gpu_trmm is not None:
+                psit_mat = psit_nX.matrix.data
+                if (psit_mat.dtype == S.data.dtype and
+                        psit_mat.flags.c_contiguous):
+                    if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
+                        if psit2_nX is not None and psit2_nX is not psit_nX:
+                            psit2_mat = psit2_nX.matrix.data
+                            if (psit2_mat.dtype == psit_mat.dtype and
+                                    psit2_mat.shape == psit_mat.shape and
+                                    psit2_mat.flags.c_contiguous):
+                                _gpu_trmm_left(gpu_trmm,
+                                               S.data, psit_mat, psit2_mat)
+                                psit_nX.data[:] = psit2_nX.data
+                            else:
+                                S.multiply(psit_nX, out=psit2_nX)
+                                psit_nX.data[:] = psit2_nX.data
+                        elif not is_hip:
+                            _gpu_trmm_left(gpu_trmm,
+                                           S.data, psit_mat, psit_mat)
+                        else:
+                            psit2_nX = psit_nX.new()
+                            _gpu_trmm_left(gpu_trmm,
+                                           S.data, psit_mat,
+                                           psit2_nX.matrix.data)
+                            psit_nX.data[:] = psit2_nX.data
+                else:
+                    if psit2_nX is None:
+                        psit2_nX = psit_nX.new()
+                    S.multiply(psit_nX, out=psit2_nX)
+                    psit_nX.data[:] = psit2_nX.data
+
+                P_mat = P_ani.matrix.data
+                if P_mat.dtype == S.data.dtype and P_mat.flags.c_contiguous:
+                    if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
+                        P2_mat = P2_ani.matrix.data
+                        if (P2_mat.dtype == P_mat.dtype and
+                                P2_mat.shape == P_mat.shape and
+                                P2_mat.flags.c_contiguous):
+                            _gpu_trmm_left(gpu_trmm,
+                                           S.data, P_mat, P2_mat)
+                            P_ani.data[:] = P2_ani.data
+                        else:
+                            S.multiply(P_ani, out=P2_ani)
+                            P_ani.data[:] = P2_ani.data
                 elif P_ani.data.size > 0:
                     S.multiply(P_ani, out=P2_ani)
                     P_ani.data[:] = P2_ani.data
@@ -414,7 +542,8 @@ class PWFDWaveFunctions(WaveFunctions, XP):
 
     @trace
     def subspace_eigenvalues(self, H_nn,
-                             scalapack_params=(None, 1, 1, 0)):
+                             scalapack_params=(None, 1, 1, 0),
+                             broadcast: bool = True):
 
         psit_nX = self.psit_nX
         domain_comm = psit_nX.desc.comm
@@ -433,7 +562,7 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         H0_nn.complex_conjugate()
         # H.data[n, :] now contains the nth eigenvector and eps_n[n]
         # the nth eigenvalue
-        if domain_comm.size > 1:
+        if broadcast and domain_comm.size > 1:
             domain_comm.broadcast(H_nn.data, 0)
 
     @trace
@@ -463,7 +592,8 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                              scalapack_parameters=(None, 1, 1, 0),
                              nocc=None,
                              eigenvalues_only=False,
-                             calculate_energy=True):
+                             calculate_energy=True,
+                             linear_ht: bool = False):
         """
         If data_buffer is None, psit2_nX will be used as a buffer
         for the wave functions.
@@ -479,6 +609,12 @@ class PWFDWaveFunctions(WaveFunctions, XP):
           <𝜓 |p> ΔH  <p |𝜓>
             m  i   ij  j  n
         """
+        if (not self.orthonormalized and linear_ht and
+                nocc is None and not eigenvalues_only):
+            if self._subspace_diagonalize_fused(
+                    Ht, dH, psit2_nX, data_buffer,
+                    scalapack_parameters, calculate_energy):
+                return
 
         H_nn = self.build_hamiltonian(Ht, dH, psit2_nX,
                                       calculate_energy=calculate_energy)
@@ -491,6 +627,122 @@ class PWFDWaveFunctions(WaveFunctions, XP):
         if eigenvalues_only:
             return
         self.canonical_transformation(H_nn, psit2_nX, data_buffer)
+
+    def _subspace_diagonalize_fused(self,
+                                    Ht,
+                                    dH,
+                                    psit2_nX,
+                                    data_buffer,
+                                    scalapack_parameters,
+                                    calculate_energy) -> bool:
+        """Subspace diagonalize without intermediate wavefunction rotation.
+
+        Returns True on success, or False if S is not positive definite
+        or non-finite so the caller can fall back cleanly.
+        """
+        psit_nX = self.psit_nX
+        P_ani = self.P_ani
+        domain_comm = psit_nX.desc.comm
+        band_comm = psit_nX.comm
+
+        dS_aii = self.setups.get_overlap_corrections(
+            P_ani.layout.atomdist,
+            self.xp,
+            dtype=as_real_dtype(P_ani.data.dtype))
+
+        with self._acquire_P_work_ani(P_ani) as P2_ani:
+            S = psit_nX.matrix_elements(psit_nX, domain_sum=False, cc=True)
+            P_ani.block_diag_multiply(dS_aii, out_ani=P2_ani)
+            P_ani.matrix.multiply(
+                P2_ani, opb='C', symmetric=True, out=S, beta=1.0)
+
+            Ht_op = partial(Ht, out=psit2_nX, spin=self.spin,
+                            calculate_energy=calculate_energy)
+            H_nn = psit_nX.matrix_elements(psit_nX,
+                                           function=Ht_op,
+                                           domain_sum=False,
+                                           cc=True)
+            dH(P_ani, out_ani=P2_ani, spin=self.spin)
+            P_ani.matrix.multiply(P2_ani, opb='C', symmetric=True,
+                                  out=H_nn, beta=1.0)
+
+        if domain_comm.size > 1:
+            pack_bytes = int(S.data.nbytes) + int(H_nn.data.nbytes)
+            if (S.data.shape == H_nn.data.shape and
+                    S.data.dtype == H_nn.data.dtype and
+                    pack_bytes <= 64 * 1024 * 1024):
+                if S.data.size > 0:
+                    packed = self.xp.empty((2,) + S.data.shape,
+                                           dtype=S.data.dtype)
+                    packed[0] = S.data
+                    packed[1] = H_nn.data
+                    domain_comm.sum(packed, 0)
+                    if domain_comm.rank == 0:
+                        S.data[:] = packed[0]
+                        H_nn.data[:] = packed[1]
+            else:
+                domain_comm.sum(S.data, 0)
+                domain_comm.sum(H_nn.data, 0)
+
+        cp_linalg_err = getattr(getattr(cp, 'linalg', None),
+                                'LinAlgError', np.linalg.LinAlgError)
+        ok_arr = np.ones(1, dtype=int)
+        try:
+            root_invcholesky(S, domain_comm)
+        except (np.linalg.LinAlgError, cp_linalg_err,
+                RuntimeError, ValueError):
+            ok_arr[0] = 0
+        if ok_arr[0] == 1 and domain_comm.rank == 0:
+            if (S.data.size > 0 and
+                    not bool(as_np(self.xp.isfinite(S.data).all()))):
+                ok_arr[0] = 0
+            if band_comm.size > 1:
+                ok_arr[0] = int(band_comm.min_scalar(int(ok_arr[0])))
+        if domain_comm.size > 1:
+            domain_comm.broadcast(ok_arr, 0)
+
+        if ok_arr[0] == 0:
+            return False
+
+        trmm = (dtrmm if S.data.dtype == np.float64
+                else (ztrmm if S.data.dtype == np.complex128 else None))
+        use_cpu_trmm = (
+            band_comm.size == 1 and self.xp is np and
+            trmm is not None and
+            S.data.flags.c_contiguous and H_nn.data.flags.c_contiguous)
+
+        if domain_comm.rank == 0:
+            H_nn.tril2full()
+            if use_cpu_trmm:
+                if H_nn.data.shape[0] > 0:
+                    ta = 1 if S.data.dtype == np.float64 else 2
+                    trmm(1.0, S.data.T, H_nn.data.T, side=1, lower=0,
+                         trans_a=0, overwrite_b=1)
+                    trmm(1.0, S.data.T, H_nn.data.T, side=0, lower=0,
+                         trans_a=ta, overwrite_b=1)
+            else:
+                tmp_nn = S.multiply(H_nn)
+                tmp_nn.multiply(S, opb='C', out=H_nn)
+
+        self.subspace_eigenvalues(H_nn,
+                                  scalapack_params=scalapack_parameters,
+                                  broadcast=False)
+
+        if domain_comm.rank == 0:
+            if use_cpu_trmm:
+                if H_nn.data.shape[0] > 0:
+                    trmm(1.0, S.data.T, H_nn.data.T, side=0, lower=0,
+                         trans_a=0, overwrite_b=1)
+            else:
+                T_nn = H_nn.multiply(S)
+                H_nn.data[:] = T_nn.data
+
+        if domain_comm.size > 1:
+            domain_comm.broadcast(H_nn.data, 0)
+
+        self.canonical_transformation(H_nn, psit2_nX, data_buffer)
+        self.orthonormalized = True
+        return True
 
     def force_contribution(self,
                            potential: Potential) -> np.ndarray:

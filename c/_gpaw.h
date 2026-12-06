@@ -295,6 +295,7 @@ static PyMethodDef functions[] = {
     {"multi_scal_gpu", multi_scal_gpu, METH_VARARGS, 0},
     {"mmm_gpu", mmm_gpu, METH_VARARGS, 0},
     {"gemm_gpu", gemm_gpu, METH_VARARGS, 0},
+    {"trmm_gpu", trmm_gpu, METH_VARARGS, 0},
     {"gemv_gpu", gemv_gpu, METH_VARARGS, 0},
     {"axpy_gpu", axpy_gpu, METH_VARARGS, 0},
     {"multi_axpy_gpu", multi_axpy_gpu, METH_VARARGS, 0},

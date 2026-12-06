@@ -1473,9 +1473,10 @@ class PWHybridHamiltonian(PWHamiltonian):
         NR = int(np.prod(tmp_R.shape[-3:]))
         NG = pw.myshape[0]
         tmp_yG_buf = (xp.empty((min(B, N2), NG), complex)
-                      if calculate_energy else None)
+                      if (calculate_energy and NG > 0) else None)
         f2_n_xp = (xp.asarray(f2_n, dtype=float)
-                   if calculate_energy else None)
+                   if (calculate_energy and NG > 0) else None)
+        f2_is_np = isinstance(f2_n, np.ndarray)
         Q_G = pw.indices(grid_shape, gpu=(xp is not np))
         Q2_G = pw2.indices(grid_shape, gpu=(xp is not np))
 
@@ -1546,6 +1547,9 @@ class PWHybridHamiltonian(PWHamiltonian):
         has_bs = batch_plan.blocksize is not None
 
         e = 0.0
+        e_dev = (xp.zeros((), dtype=np.float64)
+                 if (calculate_energy and xp is not np and NG > 0) else None)
+        weight_dv = float(weight_k1) * pw.dv
         for c0 in range(0, N1_act, B1):
             c1 = min(c0 + B1, N1_act)
             nc = c1 - c0
@@ -1593,6 +1597,7 @@ class PWHybridHamiltonian(PWHamiltonian):
                 _ghat_forward(ghat_aLG, ghat_GA, Q_anL.data, rhot2_nG.data,
                               pw.dv, self.real, xp, beta=0.0)
                 ut1_conj = ut1_R if self.real else ut1_R.conj()
+                scale_e = float(f1) * weight_dv
                 for b1 in range(0, N2, B):
                     b2 = min(b1 + B, N2)
                     ny = b2 - b1
@@ -1604,25 +1609,26 @@ class PWHybridHamiltonian(PWHamiltonian):
                     a_yG = tmp_yQ.reshape((ny, -1))[:, Q_G]
                     rhot_yG = rhot2_nG.data[b1:b2]
                     rhot_yG += (1.0 / NR) * a_yG
-                    if not calculate_energy:
+                    if (not calculate_energy or NG == 0 or
+                            (f2_is_np and not np.any(f2_n[b1:b2]))):
                         rhot_yG *= v_G_xp
                     else:
                         assert tmp_yG_buf is not None and f2_n_xp is not None
                         tmp_yG = tmp_yG_buf[:ny]
                         tmp_yG[:] = rhot_yG
                         rhot_yG *= v_G_xp
-                        if NG == 0:
-                            e12_y = xp.zeros(ny, dtype=float)
+                        e12_y = (
+                            tmp_yG.view(float).reshape((ny, 1, 2 * NG))
+                            @ rhot_yG.view(float).reshape((ny, 2 * NG, 1))
+                        )[:, 0, 0]
+                        if self.real:
+                            e12_y *= 2.0
+                            e12_y -= (tmp_yG[:, 0] * rhot_yG[:, 0]).real
+                        e_tile = e12_y @ f2_n_xp[b1:b2]
+                        if e_dev is None:
+                            e += float(e_tile) * scale_e
                         else:
-                            e12_y = (
-                                tmp_yG.view(float).reshape((ny, 1, 2 * NG))
-                                @ rhot_yG.view(float).reshape((ny, 2 * NG, 1))
-                            )[:, 0, 0]
-                        if self.real and NG > 0:
-                            e12_y = (2.0 * e12_y -
-                                     (tmp_yG[:, 0] * rhot_yG[:, 0]).real)
-                        e += (float(e12_y @ f2_n_xp[b1:b2]) *
-                              float(f1) * float(weight_k1) * pw.dv)
+                            e_dev += e_tile * scale_e
                 if not need_potential:
                     continue
                 if F1_av is not None:
@@ -1682,6 +1688,8 @@ class PWHybridHamiltonian(PWHamiltonian):
                     V2_ani.data[:, p_slice] += v_add
                 else:
                     V2_ani.data[:, p_cols] += v_add
+        if e_dev is not None:
+            e = float(e_dev)
         return e
 
 

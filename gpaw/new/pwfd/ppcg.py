@@ -397,11 +397,13 @@ class PPCG(PWFDEigensolver):
                 if self.maintain_hp:
                     HP_nX = psit_nX.new(data=self.work_arrays[2, :b])
 
+            linear_ht = self._is_linear_ht(Ht)
             wfs.subspace_diagonalize(
                 Ht, dH,
                 psit2_nX=residual_nX,
                 data_buffer=self.data_buffers[0],
-                scalapack_parameters=self.scalapack_parameters)
+                scalapack_parameters=self.scalapack_parameters,
+                linear_ht=linear_ht)
 
             P_ani = wfs.P_ani
             if (self._cached_layout != P_ani.layout or
@@ -519,6 +521,14 @@ class PPCG(PWFDEigensolver):
         buff_views: dict[tuple[int, int], tuple] = {}
         Pbuf_views: dict[tuple[int, int], tuple] = {}
 
+        if xp is np:
+            new_eigs_n = np.zeros_like(wfs.myeig_n)  # New eigenvalues
+        else:
+            myeig_xp = xp.asarray(wfs.myeig_n)
+            new_eigs_xp = xp.zeros_like(myeig_xp)
+            all_ok_dev = (True if cupy_is_fake
+                          else xp.ones((), dtype=bool))
+
         for i in range(self.niter):
             with tracectx('Residual'):
                 sliced_preconditioner(psit_nX, residual_nX,
@@ -541,12 +551,18 @@ class PPCG(PWFDEigensolver):
 
             with tracectx('Block-diagonal Update'):
                 if xp is np:
-                    new_eigs_n = np.zeros_like(wfs.myeig_n)  # New eigenvalues
-                else:
-                    myeig_xp = xp.asarray(wfs.myeig_n)
-                    new_eigs_xp = xp.zeros_like(myeig_xp)
-                    all_ok_dev = (True if cupy_is_fake
-                                  else xp.ones((), dtype=bool))
+                    if i > 0:
+                        new_eigs_n[:] = 0.0
+                elif i > 0:
+                    if band_comm.size > 1 or i % self.rr_modulo == 0:
+                        myeig_xp = xp.asarray(wfs.myeig_n)
+                    else:
+                        myeig_xp[:] = new_eigs_xp
+                    new_eigs_xp[:] = 0.0
+                    if cupy_is_fake:
+                        all_ok_dev = True
+                    else:
+                        all_ok_dev.fill(True)
                 for j in range(0, loop_limit, self.max_blocksize):
                     s0 = min(j, active_bands)
                     s1 = min(j + self.max_blocksize, active_bands)
@@ -695,23 +711,39 @@ class PPCG(PWFDEigensolver):
                         with tracectx('eigvalsh', gpu=xp is not np):
                             eps = (np.finfo(psit_nX.data.dtype).eps *
                                    nblocks**0.5)
-                            try:
-                                if not bool(as_np(xp.isfinite(S_bb).all())):
-                                    pos_def = False
-                                else:
-                                    if xp is np:
-                                        min_eig = float(sla.eigvalsh(
-                                            S_bb, subset_by_index=[0, 0],
-                                            check_finite=False)[0])
+                            diag_s_bb = xp.diag(S_bb)
+                            diag_r = xp.real(diag_s_bb)
+                            abs_S = xp.abs(S_bb)
+                            abs_S.ravel()[::nblocks + 1] = 0.0
+                            off_sum = abs_S.sum(axis=1)
+                            finfo_eps = float(np.finfo(S_bb.dtype).eps)
+                            margin = (
+                                (nblocks + 2) * finfo_eps *
+                                xp.max(xp.abs(diag_r) + off_sum))
+                            gersh_min = xp.min(diag_r - off_sum) - margin
+                            gmin = float(as_np(gersh_min))
+                            if np.isfinite(gmin) and gmin >= eps:
+                                pos_def = True
+                            else:
+                                try:
+                                    finite = bool(as_np(
+                                        xp.isfinite(S_bb).all()))
+                                    if not finite:
+                                        pos_def = False
                                     else:
-                                        min_eig = float(as_np(
-                                            xp.linalg.eigvalsh(S_bb))[0])
-                                    pos_def = (not np.isnan(min_eig) and
-                                               min_eig >= eps)
-                            except (np.linalg.LinAlgError,
-                                    getattr(xp.linalg, 'LinAlgError',
-                                            np.linalg.LinAlgError)):
-                                pos_def = False
+                                        if xp is np:
+                                            min_eig = float(sla.eigvalsh(
+                                                S_bb, subset_by_index=[0, 0],
+                                                check_finite=False)[0])
+                                        else:
+                                            min_eig = float(as_np(
+                                                xp.linalg.eigvalsh(S_bb))[0])
+                                        pos_def = (not np.isnan(min_eig) and
+                                                   min_eig >= eps)
+                                except (np.linalg.LinAlgError,
+                                        getattr(xp.linalg, 'LinAlgError',
+                                                np.linalg.LinAlgError)):
+                                    pos_def = False
                         if not pos_def:
                             # Insufficient numerical precision for CG,
                             # thus we only do the steepest descent step
@@ -990,7 +1022,8 @@ class PPCG(PWFDEigensolver):
                         psit2_nX=residual_nX,
                         data_buffer=self.data_buffers[0],
                         calculate_energy=False,
-                        scalapack_parameters=self.scalapack_parameters)
+                        scalapack_parameters=self.scalapack_parameters,
+                        linear_ht=linear_ht)
                 else:
                     wfs.orthonormalize(residual_nX)
                     Ht(psit_nX, out=residual_nX)

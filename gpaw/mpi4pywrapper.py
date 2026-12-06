@@ -49,10 +49,10 @@ class MPI4PYWrapper:
             return None
 
     def max_scalar(self, a, root=-1):
-        return self.sum_scalar(a, root=-1, _op=self._MPI.MAX)
+        return self.sum_scalar(a, root=root, _op=self._MPI.MAX)
 
     def min_scalar(self, a, root=-1):
-        return self.sum_scalar(a, root=-1, _op=self._MPI.MIN)
+        return self.sum_scalar(a, root=root, _op=self._MPI.MIN)
 
     def sum_scalar(self, a, root=-1, _op=None):
         if _op is None:

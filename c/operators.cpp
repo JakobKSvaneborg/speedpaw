@@ -7,6 +7,7 @@
 //*** Mads R. B. Kristensen - madsbk@diku.dk                      ***//
 
 #include "python_utils.h"
+#include "gpaw_utils.h"
 #include "extensions.h"
 #include "bc.h"
 #include "mympi.h"
@@ -31,12 +32,782 @@ PyObject* Operator_relax_gpu(OperatorObject *self, PyObject *args);
 PyObject* Operator_apply_gpu(OperatorObject *self, PyObject *args);
 #endif
 
+#include <algorithm>
+#include <cstring>
 #include <stdlib.h>
+#include <vector>
 
 void bmgs_fd_vt(const bmgsstencil* s, const double* a, const double* vt,
                 double* b);
 void bmgs_fd_vtz(const bmgsstencil* s, const double_complex* a, const double* vt,
                  double_complex* b);
+
+static constexpr int OP_MAX_STENCIL = 128;
+
+struct StencilSplitPlan {
+  bool can_split = false;
+  int r = 0;
+  int n[3] = {0, 0, 0};
+  long pad_s0 = 0;
+  long pad_s1 = 0;
+  long unpad_s0 = 0;
+  long unpad_s1 = 0;
+  long pad_center_off = 0;
+  bool is_ortho3 = false;
+  bool is_ortho1 = false;
+  double c0 = 0.0;
+  double cx1 = 0.0, cx2 = 0.0, cx3 = 0.0;
+  double cy1 = 0.0, cy2 = 0.0, cy3 = 0.0;
+  double cz1 = 0.0, cz2 = 0.0, cz3 = 0.0;
+  int npairs = 0;
+  int nsingles = 0;
+  long pair_pad[OP_MAX_STENCIL];
+  long pair_unpad[OP_MAX_STENCIL];
+  double pair_w[OP_MAX_STENCIL];
+  long single_pad[OP_MAX_STENCIL];
+  long single_unpad[OP_MAX_STENCIL];
+  double single_w[OP_MAX_STENCIL];
+  int ncoefs = 0;
+  const double* coefs = nullptr;
+  const long* pad_offsets = nullptr;
+  std::vector<long> unpad_offsets_vec;
+};
+
+static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
+                                                 const boundary_conditions* bc,
+                                                 bool allow_split,
+                                                 bool real)
+{
+  StencilSplitPlan plan;
+  if (!allow_split || !real)
+    return plan;
+  const int r = bc->padding[0];
+  const int n0 = bc->size1[0];
+  const int n1 = bc->size1[1];
+  const int n2 = bc->size1[2];
+  if (r <= 0 || bc->padding[1] != r || bc->padding[2] != r)
+    return plan;
+  if (n0 <= 4 * r || n1 <= 4 * r || n2 <= 4 * r)
+    return plan;
+  if (n0 < 2 * r + 4 || n1 < 2 * r + 4 || n2 < 2 * r + 4)
+    return plan;
+  if (s->n[0] != n0 || s->n[1] != n1 || s->n[2] != n2)
+    return plan;
+
+  const long ps1 = (long)n2 + 2 * r;
+  const long ps0 = ((long)n1 + 2 * r) * ps1;
+  if (s->j[2] != 2 * r || s->j[1] != 2 * r * ps1 || s->j[0] != 2 * r * ps0)
+    return plan;
+
+  const long us1 = (long)n2;
+  const long us0 = (long)n1 * us1;
+
+  plan.r = r;
+  plan.n[0] = n0;
+  plan.n[1] = n1;
+  plan.n[2] = n2;
+  plan.pad_s0 = ps0;
+  plan.pad_s1 = ps1;
+  plan.unpad_s0 = us0;
+  plan.unpad_s1 = us1;
+  plan.pad_center_off = (s->j[0] + s->j[1] + s->j[2]) / 2;
+  plan.ncoefs = s->ncoefs;
+  plan.coefs = s->coefs;
+  plan.pad_offsets = s->offsets;
+
+  auto decode_unpad = [&](long off, long& unpad_out) -> bool {
+    long dx = (off >= 0) ? (off + ps0 / 2) / ps0 : -((-off + ps0 / 2) / ps0);
+    long rem = off - dx * ps0;
+    long dy = (rem >= 0) ? (rem + ps1 / 2) / ps1 : -((-rem + ps1 / 2) / ps1);
+    long dz = rem - dy * ps1;
+    if (dx < -r || dx > r || dy < -r || dy > r || dz < -r || dz > r ||
+        dx * ps0 + dy * ps1 + dz != off)
+      return false;
+    unpad_out = dx * us0 + dy * us1 + dz;
+    return true;
+  };
+
+  if (s->ncoefs > OP_MAX_STENCIL) {
+    plan.unpad_offsets_vec.resize(s->ncoefs);
+    for (int c = 0; c < s->ncoefs; c++) {
+      if (!decode_unpad(s->offsets[c], plan.unpad_offsets_vec[c]))
+        return plan;
+    }
+    plan.can_split = true;
+    return plan;
+  }
+
+  long unpad_tmp[OP_MAX_STENCIL];
+  for (int c = 0; c < s->ncoefs; c++) {
+    if (!decode_unpad(s->offsets[c], unpad_tmp[c]))
+      return plan;
+  }
+
+  if (r == 3 && s->ncoefs == 19) {
+    double c0_d = 0.0;
+    double cx_p[4] = {}, cx_m[4] = {};
+    double cy_p[4] = {}, cy_m[4] = {};
+    double cz_p[4] = {}, cz_m[4] = {};
+    bool ortho3 = true;
+    for (int c = 0; c < 19; c++) {
+      long off = s->offsets[c];
+      double w = s->coefs[c];
+      if (off == 0) {
+        c0_d += w;
+      } else if (off >= 1 && off <= 3) {
+        cz_p[off] += w;
+      } else if (off <= -1 && off >= -3) {
+        cz_m[-off] += w;
+      } else if (off == ps1 || off == 2 * ps1 || off == 3 * ps1) {
+        cy_p[off / ps1] += w;
+      } else if (off == -ps1 || off == -2 * ps1 || off == -3 * ps1) {
+        cy_m[-off / ps1] += w;
+      } else if (off == ps0 || off == 2 * ps0 || off == 3 * ps0) {
+        cx_p[off / ps0] += w;
+      } else if (off == -ps0 || off == -2 * ps0 || off == -3 * ps0) {
+        cx_m[-off / ps0] += w;
+      } else {
+        ortho3 = false;
+        break;
+      }
+    }
+    if (ortho3 &&
+        cx_p[1] == cx_m[1] && cx_p[2] == cx_m[2] && cx_p[3] == cx_m[3] &&
+        cy_p[1] == cy_m[1] && cy_p[2] == cy_m[2] && cy_p[3] == cy_m[3] &&
+        cz_p[1] == cz_m[1] && cz_p[2] == cz_m[2] && cz_p[3] == cz_m[3]) {
+      plan.is_ortho3 = true;
+      plan.c0 = c0_d;
+      plan.cx1 = cx_p[1]; plan.cx2 = cx_p[2]; plan.cx3 = cx_p[3];
+      plan.cy1 = cy_p[1]; plan.cy2 = cy_p[2]; plan.cy3 = cy_p[3];
+      plan.cz1 = cz_p[1]; plan.cz2 = cz_p[2]; plan.cz3 = cz_p[3];
+      plan.can_split = true;
+      return plan;
+    }
+  }
+
+  if (r == 1 && s->ncoefs == 7) {
+    double c0_d = 0.0;
+    double cx_p = 0.0, cx_m = 0.0;
+    double cy_p = 0.0, cy_m = 0.0;
+    double cz_p = 0.0, cz_m = 0.0;
+    bool ortho1 = true;
+    for (int c = 0; c < 7; c++) {
+      long off = s->offsets[c];
+      double w = s->coefs[c];
+      if (off == 0)
+        c0_d += w;
+      else if (off == 1)
+        cz_p += w;
+      else if (off == -1)
+        cz_m += w;
+      else if (off == ps1)
+        cy_p += w;
+      else if (off == -ps1)
+        cy_m += w;
+      else if (off == ps0)
+        cx_p += w;
+      else if (off == -ps0)
+        cx_m += w;
+      else {
+        ortho1 = false;
+        break;
+      }
+    }
+    if (ortho1 && cx_p == cx_m && cy_p == cy_m && cz_p == cz_m) {
+      plan.is_ortho1 = true;
+      plan.c0 = c0_d;
+      plan.cx1 = cx_p;
+      plan.cy1 = cy_p;
+      plan.cz1 = cz_p;
+      plan.can_split = true;
+      return plan;
+    }
+  }
+
+  bool used[OP_MAX_STENCIL] = {};
+  double c0_d = 0.0;
+  for (int c = 0; c < s->ncoefs; c++) {
+    if (used[c])
+      continue;
+    long off_p = s->offsets[c];
+    long off_u = unpad_tmp[c];
+    double w = s->coefs[c];
+    if (off_p == 0) {
+      c0_d += w;
+      used[c] = true;
+      continue;
+    }
+    int match = -1;
+    for (int d = c + 1; d < s->ncoefs; d++) {
+      if (!used[d] && s->offsets[d] == -off_p && s->coefs[d] == w) {
+        match = d;
+        break;
+      }
+    }
+    used[c] = true;
+    if (match >= 0) {
+      used[match] = true;
+      const int idx = plan.npairs++;
+      if (off_p > 0) {
+        plan.pair_pad[idx] = off_p;
+        plan.pair_unpad[idx] = off_u;
+      } else {
+        plan.pair_pad[idx] = -off_p;
+        plan.pair_unpad[idx] = -off_u;
+      }
+      plan.pair_w[idx] = w;
+    } else {
+      const int idx = plan.nsingles++;
+      plan.single_pad[idx] = off_p;
+      plan.single_unpad[idx] = off_u;
+      plan.single_w[idx] = w;
+    }
+  }
+  plan.c0 = c0_d;
+  plan.can_split = true;
+  return plan;
+}
+
+template <bool HAS_VT, bool USE_PAD, typename TVal>
+static void eval_fd_subbox(const StencilSplitPlan& plan,
+                           const TVal* GPAW_RESTRICT a,
+                           const double* GPAW_RESTRICT vt,
+                           TVal* GPAW_RESTRICT b,
+                           long x0, long x1, long y0, long y1, long z0, long z1)
+{
+  if (x0 >= x1 || y0 >= y1 || z0 >= z1)
+    return;
+
+  const long a_s0 = USE_PAD ? plan.pad_s0 : plan.unpad_s0;
+  const long a_s1 = USE_PAD ? plan.pad_s1 : plan.unpad_s1;
+  const long b_s0 = plan.unpad_s0;
+  const long b_s1 = plan.unpad_s1;
+  constexpr long B1 = 16;
+  constexpr long B2 = 64;
+
+  if (plan.is_ortho3) {
+    const double c0 = plan.c0;
+    const double cx1 = plan.cx1, cx2 = plan.cx2, cx3 = plan.cx3;
+    const double cy1 = plan.cy1, cy2 = plan.cy2, cy3 = plan.cy3;
+    const double cz1 = plan.cz1, cz2 = plan.cz2, cz3 = plan.cz3;
+    const long s0_1 = a_s0, s0_2 = 2 * a_s0, s0_3 = 3 * a_s0;
+    const long s1_1 = a_s1, s1_2 = 2 * a_s1, s1_3 = 3 * a_s1;
+
+    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
+      const long jb1_end = std::min(jb1 + B1, y1);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
+        const long jb2_end = std::min(jb2 + B2, z1);
+        for (long i0 = x0; i0 < x1; i0++) {
+          const TVal* a_i0 = a + i0 * a_s0;
+          TVal* b_i0 = b + i0 * b_s0;
+          const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
+          for (long i1 = jb1; i1 < jb1_end; i1++) {
+            const TVal* ac = a_i0 + i1 * a_s1;
+            TVal* bc_row = b_i0 + i1 * b_s1;
+            if constexpr (HAS_VT) {
+              const double* vt_row = vt_i0 + i1 * b_s1;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long i2 = jb2; i2 < jb2_end; i2++) {
+                TVal x = c0 * ac[i2]
+                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
+                    + cz2 * (ac[i2 + 2] + ac[i2 - 2])
+                    + cz3 * (ac[i2 + 3] + ac[i2 - 3])
+                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
+                    + cy2 * (ac[i2 + s1_2] + ac[i2 - s1_2])
+                    + cy3 * (ac[i2 + s1_3] + ac[i2 - s1_3])
+                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1])
+                    + cx2 * (ac[i2 + s0_2] + ac[i2 - s0_2])
+                    + cx3 * (ac[i2 + s0_3] + ac[i2 - s0_3]);
+                bc_row[i2] = x + vt_row[i2] * ac[i2];
+              }
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long i2 = jb2; i2 < jb2_end; i2++) {
+                bc_row[i2] = c0 * ac[i2]
+                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
+                    + cz2 * (ac[i2 + 2] + ac[i2 - 2])
+                    + cz3 * (ac[i2 + 3] + ac[i2 - 3])
+                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
+                    + cy2 * (ac[i2 + s1_2] + ac[i2 - s1_2])
+                    + cy3 * (ac[i2 + s1_3] + ac[i2 - s1_3])
+                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1])
+                    + cx2 * (ac[i2 + s0_2] + ac[i2 - s0_2])
+                    + cx3 * (ac[i2 + s0_3] + ac[i2 - s0_3]);
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (plan.is_ortho1) {
+    const double c0 = plan.c0;
+    const double cx1 = plan.cx1, cy1 = plan.cy1, cz1 = plan.cz1;
+    const long s0_1 = a_s0, s1_1 = a_s1;
+    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
+      const long jb1_end = std::min(jb1 + B1, y1);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
+        const long jb2_end = std::min(jb2 + B2, z1);
+        for (long i0 = x0; i0 < x1; i0++) {
+          const TVal* a_i0 = a + i0 * a_s0;
+          TVal* b_i0 = b + i0 * b_s0;
+          const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
+          for (long i1 = jb1; i1 < jb1_end; i1++) {
+            const TVal* ac = a_i0 + i1 * a_s1;
+            TVal* bc_row = b_i0 + i1 * b_s1;
+            if constexpr (HAS_VT) {
+              const double* vt_row = vt_i0 + i1 * b_s1;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long i2 = jb2; i2 < jb2_end; i2++) {
+                TVal x = c0 * ac[i2]
+                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
+                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
+                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1]);
+                bc_row[i2] = x + vt_row[i2] * ac[i2];
+              }
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long i2 = jb2; i2 < jb2_end; i2++) {
+                bc_row[i2] = c0 * ac[i2]
+                    + cz1 * (ac[i2 + 1] + ac[i2 - 1])
+                    + cy1 * (ac[i2 + s1_1] + ac[i2 - s1_1])
+                    + cx1 * (ac[i2 + s0_1] + ac[i2 - s0_1]);
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (plan.ncoefs <= OP_MAX_STENCIL) {
+    const double c0 = plan.c0;
+    const long* pair_off = USE_PAD ? plan.pair_pad : plan.pair_unpad;
+    const long* single_off = USE_PAD ? plan.single_pad : plan.single_unpad;
+    for (long jb1 = y0; jb1 < y1; jb1 += B1) {
+      const long jb1_end = std::min(jb1 + B1, y1);
+      for (long jb2 = z0; jb2 < z1; jb2 += B2) {
+        const long len = std::min(B2, z1 - jb2);
+        for (long i0 = x0; i0 < x1; i0++) {
+          const TVal* a_i0 = a + i0 * a_s0;
+          TVal* b_i0 = b + i0 * b_s0;
+          const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
+          for (long i1 = jb1; i1 < jb1_end; i1++) {
+            const TVal* ac = a_i0 + i1 * a_s1 + jb2;
+            TVal* bc_row = b_i0 + i1 * b_s1 + jb2;
+            TVal acc[B2];
+            if constexpr (HAS_VT) {
+              const double* vtc = vt_i0 + i1 * b_s1 + jb2;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long k = 0; k < len; k++)
+                acc[k] = c0 * ac[k] + vtc[k] * ac[k];
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long k = 0; k < len; k++)
+                acc[k] = c0 * ac[k];
+            }
+            int p = 0;
+            for (; p + 3 < plan.npairs; p += 4) {
+              const double w0 = plan.pair_w[p], w1 = plan.pair_w[p + 1];
+              const double w2 = plan.pair_w[p + 2], w3 = plan.pair_w[p + 3];
+              const TVal* ap0 = ac + pair_off[p];
+              const TVal* am0 = ac - pair_off[p];
+              const TVal* ap1 = ac + pair_off[p + 1];
+              const TVal* am1 = ac - pair_off[p + 1];
+              const TVal* ap2 = ac + pair_off[p + 2];
+              const TVal* am2 = ac - pair_off[p + 2];
+              const TVal* ap3 = ac + pair_off[p + 3];
+              const TVal* am3 = ac - pair_off[p + 3];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long k = 0; k < len; k++)
+                acc[k] += w0 * (ap0[k] + am0[k])
+                        + w1 * (ap1[k] + am1[k])
+                        + w2 * (ap2[k] + am2[k])
+                        + w3 * (ap3[k] + am3[k]);
+            }
+            for (; p < plan.npairs; p++) {
+              const double w0 = plan.pair_w[p];
+              const TVal* ap0 = ac + pair_off[p];
+              const TVal* am0 = ac - pair_off[p];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long k = 0; k < len; k++)
+                acc[k] += w0 * (ap0[k] + am0[k]);
+            }
+            for (int q = 0; q < plan.nsingles; q++) {
+              const double w0 = plan.single_w[q];
+              const TVal* aq = ac + single_off[q];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+              for (long k = 0; k < len; k++)
+                acc[k] += w0 * aq[k];
+            }
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (long k = 0; k < len; k++)
+              bc_row[k] = acc[k];
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  const long* offs = USE_PAD ? plan.pad_offsets : plan.unpad_offsets_vec.data();
+  for (long i0 = x0; i0 < x1; i0++) {
+    const TVal* a_i0 = a + i0 * a_s0;
+    TVal* b_i0 = b + i0 * b_s0;
+    const double* vt_i0 = HAS_VT ? (vt + i0 * b_s0) : nullptr;
+    for (long i1 = y0; i1 < y1; i1++) {
+      const TVal* a_row = a_i0 + i1 * a_s1;
+      TVal* b_row = b_i0 + i1 * b_s1;
+      const double* vt_row = HAS_VT ? (vt_i0 + i1 * b_s1) : nullptr;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+      for (long i2 = z0; i2 < z1; i2++) {
+        TVal x = TVal{};
+        for (int c = 0; c < plan.ncoefs; c++)
+          x += a_row[i2 + offs[c]] * plan.coefs[c];
+        if constexpr (HAS_VT)
+          x += vt_row[i2] * a_row[i2];
+        b_row[i2] = x;
+      }
+    }
+  }
+}
+
+template <bool USE_PAD>
+static inline void eval_fd_subbox_dispatch(const StencilSplitPlan& plan,
+                                           const double* a,
+                                           const double* vt,
+                                           double* b,
+                                           bool real,
+                                           long x0, long x1,
+                                           long y0, long y1,
+                                           long z0, long z1)
+{
+  if (real) {
+    if (vt)
+      eval_fd_subbox<true, USE_PAD, double>(
+          plan, a, vt, b, x0, x1, y0, y1, z0, z1);
+    else
+      eval_fd_subbox<false, USE_PAD, double>(
+          plan, a, nullptr, b, x0, x1, y0, y1, z0, z1);
+  } else {
+    if (vt)
+      eval_fd_subbox<true, USE_PAD, double_complex>(
+          plan, (const double_complex*)a, vt, (double_complex*)b,
+          x0, x1, y0, y1, z0, z1);
+    else
+      eval_fd_subbox<false, USE_PAD, double_complex>(
+          plan, (const double_complex*)a, nullptr, (double_complex*)b,
+          x0, x1, y0, y1, z0, z1);
+  }
+}
+
+static inline void eval_fd_interior(const StencilSplitPlan& plan,
+                                    const double* in_m,
+                                    const double* vt,
+                                    double* out_m,
+                                    bool real)
+{
+  const int r = plan.r;
+  eval_fd_subbox_dispatch<false>(
+      plan, in_m, vt, out_m, real,
+      r, plan.n[0] - r, r, plan.n[1] - r, r, plan.n[2] - r);
+}
+
+static inline void eval_fd_boundary(const StencilSplitPlan& plan,
+                                    const double* buf_m,
+                                    const double* vt,
+                                    double* out_m,
+                                    bool real)
+{
+  const int r = plan.r;
+  const int n0 = plan.n[0], n1 = plan.n[1], n2 = plan.n[2];
+  const double* a_center = buf_m + (real ? plan.pad_center_off
+                                         : 2 * plan.pad_center_off);
+  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
+                                0, r, 0, n1, 0, n2);
+  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
+                                n0 - r, n0, 0, n1, 0, n2);
+  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
+                                r, n0 - r, 0, r, 0, n2);
+  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
+                                r, n0 - r, n1 - r, n1, 0, n2);
+  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
+                                r, n0 - r, r, n1 - r, 0, r);
+  eval_fd_subbox_dispatch<true>(plan, a_center, vt, out_m, real,
+                                r, n0 - r, r, n1 - r, n2 - r, n2);
+}
+
+template <typename T>
+static inline void paste_boundary_shell_impl(const T* GPAW_RESTRICT src,
+                                             T* GPAW_RESTRICT dst,
+                                             int n0, int n1, int n2, int r)
+{
+  const int p1 = n1 + 2 * r;
+  const int p2 = n2 + 2 * r;
+  const int cx0 = std::min(2 * r, n0);
+  const int cx1 = std::max(cx0, n0 - 2 * r);
+  const int cy0 = std::min(2 * r, n1);
+  const int cy1 = std::max(cy0, n1 - 2 * r);
+  const int cz0 = std::min(2 * r, n2);
+  const int cz1 = std::max(cz0, n2 - 2 * r);
+
+  auto copy_row_full = [&](int i0, int i1) {
+    const T* s = src + ((ptrdiff_t)i0 * n1 + i1) * n2;
+    T* d = dst + (((ptrdiff_t)i0 + r) * p1 + (i1 + r)) * p2 + r;
+    std::memcpy(d, s, (size_t)n2 * sizeof(T));
+  };
+
+  if (cx0 >= cx1 || cy0 >= cy1 || cz0 >= cz1) {
+    for (int i0 = 0; i0 < n0; i0++)
+      for (int i1 = 0; i1 < n1; i1++)
+        copy_row_full(i0, i1);
+    return;
+  }
+
+  for (int i0 = 0; i0 < cx0; i0++)
+    for (int i1 = 0; i1 < n1; i1++)
+      copy_row_full(i0, i1);
+
+  for (int i0 = cx0; i0 < cx1; i0++) {
+    for (int i1 = 0; i1 < cy0; i1++)
+      copy_row_full(i0, i1);
+    for (int i1 = cy0; i1 < cy1; i1++) {
+      const T* s = src + ((ptrdiff_t)i0 * n1 + i1) * n2;
+      T* d = dst + (((ptrdiff_t)i0 + r) * p1 + (i1 + r)) * p2 + r;
+      for (int k = 0; k < cz0; k++)
+        d[k] = s[k];
+      for (int k = cz1; k < n2; k++)
+        d[k] = s[k];
+    }
+    for (int i1 = cy1; i1 < n1; i1++)
+      copy_row_full(i0, i1);
+  }
+
+  for (int i0 = cx1; i0 < n0; i0++)
+    for (int i1 = 0; i1 < n1; i1++)
+      copy_row_full(i0, i1);
+}
+
+static inline void paste_boundary_shell(const double* src, double* dst,
+                                        int n0, int n1, int n2, int r,
+                                        bool real)
+{
+  if (real)
+    paste_boundary_shell_impl<double>(src, dst, n0, n1, n2, r);
+  else
+    paste_boundary_shell_impl<double_complex>(
+        (const double_complex*)src, (double_complex*)dst, n0, n1, n2, r);
+}
+
+template <typename T>
+static inline void op_box_zero(T* a, const int n[3], const int c[3],
+                               const int s[3])
+{
+  a += (ptrdiff_t)c[2] +
+       ((ptrdiff_t)c[1] + (ptrdiff_t)c[0] * n[1]) * n[2];
+  for (int i0 = 0; i0 < s[0]; i0++) {
+    for (int i1 = 0; i1 < s[1]; i1++) {
+      std::fill_n(a, s[2], T{});
+      a += n[2];
+    }
+    a += (ptrdiff_t)n[2] * (n[1] - s[1]);
+  }
+}
+
+template <typename T>
+static inline void op_box_cut(const T* a, const int n[3], const int c[3],
+                              T* b, const int m[3])
+{
+  a += (ptrdiff_t)c[2] +
+       ((ptrdiff_t)c[1] + (ptrdiff_t)c[0] * n[1]) * n[2];
+  for (int i0 = 0; i0 < m[0]; i0++) {
+    for (int i1 = 0; i1 < m[1]; i1++) {
+      std::memcpy(b, a, (size_t)m[2] * sizeof(T));
+      a += n[2];
+      b += m[2];
+    }
+    a += (ptrdiff_t)n[2] * (n[1] - m[1]);
+  }
+}
+
+static inline void op_box_cutm(const double_complex* a, const int sizea[3],
+                               const int start[3], double_complex* b,
+                               const int sizeb[3], double_complex p)
+{
+  a += (ptrdiff_t)start[2] +
+       ((ptrdiff_t)start[1] + (ptrdiff_t)start[0] * sizea[1]) * sizea[2];
+  for (int i0 = 0; i0 < sizeb[0]; i0++) {
+    for (int i1 = 0; i1 < sizeb[1]; i1++) {
+      for (int i2 = 0; i2 < sizeb[2]; i2++)
+        b[i2] = p * a[i2];
+      a += sizea[2];
+      b += sizeb[2];
+    }
+    a += (ptrdiff_t)sizea[2] * (sizea[1] - sizeb[1]);
+  }
+}
+
+template <typename T>
+static inline void op_box_translate(T* a, const int sizea[3], const int size[3],
+                                    const int start1[3], const int start2[3])
+{
+  const T* GPAW_RESTRICT s = a + (ptrdiff_t)start1[2] +
+      ((ptrdiff_t)start1[1] + (ptrdiff_t)start1[0] * sizea[1]) * sizea[2];
+  T* GPAW_RESTRICT d = a + (ptrdiff_t)start2[2] +
+      ((ptrdiff_t)start2[1] + (ptrdiff_t)start2[0] * sizea[1]) * sizea[2];
+  for (int i0 = 0; i0 < size[0]; i0++) {
+    for (int i1 = 0; i1 < size[1]; i1++) {
+      std::memcpy(d, s, (size_t)size[2] * sizeof(T));
+      s += sizea[2];
+      d += sizea[2];
+    }
+    s += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+    d += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+  }
+}
+
+static inline void op_box_translatem(double_complex* a, const int sizea[3],
+                                     const int size[3], const int start1[3],
+                                     const int start2[3], double_complex phase)
+{
+  const double_complex* GPAW_RESTRICT s = a + (ptrdiff_t)start1[2] +
+      ((ptrdiff_t)start1[1] + (ptrdiff_t)start1[0] * sizea[1]) * sizea[2];
+  double_complex* GPAW_RESTRICT d = a + (ptrdiff_t)start2[2] +
+      ((ptrdiff_t)start2[1] + (ptrdiff_t)start2[0] * sizea[1]) * sizea[2];
+  for (int i0 = 0; i0 < size[0]; i0++) {
+    for (int i1 = 0; i1 < size[1]; i1++) {
+      for (int i2 = 0; i2 < size[2]; i2++)
+        d[i2] = phase * s[i2];
+      s += sizea[2];
+      d += sizea[2];
+    }
+    s += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+    d += (ptrdiff_t)sizea[2] * (sizea[1] - size[1]);
+  }
+}
+
+static void bc_unpack1_nopaste(const boundary_conditions* bc,
+                               double* aa2, int i,
+                               MPI_Request recvreq[2],
+                               MPI_Request sendreq[2],
+                               double* rbuff, double* sbuff,
+                               const double_complex phases[2],
+                               int thd, int nin)
+{
+  ptrdiff_t ng2 =
+      (ptrdiff_t)bc->ndouble * bc->size2[0] * bc->size2[1] * bc->size2[2];
+  bool real = (bc->ndouble == 1);
+
+  for (int d = 0; d < 2; d++)
+    if (bc->recvproc[i][d] == DO_NOTHING && bc->recvsize[i][d][i] > 0)
+      for (int m = 0; m < nin; m++) {
+        if (real)
+          op_box_zero(aa2 + (ptrdiff_t)m * ng2, bc->size2,
+                      bc->recvstart[i][d], bc->recvsize[i][d]);
+        else
+          op_box_zero((double_complex*)(aa2 + (ptrdiff_t)m * ng2), bc->size2,
+                      bc->recvstart[i][d], bc->recvsize[i][d]);
+      }
+
+#ifdef PARALLEL
+  for (int d = 0; d < 2; d++) {
+    int p = bc->recvproc[i][d];
+    if (p >= 0) {
+      if (bc->rjoin[i]) {
+        if (d == 0)
+          MPI_Irecv(rbuff,
+                    (int)((bc->nrecv[i][0] + bc->nrecv[i][1]) * nin),
+                    MPI_DOUBLE, p, 10 * thd + 1000 * i + 100000,
+                    bc->comm, &recvreq[0]);
+      } else {
+        MPI_Irecv(rbuff, (int)(bc->nrecv[i][d] * nin), MPI_DOUBLE, p,
+                  d + 10 * thd + 1000 * i, bc->comm, &recvreq[d]);
+        rbuff += (ptrdiff_t)bc->nrecv[i][d] * nin;
+      }
+    }
+  }
+
+  double* sbuf = sbuff;
+  double* sbuf0 = sbuff;
+  for (int d = 0; d < 2; d++) {
+    sendreq[d] = 0;
+    int p = bc->sendproc[i][d];
+    if (p >= 0) {
+      const int* start = bc->sendstart[i][d];
+      const int* size = bc->sendsize[i][d];
+
+      for (int m = 0; m < nin; m++)
+        if (real)
+          op_box_cut(aa2 + (ptrdiff_t)m * ng2, bc->size2, start,
+                     sbuf + (ptrdiff_t)m * bc->nsend[i][d], size);
+        else
+          op_box_cutm((const double_complex*)(aa2 + (ptrdiff_t)m * ng2),
+                      bc->size2, start,
+                      (double_complex*)(sbuf + (ptrdiff_t)m * bc->nsend[i][d]),
+                      size, phases[d]);
+
+      if (bc->sjoin[i]) {
+        if (d == 1) {
+          MPI_Isend(sbuf0,
+                    (int)((bc->nsend[i][0] + bc->nsend[i][1]) * nin),
+                    MPI_DOUBLE, p, 10 * thd + 1000 * i + 100000,
+                    bc->comm, &sendreq[0]);
+        }
+      } else {
+        MPI_Isend(sbuf, (int)(bc->nsend[i][d] * nin), MPI_DOUBLE, p,
+                  1 - d + 10 * thd + 1000 * i, bc->comm, &sendreq[d]);
+      }
+      sbuf += (ptrdiff_t)bc->nsend[i][d] * nin;
+    }
+  }
+#else
+  (void)recvreq;
+  (void)sendreq;
+  (void)rbuff;
+  (void)sbuff;
+  (void)thd;
+#endif
+
+  for (int m = 0; m < nin; m++) {
+    for (int d = 0; d < 2; d++)
+      if (bc->sendproc[i][d] == COPY_DATA) {
+        if (real)
+          op_box_translate(aa2 + (ptrdiff_t)m * ng2, bc->size2,
+                           bc->sendsize[i][d], bc->sendstart[i][d],
+                           bc->recvstart[i][1 - d]);
+        else
+          op_box_translatem((double_complex*)(aa2 + (ptrdiff_t)m * ng2),
+                            bc->size2, bc->sendsize[i][d],
+                            bc->sendstart[i][d], bc->recvstart[i][1 - d],
+                            phases[d]);
+      }
+  }
+}
 
 static inline void eval_fd_stencil(const bmgsstencil* stencil,
                                    const double* buf_m,
@@ -126,6 +897,7 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
                               bool real, const double_complex* ph,
                               const double* vt)
 {
+  (void)nthreads;
   if (start >= end)
     return;
   boundary_conditions* bc = self->bc;
@@ -134,15 +906,22 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
   ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
   ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
-  MPI_Request recvreq[2];
-  MPI_Request sendreq[2];
+  const bool no_alias =
+      (out + (ptrdiff_t)end * ng <= in + (ptrdiff_t)start * ng ||
+       in + (ptrdiff_t)end * ng <= out + (ptrdiff_t)start * ng);
+  const StencilSplitPlan plan =
+      build_stencil_split_plan(&self->stencil, bc, no_alias, real);
+
+  MPI_Request recvreq[6];
+  MPI_Request sendreq[6];
+  const size_t comm_mult = (plan.can_split && bc->cfd) ? 3 : 1;
 
   double* sendbuf = NULL;
   double* recvbuf = NULL;
   double* buf = NULL;
   bc_get_buffers(bc, thread_id,
-                 (size_t)bc->maxsend * chunksize,
-                 (size_t)bc->maxrecv * chunksize,
+                 (size_t)bc->maxsend * chunksize * comm_mult,
+                 (size_t)bc->maxrecv * chunksize * comm_mult,
                  (size_t)ng2 * chunksize, 0,
                  &sendbuf, &recvbuf, &buf, NULL);
 
@@ -155,17 +934,58 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
         chunksize = end - n;
       my_in = in + (ptrdiff_t)n * ng;
       my_out = out + (ptrdiff_t)n * ng;
-      for (int i = 0; i < 3; i++)
-        {
-          bc_unpack1(bc, my_in, buf, i,
-                     recvreq, sendreq,
-                     recvbuf, sendbuf, ph + 2 * i,
-                     thread_id, chunksize);
+      if (!plan.can_split) {
+        for (int i = 0; i < 3; i++)
+          {
+            bc_unpack1(bc, my_in, buf, i,
+                       recvreq, sendreq,
+                       recvbuf, sendbuf, ph ? (ph + 2 * i) : NULL,
+                       thread_id, chunksize);
+            bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
+          }
+        for (int m = 0; m < chunksize; m++)
+          eval_fd_stencil(&self->stencil, buf + (ptrdiff_t)m * ng2, vt,
+                          my_out + (ptrdiff_t)m * ng, real);
+        continue;
+      }
+
+      for (int m = 0; m < chunksize; m++)
+        paste_boundary_shell(my_in + (ptrdiff_t)m * ng,
+                             buf + (ptrdiff_t)m * ng2,
+                             size1[0], size1[1], size1[2], plan.r, real);
+
+      if (bc->cfd) {
+        const ptrdiff_t cs_send = bc->maxsend * (ptrdiff_t)chunksize;
+        const ptrdiff_t cs_recv = bc->maxrecv * (ptrdiff_t)chunksize;
+        for (int i = 0; i < 3; i++)
+          bc_unpack1_nopaste(bc, buf, i, recvreq + 2 * i, sendreq + 2 * i,
+                             recvbuf + (ptrdiff_t)i * cs_recv,
+                             sendbuf + (ptrdiff_t)i * cs_send,
+                             ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
+        for (int m = 0; m < chunksize; m++)
+          eval_fd_interior(plan, my_in + (ptrdiff_t)m * ng, vt,
+                           my_out + (ptrdiff_t)m * ng, real);
+        for (int i = 0; i < 3; i++)
+          bc_unpack2(bc, buf, i, recvreq + 2 * i, sendreq + 2 * i,
+                     recvbuf + (ptrdiff_t)i * cs_recv, chunksize);
+      } else {
+        bc_unpack1_nopaste(bc, buf, 0, recvreq, sendreq,
+                           recvbuf, sendbuf, ph ? ph : NULL,
+                           thread_id, chunksize);
+        for (int m = 0; m < chunksize; m++)
+          eval_fd_interior(plan, my_in + (ptrdiff_t)m * ng, vt,
+                           my_out + (ptrdiff_t)m * ng, real);
+        bc_unpack2(bc, buf, 0, recvreq, sendreq, recvbuf, chunksize);
+        for (int i = 1; i < 3; i++) {
+          bc_unpack1_nopaste(bc, buf, i, recvreq, sendreq,
+                             recvbuf, sendbuf, ph ? (ph + 2 * i) : NULL,
+                             thread_id, chunksize);
           bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
         }
+      }
       for (int m = 0; m < chunksize; m++)
-        eval_fd_stencil(&self->stencil, buf + (ptrdiff_t)m * ng2, vt,
-                        my_out + (ptrdiff_t)m * ng, real);
+        eval_fd_boundary(plan, buf + (ptrdiff_t)m * ng2, vt,
+                         my_out + (ptrdiff_t)m * ng, real);
     }
 }
 
@@ -186,6 +1006,7 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
                                   bool real, const double_complex* ph,
                                   const double* vt)
 {
+  (void)nthreads;
   if (start >= end)
     return;
   boundary_conditions* bc = self->bc;
@@ -193,6 +1014,12 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
   const int* size2 = bc->size2;
   ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
   ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
+
+  const bool no_alias =
+      (out + (ptrdiff_t)end * ng <= in + (ptrdiff_t)start * ng ||
+       in + (ptrdiff_t)end * ng <= out + (ptrdiff_t)start * ng);
+  const StencilSplitPlan plan =
+      build_stencil_split_plan(&self->stencil, bc, no_alias, real);
 
   MPI_Request recvreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
   MPI_Request sendreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
@@ -220,12 +1047,26 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
   int odd = 0;
   const double* my_in = in + (ptrdiff_t)start * ng;
   double* my_out;
-  for (int i = 0; i < 3; i++)
-    bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
-               recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-               recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
-               sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
-               ph + 2 * i, thread_id, chunk);
+  if (plan.can_split) {
+    for (int m = 0; m < chunk; m++)
+      paste_boundary_shell(my_in + (ptrdiff_t)m * ng,
+                           buf + (ptrdiff_t)odd * cs_ng2 + (ptrdiff_t)m * ng2,
+                           size1[0], size1[1], size1[2], plan.r, real);
+    for (int i = 0; i < 3; i++)
+      bc_unpack1_nopaste(
+          bc, buf + (ptrdiff_t)odd * cs_ng2, i,
+          recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
+          recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+          sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
+          ph ? (ph + 2 * i) : NULL, thread_id, chunk);
+  } else {
+    for (int i = 0; i < 3; i++)
+      bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
+                 recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
+                 recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+                 sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
+                 ph ? (ph + 2 * i) : NULL, thread_id, chunk);
+  }
   odd = odd ^ 1;
   int last_chunk = chunk;
   for (int n = start+chunk; n < end; n += chunk)
@@ -237,41 +1078,80 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
       if (n + last_chunk >= end && last_chunk > 1)
         last_chunk = end - n;
       my_in = in + (ptrdiff_t)n * ng;
+      const double* cur_in = in + (ptrdiff_t)(n - chunk) * ng;
       my_out = out + (ptrdiff_t)(n - chunk) * ng;
-      for (int i = 0; i < 3; i++)
-        {
+      if (plan.can_split) {
+        for (int m = 0; m < last_chunk; m++)
+          paste_boundary_shell(
+              my_in + (ptrdiff_t)m * ng,
+              buf + (ptrdiff_t)odd * cs_ng2 + (ptrdiff_t)m * ng2,
+              size1[0], size1[1], size1[2], plan.r, real);
+        for (int i = 0; i < 3; i++)
+          bc_unpack1_nopaste(
+              bc, buf + (ptrdiff_t)odd * cs_ng2, i,
+              recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
+              recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+              sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
+              ph ? (ph + 2 * i) : NULL, thread_id, last_chunk);
+      } else {
+        for (int i = 0; i < 3; i++)
           bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
                      recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
                      recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
                      sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
-                     ph + 2 * i, thread_id, last_chunk);
-        }
+                     ph ? (ph + 2 * i) : NULL, thread_id, last_chunk);
+      }
       odd = odd ^ 1;
+      if (plan.can_split) {
+        for (int m = 0; m < chunk; m++)
+          eval_fd_interior(plan, cur_in + (ptrdiff_t)m * ng, vt,
+                           my_out + (ptrdiff_t)m * ng, real);
+      }
       for (int i = 0; i < 3; i++)
         {
           bc_unpack2(bc, buf + (ptrdiff_t)odd * cs_ng2, i,
                      recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
                      recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, chunk);
         }
-      for (int m = 0; m < chunk; m++)
-        eval_fd_stencil(&self->stencil,
-                        buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
-                        vt, my_out + (ptrdiff_t)m * ng, real);
+      if (plan.can_split) {
+        for (int m = 0; m < chunk; m++)
+          eval_fd_boundary(
+              plan, buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+              vt, my_out + (ptrdiff_t)m * ng, real);
+      } else {
+        for (int m = 0; m < chunk; m++)
+          eval_fd_stencil(&self->stencil,
+                          buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+                          vt, my_out + (ptrdiff_t)m * ng, real);
+      }
       chunk = last_chunk;
     }
 
   odd = odd ^ 1;
+  const double* last_in = in + (ptrdiff_t)(end - last_chunk) * ng;
   my_out = out + (ptrdiff_t)(end - last_chunk) * ng;
+  if (plan.can_split) {
+    for (int m = 0; m < last_chunk; m++)
+      eval_fd_interior(plan, last_in + (ptrdiff_t)m * ng, vt,
+                       my_out + (ptrdiff_t)m * ng, real);
+  }
   for (int i = 0; i < 3; i++)
     {
       bc_unpack2(bc, buf + (ptrdiff_t)odd * cs_ng2, i,
                  recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
                  recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, last_chunk);
     }
-  for (int m = 0; m < last_chunk; m++)
-    eval_fd_stencil(&self->stencil,
-                    buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
-                    vt, my_out + (ptrdiff_t)m * ng, real);
+  if (plan.can_split) {
+    for (int m = 0; m < last_chunk; m++)
+      eval_fd_boundary(
+          plan, buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+          vt, my_out + (ptrdiff_t)m * ng, real);
+  } else {
+    for (int m = 0; m < last_chunk; m++)
+      eval_fd_stencil(&self->stencil,
+                      buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+                      vt, my_out + (ptrdiff_t)m * ng, real);
+  }
 }
 
 static PyObject * Operator_apply(OperatorObject *self,
@@ -375,6 +1255,19 @@ static PyObject * Operator_apply(OperatorObject *self,
 
   if (nin <= 0)
     Py_RETURN_NONE;
+
+  const size_t full_doubles =
+      (size_t)nin * (size_t)bc->ndouble *
+      (size_t)bc->size1[0] * (size_t)bc->size1[1] * (size_t)bc->size1[2];
+  const char* in_c = (const char*)in;
+  const char* out_c = (const char*)out;
+  const size_t total_bytes = full_doubles * sizeof(double);
+  std::vector<double> in_snapshot;
+  if (in_c != out_c &&
+      !(out_c + total_bytes <= in_c || in_c + total_bytes <= out_c)) {
+    in_snapshot.assign(in, in + full_doubles);
+    in = in_snapshot.data();
+  }
 
   // Chunk size must depend only on domain-invariant inputs so all MPI domain
   // ranks agree on message sizes and tag counts.

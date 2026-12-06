@@ -49,6 +49,7 @@ class LCAOEigensolver(Eigensolver):
             eig_M = H_MM.eighl(L_MM, wfs.domain_comm, n_vecs=wfs.nbands)
         else:
             M, M = H_MM.shape
+            N = wfs.nbands
             # New view into H_MM:
             H1_MM = L_MM.new(
                 dist=(comm,
@@ -57,9 +58,26 @@ class LCAOEigensolver(Eigensolver):
                 data=H_MM.data if wfs.domain_comm.rank == 0 else None)
             H2_MM = L_MM.new()
             H1_MM.redist(H2_MM)  # distribute to L_MM layout
-            eig_M = H2_MM.eighl(L_MM, n_vecs=wfs.nbands)
+            eig_M = H2_MM.eighl(L_MM, n_vecs=N)
             H2_MM.redist(H1_MM)
-            wfs.domain_comm.broadcast(H_MM.data, 0)
+            if wfs.domain_comm.size > 1 and H_MM.data.shape[0] > 0:
+                if 0 < N < M and H_MM.dist.columns == 1:
+                    if wfs.domain_comm.rank == 0:
+                        buf = wfs.xp.ascontiguousarray(H_MM.data[:, :N])
+                    else:
+                        buf = wfs.xp.empty(
+                            (H_MM.data.shape[0], N), dtype=H_MM.dtype)
+                    wfs.domain_comm.broadcast(buf, 0)
+                    if wfs.domain_comm.rank != 0:
+                        H_MM.data[:, :N] = buf
+                elif N > 0:
+                    if H_MM.data.flags.c_contiguous:
+                        wfs.domain_comm.broadcast(H_MM.data, 0)
+                    else:
+                        buf = wfs.xp.ascontiguousarray(H_MM.data)
+                        wfs.domain_comm.broadcast(buf, 0)
+                        if wfs.domain_comm.rank != 0:
+                            H_MM.data[:] = buf
         C_Mn = H_MM  # rename (H_MM now contains the eigenvectors)
         assert len(eig_M) >= wfs.nbands
         N = wfs.nbands

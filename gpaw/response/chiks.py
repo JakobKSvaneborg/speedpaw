@@ -281,6 +281,77 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         self._add_integrand(
             matrix_element1, matrix_element2, x_tZ, weight, chiks)
 
+    def _get_tiled_workspace(self, same_calc: bool, nblocks: int,
+                             nG: int, nZ: int, ng: int, N_c,
+                             tc_max: int, fft_chunk: int,
+                             xf_tchunk: int, B_h: int):
+        """Return bounded reusable scratch buffers for _add_integrand_tiled."""
+        N_c_key = tuple(int(x) for x in N_c)
+        shape_key = (same_calc, nblocks, nG, nZ, ng, N_c_key,
+                     np.dtype(self.gs.dtype))
+        ws = getattr(self, '_tiled_workspace', None)
+        if ws is None or ws['shape_key'] != shape_key:
+            ws = {'shape_key': shape_key}
+            self._tiled_workspace = ws
+
+        def _ensure(name: str, needed: int, dtype=complex) -> np.ndarray:
+            arr = ws.get(name)
+            if arr is None or arr.size < needed:
+                arr = np.empty(max(1, needed), dtype=dtype)
+                ws[name] = arr
+            return arr
+
+        nt_glob_max = tc_max * nblocks
+        n_fft = min(fft_chunk, tc_max)
+        n_xf = min(xf_tchunk, nt_glob_max)
+
+        ws['x_loc'] = _ensure('x_loc_raw', tc_max * nZ)[:tc_max * nZ].reshape(
+            (tc_max, nZ))
+        ws['f1_loc'] = _ensure(
+            'f1_loc_raw', tc_max * nG)[:tc_max * nG].reshape((tc_max, nG))
+        if same_calc:
+            ws['f2_loc'] = None
+        else:
+            ws['f2_loc'] = _ensure(
+                'f2_loc_raw', tc_max * nG)[:tc_max * nG].reshape((tc_max, nG))
+
+        if nblocks > 1:
+            ws['x_glob_raw'] = _ensure('x_glob_raw', nt_glob_max * nZ)
+            ws['f1_glob_raw'] = _ensure('f1_glob_raw', nt_glob_max * nG)
+            if not same_calc:
+                ws['f2_glob_raw'] = _ensure('f2_glob_raw', nt_glob_max * nG)
+            if 'cur_arr' not in ws:
+                ws['cur_arr'] = np.empty(1, dtype=int)
+                ws['cur_counts'] = np.empty(nblocks, dtype=int)
+                ws['scounts_x'] = np.empty(nblocks, dtype=int)
+                ws['scounts_g'] = np.empty(nblocks, dtype=int)
+                ws['sdispls'] = np.zeros(nblocks, dtype=int)
+                ws['rcounts_x'] = np.empty(nblocks, dtype=int)
+                ws['rcounts_g'] = np.empty(nblocks, dtype=int)
+                ws['rdispls_x'] = np.empty(nblocks, dtype=int)
+                ws['rdispls_g'] = np.empty(nblocks, dtype=int)
+
+        grid_size = int(np.prod(N_c_key))
+        ws['ft_buf'] = _ensure(
+            'ft_raw', n_fft * grid_size)[:n_fft * grid_size].reshape(
+                (n_fft, *N_c_key))
+        ws['ut1_conj_buf'] = _ensure(
+            'ut1_conj_raw', B_h * grid_size)[:B_h * grid_size].reshape(
+                (B_h, *N_c_key))
+        ws['ut1_buf'] = _ensure(
+            'ut1_raw', B_h * grid_size,
+            dtype=self.gs.dtype)[:B_h * grid_size].reshape((B_h, *N_c_key))
+        ws['ut2_buf'] = _ensure(
+            'ut2_raw', B_h * grid_size,
+            dtype=self.gs.dtype)[:B_h * grid_size].reshape((B_h, *N_c_key))
+        if ng > 0:
+            ws['xf_raw'] = _ensure('xf_raw', nZ * ng * n_xf)
+            ws['x_work_raw'] = _ensure('x_work_raw', nt_glob_max * nZ)
+            ws['f_work_raw'] = _ensure('f_work_raw', nt_glob_max * ng)
+            ws['g_chunk'] = _ensure(
+                'g_chunk_raw', n_xf * nG)[:n_xf * nG].reshape((n_xf, nG))
+        return ws
+
     def _add_integrand_tiled(self, kptpair, weight, chiks):
         """Stream matrix elements & susceptibility contraction in bounded tiles.
 
@@ -354,27 +425,22 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         fft_chunk = max(1, min(64, (16 * 1024 * 1024) // grid_bytes))
 
         tc_max = min(T_loc, max_active)
-        x_loc_buf = np.empty((tc_max, nZ), dtype=complex)
-        f1_loc_buf = np.empty((tc_max, nG), dtype=complex)
-        f2_loc_buf = (None if same_calc
-                      else np.empty((tc_max, nG), dtype=complex))
-        if nblocks > 1:
-            x_glob_buf = np.empty((tc_max * nblocks, nZ), dtype=complex)
-            f1_glob_buf = np.empty((tc_max * nblocks, nG), dtype=complex)
-            f2_glob_buf = (
-                None if same_calc
-                else np.empty((tc_max * nblocks, nG), dtype=complex))
-
-        ft_buf = np.empty((min(fft_chunk, tc_max), *self.gs.gd.N_c),
-                          dtype=complex)
         xf_tchunk = max(
-            16, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
-        xf_buf = (np.empty(nZ * ng * min(xf_tchunk, tc_max * nblocks),
-                           dtype=complex)
-                  if ng > 0 else None)
-        gcc_buf = (np.empty((min(xf_tchunk, tc_max * nblocks), nG),
-                            dtype=complex)
-                   if chiks.distribution == 'ZgG' and ng > 0 else None)
+            1, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
+        ws = self._get_tiled_workspace(
+            same_calc, nblocks, nG, nZ, ng, self.gs.gd.N_c,
+            tc_max, fft_chunk, xf_tchunk, B_h)
+        x_loc_buf = ws['x_loc']
+        f1_loc_buf = ws['f1_loc']
+        f2_loc_buf = ws['f2_loc']
+        ft_buf = ws['ft_buf']
+        ut1_conj_buf = ws['ut1_conj_buf']
+        ut1_buf = ws['ut1_buf']
+        ut2_buf = ws['ut2_buf']
+        xf_buf = ws.get('xf_raw')
+        gcc_buf = ws.get('g_chunk') if chiks.distribution == 'ZgG' else None
+        g_chunk_buf = (ws.get('g_chunk')
+                       if chiks.distribution != 'ZgG' else None)
 
         use_shared_ifft = (
             isinstance(self.gs, ResponseGroundStateAdapter)
@@ -391,18 +457,14 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
         for t0 in range(0, max_active, T_loc):
             t1 = min(t0 + T_loc, max_active)
-            tc = t1 - t0
             sub_loc = active_loc[t0:t1]
             cur = len(sub_loc)
-            x_loc = x_loc_buf[:tc]
-            f1_loc = f1_loc_buf[:tc]
-            f2_loc = None if f2_loc_buf is None else f2_loc_buf[:tc]
+            x_loc = x_loc_buf[:cur]
+            f1_loc = f1_loc_buf[:cur]
+            f2_loc = None if f2_loc_buf is None else f2_loc_buf[:cur]
 
             if cur > 0:
-                x_loc[:cur] = x_mytZ[sub_loc]
-                f1_loc[:cur].fill(0.0)
-                if f2_loc is not None:
-                    f2_loc[:cur].fill(0.0)
+                x_loc[:] = x_mytZ[sub_loc]
 
                 h1_sub = ikpt1.h_myt[sub_loc]
                 h2_sub = ikpt2.h_myt[sub_loc]
@@ -424,11 +486,14 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                         if ifft_cache is not None:
                             ut1_chunk = ifft_cache.get_bands(
                                 self.gs, kptpair.K1,
-                                u1_s[i1_0:i1_1], u1_n[i1_0:i1_1])
+                                u1_s[i1_0:i1_1], u1_n[i1_0:i1_1],
+                                out=ut1_buf)
                         else:
                             ut1_chunk = ibz2bz1.map_pseudo_waves(
                                 global_pd.ifft_many(
                                     ikpt1.psit_hG[h1_chunk], ikpt1.ik))
+                        ut1_conj = np.conj(
+                            ut1_chunk, out=ut1_conj_buf[:len(ut1_chunk)])
 
                         p0 = int(np.searchsorted(
                             h1_sub, h1_chunk[0], side='left'))
@@ -447,7 +512,8 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                             if ifft_cache is not None:
                                 ut2_chunk = ifft_cache.get_bands(
                                     self.gs, kptpair.K2,
-                                    u2_s[i2_0:i2_1], u2_n[i2_0:i2_1])
+                                    u2_s[i2_0:i2_1], u2_n[i2_0:i2_1],
+                                    out=ut2_buf)
                             else:
                                 ut2_chunk = ibz2bz2.map_pseudo_waves(
                                     global_pd.ifft_many(
@@ -459,76 +525,125 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                             l2 = inv2[idx2] - i2_0
                             for k0 in range(0, len(t_dst), fft_chunk):
                                 k1 = min(k0 + fft_chunk, len(t_dst))
-                                buf = ft_buf[:k1 - k0]
-                                np.conj(ut1_chunk[l1[k0:k1]], out=buf)
-                                buf *= ut2_chunk[l2[k0:k1]]
+                                kc = k1 - k0
+                                buf = ft_buf[:kc]
+                                l1_sub = l1[k0:k1]
+                                l2_sub = l2[k0:k1]
+                                if l1_sub[0] == l1_sub[-1]:
+                                    u1_single = ut1_conj[l1_sub[0]]
+                                    if (l2_sub[-1] - l2_sub[0] + 1 == kc
+                                            and (kc <= 2
+                                                 or np.all(l2_sub[1:]
+                                                           - l2_sub[:-1] == 1)
+                                                 )):
+                                        np.multiply(
+                                            u1_single,
+                                            ut2_chunk[
+                                                l2_sub[0]:l2_sub[-1] + 1],
+                                            out=buf)
+                                    else:
+                                        np.multiply(
+                                            u1_single, ut2_chunk[l2_sub],
+                                            out=buf)
+                                else:
+                                    np.multiply(
+                                        ut1_conj[l1_sub], ut2_chunk[l2_sub],
+                                        out=buf)
                                 dst_slice = t_dst[k0:k1]
                                 if same_calc:
                                     if f1_R is not None:
                                         buf *= f1_R[np.newaxis]
-                                    f1_loc[dst_slice] += qpd.fft_many(
-                                        buf, 0, Q_G) * dv
+                                    f1_loc[dst_slice] = qpd.fft_many(
+                                        buf, 0, Q_G)
                                 elif f1_R is None and f2_R is not None:
-                                    f1_loc[dst_slice] += qpd.fft_many(
-                                        buf, 0, Q_G) * dv
+                                    f1_loc[dst_slice] = qpd.fft_many(
+                                        buf, 0, Q_G)
                                     buf *= f2_R[np.newaxis]
-                                    f2_loc[dst_slice] += qpd.fft_many(
-                                        buf, 0, Q_G) * dv
+                                    f2_loc[dst_slice] = qpd.fft_many(
+                                        buf, 0, Q_G)
                                 elif f1_R is not None and f2_R is None:
-                                    f2_loc[dst_slice] += qpd.fft_many(
-                                        buf, 0, Q_G) * dv
+                                    f2_loc[dst_slice] = qpd.fft_many(
+                                        buf, 0, Q_G)
                                     buf *= f1_R[np.newaxis]
-                                    f1_loc[dst_slice] += qpd.fft_many(
-                                        buf, 0, Q_G) * dv
+                                    f1_loc[dst_slice] = qpd.fft_many(
+                                        buf, 0, Q_G)
                                 elif f1_R is not None:
                                     buf2 = buf * f2_R[np.newaxis]
                                     buf *= f1_R[np.newaxis]
-                                    f1_loc[dst_slice] += qpd.fft_many(
-                                        buf, 0, Q_G) * dv
-                                    f2_loc[dst_slice] += qpd.fft_many(
-                                        buf2, 0, Q_G) * dv
+                                    f1_loc[dst_slice] = qpd.fft_many(
+                                        buf, 0, Q_G)
+                                    f2_loc[dst_slice] = qpd.fft_many(
+                                        buf2, 0, Q_G)
                                 else:
-                                    f_tmp = qpd.fft_many(buf, 0, Q_G) * dv
-                                    f1_loc[dst_slice] += f_tmp
-                                    f2_loc[dst_slice] += f_tmp
+                                    f_tmp = qpd.fft_many(buf, 0, Q_G)
+                                    f1_loc[dst_slice] = f_tmp
+                                    f2_loc[dst_slice] = f_tmp
+
+                    f1_loc *= dv
+                    if f2_loc is not None:
+                        f2_loc *= dv
 
                 with self.context.timer(
                         'Calculate the matrix-element PAW corrections'):
                     if P1h is not None and P2h is not None:
                         self._contract_paw_tile(
-                            F_corr1, P1h, P2h, h1_sub, h2_sub, f1_loc[:cur])
+                            F_corr1, P1h, P2h, h1_sub, h2_sub, f1_loc)
                         if not same_calc:
                             self._contract_paw_tile(
-                                F_corr2, P1h, P2h, h1_sub, h2_sub,
-                                f2_loc[:cur])
-
-            if cur < tc:
-                x_loc[cur:tc].fill(0.0)
-                f1_loc[cur:tc].fill(0.0)
-                if f2_loc is not None:
-                    f2_loc[cur:tc].fill(0.0)
+                                F_corr2, P1h, P2h, h1_sub, h2_sub, f2_loc)
 
             if nblocks == 1:
-                x_tile = x_loc[:cur]
-                f_tile = f1_loc[:cur]
-                g_tile = f_tile if f2_loc is None else f2_loc[:cur]
+                x_tile = x_loc
+                f_tile = f1_loc
+                g_tile = f_tile if f2_loc is None else f2_loc
             else:
                 with self.context.timer('Set up gcc and xf'):
-                    x_tile = x_glob_buf[:tc * nblocks]
-                    f_tile = f1_glob_buf[:tc * nblocks]
-                    blockcomm.all_gather(x_loc, x_tile)
-                    blockcomm.all_gather(f1_loc, f_tile)
-                    if f2_loc is not None:
-                        g_tile = f2_glob_buf[:tc * nblocks]
-                        blockcomm.all_gather(f2_loc, g_tile)
+                    cur_arr = ws['cur_arr']
+                    cur_counts = ws['cur_counts']
+                    cur_arr[0] = cur
+                    blockcomm.all_gather(cur_arr, cur_counts)
+                    nt_tile = int(cur_counts.sum())
+                    if nt_tile == 0:
+                        continue
+                    x_tile = ws['x_glob_raw'][:nt_tile * nZ].reshape(
+                        (nt_tile, nZ))
+                    f_tile = ws['f1_glob_raw'][:nt_tile * nG].reshape(
+                        (nt_tile, nG))
+                    g_tile = (
+                        f_tile if f2_loc is None
+                        else ws['f2_glob_raw'][:nt_tile * nG].reshape(
+                            (nt_tile, nG)))
+                    if np.all(cur_counts == cur_counts[0]):
+                        blockcomm.all_gather(x_loc, x_tile)
+                        blockcomm.all_gather(f1_loc, f_tile)
+                        if f2_loc is not None:
+                            blockcomm.all_gather(f2_loc, g_tile)
                     else:
-                        g_tile = f_tile
-
-                    valid = np.flatnonzero(np.any(x_tile, axis=1))
-                    if len(valid) < len(x_tile):
-                        x_tile = x_tile[valid]
-                        f_tile = f_tile[valid]
-                        g_tile = f_tile if f2_loc is None else g_tile[valid]
+                        scounts_x = ws['scounts_x']
+                        scounts_g = ws['scounts_g']
+                        sdispls = ws['sdispls']
+                        rcounts_x = ws['rcounts_x']
+                        rcounts_g = ws['rcounts_g']
+                        rdispls_x = ws['rdispls_x']
+                        rdispls_g = ws['rdispls_g']
+                        scounts_x.fill(cur * nZ)
+                        scounts_g.fill(cur * nG)
+                        np.multiply(cur_counts, nZ, out=rcounts_x)
+                        np.multiply(cur_counts, nG, out=rcounts_g)
+                        rdispls_x[0] = 0
+                        rdispls_x[1:] = np.cumsum(rcounts_x[:-1])
+                        rdispls_g[0] = 0
+                        rdispls_g[1:] = np.cumsum(rcounts_g[:-1])
+                        blockcomm.alltoallv(
+                            x_loc.ravel(), scounts_x, sdispls,
+                            x_tile.ravel(), rcounts_x, rdispls_x)
+                        blockcomm.alltoallv(
+                            f1_loc.ravel(), scounts_g, sdispls,
+                            f_tile.ravel(), rcounts_g, rdispls_g)
+                        if f2_loc is not None:
+                            blockcomm.alltoallv(
+                                f2_loc.ravel(), scounts_g, sdispls,
+                                g_tile.ravel(), rcounts_g, rdispls_g)
 
             if ng == 0 or len(x_tile) == 0:
                 continue
@@ -536,8 +651,12 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
             nt_tile = len(x_tile)
             if chiks.distribution == 'ZgG':
                 with self.context.timer('Set up gcc and xf'):
-                    x_Zt = np.ascontiguousarray(weight * x_tile.T)
-                    f_gt = np.ascontiguousarray(f_tile[:, myslice].T)
+                    x_Zt = ws['x_work_raw'][:nZ * nt_tile].reshape(
+                        (nZ, nt_tile))
+                    np.multiply(x_tile.T, weight, out=x_Zt)
+                    f_gt = ws['f_work_raw'][:ng * nt_tile].reshape(
+                        (ng, nt_tile))
+                    f_gt[:] = f_tile[:, myslice].T
                 for s0 in range(0, nt_tile, xf_tchunk):
                     s1 = min(s0 + xf_tchunk, nt_tile)
                     sc = s1 - s0
@@ -553,10 +672,16 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                             gcc_chunk, 'N', 1.0, chiks_2d)
             else:
                 with self.context.timer('Set up gcc and xf'):
-                    x_tZ_w = weight * x_tile
-                    f_tg = np.ascontiguousarray(f_tile[:, myslice])
-                    g_act = (f_tg if (g_tile is f_tile and ng == nG)
-                             else g_tile)
+                    x_tZ_w = ws['x_work_raw'][:nt_tile * nZ].reshape(
+                        (nt_tile, nZ))
+                    np.multiply(x_tile, weight, out=x_tZ_w)
+                    if same_calc and ng == nG and f_tile.flags.c_contiguous:
+                        f_tg = f_tile
+                    else:
+                        f_tg = ws['f_work_raw'][:nt_tile * ng].reshape(
+                            (nt_tile, ng))
+                        f_tg[:] = f_tile[:, myslice]
+                    g_act = f_tg if (same_calc and ng == nG) else g_tile
                 for s0 in range(0, nt_tile, xf_tchunk):
                     s1 = min(s0 + xf_tchunk, nt_tile)
                     sc = s1 - s0
@@ -566,7 +691,12 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                                     f_tg[s0:s1, np.newaxis, :], out=xf_tZg)
                     with self.context.timer(
                             'Perform sum over t-transitions of gcc * xf'):
-                        g_chunk = np.ascontiguousarray(g_act[s0:s1])
+                        g_slice = g_act[s0:s1]
+                        if g_slice.flags.c_contiguous:
+                            g_chunk = g_slice
+                        else:
+                            g_chunk = g_chunk_buf[:sc]
+                            g_chunk[:] = g_slice
                         mmm(1.0, g_chunk, 'C', xf_tZg.reshape((sc, nZ * ng)),
                             'N', 1.0, chiks_2d)
 
