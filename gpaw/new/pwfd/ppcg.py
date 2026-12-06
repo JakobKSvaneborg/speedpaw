@@ -12,6 +12,8 @@ from gpaw.core import PWDesc  # , PWArray
 from gpaw.core.matrix import Matrix, solve_generalized_eigh_packed_cpu
 from gpaw.gpu import as_np, cupy as cp, cupy_is_fake, gpu_gemm, is_hip
 from gpaw.gpu.diagonalization import _NVIDIA_GPU_EIGH_MIN_M
+from gpaw.gpu.diagonalization.diagonalizer import (cusolver_has_native_sygvd,
+                                                   cusolver_sygvd_async)
 from gpaw.new import prod, tracectx  # , trace
 from gpaw.new.pwfd.davidson import sliced_preconditioner
 # from gpaw.mpi import broadcast_exception
@@ -739,10 +741,46 @@ class PPCG(PWFDEigensolver):
                     S_bb[:block, :block] = 0
                     S_bb.ravel()[:block * nblocks:nblocks + 1] = 1.0
 
+                    use_native_gpu_small = (
+                        xp is not np and not debug and
+                        not cupy_is_fake and not is_hip and
+                        nblocks < small_gpu_eigh_limit and
+                        cusolver_has_native_sygvd())
                     use_packed_cpu = (
-                        xp is not np and
+                        xp is not np and not use_native_gpu_small and
                         (cupy_is_fake or nblocks < small_gpu_eigh_limit))
                     host_ok_known = False
+
+                    if use_native_gpu_small:
+                        eps_ov = (
+                            psit_finfo_eps * nblocks**0.5
+                            if nblocks > 2 * block else None)
+                        with tracectx('eigh_sygvd_gpu', gpu=True):
+                            res_gpu = cusolver_sygvd_async(
+                                H_bb, S_bb,
+                                n_vecs=block,
+                                overwrite_a=False,
+                                overwrite_b=False,
+                                eps_overlap=eps_ov,
+                                verify_residual=(nblocks > 2 * block))
+                        if res_gpu is None:
+                            use_packed_cpu = True
+                        else:
+                            eig_b, cmin_raw, solver_ok_dev = res_gpu
+                            if self.promote_inner_dtype:
+                                buffer_bb[:block, :nblocks] = cmin_raw
+                                cmin = buffer_bb[:block, :nblocks]
+                            else:
+                                cmin = cmin_raw
+                            used_gpu_eigs = True
+                            eye_fb = self._get_eye_fallback(
+                                block, nblocks, cmin.dtype, xp)
+                            ok_dev = (solver_ok_dev &
+                                      xp.isfinite(eig_b.sum()))
+                            all_ok_dev &= ok_dev
+                            cmin = xp.where(ok_dev, cmin, eye_fb)
+                            new_eigs_xp[block_slice] = xp.where(
+                                ok_dev, eig_b, myeig_xp[block_slice])
 
                     if use_packed_cpu:
                         eps_ov = (
@@ -781,7 +819,7 @@ class PPCG(PWFDEigensolver):
                         new_eigs_n[block_slice] = eig_b_host
                         host_eig_updates.append((block_slice, eig_b_host))
                         host_ok_known = True
-                    else:
+                    elif not use_native_gpu_small:
                         MS_bb.tril2full()
                         solver_ok_dev = None
                         if nblocks > 2 * block:

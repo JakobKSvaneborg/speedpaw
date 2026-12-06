@@ -7,12 +7,12 @@ from functools import partial
 from math import pi
 
 import numpy as np
-from scipy.linalg.blas import dtrmm, ztrmm
+from scipy.linalg.blas import ctrsm, dtrmm, dtrsm, strsm, ztrmm, ztrsm
 
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
 from gpaw.core.atom_centered_functions import AtomCenteredFunctions
-from gpaw.core.matrix import root_invcholesky
+from gpaw.core.matrix import root_cholesky, root_invcholesky
 from gpaw.core.plane_waves import PWArray
 from gpaw.core.uniform_grid import UGArray, UGDesc
 from gpaw.fftw import get_efficient_fft_size
@@ -30,8 +30,73 @@ _P_WORK_MAX_ENTRIES = 2
 _P_WORK_MAX_BYTES = 256 * 1024 * 1024
 _P_work_cache: OrderedDict[tuple, list[AtomArrays]] = OrderedDict()
 
+_HOST_ONE_F32 = np.ones(1, dtype=np.float32)
 _HOST_ONE_F64 = np.ones(1, dtype=np.float64)
+_HOST_ONE_C64 = np.ones(1, dtype=np.complex64)
 _HOST_ONE_C128 = np.ones(1, dtype=np.complex128)
+
+_CPU_TRSM_MAP = {
+    np.dtype(np.float32): strsm,
+    np.dtype(np.float64): dtrsm,
+    np.dtype(np.complex64): ctrsm,
+    np.dtype(np.complex128): ztrsm,
+}
+
+
+def _get_gpu_trsm(dtype):
+    """Return cuBLAS TRSM dispatcher tuple for direct Cholesky solve."""
+    dt = np.dtype(dtype)
+    if cupy_is_fake or dt.char not in ('f', 'd', 'F', 'D'):
+        return None
+    cuda_mod = getattr(cp, 'cuda', None)
+    cublas = getattr(cuda_mod, 'cublas', None)
+    if cublas is None:
+        return None
+    fn_map = {
+        'f': ('strsm', _HOST_ONE_F32),
+        'd': ('dtrsm', _HOST_ONE_F64),
+        'F': ('ctrsm', _HOST_ONE_C64),
+        'D': ('ztrsm', _HOST_ONE_C128),
+    }
+    fn_name, one = fn_map[dt.char]
+    trsm_fn = getattr(cublas, fn_name, None)
+    if trsm_fn is None:
+        return None
+    return (cublas, trsm_fn, one)
+
+
+def _gpu_trsm_left(trsm_info, L_mat, B_mat) -> None:
+    """In-place solve ``L_mat @ X = B_mat`` -> ``B_mat = L_mat^{-1} @ B_mat``.
+
+    ``L_mat`` is row-major lower-triangular ``(nb, nb)`` (so column-major
+    ``L_mat^T`` is upper-triangular); ``B_mat`` is row-major ``(nb, ncols)``
+    C-contiguous (column-major ``B_mat^T`` of shape ``(ncols, nb)``).
+    Solving ``X^T @ L_mat^T = B_mat^T`` via cuBLAS ``TRSM`` overwrites
+    ``B_mat`` in-place with zero temporary allocations.
+    """
+    nb, ncols = B_mat.shape
+    if nb <= 0 or ncols <= 0:
+        return
+    cublas, trsm_fn, one = trsm_info
+    handle = cp.cuda.device.get_cublas_handle()
+    orig_mode = cublas.getPointerMode(handle)
+    cublas.setPointerMode(handle, cublas.CUBLAS_POINTER_MODE_HOST)
+    try:
+        trsm_fn(
+            handle,
+            cublas.CUBLAS_SIDE_RIGHT,
+            cublas.CUBLAS_FILL_MODE_UPPER,
+            cublas.CUBLAS_OP_N,
+            cublas.CUBLAS_DIAG_NON_UNIT,
+            ncols,
+            nb,
+            one.ctypes.data,
+            L_mat.data.ptr,
+            nb,
+            B_mat.data.ptr,
+            ncols)
+    finally:
+        cublas.setPointerMode(handle, orig_mode)
 
 
 def _get_gpu_trmm(dtype):
@@ -408,6 +473,47 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                 P2_ani, opb='C', symmetric=True, out=S, beta=1.0)
             if domain_comm.size > 1:
                 domain_comm.sum(S.data, 0)
+
+            # Fast direct Cholesky (potrf) + in-place triangular solve (TRSM)
+            # for band-local C-contiguous matrices: avoids computing L^{-1}
+            # (solve against identity) and temporary copy buffers.
+            if (psit_nX.comm.size == 1 and S.data.flags.c_contiguous):
+                psit_mat = psit_nX.matrix.data
+                P_mat = P_ani.matrix.data
+                layouts_ok = (
+                    psit_mat.dtype == S.data.dtype and
+                    psit_mat.flags.c_contiguous and
+                    (P_ani.data.size == 0 or
+                     (P_mat.dtype == S.data.dtype and
+                      P_mat.flags.c_contiguous)))
+                if layouts_ok and self.xp is cp:
+                    gpu_trsm = _get_gpu_trsm(S.data.dtype)
+                    if gpu_trsm is not None:
+                        root_cholesky(S, domain_comm)
+                        if domain_comm.size > 1:
+                            domain_comm.broadcast(S.data, 0)
+                        if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
+                            _gpu_trsm_left(gpu_trsm, S.data, psit_mat)
+                        if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
+                            _gpu_trsm_left(gpu_trsm, S.data, P_mat)
+                        self.orthonormalized = True
+                        return
+                elif layouts_ok and self.xp is np:
+                    cpu_trsm = _CPU_TRSM_MAP.get(np.dtype(S.data.dtype))
+                    if cpu_trsm is not None:
+                        root_cholesky(S, domain_comm)
+                        if domain_comm.size > 1:
+                            domain_comm.broadcast(S.data, 0)
+                        if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
+                            cpu_trsm(1.0, S.data.T, psit_mat.T,
+                                     side=1, lower=0, trans_a=0, diag=0,
+                                     overwrite_b=1)
+                        if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
+                            cpu_trsm(1.0, S.data.T, P_mat.T,
+                                     side=1, lower=0, trans_a=0, diag=0,
+                                     overwrite_b=1)
+                        self.orthonormalized = True
+                        return
 
             root_invcholesky(S, domain_comm)
             if domain_comm.size > 1:

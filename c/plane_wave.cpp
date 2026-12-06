@@ -101,6 +101,151 @@ PyObject *pw_insert(PyObject *self, PyObject *args)
 }
 
 
+template <typename T>
+static bool _pw_insert_deriv(npy_intp ny,
+                             npy_intp nG,
+                             npy_intp N0,
+                             npy_intp N1,
+                             npy_intp N2_Q,
+                             const T* __restrict c_bG,
+                             const T* __restrict iG_vG,
+                             const npy_int32* __restrict Q_G,
+                             T* __restrict tmp_3bQ,
+                             bool is_real)
+{
+    const npy_intp nQ = N0 * N1 * N2_Q;
+    for (npy_intp G = 0; G < nG; G++) {
+        npy_intp Q2 = (npy_intp)Q_G[G];
+        npy_intp prev = (G > 0) ? (npy_intp)Q_G[G - 1] : -1;
+        if (Q2 < 0 || Q2 >= nQ || Q2 <= prev)
+            return false;
+    }
+
+    const npy_intp hx = N0 / 2 - 1;
+    const npy_intp hy = N1 / 2 - 1;
+    const npy_intp stride_i = N1 * N2_Q;
+
+    for (npy_intp v = 0; v < 3; v++) {
+        const T* __restrict ig_G = iG_vG + v * nG;
+        for (npy_intp b = 0; b < ny; b++) {
+            const T* __restrict c_G = c_bG + b * nG;
+            T* __restrict dst_Q = tmp_3bQ + (v * ny + b) * nQ;
+            npy_intp Q1 = 0;
+            for (npy_intp G = 0; G < nG; G++) {
+                const npy_intp Q2 = (npy_intp)Q_G[G];
+                for (; Q1 < Q2; Q1++)
+                    dst_Q[Q1] = T(0, 0);
+                dst_Q[Q1++] = c_G[G] * ig_G[G];
+            }
+            for (; Q1 < nQ; Q1++)
+                dst_Q[Q1] = T(0, 0);
+
+            if (is_real) {
+                if (hy > 0) {
+                    for (npy_intp j = 1; j <= hy; j++)
+                        dst_Q[(N1 - j) * N2_Q] = std::conj(dst_Q[j * N2_Q]);
+                }
+                if (hx > 0) {
+                    for (npy_intp i = 1; i <= hx; i++)
+                        dst_Q[(N0 - i) * stride_i] = std::conj(dst_Q[i * stride_i]);
+                }
+                if (hx > 0 && hy > 0) {
+                    for (npy_intp i = 1; i <= hx; i++) {
+                        T* row_pos = dst_Q + i * stride_i;
+                        T* row_neg = dst_Q + (N0 - i) * stride_i;
+                        for (npy_intp j = 1; j <= hy; j++) {
+                            row_pos[(N1 - j) * N2_Q] = std::conj(row_neg[j * N2_Q]);
+                            row_neg[(N1 - j) * N2_Q] = std::conj(row_pos[j * N2_Q]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+PyObject *pw_insert_deriv(PyObject *self, PyObject *args)
+{
+    PyArrayObject *c_bG_obj, *iG_vG_obj, *Q_G_obj, *tmp_3bQ_obj;
+    int is_real;
+
+    if (!PyArg_ParseTuple(args, "OOOOi",
+                          &c_bG_obj, &iG_vG_obj, &Q_G_obj, &tmp_3bQ_obj,
+                          &is_real))
+        return NULL;
+
+    if (!PyArray_Check(c_bG_obj) || !PyArray_Check(iG_vG_obj) ||
+        !PyArray_Check(Q_G_obj) || !PyArray_Check(tmp_3bQ_obj)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "pw_insert_deriv expects NumPy arrays.");
+        return NULL;
+    }
+    CHK_ARRAY_RO(c_bG_obj);
+    CHK_ARRAY_RO(iG_vG_obj);
+    CHK_ARRAY_RO(Q_G_obj);
+    CHK_ARRAY(tmp_3bQ_obj);
+
+    if (PyArray_TYPE(Q_G_obj) != NPY_INT32) {
+        PyErr_SetString(PyExc_TypeError, "Q_G must be int32.");
+        return NULL;
+    }
+    int c_type = PyArray_TYPE(c_bG_obj);
+    if (c_type != PyArray_TYPE(iG_vG_obj) ||
+        c_type != PyArray_TYPE(tmp_3bQ_obj) ||
+        (c_type != NPY_CDOUBLE && c_type != NPY_CFLOAT)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "pw_insert_deriv requires matching complex64 or complex128 arrays.");
+        return NULL;
+    }
+    if (PyArray_NDIM(c_bG_obj) != 2 || PyArray_NDIM(iG_vG_obj) != 2 ||
+        PyArray_NDIM(tmp_3bQ_obj) != 4 || PyArray_DIM(iG_vG_obj, 0) != 3) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Unexpected array dimensions for pw_insert_deriv.");
+        return NULL;
+    }
+    const npy_intp ny = PyArray_DIM(c_bG_obj, 0);
+    const npy_intp nG = PyArray_DIM(c_bG_obj, 1);
+    if (PyArray_DIM(iG_vG_obj, 1) != nG || PyArray_SIZE(Q_G_obj) != nG ||
+        PyArray_DIM(tmp_3bQ_obj, 0) != 3 * ny) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Mismatched array sizes for pw_insert_deriv.");
+        return NULL;
+    }
+    const npy_intp N0 = PyArray_DIM(tmp_3bQ_obj, 1);
+    const npy_intp N1 = PyArray_DIM(tmp_3bQ_obj, 2);
+    const npy_intp N2_Q = PyArray_DIM(tmp_3bQ_obj, 3);
+    const npy_int32* Q_G = (const npy_int32*)PyArray_DATA(Q_G_obj);
+
+    bool ok;
+    if (c_type == NPY_CDOUBLE) {
+        ok = _pw_insert_deriv<double_complex>(
+            ny, nG, N0, N1, N2_Q,
+            (const double_complex*)PyArray_DATA(c_bG_obj),
+            (const double_complex*)PyArray_DATA(iG_vG_obj),
+            Q_G,
+            (double_complex*)PyArray_DATA(tmp_3bQ_obj),
+            is_real != 0);
+    } else {
+        ok = _pw_insert_deriv<std::complex<float>>(
+            ny, nG, N0, N1, N2_Q,
+            (const std::complex<float>*)PyArray_DATA(c_bG_obj),
+            (const std::complex<float>*)PyArray_DATA(iG_vG_obj),
+            Q_G,
+            (std::complex<float>*)PyArray_DATA(tmp_3bQ_obj),
+            is_real != 0);
+    }
+    if (!ok) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "Q_G indices must be strictly increasing and within grid bounds.");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+
 template <typename TComplex, typename TG2>
 static void _pw_precond(npy_intp nG,
                         const TG2* G2_G,

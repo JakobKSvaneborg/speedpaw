@@ -68,6 +68,7 @@ PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args);
 PyObject *pwlfc_add_sep_1(PyObject *self, PyObject *args);
 PyObject *pwlfc_integrate_sep_1(PyObject *self, PyObject *args);
 PyObject *pw_insert(PyObject *self, PyObject *args);
+PyObject *pw_insert_deriv(PyObject *self, PyObject *args);
 PyObject *pw_precond(PyObject *self, PyObject *args);
 PyObject *fd_precond(PyObject *self, PyObject *args);
 PyObject* vdw(PyObject *self, PyObject *args);
@@ -129,6 +130,9 @@ PyObject * FFTWExecute(PyObject *self, PyObject *args);
 PyObject * FFTWDestroy(PyObject *self, PyObject *args);
 PyObject * FFTWExportWisdom(PyObject *self, PyObject *args);
 PyObject * FFTWImportWisdom(PyObject *self, PyObject *args);
+PyObject * FFTWPrunedPWPlan(PyObject *self, PyObject *args);
+PyObject * FFTWPrunedPWApply(PyObject *self, PyObject *args);
+PyObject * FFTWPrunedPWDestroy(PyObject *self, PyObject *args);
 #endif
 
 // Threading
@@ -203,6 +207,7 @@ static PyMethodDef functions[] = {
     {"pwlfc_add_sep_1", pwlfc_add_sep_1, METH_VARARGS, 0},
     {"pwlfc_integrate_sep_1", pwlfc_integrate_sep_1, METH_VARARGS, 0},
     {"pw_insert", pw_insert, METH_VARARGS, 0},
+    {"pw_insert_deriv", pw_insert_deriv, METH_VARARGS, 0},
     {"pw_precond", pw_precond, METH_VARARGS, 0},
     {"fd_precond", fd_precond, METH_VARARGS, 0},
     {"pack", pack, METH_VARARGS, 0},
@@ -282,6 +287,9 @@ static PyMethodDef functions[] = {
     {"FFTWDestroy", FFTWDestroy, METH_VARARGS, 0},
     {"FFTWExportWisdom", FFTWExportWisdom, METH_VARARGS, 0},
     {"FFTWImportWisdom", FFTWImportWisdom, METH_VARARGS, 0},
+    {"FFTWPrunedPWPlan", FFTWPrunedPWPlan, METH_VARARGS, 0},
+    {"FFTWPrunedPWApply", FFTWPrunedPWApply, METH_VARARGS, 0},
+    {"FFTWPrunedPWDestroy", FFTWPrunedPWDestroy, METH_VARARGS, 0},
 #endif
 #ifdef GPAW_WITH_LIBVDWXC
     {"libvdwxc_create", libvdwxc_create, METH_VARARGS, 0},

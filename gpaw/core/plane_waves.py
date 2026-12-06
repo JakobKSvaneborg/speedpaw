@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from ase.units import Ha
 
+import gpaw.cgpaw as cgpaw
 import gpaw.fftw as fftw
 from gpaw import debug
 from gpaw.core.arrays import XArray
@@ -19,7 +20,8 @@ from gpaw.fftw import get_efficient_fft_size
 from gpaw.gpu import cupy as cp, cupy_is_fake
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import prod, zips
-from gpaw.new.c import (add_to_density, add_to_density_gpu, pw_insert,
+from gpaw.new.c import (add_to_density, add_to_density_gpu,
+                        pw_amend_insert_realwf_gpu, pw_insert,
                         pw_insert_gpu, pw_norm_gpu, pw_norm_kinetic_gpu)
 from gpaw.old.pw.descriptor import pad
 from gpaw.typing import (Array1D, Array2D, Array3D, ArrayLike1D, ArrayLike2D,
@@ -35,6 +37,26 @@ _PW_RECIP_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _pw_recip_cache: OrderedDict[tuple, tuple[np.ndarray, np.ndarray, dict]] = (
     OrderedDict())
 _pw_recip_cache_bytes = 0
+_GPU_PW_INSERT_DERIV_KERNEL = None
+
+
+def _get_gpu_pw_insert_deriv_kernel():
+    global _GPU_PW_INSERT_DERIV_KERNEL
+    if _GPU_PW_INSERT_DERIV_KERNEL is None:
+        _GPU_PW_INSERT_DERIV_KERNEL = cp.ElementwiseKernel(
+            'raw T coef, raw T iG, raw int32 Q_G, int64 ny, int64 nG, '
+            'int64 nQ',
+            'raw T out',
+            '''
+            long long g = i % nG;
+            long long rem = i / nG;
+            long long b = rem % ny;
+            long long v = rem / ny;
+            long long q = Q_G[g];
+            out[(v * ny + b) * nQ + q] = coef[b * nG + g] * iG[v * nG + g];
+            ''',
+            'gpaw_pw_insert_deriv')
+    return _GPU_PW_INSERT_DERIV_KERNEL
 
 
 class PWDesc(Domain['PWArray']):
@@ -366,6 +388,56 @@ class PWDesc(Domain['PWArray']):
                           1.0,
                           array_nX,
                           *size_c)
+
+    def paste_deriv(self, coef_nG: ArrayND, iG_vG: ArrayND,
+                    array_3nQ: ArrayND,
+                    size_c: tuple[int, int, int]) -> bool:
+        """Paste ``i(G+k)_v * coef_nG`` for ``v in (0, 1, 2)`` directly into
+        ``array_3nQ`` (shape ``(3 * ny, N0, N1, N2_Q)``) and apply Gamma
+        ``kz=0`` fixup when real.
+
+        Returns True if Gamma fixup was already applied, False otherwise.
+        """
+        gpu = not isinstance(coef_nG, np.ndarray)
+        is_real = bool(np.issubdtype(self.dtype, np.floating))
+        Q_G = self.indices(array_3nQ.shape[-3:], gpu=gpu)
+        ny, nG = coef_nG.shape
+        if (not gpu and hasattr(cgpaw, 'pw_insert_deriv') and
+                coef_nG.flags.c_contiguous and
+                iG_vG.flags.c_contiguous and
+                array_3nQ.flags.c_contiguous and
+                coef_nG.dtype == iG_vG.dtype == array_3nQ.dtype and
+                coef_nG.dtype in (np.complex64, np.complex128)):
+            cgpaw.pw_insert_deriv(
+                coef_nG, iG_vG, Q_G, array_3nQ, int(is_real))
+            return True
+        if (gpu and not cupy_is_fake and
+                Q_G.dtype == np.int32 and
+                coef_nG.dtype == iG_vG.dtype == array_3nQ.dtype and
+                array_3nQ.flags.c_contiguous and
+                size_c[2] > 2):
+            if not coef_nG.flags.c_contiguous:
+                coef_nG = cp.ascontiguousarray(coef_nG)
+            if not iG_vG.flags.c_contiguous:
+                iG_vG = cp.ascontiguousarray(iG_vG)
+            array_3nQ[:] = 0
+            nQ = array_3nQ.size // (3 * ny) if ny > 0 else 0
+            if ny > 0 and nG > 0:
+                _get_gpu_pw_insert_deriv_kernel()(
+                    coef_nG, iG_vG, Q_G, ny, nG, nQ, array_3nQ,
+                    size=3 * ny * nG)
+                if is_real:
+                    nx = int(size_c[0]) // 2 - 1
+                    ny_f = int(size_c[1]) // 2 - 1
+                    if nx > 0 or ny_f > 0:
+                        pw_amend_insert_realwf_gpu(array_3nQ, nx, ny_f)
+            return True
+        # Generic fallback (e.g. cpupy or non-contiguous)
+        xp = cp if gpu else np
+        tmp_3yG = xp.empty((3, ny, nG), dtype=coef_nG.dtype)
+        xp.multiply(coef_nG[None, :, :], iG_vG[:, None, :], tmp_3yG)
+        self.paste(tmp_3yG.reshape((3 * ny, nG)), array_3nQ, size_c)
+        return False
 
     def map_indices(self, other: PWDesc) -> tuple[Array1D, list[Array1D]]:
         """Map from one (distributed) set of plane waves to smaller global set.
@@ -1150,9 +1222,8 @@ class PWArray(XArray[PWDesc]):
         pw0 = pw.new(comm=None)
         plan = desc0.fft_plans(blocksize=3 * B, xp=xp)
         Gplusk1_Gv = pw0.reciprocal_vectors(xp)
-        iG_vG = xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype)
-        nG = pw0.myshape[0]
-        iG_buf = xp.empty((3, B, nG), dtype=psit_nG.data.dtype)
+        iG_vG = xp.ascontiguousarray(
+            xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype))
 
         direct_local = (domain_comm.size == 1 and taut_R.desc.comm.size == 1)
         taut_target = (taut_R if direct_local
@@ -1161,9 +1232,7 @@ class PWArray(XArray[PWDesc]):
         def _accum_batch(coef_yG, f_y):
             ny = len(f_y)
             ny3 = 3 * ny
-            tmp_3yG = iG_buf[:, :ny, :]
-            xp.multiply(coef_yG[None, :, :], iG_vG[:, None, :], tmp_3yG)
-            plan.ifft_sphere(tmp_3yG.reshape((ny3, nG)), pw0)
+            plan.ifft_sphere_deriv(coef_yG, iG_vG, pw0)
             dpsit_3yR = plan.tmp_R[:ny3]
             if xp is np:
                 w_3y = np.tile(0.5 * f_y, 3)

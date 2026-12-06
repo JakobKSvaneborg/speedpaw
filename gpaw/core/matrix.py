@@ -17,8 +17,10 @@ from gpaw.gpu import XP, cupy_is_fake, gpu_gemm, is_hip
 from gpaw.gpu import cupy as cp
 from gpaw.gpu.diagonalization import (_NVIDIA_GPU_EIGH_MIN_M,
                                       suggest_diagonalizer)
-from gpaw.gpu.diagonalization.diagonalizer import (cusolver_eigh_async,
-                                                   cusolver_invcholesky_async)
+from gpaw.gpu.diagonalization.diagonalizer import (
+    cusolver_eigh_async, cusolver_has_native_subset,
+    cusolver_invcholesky_async, cusolver_potrf_checked_async,
+    cusolver_syevdx_checked, cusolver_sygvdx_checked)
 from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
                           copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
@@ -527,6 +529,50 @@ class Matrix(XP):
                 d_idx = cp.arange(M_loc)
                 self.data[d_idx, d_idx] = self.data[d_idx, d_idx].real
         return cusolver_invcholesky_async(self.data)
+
+    def _cholesky_local(self) -> None:
+        """In-place checked lower-triangular Cholesky on a non-distributed
+        matrix: overwrites lower triangle with ``R`` where ``R @ R^H == S``.
+        """
+        M, N = self.shape
+        assert M == N and self.dist.comm.size == 1
+        if M == 0:
+            return
+        if isinstance(self.data, np.ndarray):
+            if np.issubdtype(self.dtype, np.complexfloating):
+                d = self.data.reshape(-1)[::M + 1]
+                d[:] = d.real
+            sla.cholesky(self.data,
+                         lower=True,
+                         overwrite_a=True,
+                         check_finite=debug)
+            return
+
+        # GPU (CuPy / cpupy)
+        self.tril2full()
+        if np.issubdtype(self.dtype, np.complexfloating):
+            if self.data.flags.c_contiguous:
+                diag_view = self.data.reshape(-1)[::M + 1]
+                diag_view[:] = diag_view.real
+            else:
+                d_idx = cp.arange(M)
+                self.data[d_idx, d_idx] = self.data[d_idx, d_idx].real
+        if not cupy_is_fake:
+            _, ok_dev = cusolver_potrf_checked_async(
+                self.data, overwrite_a=True, zero_upper=False)
+            if not bool(ok_dev):
+                raise np.linalg.LinAlgError(
+                    'Matrix is not positive definite or non-finite in '
+                    'cholesky')
+            return
+        if not bool(cp.isfinite(self.data).all()):
+            raise np.linalg.LinAlgError('Non-finite matrix in cholesky')
+        L_nn = cp.linalg.cholesky(self.data)
+        if (not bool(cp.isfinite(L_nn).all()) or
+                bool((cp.diag(L_nn).real <= 0).any())):
+            raise np.linalg.LinAlgError(
+                'Matrix is not positive definite in cholesky')
+        self.data[:] = L_nn
 
     def invcholesky(self) -> None:
         """In-place inverse of Cholesky decomposition.
@@ -1695,7 +1741,9 @@ class CuPyDistribution(MatrixDistribution):
                          n_vecs: int | None = None):
         """Checked asynchronous GPU eighl (NVIDIA CUDA, serial).
 
-        Returns ``(eig_vals, ok_dev)`` with zero host sync.
+        Returns ``(eig_vals, ok_dev)`` with zero host sync when using full
+        ``xsyevd``, or uses checked ``syevdx`` when a small subset is
+        requested on large matrices.
         """
         assert self.comm.size == 1 and not cupy_is_fake and not is_hip
         M = H.shape[0]
@@ -1703,6 +1751,16 @@ class CuPyDistribution(MatrixDistribution):
         tmp = H.new()
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
+        if (nv < M and nv > 0 and M >= _NVIDIA_GPU_EIGH_MIN_M and
+                nv * 4 <= M * 3 and cusolver_has_native_subset()):
+            res = cusolver_syevdx_checked(
+                H.data, nv, uplo='L', overwrite_a=False)
+            if res is not None:
+                eig_sub, evecs_sub, ok_dev = res
+                if bool(ok_dev):
+                    gpu_gemm('H', 'N', L.data, evecs_sub,
+                             H.data[:, :nv], 1.0, 0.0)
+                    return eig_sub, ok_dev
         eig_M, evecs, ok_dev = cusolver_eigh_async(
             H.data, 'L', overwrite_a=False)
         if nv < M:
@@ -1717,14 +1775,28 @@ class CuPyDistribution(MatrixDistribution):
                                     limit: int | None = None):
         """Checked asynchronous GPU generalized eigh (NVIDIA CUDA, serial).
 
-        Overwrites ``S`` with ``L = invcholesky(S)`` and ``H.data[:limit]``
-        with transposed eigenvectors (matching ``Matrix.eigh``). Returns
-        ``(eigs, ok_dev)`` with zero host sync.
+        Overwrites ``H.data[:limit]`` with transposed eigenvectors (matching
+        ``Matrix.eigh``). Uses checked native subset ``sygvdx`` when
+        ``limit <= 0.75 * M`` on large matrices, falling back cleanly to
+        ``invcholesky`` + ``_eighl_gpu_async``.
         """
         assert self.comm.size == 1 and not cupy_is_fake and not is_hip
+        M = self.shape[0]
+        lim = limit or M
+        if (lim < M and lim > 0 and M >= _NVIDIA_GPU_EIGH_MIN_M and
+                lim * 4 <= M * 3 and cusolver_has_native_subset()):
+            res = cusolver_sygvdx_checked(
+                H.data, S.data, lim, overwrite_a=False, overwrite_b=False)
+            if res is not None:
+                eig_sub, cmin_sub, ok_dev = res
+                if bool(ok_dev):
+                    if np.issubdtype(H.dtype, np.complexfloating):
+                        H.data[:lim] = cmin_sub.conj()
+                    else:
+                        H.data[:lim] = cmin_sub
+                    return eig_sub, ok_dev
         ok_chol = S._invcholesky_gpu_async()
         H.tril2full()
-        lim = limit or self.shape[0]
         eig_M, ok_eigh = self._eighl_gpu_async(H, S, n_vecs=lim)
         H.data[:lim] = H.data.T[:lim].copy()
         return eig_M[:lim], (ok_chol & ok_eigh)
@@ -1984,6 +2056,27 @@ def solve_generalized_eigh_packed_cpu(
         cmin_dev = cp.empty((block, eff_nblocks), dtype=out_dt)
     copy_from_host_buffer(cmin_dev, c_host)
     return eig_b, cmin_dev, eff_nblocks, True
+
+
+def root_cholesky(matrix: Matrix, domain_comm) -> None:
+    """Run ``matrix._cholesky_local()`` on root rank and propagate errors."""
+    if domain_comm.size <= 1:
+        matrix._cholesky_local()
+        return
+    err: BaseException | None = None
+    ok = np.ones(1, dtype=int)
+    if domain_comm.rank == 0:
+        try:
+            matrix._cholesky_local()
+        except BaseException as exc:
+            ok[0] = 0
+            err = exc
+    domain_comm.broadcast(ok, 0)
+    if ok[0] == 0:
+        if err is not None:
+            raise err
+        raise np.linalg.LinAlgError(
+            'Matrix cholesky failed on root domain rank')
 
 
 def root_invcholesky(matrix: Matrix, domain_comm) -> None:

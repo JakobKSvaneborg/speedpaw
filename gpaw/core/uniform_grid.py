@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 _eikr_cache: OrderedDict[tuple, Array3D] = OrderedDict()
 _EIKR_CACHE_MAXSIZE = 32
 _ug_fft_route_cache: OrderedDict[tuple, tuple] = OrderedDict()
+_ug_fft_adj_route_cache: OrderedDict[tuple, tuple] = OrderedDict()
 _UG_FFT_ROUTE_CACHE_MAXSIZE = 64
 
 
@@ -346,6 +347,160 @@ def _get_ug_fft_route(size_c: tuple[int, int, int],
     if len(_ug_fft_route_cache) > _UG_FFT_ROUTE_CACHE_MAXSIZE:
         _ug_fft_route_cache.popitem(last=False)
     return route
+
+
+def _get_ug_fft_adjoint_route(size_c: tuple[int, int, int],
+                              ybounds: list[tuple[int, int]], pw):
+    """Build exact sparse PW-to-Y-slab route (including Gamma z=0 mirrors)."""
+    N0, N1, N2 = size_c
+    is_real = np.issubdtype(pw.dtype, np.floating)
+    Q2 = N2 // 2 + 1 if is_real else N2
+    P = pw.comm.size
+    key = (size_c, tuple(ybounds), pw.shape[0], pw.maxmysize, pw.comm.rank,
+           P, float(pw.ecut), tuple(float(k) for k in pw.kpt_c),
+           tuple(np.asarray(pw.cell_cv, dtype=float).ravel()), pw.dtype)
+    cached = _ug_fft_adj_route_cache.get(key)
+    if cached is not None:
+        _ug_fft_adj_route_cache.move_to_end(key)
+        return cached
+
+    pw.indices((N0, N1, Q2))
+    ng = pw.shape[0]
+    g_all = np.arange(ng, dtype=int)
+    i0 = (pw.indices_cG[0] % N0).astype(int)
+    i1 = (pw.indices_cG[1] % N1).astype(int)
+    i2 = (pw.indices_cG[2] % Q2).astype(int)
+
+    g_list = [g_all]
+    x_list = [i0]
+    y_list = [i1]
+    z_list = [i2]
+    c_list = [np.zeros(ng, dtype=bool)]
+
+    if is_real:
+        hx = N0 // 2 - 1
+        hy = N1 // 2 - 1
+        z0 = (i2 == 0)
+        if hy > 0:
+            m_a = z0 & (i0 == 0) & (i1 >= 1) & (i1 <= hy)
+            if m_a.any():
+                g_list.append(g_all[m_a])
+                x_list.append(np.zeros(int(m_a.sum()), dtype=int))
+                y_list.append(N1 - i1[m_a])
+                z_list.append(np.zeros(int(m_a.sum()), dtype=int))
+                c_list.append(np.ones(int(m_a.sum()), dtype=bool))
+        if hx > 0:
+            m_b = z0 & (i1 == 0) & (i0 >= 1) & (i0 <= hx)
+            if m_b.any():
+                g_list.append(g_all[m_b])
+                x_list.append(N0 - i0[m_b])
+                y_list.append(np.zeros(int(m_b.sum()), dtype=int))
+                z_list.append(np.zeros(int(m_b.sum()), dtype=int))
+                c_list.append(np.ones(int(m_b.sum()), dtype=bool))
+        if hx > 0 and hy > 0:
+            m_c = (z0 & (i1 >= 1) & (i1 <= hy) &
+                   (((i0 >= 1) & (i0 <= hx)) |
+                    ((i0 >= N0 - hx) & (i0 <= N0 - 1))))
+            if m_c.any():
+                g_list.append(g_all[m_c])
+                x_list.append(N0 - i0[m_c])
+                y_list.append(N1 - i1[m_c])
+                z_list.append(np.zeros(int(m_c.sum()), dtype=int))
+                c_list.append(np.ones(int(m_c.sum()), dtype=bool))
+
+    g_ext = np.concatenate(g_list)
+    x_ext = np.concatenate(x_list)
+    y_ext = np.concatenate(y_list)
+    z_ext = np.concatenate(z_list)
+    c_ext = np.concatenate(c_list)
+
+    y_ends = np.array([ey for _, ey in ybounds], dtype=int)
+    dst_owner = np.searchsorted(y_ends, y_ext, side='right')
+    src_owner = g_ext // pw.maxmysize
+
+    r = pw.comm.rank
+    sy_r = ybounds[r][0]
+
+    mine_s = (src_owner == r)
+    g_s = g_ext[mine_s] - pw.ng1
+    c_s = c_ext[mine_s]
+    d_s = dst_owner[mine_s]
+    ord_s = np.argsort(d_s, kind='stable')
+    send_local_g = g_s[ord_s]
+    send_conj = c_s[ord_s]
+    scnt = np.bincount(d_s[ord_s], minlength=P).astype(int)
+    sdispl = np.zeros(P, int)
+    sdispl[1:] = np.cumsum(scnt[:-1])
+
+    mine_r = (dst_owner == r)
+    s_r = src_owner[mine_r]
+    ord_r = np.argsort(s_r, kind='stable')
+    recv_y = y_ext[mine_r][ord_r] - sy_r
+    recv_x = x_ext[mine_r][ord_r]
+    recv_z = z_ext[mine_r][ord_r]
+    rcnt = np.bincount(s_r[ord_r], minlength=P).astype(int)
+    rdispl = np.zeros(P, int)
+    rdispl[1:] = np.cumsum(rcnt[:-1])
+
+    route = (send_local_g, send_conj, scnt, sdispl,
+             recv_y, recv_x, recv_z, rcnt, rdispl)
+    _ug_fft_adj_route_cache[key] = route
+    if len(_ug_fft_adj_route_cache) > _UG_FFT_ROUTE_CACHE_MAXSIZE:
+        _ug_fft_adj_route_cache.popitem(last=False)
+    return route
+
+
+def _pw_to_ug_distributed(pw_arr, out_ug: UGArray,
+                          periodic: bool = False) -> UGArray:
+    """Distributed inverse FFT from distributed PWArray to distributed UGArray
+    without rank-0 gather/scatter serialization."""
+    pw = pw_arr.desc
+    ug = out_ug.desc
+    comm = ug.comm
+    xp = pw_arr.xp
+    assert comm.size == pw.comm.size and comm.size > 1
+    assert pw_arr.dims == () and out_ug.dims == ()
+    N0, N1, N2 = (int(x) for x in ug.size_c)
+    is_real = np.issubdtype(pw.dtype, np.floating)
+    Q2 = N2 // 2 + 1 if is_real else N2
+    P = comm.size
+
+    xbounds = _slab_bounds(
+        N0, P,
+        ug.decomp_cp[0]
+        if (ug.parsize_c[1] == 1 and ug.parsize_c[2] == 1)
+        else None)
+    ybounds = _slab_bounds(N1, P)
+
+    (send_local_g, send_conj, scnt, sdispl,
+     recv_y, recv_x, recv_z, rcnt, rdispl) = _get_ug_fft_adjoint_route(
+        (N0, N1, N2), ybounds, pw)
+
+    if len(send_local_g) > 0:
+        sbuf = xp.ascontiguousarray(pw_arr.data[xp.asarray(send_local_g)])
+        if send_conj.any():
+            cmask = xp.asarray(send_conj)
+            sbuf[cmask] = sbuf[cmask].conj()
+    else:
+        sbuf = xp.empty(0, pw_arr.data.dtype)
+
+    n_recv = int(rcnt.sum())
+    rbuf = xp.empty(n_recv, pw_arr.data.dtype)
+    _ug_alltoallv(comm, xp, sbuf, scnt, sdispl, rbuf, rcnt, rdispl)
+
+    my_me = ybounds[comm.rank][1] - ybounds[comm.rank][0]
+    yslab_k = xp.zeros((my_me, 1, N0, Q2), dtype=pw_arr.data.dtype)
+    if n_recv > 0:
+        yslab_k[xp.asarray(recv_y), 0,
+                xp.asarray(recv_x), xp.asarray(recv_z)] = rbuf
+
+    yslab_x = _local_ifft1(yslab_k, axis=2, xp=xp)
+    xslab_q = _yslab_to_xslab(yslab_x, comm, xbounds, ybounds, N1, xp)
+    xslab = _local_irfft2(xslab_q, (N1, N2), xp, is_real)
+    out_ug.data[:] = _xslab_to_box(xslab, ug, xbounds, xp)[0]
+    if not periodic and ug.kpt_c.any():
+        out_ug.multiply_by_eikr()
+    return out_ug
 
 
 class UGDesc(Domain['UGArray']):
@@ -1080,7 +1235,8 @@ class UGArray(XArray[UGDesc]):
                     plan1: fftw.FFTPlans | None = None,
                     plan2: fftw.FFTPlans | None = None,
                     grid: UGDesc | None = None,
-                    out: UGArray | None = None) -> UGArray:
+                    out: UGArray | None = None,
+                    pw_out=None) -> UGArray:
         """Interpolate to finer grid.
 
         Parameters
@@ -1168,7 +1324,26 @@ class UGArray(XArray[UGDesc]):
                 # Backward-compatibility with callers (e.g. PW pot_calc) that
                 # inspect plan1.tmp_Q on rank 0 after interpolate(plan1=...).
                 my_me = yslab1_k.shape[0]
-                if has_plan1 and b1 == B:
+                if pw_out is not None:
+                    (send_y, send_x, send_z, scnt, sdispl,
+                     recv_local_idx, rcnt, rdispl) = _get_ug_fft_route(
+                        (N0, N1, N2), ybounds, pw_out.desc)
+                    if len(send_y) > 0:
+                        sbuf_pw = xp.ascontiguousarray(
+                            yslab1_k[xp.asarray(send_y), :,
+                                     xp.asarray(send_x), xp.asarray(send_z)])
+                    else:
+                        sbuf_pw = xp.empty((0, nb), yslab1_k.dtype)
+                    n_recv_pw = int(rcnt.sum())
+                    rbuf_pw = xp.empty((n_recv_pw, nb), yslab1_k.dtype)
+                    _ug_alltoallv(comm, xp, sbuf_pw, scnt * nb, sdispl * nb,
+                                  rbuf_pw, rcnt * nb, rdispl * nb)
+                    if n_recv_pw > 0:
+                        inv_n = 1.0 / (N0 * N1 * N2)
+                        pw_flat = pw_out._arrays()
+                        pw_flat[b0:b1, xp.asarray(recv_local_idx)] += (
+                            rbuf_pw.T * inv_n)
+                elif has_plan1 and b1 == B:
                     sbuf_p = xp.ascontiguousarray(yslab1_k[:, -1, :, :])
                     scnt_p = np.zeros(P, int)
                     scnt_p[0] = my_me * N0 * Q2_N

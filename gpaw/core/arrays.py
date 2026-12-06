@@ -95,6 +95,13 @@ class XArray(Generic[DomainType], XP):
         self._batch_a2a_stuff: dict[int, tuple[Any, ...]] = {}
         self._a2a_send_buf: Any = None
         self._a2a_recv_buf: Any = None
+        self._a2a_send_buf_0: Any = None
+        self._a2a_send_buf_1: Any = None
+        self._a2a_recv_buf_0: Any = None
+        self._a2a_recv_buf_1: Any = None
+        self._a2a_rev_send_buf: Any = None
+        self._a2a_rev_recv_buf: Any = None
+        self._a2a_alt_yield_buf: Any = None
 
     def new(self, data=None, dims=None) -> XArray:
         raise NotImplementedError
@@ -200,7 +207,205 @@ class XArray(Generic[DomainType], XP):
                 setattr(self, attr, new_buf)
             return new_buf
 
-        for m, start in enumerate(range(0, b, P * nm)):
+        def _pack_fwd_send(in_sub, m_sub: int, n_sub: int, slot_attr: str):
+            if m_sub <= 1 and in_sub.flags.c_contiguous:
+                return in_sub.ravel()
+            if n_sub == 0 or myng == 0:
+                return in_sub.ravel()
+            send_buf = _get_staging(slot_attr, n_sub * myng)
+            rem = n_sub % P
+            if rem == 0:
+                send_buf.reshape((P, m_sub, myng))[:] = xp.moveaxis(
+                    in_sub.reshape((m_sub, P, myng)), 0, 1)
+            else:
+                n_full_rows = (m_sub - 1) * P
+                in_full = in_sub[:n_full_rows].reshape((m_sub - 1, P, myng))
+                p1 = send_buf[:rem * m_sub * myng].reshape((rem, m_sub, myng))
+                p1[:, :-1, :] = xp.moveaxis(in_full[:, :rem, :], 0, 1)
+                p1[:, -1, :] = in_sub[n_full_rows:]
+                p2 = send_buf[rem * m_sub * myng:].reshape(
+                    (P - rem, m_sub - 1, myng))
+                p2[:] = xp.moveaxis(in_full[:, rem:, :], 0, 1)
+            return send_buf
+
+        def _unpack_fwd_recv(recv_buf, dst, n_my_sub: int):
+            off = n_full_g * n_my_sub * maxmyng
+            if n_full_g > 0:
+                dst[:, :n_full_g * maxmyng] = xp.moveaxis(
+                    recv_buf[:off].reshape((n_full_g, n_my_sub, maxmyng)),
+                    0, 1).reshape((n_my_sub, n_full_g * maxmyng))
+            if rem_g > 0:
+                dst[:, n_full_g * maxmyng:] = recv_buf[off:].reshape(
+                    (n_my_sub, rem_g))
+
+        def _pack_rev_send(src, n_my_sub: int, buf_attr: str,
+                           allow_direct: bool = True):
+            if n_my_sub == 0:
+                return src[:0].ravel()
+            if allow_direct and n_my_sub == 1 and src.flags.c_contiguous:
+                return src.ravel()
+            recv_buf = _get_staging(buf_attr, n_my_sub * ng)
+            if n_my_sub == 1:
+                recv_buf[:] = src.ravel()
+                return recv_buf
+            off = n_full_g * n_my_sub * maxmyng
+            if n_full_g > 0:
+                recv_buf[:off].reshape(
+                    (n_full_g, n_my_sub, maxmyng))[:] = xp.moveaxis(
+                        src[:, :n_full_g * maxmyng].reshape(
+                            (n_my_sub, n_full_g, maxmyng)), 0, 1)
+            if rem_g > 0:
+                recv_buf[off:].reshape((n_my_sub, rem_g))[:] = (
+                    src[:, n_full_g * maxmyng:])
+            return recv_buf
+
+        def _unpack_rev_recv(send_buf, out_sub, m_sub: int, n_sub: int):
+            if n_sub == 0 or myng == 0:
+                return
+            rem = n_sub % P
+            if rem == 0:
+                out_sub[:] = xp.moveaxis(
+                    send_buf.reshape((P, m_sub, myng)), 0, 1
+                ).reshape((n_sub, myng))
+            else:
+                n_full_rows = (m_sub - 1) * P
+                p1 = send_buf[:rem * m_sub * myng].reshape((rem, m_sub, myng))
+                out_sub[n_full_rows:] = p1[:, -1, :]
+                if n_full_rows > 0:
+                    p2 = send_buf[rem * m_sub * myng:].reshape(
+                        (P - rem, m_sub - 1, myng))
+                    if out_sub.flags.c_contiguous:
+                        out_full = out_sub[:n_full_rows].reshape(
+                            (m_sub - 1, P, myng))
+                        out_full[:, :rem, :] = xp.moveaxis(p1[:, :-1, :], 0, 1)
+                        out_full[:, rem:, :] = xp.moveaxis(p2, 0, 1)
+                    else:
+                        out_full = xp.empty(
+                            (m_sub - 1, P, myng), dtype=out_sub.dtype)
+                        out_full[:, :rem, :] = xp.moveaxis(p1[:, :-1, :], 0, 1)
+                        out_full[:, rem:, :] = xp.moveaxis(p2, 0, 1)
+                        out_sub[:n_full_rows] = out_full.reshape(
+                            (n_full_rows, myng))
+
+        tile_starts = list(range(0, b, P * nm))
+        n_tiles = len(tile_starts)
+        max_tile_bytes = max(P * nm * maxmyng, nm * ng) * itemsize
+        async_byte_cap = (32 * 1024 * 1024 if xp is not np
+                          else 64 * 1024 * 1024)
+        out_disjoint_ok = (
+            out_nX is None or
+            out_nX.data is self.data or
+            not (xp is np and np.shares_memory(self.data, out_nX.data)))
+        use_async_overlap = (
+            n_tiles >= 2 and
+            hasattr(comm, 'ialltoallv') and
+            max_tile_bytes <= limit_32 and
+            max_tile_bytes <= async_byte_cap and
+            buffer_data.nbytes <= 64 * 1024 * 1024 and
+            out_disjoint_ok)
+
+        if use_async_overlap:
+            alt_raw = _get_staging('_a2a_alt_yield_buf', buffer_data.size)
+            alt_mX = buffer_mX.new(data=alt_raw.reshape(buffer_data.shape))
+            yield_bufs = (buffer_mX, alt_mX)
+
+            def _call_ialltoallv(sbuf, sc, sd, rbuf, rc, rd):
+                if supports_fast_32bit:
+                    return comm.ialltoallv(sbuf, sc, sd, rbuf, rc, rd, 1)
+                return comm.ialltoallv(sbuf, sc, sd, rbuf, rc, rd)
+
+            def _start_fwd(t_idx: int):
+                slot = t_idx & 1
+                start = tile_starts[t_idx]
+                end = min(start + P * nm, b)
+                in_sub = self.data[start:end]
+                n_sub = in_sub.shape[0]
+                m_sub = min(nm, (b - start + P - 1) // P)
+                n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r = (
+                    self._batch_a2a_info(n_sub))
+                send_buf = _pack_fwd_send(
+                    in_sub, m_sub, n_sub, f'_a2a_send_buf_{slot}')
+                y_data = yield_bufs[slot].data
+                if n_my_sub == 0:
+                    recv_buf = y_data[:0].ravel()
+                    needs_unpack = False
+                elif n_my_sub == 1 and y_data[:1].flags.c_contiguous:
+                    recv_buf = y_data[:1].ravel()
+                    needs_unpack = False
+                else:
+                    recv_buf = _get_staging(
+                        f'_a2a_recv_buf_{slot}', n_my_sub * ng)
+                    needs_unpack = True
+                req = _call_ialltoallv(
+                    send_buf, ssize_r, soffset_r, recv_buf, rsize_r, roffset_r)
+                return (req, slot, start, end, n_my_sub, recv_buf,
+                        needs_unpack)
+
+            def _finish_fwd(state):
+                req, slot, start, end, n_my_sub, recv_buf, needs_unpack = state
+                req.wait()
+                if needs_unpack:
+                    _unpack_fwd_recv(
+                        recv_buf, yield_bufs[slot].data[:n_my_sub], n_my_sub)
+                return slot, start, end, n_my_sub
+
+            def _start_rev(slot: int, start: int, end: int):
+                assert out_nX is not None
+                out_sub = out_nX.data[start:end]
+                n_sub = out_sub.shape[0]
+                m_sub = min(nm, (b - start + P - 1) // P)
+                n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r = (
+                    self._batch_a2a_info(n_sub))
+                # Stage into dedicated reverse send buffer so yield_bufs[slot]
+                # is immediately free for tile t+2's forward receive.
+                src_buf = _pack_rev_send(
+                    yield_bufs[slot].data[:n_my_sub], n_my_sub,
+                    '_a2a_rev_send_buf', allow_direct=False)
+                if m_sub <= 1 and out_sub.flags.c_contiguous:
+                    dst_buf = out_sub.ravel()
+                    needs_unpack = False
+                else:
+                    dst_buf = _get_staging('_a2a_rev_recv_buf', n_sub * myng)
+                    needs_unpack = True
+                req = _call_ialltoallv(
+                    src_buf, rsize_r, roffset_r, dst_buf, ssize_r, soffset_r)
+                return (req, out_sub, dst_buf, m_sub, n_sub, needs_unpack)
+
+            def _finish_rev(state):
+                req, out_sub, dst_buf, m_sub, n_sub, needs_unpack = state
+                req.wait()
+                if needs_unpack:
+                    _unpack_rev_recv(dst_buf, out_sub, m_sub, n_sub)
+
+            pending_fwd = None
+            pending_rev = None
+            try:
+                pending_fwd = _start_fwd(0)
+                for t_idx in range(n_tiles):
+                    slot, start, end, n_my_sub = _finish_fwd(pending_fwd)
+                    pending_fwd = None
+                    if t_idx + 1 < n_tiles:
+                        pending_fwd = _start_fwd(t_idx + 1)
+                    if pending_rev is not None:
+                        pending_rev[0].test()
+                    mybands = np.arange(start + rank, end, P)
+                    yield mybands, yield_bufs[slot][:len(mybands)]
+                    if out_nX is not None:
+                        if pending_rev is not None:
+                            _finish_rev(pending_rev)
+                            pending_rev = None
+                        pending_rev = _start_rev(slot, start, end)
+                if pending_rev is not None:
+                    _finish_rev(pending_rev)
+                    pending_rev = None
+            finally:
+                if pending_fwd is not None:
+                    pending_fwd[0].wait()
+                if pending_rev is not None:
+                    pending_rev[0].wait()
+            return
+
+        for m, start in enumerate(tile_starts):
             end = min(start + P * nm, b)
             in_data = self.data[start:end]
             n_tile = end - start

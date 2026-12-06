@@ -53,6 +53,120 @@ class _PinnedSlot:
 
 
 _PINNED_SLOTS = (_PinnedSlot(), _PinnedSlot())
+_ASYNC_PINNED_SLOT_MAX_BYTES = 32 * 1024 * 1024
+_ASYNC_PINNED_PAIRS = [(_PinnedSlot(), _PinnedSlot(), False) for _ in range(3)]
+
+
+def _acquire_async_pinned_pair(s_shape, s_dtype, r_shape, r_dtype):
+    """Lease a free (send_slot, recv_slot) pair for async ialltoallv."""
+    s_bytes = int(np.prod(s_shape)) * np.dtype(s_dtype).itemsize
+    r_bytes = int(np.prod(r_shape)) * np.dtype(r_dtype).itemsize
+    if (s_bytes > _ASYNC_PINNED_SLOT_MAX_BYTES or
+            r_bytes > _ASYNC_PINNED_SLOT_MAX_BYTES):
+        return None
+    for idx, entry in enumerate(_ASYNC_PINNED_PAIRS):
+        if not entry[2]:
+            _ASYNC_PINNED_PAIRS[idx] = (entry[0], entry[1], True)
+            return idx, entry[0], entry[1]
+    return None
+
+
+def _release_async_pinned_pair(idx: int) -> None:
+    if idx is not None and 0 <= idx < len(_ASYNC_PINNED_PAIRS):
+        s_slot, r_slot, _ = _ASYNC_PINNED_PAIRS[idx]
+        _ASYNC_PINNED_PAIRS[idx] = (s_slot, r_slot, False)
+
+
+def _copy_from_host_async(array, host_buf: np.ndarray,
+                          recv_slot: _PinnedSlot | None = None) -> None:
+    """Copy pinned host buffer to GPU without stalling host when possible."""
+    if isinstance(array, np.ndarray):
+        array[...] = host_buf
+        return
+    if cupy_is_fake:
+        copy_from_host_buffer(array, host_buf)
+        return
+    if (array.ndim > 0 and array.flags.c_contiguous and
+            host_buf.flags.c_contiguous and recv_slot is not None and
+            recv_slot._is_pinned):
+        stream = cp.cuda.get_current_stream()
+        array.set(host_buf, stream=stream)
+        ev = cp.cuda.Event()
+        ev.record(stream)
+        recv_slot._h2d_event = ev
+    else:
+        copy_from_host_buffer(array, host_buf)
+
+
+class _CompletedRequest:
+    """Trivial already-completed request handle."""
+    status = 0
+
+    def wait(self) -> None:
+        return None
+
+    def test(self) -> bool:
+        return True
+
+
+class CuPyAsyncAlltoallvRequest:
+    """Non-blocking host-staged or direct MPI_Ialltoallv request."""
+
+    def __init__(self, comm, raw_req, send_host, recv_host,
+                 recv_target, lease_idx: int | None,
+                 recv_slot: _PinnedSlot | None):
+        self._comm = comm
+        self._raw_req = raw_req
+        self._send_host = send_host
+        self._recv_host = recv_host
+        self._recv_target = recv_target
+        self._lease_idx = lease_idx
+        self._recv_slot = recv_slot
+        self.status = 1
+
+    def _finish_recv(self) -> None:
+        if self._recv_target is not None and self._recv_host is not None:
+            _copy_from_host_async(
+                self._recv_target, self._recv_host, self._recv_slot)
+        self._recv_target = None
+        self._recv_host = None
+        self._send_host = None
+        if self._lease_idx is not None:
+            _release_async_pinned_pair(self._lease_idx)
+            self._lease_idx = None
+        self._recv_slot = None
+        self.status = 0
+
+    def wait(self) -> None:
+        if self.status == 0:
+            return
+        try:
+            if self._raw_req is not None:
+                self._comm.wait(self._raw_req)
+                self._raw_req = None
+        finally:
+            self._finish_recv()
+
+    def test(self) -> bool:
+        if self.status == 0:
+            return True
+        if self._raw_req is None:
+            self._finish_recv()
+            return True
+        done = bool(self._comm.test(self._raw_req))
+        if done:
+            self._raw_req = None
+            self._finish_recv()
+        return done
+
+    def __del__(self):
+        if getattr(self, 'status', 0):
+            try:
+                self.wait()
+            except Exception:
+                if getattr(self, '_lease_idx', None) is not None:
+                    _release_async_pinned_pair(self._lease_idx)
+                    self._lease_idx = None
 
 
 def alloc_pinned_empty(shape, dtype) -> np.ndarray:
@@ -373,6 +487,55 @@ class CuPyMPI:
         if not isinstance(to, np.ndarray):
             copy_from_host_buffer(to, to_host)
 
+    def ialltoallv(self,
+                   fro, ssizes, soffsets,
+                   to, rsizes, roffsets,
+                   fast_32bit: int = 0):
+        if self.size == 1 or not hasattr(self.comm, 'ialltoallv'):
+            self.alltoallv(fro, ssizes, soffsets, to, rsizes, roffsets,
+                           fast_32bit=fast_32bit)
+            return _CompletedRequest()
+        use_fast = (fast_32bit and
+                    getattr(self.comm, 'backend', None) == 'cgpaw')
+        if isinstance(fro, np.ndarray) and isinstance(to, np.ndarray):
+            if use_fast:
+                return self.comm.ialltoallv(fro, ssizes, soffsets,
+                                            to, rsizes, roffsets, 1)
+            return self.comm.ialltoallv(fro, ssizes, soffsets,
+                                        to, rsizes, roffsets)
+
+        lease = _acquire_async_pinned_pair(
+            fro.shape, fro.dtype, to.shape, to.dtype)
+        if lease is None:
+            self.alltoallv(fro, ssizes, soffsets, to, rsizes, roffsets,
+                           fast_32bit=fast_32bit)
+            return _CompletedRequest()
+        lease_idx, s_slot, r_slot = lease
+        try:
+            if isinstance(fro, np.ndarray):
+                fro_host = fro
+            else:
+                fro_host = s_slot.get(fro.shape, fro.dtype)
+                copy_to_host_buffer(fro, fro_host)
+            if isinstance(to, np.ndarray):
+                to_host = to
+                recv_target = None
+            else:
+                to_host = r_slot.get(to.shape, to.dtype)
+                recv_target = to
+            if use_fast:
+                raw_req = self.comm.ialltoallv(fro_host, ssizes, soffsets,
+                                               to_host, rsizes, roffsets, 1)
+            else:
+                raw_req = self.comm.ialltoallv(fro_host, ssizes, soffsets,
+                                               to_host, rsizes, roffsets)
+        except BaseException:
+            _release_async_pinned_pair(lease_idx)
+            raise
+        return CuPyAsyncAlltoallvRequest(
+            self.comm, raw_req, fro_host, to_host, recv_target,
+            lease_idx, r_slot if recv_target is not None else None)
+
     def sendreceive(self, a, dest, b, src, sendtag=123, recvtag=123):
         if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
             return self.comm.sendreceive(
@@ -391,6 +554,8 @@ class CuPyMPI:
         return res
 
     def wait(self, request):
+        if isinstance(request, (_CompletedRequest, CuPyAsyncAlltoallvRequest)):
+            return request.wait()
         if not isinstance(request, CuPyRequest):
             return self.comm.wait(request)
         self.comm.wait(request.request)
@@ -399,15 +564,27 @@ class CuPyMPI:
             request.target = None
 
     def waitall(self, requests):
-        raw = [r.request if isinstance(r, CuPyRequest) else r
-               for r in requests]
-        self.comm.waitall(raw)
-        for request in requests:
-            if isinstance(request, CuPyRequest) and request.target is not None:
-                copy_from_host_buffer(request.target, request.buffer)
-                request.target = None
+        async_reqs = [r for r in requests
+                      if isinstance(r, (_CompletedRequest,
+                                        CuPyAsyncAlltoallvRequest))]
+        other_reqs = [r for r in requests
+                      if not isinstance(r, (_CompletedRequest,
+                                            CuPyAsyncAlltoallvRequest))]
+        if other_reqs:
+            raw = [r.request if isinstance(r, CuPyRequest) else r
+                   for r in other_reqs]
+            self.comm.waitall(raw)
+            for request in other_reqs:
+                if (isinstance(request, CuPyRequest) and
+                        request.target is not None):
+                    copy_from_host_buffer(request.target, request.buffer)
+                    request.target = None
+        for r in async_reqs:
+            r.wait()
 
     def test(self, request):
+        if isinstance(request, (_CompletedRequest, CuPyAsyncAlltoallvRequest)):
+            return request.test()
         if not isinstance(request, CuPyRequest):
             return self.comm.test(request)
         done = self.comm.test(request.request)
