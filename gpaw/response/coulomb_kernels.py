@@ -164,6 +164,97 @@ def _get_integrated_kernel_cached(q_key, cell_key, N_key, pbc_key,
         # Only integrate periodic directions if truncation is used
         Nf_c[np.where(~pbc_c)[0]] = 1
 
+    Nn_c = np.where(~pbc_c)[0]
+    Np_c = np.where(pbc_c)[0]
+    assert len(Nn_c) + len(Np_c) == 3
+
+    if not tofirstbz:
+        # Stream 2D planes of the separable Monkhorst-Pack grid in L2 cache,
+        # avoiding O(N^3) temporary coordinate/potential allocations.
+        if truncation is None and len(Np_c) < 3:
+            warnings.warn(f"You should be using truncation='{len(Np_c)}D'")
+        elif truncation == '2D':
+            assert len(Np_c) == 2
+            R_2d = cell_cv[Nn_c[0], Nn_c[0]] / 2.
+            p0, p1 = int(Np_c[0]), int(Np_c[1])
+            n0 = int(Nn_c[0])
+        elif truncation == '1D':
+            assert len(Np_c) == 1
+            Acell_cv = cell_cv[Nn_c, :][:, Nn_c]
+            R_1d = abs(np.linalg.det(Acell_cv) / np.pi)**0.5
+            n0, n1 = int(Nn_c[0]), int(Nn_c[1])
+            p0 = int(Np_c[0])
+        elif truncation == '0D':
+            assert len(Np_c) == 0
+            R_0d = (3 * volume / (4 * np.pi))**(1. / 3.)
+
+        ax0 = (
+            (np.arange(Nf_c[0], dtype=float) + 0.5) / Nf_c[0] - 0.5) / N_c[0]
+        ax1 = (
+            (np.arange(Nf_c[1], dtype=float) + 0.5) / Nf_c[1] - 0.5) / N_c[1]
+        ax2 = (
+            (np.arange(Nf_c[2], dtype=float) + 0.5) / Nf_c[2] - 0.5) / N_c[2]
+
+        q0_v = q_c @ B_cv
+        b0_v, b1_v, b2_v = B_cv[0], B_cv[1], B_cv[2]
+        x12 = (ax1[:, np.newaxis] * b1_v[0]
+               + ax2[np.newaxis, :] * b2_v[0] + q0_v[0])
+        y12 = (ax1[:, np.newaxis] * b1_v[1]
+               + ax2[np.newaxis, :] * b2_v[1] + q0_v[1])
+        z12 = (ax1[:, np.newaxis] * b1_v[2]
+               + ax2[np.newaxis, :] * b2_v[2] + q0_v[2])
+
+        n0_len = int(Nf_c[0])
+        ntot = float(int(Nf_c[0]) * int(Nf_c[1]) * int(Nf_c[2]))
+        use_inv_sym = (not np.any(q_c))
+        if use_inv_sym:
+            half = n0_len // 2
+            slices = [(i, 2.0) for i in range(half)]
+            if n0_len % 2 == 1:
+                slices.append((half, 1.0))
+        else:
+            slices = [(i, 1.0) for i in range(n0_len)]
+
+        sum_V = 0.0
+        sum_sqrtV = 0.0
+        four_pi = 4.0 * np.pi
+        sqrt_four_pi = four_pi**0.5
+
+        for i0, w_slice in slices:
+            s0 = ax0[i0]
+            x = x12 + s0 * b0_v[0]
+            y = y12 + s0 * b0_v[1]
+            z = z12 + s0 * b0_v[2]
+            q2 = x * x + y * y + z * z
+
+            if truncation is None:
+                inv_q2 = 1.0 / q2
+                sum_V += w_slice * float(np.sum(inv_q2))
+                sum_sqrtV += w_slice * float(np.sum(np.sqrt(inv_q2)))
+                continue
+
+            if truncation == '2D':
+                coords = (x, y, z)
+                qp = np.sqrt(coords[p0]**2 + coords[p1]**2)
+                qn = coords[n0]
+                a_q = (qn / qp) * np.sin(qn * R_2d) - np.cos(qn * R_2d)
+                V = (four_pi / q2) * (1.0 + np.exp(-qp * R_2d) * a_q)
+            elif truncation == '1D':
+                coords = (x, y, z)
+                qnR = np.sqrt(coords[n0]**2 + coords[n1]**2) * R_1d
+                qpR = np.abs(coords[p0]) * R_1d
+                V = (four_pi / q2) * (
+                    1.0 + qnR * j1(qnR) * k0(qpR) - qpR * j0(qnR) * k1(qpR))
+            elif truncation == '0D':
+                V = (four_pi / q2) * (1.0 - np.cos(np.sqrt(q2) * R_0d))
+            sum_V += w_slice * float(np.sum(V))
+            sum_sqrtV += w_slice * float(np.sum(np.sqrt(V)))
+
+        if truncation is None:
+            return (four_pi * sum_V / ntot,
+                    sqrt_four_pi * sum_sqrtV / ntot)
+        return sum_V / ntot, sum_sqrtV / ntot
+
     q_qc = monkhorst_pack(Nf_c)
 
     if tofirstbz:
@@ -181,10 +272,6 @@ def _get_integrated_kernel_cached(q_key, cell_key, N_key, pbc_key,
         q_qc = to1bz(q_qc, cell_cv)
 
     q_qv = np.dot(q_qc, B_cv)
-
-    Nn_c = np.where(~pbc_c)[0]
-    Np_c = np.where(pbc_c)[0]
-    assert len(Nn_c) + len(Np_c) == 3
 
     if truncation is None:
         V_q = 4 * np.pi / np.sum(q_qv**2, axis=1)

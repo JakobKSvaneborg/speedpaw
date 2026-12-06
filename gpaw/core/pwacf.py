@@ -178,6 +178,7 @@ _ATOM_GPU_WINDOW_MAX_BYTES = 256 * 1024 * 1024
 _SEP_PHASE_SUBBLOCK = 1024
 _SEP_SCRATCH_MAX_BYTES = 32 * 1024 * 1024
 _SEP_SCRATCH_MAX_ENTRIES = 4
+_SEP_PHASE_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _DEFAULT_BLOCKSIZE = -1
 
 
@@ -440,6 +441,7 @@ class PWLFC:  # (BaseLFC)
         self._atomdist_rank_a: np.ndarray | None = None
         self._sep_phase_c: tuple | None = None
         self._sep_idx_c: tuple | None = None
+        self._sep_m_ranges: tuple[tuple[int, int], ...] | None = None
         self._can_sep_phase: bool | None = None
         self._tiles_cache: dict[int, list[_AtomTile]] = {}
         self._l_s_np: np.ndarray | None = None
@@ -545,6 +547,7 @@ class PWLFC:  # (BaseLFC)
         self.emiGR_Ga = None
         self._sep_phase_c = None
         self._sep_idx_c = None
+        self._sep_m_ranges = None
         self._can_sep_phase = None
         self._tiles_cache.clear()
         _evict_pwlfc_cache(self._cache_id)
@@ -642,29 +645,56 @@ class PWLFC:  # (BaseLFC)
         self._can_sep_phase = max(spans) <= 8192
         return self._can_sep_phase
 
-    def _ensure_separable_phases(self) -> None:
-        if self._sep_phase_c is not None:
+    def _ensure_separable_indices(self) -> None:
+        if self._sep_idx_c is not None and self._sep_m_ranges is not None:
             return
         xp = self.xp
         m_cG = self.pw.indices_cG[:, self.pw.ng1:self.pw.ng2]
-        cdtype = as_complex_dtype(self.dtype)
-        spans = [int(m_cG[c].max()) - int(m_cG[c].min()) + 1
-                 for c in range(3)]
-        idx_dtype = np.int16 if max(spans) <= 32767 else np.int32
-        phases = []
-        indices = []
+        m_ranges = []
+        spans = []
         for c in range(3):
             m_min = int(m_cG[c].min())
             m_max = int(m_cG[c].max())
-            m_vals = np.arange(m_min, m_max + 1, dtype=np.float64)[:, None]
-            p_np = np.exp(
-                (-2j * pi) * m_vals * self._spos_ac[:, c][None, :]
-            ).astype(cdtype, copy=False)
-            phases.append(xp.asarray(p_np))
-            indices.append(
-                xp.asarray(np.asarray(m_cG[c] - m_min, dtype=idx_dtype)))
-        self._sep_phase_c = tuple(phases)
+            m_ranges.append((m_min, m_max))
+            spans.append(m_max - m_min + 1)
+        idx_dtype = np.int16 if max(spans) <= 32767 else np.int32
+        indices = [
+            xp.asarray(np.asarray(m_cG[c] - m_ranges[c][0], dtype=idx_dtype))
+            for c in range(3)]
+        self._sep_m_ranges = tuple(m_ranges)
         self._sep_idx_c = tuple(indices)
+
+    def _sep_phase_total_bytes(self) -> int:
+        self._ensure_separable_indices()
+        assert self._sep_m_ranges is not None
+        assert self._spos_ac is not None
+        span_sum = sum(m_max - m_min + 1
+                       for m_min, m_max in self._sep_m_ranges)
+        cdtype = np.dtype(as_complex_dtype(self.dtype))
+        return span_sum * len(self._spos_ac) * cdtype.itemsize
+
+    def _compute_sep_phases_for_atoms(self, atom_indices, *, on_xp: bool):
+        self._ensure_separable_indices()
+        assert self._sep_m_ranges is not None
+        assert self._spos_ac is not None
+        spos_sub = self._spos_ac[atom_indices]
+        cdtype = as_complex_dtype(self.dtype)
+        xp = self.xp
+        phases = []
+        for c, (m_min, m_max) in enumerate(self._sep_m_ranges):
+            m_vals = np.arange(m_min, m_max + 1, dtype=np.float64)[:, None]
+            p_np = np.ascontiguousarray(
+                np.exp((-2j * pi) * m_vals * spos_sub[:, c][None, :]),
+                dtype=cdtype)
+            phases.append(xp.asarray(p_np) if on_xp else p_np)
+        return tuple(phases)
+
+    def _ensure_separable_phases(self) -> None:
+        if self._sep_phase_c is not None:
+            return
+        self._ensure_separable_indices()
+        self._sep_phase_c = self._compute_sep_phases_for_atoms(
+            slice(None), on_xp=True)
 
     def _is_real_gpu(self) -> bool:
         return self.xp is not np and not cupy_is_fake
@@ -807,17 +837,26 @@ class PWLFC:  # (BaseLFC)
                 return self.emiGR_Ga[G1:G2]
             return np.ascontiguousarray(self.emiGR_Ga[G1:G2, atom_indices])
         if self._can_use_separable_phase():
-            self._ensure_separable_phases()
-            p0, p1, p2 = (sep_phase_c if sep_phase_c is not None
-                          else self._sep_phase_c)
+            self._ensure_separable_indices()
+            if sep_phase_c is not None:
+                p0, p1, p2 = sep_phase_c
+            elif (atom_indices is not None
+                  and self._sep_phase_c is None
+                  and self._sep_phase_total_bytes()
+                  > _SEP_PHASE_CACHE_MAX_BYTES):
+                p0, p1, p2 = self._compute_sep_phases_for_atoms(
+                    atom_indices, on_xp=True)
+            else:
+                self._ensure_separable_phases()
+                p0, p1, p2 = self._sep_phase_c
+                if atom_indices is not None:
+                    p0 = p0[:, atom_indices]
+                    p1 = p1[:, atom_indices]
+                    p2 = p2[:, atom_indices]
             i0, i1, i2 = self._sep_idx_c
             s0 = i0[G1:G2]
             s1 = i1[G1:G2]
             s2 = i2[G1:G2]
-            if atom_indices is not None and sep_phase_c is None:
-                p0 = p0[:, atom_indices]
-                p1 = p1[:, atom_indices]
-                p2 = p2[:, atom_indices]
             if out is not None and tmp is not None and self.xp is np:
                 np.take(p0, s0, axis=0, out=out)
                 np.take(p1, s1, axis=0, out=tmp)
@@ -911,6 +950,8 @@ class PWLFC:  # (BaseLFC)
                     nI_cur += ni
             _flush(owner, batch)
 
+        while len(self._tiles_cache) >= 2:
+            self._tiles_cache.pop(next(iter(self._tiles_cache)))
         self._tiles_cache[max_nI] = tiles
         return tiles
 
@@ -963,12 +1004,19 @@ class PWLFC:  # (BaseLFC)
         f_GI_out[:] = f_GI_64
 
     def _ensure_tile_sep_phase(self, tile: _AtomTile):
-        if tile.sep_phase_c is None:
-            self._ensure_separable_phases()
-            tile.sep_phase_c = tuple(
+        if tile.sep_phase_c is not None:
+            return tile.sep_phase_c
+        self._ensure_separable_indices()
+        if self._sep_phase_c is not None:
+            p_tile = tuple(
                 np.ascontiguousarray(_raw_np(p)[:, tile.atom_indices])
                 for p in self._sep_phase_c)
-        return tile.sep_phase_c
+        else:
+            p_tile = self._compute_sep_phases_for_atoms(
+                tile.atom_indices, on_xp=False)
+        if self._sep_phase_total_bytes() <= _SEP_PHASE_CACHE_MAX_BYTES:
+            tile.sep_phase_c = p_tile
+        return p_tile
 
     def _expand_tile(self, tile: _AtomTile, G1: int, G2: int, cc: bool,
                      f_GI) -> None:
@@ -1381,7 +1429,7 @@ class PWLFC:  # (BaseLFC)
             pwlfc_add_sep_1 is not None and
             a_xG.flags.c_contiguous)
         if use_sep_1:
-            self._ensure_separable_phases()
+            self._ensure_separable_indices()
             i0, i1, i2 = self._sep_idx_c
             a_flat_np = _raw_np(a_xG.ravel())
             f_buf = None
@@ -1585,7 +1633,7 @@ class PWLFC:  # (BaseLFC)
             pwlfc_integrate_sep_1 is not None and
             a_xG.flags.c_contiguous)
         if use_sep_1:
-            self._ensure_separable_phases()
+            self._ensure_separable_indices()
             i0, i1, i2 = self._sep_idx_c
             a_flat_np = _raw_np(a_xG.ravel())
             f_buf = None

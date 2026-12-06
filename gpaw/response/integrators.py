@@ -87,7 +87,8 @@ class PointIntegrator(Integrator):
                 continue
             deps_M = integrand.eigenvalues(point)
 
-            task.run(wd, n_MG, deps_M, out_wxx)
+            task.accumulate(wd, n_MG, deps_M, out_wxx)
+        task.finish(wd, out_wxx)
 
         # We have divided the broadcasted sum from previous update by
         # kncomm.size, and thus here is will be back to its original value.
@@ -124,6 +125,13 @@ class IntegralTask(ABC):
     def run(self, wd, n_mG, deps_m, out_wxx):
         """Add contribution from one point to out_wxx."""
 
+    def accumulate(self, wd, n_mG, deps_m, out_wxx):
+        """Accumulate one batch into out_wxx (may buffer until finish())."""
+        self.run(wd, n_mG, deps_m, out_wxx)
+
+    def finish(self, wd, out_wxx):
+        """Flush any buffered contributions into out_wxx."""
+
 
 class GenericUpdate(IntegralTask):
     kind = 'response function'
@@ -145,14 +153,14 @@ class GenericUpdate(IntegralTask):
         deps2_m = deps_m - 1j * self.eta
 
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
-        n_Gm = np.ascontiguousarray(n_mG.T)
-        n_sub = (n_mG[:, blocks1d.myslice]
+        nc_mG = np.ascontiguousarray(n_mG.conj())
+        n_sub = (np.ascontiguousarray(n_mG[:, blocks1d.myslice])
                  if blocks1d.blockcomm.size > 1 else n_mG)
         nx_mG = np.empty_like(n_sub)
         for omega, chi0_GG in zip(wd.omega_w, chi0_wGG):
             x_m = (1 / (omega + deps1_m) - 1 / (omega - deps2_m))
             np.multiply(n_sub, x_m[:, np.newaxis], out=nx_mG)
-            mmm(1.0, nx_mG, 'T', n_Gm, 'C', 1.0, chi0_GG)
+            mmm(1.0, nx_mG, 'T', nc_mG, 'N', 1.0, chi0_GG)
 
 
 class Hermitian(IntegralTask):
@@ -197,6 +205,55 @@ class Hilbert(IntegralTask):
     def __init__(self, blockcomm, eshift=None):
         self.blockcomm = blockcomm
         self.eshift = eshift or 0.0
+        self._buf_n: list[np.ndarray] = []
+        self._buf_o: list[np.ndarray] = []
+        self._buf_w: list[np.ndarray] = []
+        self._buf_bytes = 0
+        self._max_buf_bytes = 32 * 1024 * 1024
+
+    def accumulate(self, wd, n_mG, deps_m, chi0_wGG):
+        if len(deps_m) == 0:
+            return
+        if self.eshift:
+            deps_eff = deps_m + self.eshift * np.sign(deps_m)
+        else:
+            deps_eff = deps_m
+        o_m = np.abs(deps_eff)
+        w_m = wd.get_floor_index(o_m)
+
+        valid = (w_m >= 0) & (w_m + 1 < wd.wmax)
+        if not np.any(valid):
+            return
+        if not np.all(valid):
+            o_m = o_m[valid]
+            w_m = w_m[valid]
+            n_sub = np.ascontiguousarray(n_mG[valid])
+        else:
+            n_sub = np.array(n_mG, copy=True)
+
+        self._buf_n.append(n_sub)
+        self._buf_o.append(o_m)
+        self._buf_w.append(w_m)
+        self._buf_bytes += n_sub.nbytes
+        if self._buf_bytes >= self._max_buf_bytes:
+            self.finish(wd, chi0_wGG)
+
+    def finish(self, wd, chi0_wGG):
+        if not self._buf_n:
+            return
+        if len(self._buf_n) == 1:
+            n_all = self._buf_n[0]
+            o_all = self._buf_o[0]
+            w_all = self._buf_w[0]
+        else:
+            n_all = np.concatenate(self._buf_n, axis=0)
+            o_all = np.concatenate(self._buf_o, axis=0)
+            w_all = np.concatenate(self._buf_w, axis=0)
+        self._buf_n.clear()
+        self._buf_o.clear()
+        self._buf_w.clear()
+        self._buf_bytes = 0
+        self._run_prepared(wd, n_all, o_all, w_all, chi0_wGG)
 
     # @timer('CHI_0 spectral function update (new)')
     def run(self, wd, n_mG, deps_m, chi0_wGG):
@@ -218,61 +275,101 @@ class Hilbert(IntegralTask):
             o_m = o_m[valid]
             w_m = w_m[valid]
             n_mG = n_mG[valid]
+        self._run_prepared(wd, n_mG, o_m, w_m, chi0_wGG)
 
+    def _run_prepared(self, wd, n_mG, o_m, w_m, chi0_wGG):
         blocks1d = Blocks1D(self.blockcomm, chi0_wGG.shape[2])
+        if blocks1d.nlocal == 0 or blocks1d.N == 0:
+            return
 
-        # Sort frequencies
-        argsw_m = np.argsort(w_m)
+        # Sort transitions by frequency bin so each grid point wg receives a
+        # single contiguous BLAS-3 update combining bins (wg - 1) and wg.
+        argsw_m = np.argsort(w_m, kind='mergesort')
         sortedo_m = o_m[argsw_m]
         sortedw_m = w_m[argsw_m]
-        sortedn_mG = n_mG[argsw_m]
+        sortedn_mG = np.ascontiguousarray(n_mG[argsw_m])
 
-        unique_w, starts = np.unique(sortedw_m, return_index=True)
-        ends = np.append(starts[1:], len(sortedw_m))
+        o1_all = wd.omega_w[sortedw_m]
+        o2_all = wd.omega_w[sortedw_m + 1]
+        p_all = np.abs(1.0 / (o2_all - o1_all)**2)
+        p1_all = p_all * (o2_all - sortedo_m)
+        p2_all = p_all * (sortedo_m - o1_all)
 
-        for w, startindex, endindex in zip(unique_w, starts, ends):
-            # Here, we have same frequency range w, for set of
-            # electron-hole excitations from startindex to endindex.
-            o1 = wd.omega_w[w]
-            o2 = wd.omega_w[w + 1]
-            p = np.abs(1 / (o2 - o1)**2)
-            p1_m = p * (o2 - sortedo_m[startindex:endindex])
-            p2_m = p * (sortedo_m[startindex:endindex] - o1)
+        unique_w, starts, counts = np.unique(
+            sortedw_m, return_index=True, return_counts=True)
+        ranges = {int(w): (int(st), int(st + cnt))
+                  for w, st, cnt in zip(unique_w, starts, counts)}
+        active_wg = sorted({int(w) for w in unique_w}
+                           | {int(w) + 1 for w in unique_w})
 
-            if blocks1d.blockcomm.size > 1:
-                x_mG = sortedn_mG[startindex:endindex, blocks1d.myslice]
-                mmm(1.0,
-                    np.concatenate((p1_m[:, None] * x_mG,
-                                    p2_m[:, None] * x_mG),
-                                   axis=1).T.copy(),
-                    'N',
-                    sortedn_mG[startindex:endindex].T.copy(),
-                    'C',
-                    1.0,
-                    chi0_wGG[w:w + 2].reshape((2 * blocks1d.nlocal,
-                                               blocks1d.N)))
-            else:
-                x_mG = sortedn_mG[startindex:endindex]
-                xc_mG = None
-                r_Gm = None
-                if np.all(p1_m >= 0):
-                    xc_mG = x_mG.conj()
-                    rk(1.0, xc_mG * np.sqrt(p1_m)[:, np.newaxis],
-                       1.0, chi0_wGG[w], 'n')
+        sortednc_mG = np.conj(sortedn_mG)
+        max_k = 0
+        for wg in active_wg:
+            c_prev = (ranges[wg - 1][1] - ranges[wg - 1][0]
+                      if (wg - 1) in ranges else 0)
+            c_curr = (ranges[wg][1] - ranges[wg][0]
+                      if wg in ranges else 0)
+            if c_prev + c_curr > max_k:
+                max_k = c_prev + c_curr
+
+        w_buf = np.empty(max_k, dtype=float)
+        if blocks1d.blockcomm.size > 1:
+            sortedn_sub = np.ascontiguousarray(sortedn_mG[:, blocks1d.myslice])
+            nx_buf = np.empty((max_k, blocks1d.nlocal), dtype=complex)
+            for wg in active_wg:
+                has_prev = (wg - 1) in ranges
+                has_curr = wg in ranges
+                if has_prev and has_curr:
+                    p0, p1 = ranges[wg - 1]
+                    _, p2 = ranges[wg]
+                elif has_prev:
+                    p0, p1 = ranges[wg - 1]
+                    p2 = p1
                 else:
-                    r_Gm = np.ascontiguousarray(x_mG.T)
-                    l_Gm = np.ascontiguousarray((p1_m[:, None] * x_mG).T)
-                    mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w])
-                if np.all(p2_m >= 0):
-                    if xc_mG is None:
-                        xc_mG = x_mG.conj()
-                    rk(1.0, xc_mG * np.sqrt(p2_m)[:, np.newaxis],
-                       1.0, chi0_wGG[w + 1], 'n')
+                    p0, p2 = ranges[wg]
+                    p1 = p0
+                k = p2 - p0
+                w_vec = w_buf[:k]
+                if p1 > p0:
+                    w_vec[:p1 - p0] = p2_all[p0:p1]
+                if p2 > p1:
+                    w_vec[p1 - p0:] = p1_all[p1:p2]
+                nx = nx_buf[:k]
+                np.multiply(
+                    sortedn_sub[p0:p2], w_vec[:, np.newaxis], out=nx)
+                mmm(1.0, nx, 'T', sortednc_mG[p0:p2], 'N', 1.0, chi0_wGG[wg])
+        else:
+            nx_buf = np.empty((max_k, blocks1d.N), dtype=complex)
+            for wg in active_wg:
+                has_prev = (wg - 1) in ranges
+                has_curr = wg in ranges
+                if has_prev and has_curr:
+                    p0, p1 = ranges[wg - 1]
+                    _, p2 = ranges[wg]
+                elif has_prev:
+                    p0, p1 = ranges[wg - 1]
+                    p2 = p1
                 else:
-                    if r_Gm is None:
-                        r_Gm = np.ascontiguousarray(x_mG.T)
-                    l_Gm = np.ascontiguousarray((p2_m[:, None] * x_mG).T)
-                    mmm(1.0, r_Gm, 'N', l_Gm, 'C', 1.0, chi0_wGG[w + 1])
+                    p0, p2 = ranges[wg]
+                    p1 = p0
+                k = p2 - p0
+                w_vec = w_buf[:k]
+                if p1 > p0:
+                    w_vec[:p1 - p0] = p2_all[p0:p1]
+                if p2 > p1:
+                    w_vec[p1 - p0:] = p1_all[p1:p2]
+                nx = nx_buf[:k]
+                if np.all(w_vec >= 0.0):
+                    np.multiply(
+                        sortednc_mG[p0:p2],
+                        np.sqrt(w_vec)[:, np.newaxis],
+                        out=nx)
+                    rk(1.0, nx, 1.0, chi0_wGG[wg], 'n')
+                else:
+                    np.multiply(
+                        sortedn_mG[p0:p2], w_vec[:, np.newaxis], out=nx)
+                    mmm(1.0, nx, 'T', sortednc_mG[p0:p2], 'N',
+                        1.0, chi0_wGG[wg])
 
 
 class Intraband(IntegralTask):
@@ -347,15 +444,95 @@ class HilbertOpticalLimit(IntegralTask):
 
     def __init__(self, eshift=None):
         self.eshift = eshift or 0.0
+        self._buf_n: list[np.ndarray] = []
+        self._buf_w: list[np.ndarray] = []
+        self._buf_p1: list[np.ndarray] = []
+        self._buf_p2: list[np.ndarray] = []
+        self._buf_bytes = 0
+        self._max_buf_bytes = 32 * 1024 * 1024
+
+    def _prepare(self, wd, n_mG, deps_m, *, copy_n: bool):
+        if len(deps_m) == 0:
+            return None
+        if self.eshift:
+            deps_eff = deps_m + self.eshift * np.sign(deps_m)
+        else:
+            deps_eff = deps_m
+        o_m = np.abs(deps_eff)
+        w_m = wd.get_floor_index(o_m)
+        valid = w_m + 1 < wd.wmax
+        if not np.any(valid):
+            return None
+        if not np.all(valid):
+            o_m = o_m[valid]
+            w_m = w_m[valid]
+            n_mG = n_mG[valid]
+            copied = True
+        else:
+            copied = False
+
+        o1_m = wd.omega_w[w_m]
+        o2_m = wd.omega_w[w_m + 1]
+        in_range = o_m <= o2_m
+        if not np.all(in_range):
+            o_m = o_m[in_range]
+            w_m = w_m[in_range]
+            n_mG = n_mG[in_range]
+            o1_m = o1_m[in_range]
+            o2_m = o2_m[in_range]
+            copied = True
+        if len(w_m) == 0:
+            return None
+        assert np.all(o1_m <= o_m)
+
+        p_m = 1.0 / (o2_m - o1_m)**2
+        p1_m = p_m * (o2_m - o_m)
+        p2_m = p_m * (o_m - o1_m)
+        if copy_n and not copied:
+            n_mG = np.array(n_mG, copy=True)
+        return n_mG, w_m, p1_m, p2_m
+
+    def accumulate(self, wd, n_mG, deps_m, chi0_wxvG):
+        prep = self._prepare(wd, n_mG, deps_m, copy_n=True)
+        if prep is None:
+            return
+        n_sub, w_m, p1_m, p2_m = prep
+        self._buf_n.append(n_sub)
+        self._buf_w.append(w_m)
+        self._buf_p1.append(p1_m)
+        self._buf_p2.append(p2_m)
+        self._buf_bytes += n_sub.nbytes
+        if self._buf_bytes >= self._max_buf_bytes:
+            self.finish(wd, chi0_wxvG)
+
+    def finish(self, wd, chi0_wxvG):
+        if not self._buf_n:
+            return
+        if len(self._buf_n) == 1:
+            n_all = self._buf_n[0]
+            w_all = self._buf_w[0]
+            p1_all = self._buf_p1[0]
+            p2_all = self._buf_p2[0]
+        else:
+            n_all = np.concatenate(self._buf_n, axis=0)
+            w_all = np.concatenate(self._buf_w, axis=0)
+            p1_all = np.concatenate(self._buf_p1, axis=0)
+            p2_all = np.concatenate(self._buf_p2, axis=0)
+        self._buf_n.clear()
+        self._buf_w.clear()
+        self._buf_p1.clear()
+        self._buf_p2.clear()
+        self._buf_bytes = 0
+        self._run_prepared(n_all, w_all, p1_all, p2_all, chi0_wxvG)
 
     # @timer('CHI_0 optical limit hilbert-update')
     def run(self, wd, n_mG, deps_m, chi0_wxvG):
         """Optical limit update of chi-head and -wings."""
-        deps_m += self.eshift * np.sign(deps_m)
+        if self.eshift:
+            deps_m += self.eshift * np.sign(deps_m)
         if len(deps_m) == 0:
             return
-
-        o_m = abs(deps_m)
+        o_m = np.abs(deps_m)
         w_m = wd.get_floor_index(o_m)
         valid = w_m + 1 < wd.wmax
         if not np.any(valid):
@@ -380,25 +557,41 @@ class HilbertOpticalLimit(IntegralTask):
         p_m = 1.0 / (o2_m - o1_m)**2
         p1_m = p_m * (o2_m - o_m)
         p2_m = p_m * (o_m - o1_m)
+        self._run_prepared(n_mG, w_m, p1_m, p2_m, chi0_wxvG)
 
-        order = np.argsort(w_m)
+    def _run_prepared(self, n_mG, w_m, p1_m, p2_m, chi0_wxvG):
+        order = np.argsort(w_m, kind='mergesort')
         sorted_w = w_m[order]
-        sorted_n = n_mG[order]
+        sorted_n = np.ascontiguousarray(n_mG[order])
+        sorted_nc = np.conj(sorted_n)
+        sorted_v = sorted_n[:, :3]
         sorted_p1 = p1_m[order]
         sorted_p2 = p2_m[order]
 
-        unique_w, starts = np.unique(sorted_w, return_index=True)
-        ends = np.append(starts[1:], len(sorted_w))
-        for w, s, e in zip(unique_w, starts, ends):
-            n_sub = sorted_n[s:e]
-            n_sub_c = n_sub.conj()
-            n_v = n_sub[:, :3]
-            x1_vG = (sorted_p1[s:e, np.newaxis] * n_v).T @ n_sub_c
-            x2_vG = (sorted_p2[s:e, np.newaxis] * n_v).T @ n_sub_c
-            chi0_wxvG[w, 0] += x1_vG
-            chi0_wxvG[w + 1, 0] += x2_vG
-            chi0_wxvG[w, 1] += x1_vG.conj()
-            chi0_wxvG[w + 1, 1] += x2_vG.conj()
+        unique_w, starts, counts = np.unique(
+            sorted_w, return_index=True, return_counts=True)
+        ranges = {int(w): (int(st), int(st + cnt))
+                  for w, st, cnt in zip(unique_w, starts, counts)}
+        active_wg = sorted({int(w) for w in unique_w}
+                           | {int(w) + 1 for w in unique_w})
+
+        for wg in active_wg:
+            has_prev = (wg - 1) in ranges
+            has_curr = wg in ranges
+            if has_prev and has_curr:
+                p0, p1 = ranges[wg - 1]
+                _, p2 = ranges[wg]
+                w_vec = np.concatenate((sorted_p2[p0:p1], sorted_p1[p1:p2]))
+            elif has_prev:
+                p0, p2 = ranges[wg - 1]
+                w_vec = sorted_p2[p0:p2]
+            else:
+                p0, p2 = ranges[wg]
+                w_vec = sorted_p1[p0:p2]
+            x_vG = (w_vec[:, np.newaxis] * sorted_v[p0:p2]).T @ sorted_nc[
+                p0:p2]
+            chi0_wxvG[wg, 0] += x_vG
+            chi0_wxvG[wg, 1] += x_vG.conj()
 
 
 class Point:

@@ -577,11 +577,16 @@ class FullFrequencyHWModel(HWModel):
 
 
 class MPAHWModel(HWModel):
-    def __init__(self, W_nGG, omegat_nGG, eta, factor):
-        self.W_GGp = np.ascontiguousarray(
-            np.moveaxis(np.asarray(W_nGG, dtype=complex), 0, -1))
-        self.omegat_GGp = np.ascontiguousarray(
-            np.moveaxis(np.asarray(omegat_nGG, dtype=complex), 0, -1))
+    def __init__(self, W_nGG, omegat_nGG, eta, factor, *,
+                 pole_last: bool = False):
+        if pole_last:
+            self.W_GGp = np.ascontiguousarray(W_nGG, dtype=complex)
+            self.omegat_GGp = np.ascontiguousarray(omegat_nGG, dtype=complex)
+        else:
+            self.W_GGp = np.ascontiguousarray(
+                np.moveaxis(np.asarray(W_nGG, dtype=complex), 0, -1))
+            self.omegat_GGp = np.ascontiguousarray(
+                np.moveaxis(np.asarray(omegat_nGG, dtype=complex), 0, -1))
         self.eta = float(eta)
         self.factor = float(factor)
 
@@ -681,6 +686,56 @@ def _transpose_WgG(blockcomm, A_pgG: np.ndarray, nG: int) -> np.ndarray:
     return out_pgG
 
 
+def _transpose_gGp(blockcomm, A_gGp: np.ndarray, nG: int) -> np.ndarray:
+    """Transpose (myng, nG, npols) across (G, G') in pole-last layout."""
+    if blockcomm.size == 1:
+        return np.ascontiguousarray(np.transpose(A_gGp, (1, 0, 2)))
+
+    size = blockcomm.size
+    myng, nG_in, npols = A_gGp.shape
+    assert nG_in == nG
+    out_gGp = np.empty((myng, nG, npols), dtype=A_gGp.dtype)
+    if npols == 0 or nG == 0:
+        return out_gGp
+
+    blocksize = (nG + size - 1) // size
+    ranges = []
+    counts_r = []
+    for r in range(size):
+        ra = min(r * blocksize, nG)
+        rb = min(ra + blocksize, nG)
+        ranges.append((ra, rb))
+        counts_r.append(rb - ra)
+
+    pchunk = max(1, min(npoles := npols, (16 * 1024 * 1024) // max(
+        1, blocksize * nG * A_gGp.dtype.itemsize)))
+    for p0 in range(0, npoles, pchunk):
+        p1 = min(p0 + pchunk, npoles)
+        pc = p1 - p0
+        scounts = np.array([myng * nr * pc for nr in counts_r], dtype=int)
+        sdispls = np.zeros(size, dtype=int)
+        sdispls[1:] = np.cumsum(scounts[:-1])
+        sendbuf = np.empty(myng * nG * pc, dtype=A_gGp.dtype)
+        for r, (ra, rb) in enumerate(ranges):
+            nr = rb - ra
+            if nr > 0 and myng > 0:
+                sendbuf[sdispls[r]:sdispls[r] + scounts[r]] = (
+                    A_gGp[:, ra:rb, p0:p1].transpose(1, 0, 2).ravel())
+
+        rcounts = scounts
+        rdispls = sdispls
+        recvbuf = np.empty(myng * nG * pc, dtype=A_gGp.dtype)
+        blockcomm.alltoallv(
+            sendbuf, scounts, sdispls, recvbuf, rcounts, rdispls)
+        for r, (ra, rb) in enumerate(ranges):
+            nr = rb - ra
+            if nr > 0 and myng > 0:
+                out_gGp[:, ra:rb, p0:p1] = recvbuf[
+                    rdispls[r]:rdispls[r] + rcounts[r]].reshape(
+                        (myng, nr, pc))
+    return out_gGp
+
+
 class MPACalculator(WBaseCalculator):
     def __init__(self, gs, context, *, eta, mpa, **kwargs):
         super().__init__(gs, context, **kwargs)
@@ -708,10 +763,12 @@ class MPACalculator(WBaseCalculator):
         else:
             einv_WgG = chi0.body.blockdist.distribute_as(
                 einv_wGG, chi0.nw, 'WgG')
+        del einv_wGG
 
         solver = RESolver(chi0.wd.omega_w)
-        E_pgG, R_pgG = solver.solve(einv_WgG)
-        E_pgG -= 1j * self.eta  # DALV: This is just to match the FF results
+        E_gGp, W_gGp = solver.solve_pole_last(einv_WgG)
+        del einv_WgG
+        E_gGp -= 1j * self.eta  # DALV: This is just to match the FF results
 
         if self.integrate_gamma.is_Wigner_Seitz:
             wstc = self.get_wstc(chi0.qpd.gd.cell_cv, dfc.coulomb.N_c)
@@ -721,31 +778,34 @@ class MPACalculator(WBaseCalculator):
 
         gslice = chi0.body.blocks1d.myslice
         g0, g1 = gslice.start, gslice.stop
-        W_pgG = (pi * R_pgG
-                 * sqrtV_G[np.newaxis, g0:g1, np.newaxis]
-                 * sqrtV_G[np.newaxis, np.newaxis, :])
 
         assert self.q0_corrector is None
         nG = chi0.qpd.ngmax
-        if (self.integrate_gamma.is_analytical and chi0.optical_limit) \
-                or self.integrate_gamma.is_numerical:
+        gamma_corr = (
+            (self.integrate_gamma.is_analytical and chi0.optical_limit)
+            or self.integrate_gamma.is_numerical)
+        if gamma_corr and nG > 0:
             V0, sqrtV0 = self.get_V0sqrtV0(chi0)
-            if g0 == 0 and g1 > 0:
-                W_pgG[:, 0, 0] = pi * R_pgG[:, 0, 0] * V0
-                if nG > 1:
-                    W_pgG[:, 0, 1:] = (
-                        pi * R_pgG[:, 0, 1:] * (sqrtV_G[1:] * sqrtV0))
-            g_off = 1 if g0 == 0 else 0
-            if g1 > g0 + g_off and nG > 0:
-                W_pgG[:, g_off:, 0] = (
-                    pi * R_pgG[:, g_off:, 0]
-                    * (sqrtV0 * sqrtV_G[g0 + g_off:g1])[np.newaxis, :])
+            r00 = W_gGp[0, 0].copy() if (g0 == 0 and g1 > 0) else None
+            s_G = np.array(sqrtV_G, copy=True)
+            s_G[0] = sqrtV0
+        else:
+            V0 = None
+            r00 = None
+            s_G = sqrtV_G
+
+        if g1 > g0 and nG > 0:
+            W_gGp *= pi
+            W_gGp *= s_G[g0:g1, np.newaxis, np.newaxis]
+            W_gGp *= s_G[np.newaxis, :, np.newaxis]
+            if r00 is not None:
+                W_gGp[0, 0] = (pi * V0) * r00
 
         blockcomm = chi0.body.blockdist.blockcomm
-        W_pgG = _transpose_WgG(blockcomm, W_pgG, nG)
-        E_pgG = _transpose_WgG(blockcomm, E_pgG, nG)
+        W_gGp = _transpose_gGp(blockcomm, W_gGp, nG)
+        E_gGp = _transpose_gGp(blockcomm, E_gGp, nG)
 
         self.context.timer.stop('Dyson eq.')
 
         factor = 1.0 / (self.qd.nbzkpts * 2 * pi * self.gs.volume)
-        return MPAHWModel(W_pgG, E_pgG, self.eta, factor)
+        return MPAHWModel(W_gGp, E_gGp, self.eta, factor, pole_last=True)

@@ -509,28 +509,63 @@ def fourier_bessel_transform(k_G, l, rgd, f_g):
     return f_G
 
 
+# Threshold above which per-atom phase tables x_aG are computed on the fly
+# per (atom, G) tile instead of stored residually as O(natoms * nG).
+_MAX_RESIDENT_PHASE_BYTES = 16 * 1024 * 1024
+
+
+def _eval_phase_terms(phase_terms: tuple[tuple[np.ndarray, np.ndarray], ...],
+                      a_idx, g_idx) -> np.ndarray:
+    """Evaluate exp(i * sum_t pos_t[a_idx] @ K_t[g_idx].T) on a tile."""
+    p0, k0 = phase_terms[0]
+    p0_sub = p0[a_idx]
+    k0_sub = k0[g_idx]
+    if p0_sub.ndim == 1:
+        theta = p0_sub @ k0_sub.T
+        for p, k in phase_terms[1:]:
+            theta = theta + p[a_idx] @ k[g_idx].T
+        return np.exp(1j * theta)
+    if k0_sub.ndim == 1:
+        theta = p0_sub @ k0_sub
+        for p, k in phase_terms[1:]:
+            theta = theta + p[a_idx] @ k[g_idx]
+        return np.exp(1j * theta)
+    theta = p0_sub @ k0_sub.T
+    for p, k in phase_terms[1:]:
+        theta += p[a_idx] @ k[g_idx].T
+    return np.exp(1j * theta)
+
+
 class PWPAWCorrectionData:
     """Factored species-level PAW correction data for pair densities.
 
     Stores unique species-level tensors ``Qbar_sGii`` (one ``(nG, ni, ni)``
-    array per species) and per-atom phase factors ``x_aG`` ``(natoms, nG)``,
-    avoiding materializing ``(natoms, nG, ni, ni)`` in memory. A lazy
-    ``Q_aGii`` property is provided for backwards compatibility.
+    array per species) and either resident per-atom phase factors ``x_aG``
+    ``(natoms, nG)`` when within ``_MAX_RESIDENT_PHASE_BYTES`` or lightweight
+    ``O(natoms + nG)`` phase generators ``phase_terms`` evaluated per tile,
+    avoiding both ``O(natoms * nG * ni^2)`` and extreme-scale ``O(natoms*nG)``
+    resident tables. A lazy ``Q_aGii`` property is provided for backwards
+    compatibility.
     """
 
     def __init__(self, Q_aGii=None, qpd=None, pawdatasets=None,
                  pos_av=None, atomrotations=None, *,
-                 Qbar_sGii=None, x_aG=None):
+                 Qbar_sGii=None, x_aG=None, phase_terms=None):
         assert pos_av is not None and pawdatasets is not None
         natoms = len(pos_av)
         assert natoms == len(pawdatasets.by_atom)
 
         if Qbar_sGii is not None:
             assert Q_aGii is None
-            assert x_aG is not None
-            assert len(x_aG) == natoms
+            assert x_aG is not None or phase_terms is not None
+            if x_aG is not None:
+                assert len(x_aG) == natoms
+            else:
+                assert len(phase_terms) > 0
+                assert len(phase_terms[0][0]) == natoms
             self._Qbar_sGii = Qbar_sGii
             self._x_aG = x_aG
+            self._phase_terms = phase_terms
             self._Q_aGii_override = None
         else:
             # Sometimes we loop over these in ways that are very dangerous.
@@ -540,6 +575,7 @@ class PWPAWCorrectionData:
             self._Q_aGii_override = Q_aGii
             self._Qbar_sGii = None
             self._x_aG = None
+            self._phase_terms = None
 
         self.qpd = qpd
         self.pawdatasets = pawdatasets
@@ -553,20 +589,31 @@ class PWPAWCorrectionData:
             s: np.asarray(atoms, dtype=int)
             for s, atoms in species_atoms.items()}
 
+    def _get_phase_tile(self, a_idx, g_idx) -> np.ndarray:
+        if self._x_aG is not None:
+            return self._x_aG[a_idx, g_idx]
+        assert self._phase_terms is not None
+        return _eval_phase_terms(self._phase_terms, a_idx, g_idx)
+
     @property
     def Qbar_sGii(self):
         return self._Qbar_sGii
 
     @property
     def x_aG(self):
-        return self._x_aG
+        if self._x_aG is not None:
+            return self._x_aG
+        if self._phase_terms is not None:
+            return _eval_phase_terms(
+                self._phase_terms, slice(None), slice(None))
+        return None
 
     @property
     def Q_aGii(self):
         if self._Q_aGii_override is not None:
             return self._Q_aGii_override
         id_by_atom = self.pawdatasets.id_by_atom
-        return [self._x_aG[a, :, np.newaxis, np.newaxis]
+        return [self._get_phase_tile(a, slice(None))[:, np.newaxis, np.newaxis]
                 * self._Qbar_sGii[id_by_atom[a]]
                 for a in range(len(self.pos_av))]
 
@@ -576,13 +623,14 @@ class PWPAWCorrectionData:
                                    pos_av=self.pos_av,
                                    atomrotations=self.atomrotations)
 
-    def _new_species(self, Qbar_sGii, x_aG):
+    def _new_species(self, Qbar_sGii, x_aG=None, *, phase_terms=None):
         return PWPAWCorrectionData(qpd=self.qpd,
                                    pawdatasets=self.pawdatasets,
                                    pos_av=self.pos_av,
                                    atomrotations=self.atomrotations,
                                    Qbar_sGii=Qbar_sGii,
-                                   x_aG=x_aG)
+                                   x_aG=x_aG,
+                                   phase_terms=phase_terms)
 
     def remap(self, M_vv, G_Gv, sym, sign):
         if self._Qbar_sGii is None:
@@ -602,14 +650,6 @@ class PWPAWCorrectionData:
 
             return self._new(Q_aGii)
 
-        if len(self.pos_av) > 0:
-            pos_diff = self.pos_av - self.pos_av @ M_vv.T
-            x_new_aG = self._x_aG * np.exp(1j * (pos_diff @ G_Gv.T))
-        else:
-            x_new_aG = self._x_aG.copy()
-        if sign == -1:
-            x_new_aG = x_new_aG.conj()
-
         Qbar_new = {}
         for species_id, Qbar_Gii in self._Qbar_sGii.items():
             atom_idx = self._species_atoms.get(species_id)
@@ -624,7 +664,34 @@ class PWPAWCorrectionData:
                 Qbar_rot = Qbar_rot.conj()
             Qbar_new[species_id] = np.ascontiguousarray(Qbar_rot)
 
-        return self._new_species(Qbar_new, np.ascontiguousarray(x_new_aG))
+        if self._x_aG is not None:
+            if len(self.pos_av) > 0:
+                pos_diff = self.pos_av - self.pos_av @ M_vv.T
+                x_new_aG = self._x_aG * np.exp(1j * (pos_diff @ G_Gv.T))
+            else:
+                x_new_aG = self._x_aG.copy()
+            if sign == -1:
+                x_new_aG = x_new_aG.conj()
+            return self._new_species(Qbar_new, np.ascontiguousarray(x_new_aG))
+
+        assert self._phase_terms is not None
+        s = float(sign)
+        G_arr = np.asarray(G_Gv, dtype=float)
+        if (len(self._phase_terms) == 1
+                and self._phase_terms[0][0].shape == self.pos_av.shape
+                and np.array_equal(self._phase_terms[0][0], self.pos_av)
+                and self._phase_terms[0][1].shape == G_arr.shape
+                and np.array_equal(self._phase_terms[0][1], -G_arr)):
+            K_rot = np.ascontiguousarray((-s) * (G_arr @ M_vv), dtype=float)
+            new_terms = ((self._phase_terms[0][0], K_rot),)
+        else:
+            pos_diff = np.ascontiguousarray(
+                self.pos_av - self.pos_av @ M_vv.T, dtype=float)
+            new_terms = (
+                tuple((p, np.ascontiguousarray(k * s, dtype=float))
+                      for p, k in self._phase_terms)
+                + ((pos_diff, np.ascontiguousarray(G_arr * s, dtype=float)),))
+        return self._new_species(Qbar_new, phase_terms=new_terms)
 
     def _get_x_G(self, G_Gv, M_vv, pos_v):
         # This doesn't really belong here.  Or does it?  Maybe this formula
@@ -652,15 +719,21 @@ class PWPAWCorrectionData:
                 for a in atom_idx:
                     C1_aGi[int(a)] = np.zeros((nG, ni), dtype=Qbar_Gii.dtype)
                 continue
-            P_Ki = np.ascontiguousarray(
-                np.stack([P_ani[int(a)][band] for a in atom_idx], axis=0)
-                .conj(),
-                dtype=Qbar_Gii.dtype)
-            Cbar_GiK = (Qbar_Gii.reshape(nG * ni, ni) @ P_Ki.T).reshape(
-                nG, ni, len(atom_idx))
-            x_Ka = self._x_aG[atom_idx]
-            for k, a in enumerate(atom_idx):
-                C1_aGi[int(a)] = x_Ka[k, :, np.newaxis] * Cbar_GiK[:, :, k]
+            Ks = len(atom_idx)
+            ac = (Ks if self._x_aG is not None else
+                  max(1, min(Ks, (8 * 1024 * 1024) // max(1, nG * 16))))
+            for a0 in range(0, Ks, ac):
+                a1 = min(a0 + ac, Ks)
+                a_sub = atom_idx[a0:a1]
+                P_Ki = np.ascontiguousarray(
+                    np.stack([P_ani[int(a)][band] for a in a_sub], axis=0)
+                    .conj(),
+                    dtype=Qbar_Gii.dtype)
+                Cbar_GiK = (Qbar_Gii.reshape(nG * ni, ni) @ P_Ki.T).reshape(
+                    nG, ni, len(a_sub))
+                x_Ka = self._get_phase_tile(a_sub, slice(None))
+                for k, a in enumerate(a_sub):
+                    C1_aGi[int(a)] = x_Ka[k, :, np.newaxis] * Cbar_GiK[:, :, k]
         return C1_aGi
 
     def contract(self, P1_ani, P2_ami, out_nmG):
@@ -754,7 +827,7 @@ class PWPAWCorrectionData:
                         mmm(1.0, Q_mat, 'N', P_first, 'N', 0.0, Cbar_view)
                     C_view = C_buf[:g_cur * B_first].reshape(
                         g_cur, B_first, ac_cur, ni)
-                    x_ga = self._x_aG[a_slice, g0:g1].T
+                    x_ga = self._get_phase_tile(a_slice, slice(g0, g1)).T
                     np.multiply(
                         Cbar_view.reshape(
                             g_cur, ni, ac_cur, B_first
@@ -783,8 +856,13 @@ class PWPAWCorrectionData:
         Qbar_new = {
             s: np.ascontiguousarray(Qbar.take(G2G, axis=0))
             for s, Qbar in self._Qbar_sGii.items()}
-        x_new = np.ascontiguousarray(self._x_aG[:, G2G])
-        return self._new_species(Qbar_new, x_new)
+        if self._x_aG is not None:
+            x_new = np.ascontiguousarray(self._x_aG[:, G2G])
+            return self._new_species(Qbar_new, x_new)
+        assert self._phase_terms is not None
+        new_terms = tuple(
+            (p, np.ascontiguousarray(k[G2G])) for p, k in self._phase_terms)
+        return self._new_species(Qbar_new, phase_terms=new_terms)
 
     def almost_equal(self, otherpawcorr, G_G):
         if (self._Qbar_sGii is not None
@@ -792,9 +870,11 @@ class PWPAWCorrectionData:
             id_by_atom = self.pawdatasets.id_by_atom
             other_id_by_atom = otherpawcorr.pawdatasets.id_by_atom
             for a in range(len(self.pos_av)):
-                Q_a = (self._x_aG[a, :, np.newaxis, np.newaxis]
+                xa = self._get_phase_tile(a, slice(None))
+                xb = otherpawcorr._get_phase_tile(a, G_G)
+                Q_a = (xa[:, np.newaxis, np.newaxis]
                        * self._Qbar_sGii[id_by_atom[a]])
-                Q_b = (otherpawcorr._x_aG[a, G_G, np.newaxis, np.newaxis]
+                Q_b = (xb[:, np.newaxis, np.newaxis]
                        * otherpawcorr._Qbar_sGii[other_id_by_atom[a]][G_G])
                 if abs(Q_a - Q_b).max() > 1e-12:
                     return False
@@ -807,7 +887,8 @@ class PWPAWCorrectionData:
         return True
 
 
-def get_pair_density_paw_corrections(pawdatasets, qpd, spos_ac, atomrotations):
+def get_pair_density_paw_corrections(pawdatasets, qpd, spos_ac, atomrotations,
+                                     *, max_phase_bytes: int | None = None):
     r"""Calculate and bundle paw corrections to the pair densities as a
     PWPAWCorrectionData object.
 
@@ -827,17 +908,28 @@ def get_pair_density_paw_corrections(pawdatasets, qpd, spos_ac, atomrotations):
         Qbar_sGii[species_index] = np.ascontiguousarray(
             calculate_pair_density_correction(qG_Gv, pawdata=pawdata))
 
-    if len(pos_av) > 0:
-        x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
-    else:
+    limit = (_MAX_RESIDENT_PHASE_BYTES if max_phase_bytes is None
+             else int(max_phase_bytes))
+    phase_bytes = len(pos_av) * len(qG_Gv) * 16
+    if len(pos_av) == 0:
         x_aG = np.zeros((0, len(qG_Gv)), dtype=complex)
+        phase_terms = None
+    elif phase_bytes <= limit:
+        x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
+        phase_terms = None
+    else:
+        x_aG = None
+        phase_terms = (
+            (np.ascontiguousarray(pos_av, dtype=float),
+             np.ascontiguousarray(-qG_Gv, dtype=float)),)
 
     return PWPAWCorrectionData(qpd=qpd,
                                pawdatasets=pawdatasets,
                                pos_av=pos_av,
                                atomrotations=atomrotations,
                                Qbar_sGii=Qbar_sGii,
-                               x_aG=x_aG)
+                               x_aG=x_aG,
+                               phase_terms=phase_terms)
 
 
 class MatrixElementPAWCorrectionData(Sequence):
@@ -845,23 +937,43 @@ class MatrixElementPAWCorrectionData(Sequence):
 
     Groups atom-centered tensors ``Fbar_rGii`` by ``rshe_key`` (preserving
     spin/sublattice distinctions in magnetic/AFM crystals) together with
-    per-atom phase factors ``x_aG`` ``(natoms, nG)``, avoiding storing
-    ``(natoms, nG, ni, ni)`` in memory while supporting both lazy per-atom
-    indexing and bounded 2-GEMM transition contraction.
+    either resident per-atom phase factors ``x_aG`` ``(natoms, nG)`` or
+    lightweight ``O(natoms + nG)`` ``phase_terms`` evaluated per tile,
+    avoiding storing ``(natoms, nG, ni, ni)`` or extreme-scale ``(natoms, nG)``
+    in memory while supporting both lazy per-atom indexing and bounded 2-GEMM
+    transition contraction.
     """
 
     def __init__(self, Fbar_rGii: list[np.ndarray],
                  r_by_atom: np.ndarray,
-                 x_aG: np.ndarray):
+                 x_aG: np.ndarray | None = None,
+                 *,
+                 phase_terms: tuple[tuple[np.ndarray, np.ndarray], ...]
+                 | None = None):
+        assert x_aG is not None or phase_terms is not None
         self._Fbar_rGii = Fbar_rGii
         self._r_by_atom = np.asarray(r_by_atom, dtype=int)
-        self._x_aG = np.ascontiguousarray(x_aG, dtype=complex)
+        self._x_aG = (None if x_aG is None
+                      else np.ascontiguousarray(x_aG, dtype=complex))
+        self._phase_terms = phase_terms
         self._group_atoms: dict[int, np.ndarray] = {}
         groups: dict[int, list[int]] = {}
         for a, r in enumerate(self._r_by_atom):
             groups.setdefault(int(r), []).append(a)
         self._group_atoms = {
             r: np.asarray(atoms, dtype=int) for r, atoms in groups.items()}
+
+    def _get_phase_tile(self, a_idx, g_idx) -> np.ndarray:
+        if self._x_aG is not None:
+            return self._x_aG[a_idx, g_idx]
+        assert self._phase_terms is not None
+        return _eval_phase_terms(self._phase_terms, a_idx, g_idx)
+
+    @property
+    def x_aG(self):
+        if self._x_aG is not None:
+            return self._x_aG
+        return _eval_phase_terms(self._phase_terms, slice(None), slice(None))
 
     def __len__(self) -> int:
         return len(self._r_by_atom)
@@ -870,7 +982,8 @@ class MatrixElementPAWCorrectionData(Sequence):
         if isinstance(index, slice):
             return [self[a] for a in range(*index.indices(len(self)))]
         a = int(index)
-        return (self._x_aG[a, :, np.newaxis, np.newaxis]
+        xa = self._get_phase_tile(a, slice(None))
+        return (xa[:, np.newaxis, np.newaxis]
                 * self._Fbar_rGii[int(self._r_by_atom[a])])
 
     def contract_transitions(self, P1h, P2h, h1_t, h2_t, out_tG):
@@ -1002,7 +1115,7 @@ class MatrixElementPAWCorrectionData(Sequence):
                         mmm(1.0, F_mat, 'N', P_first, 'N', 0.0, Cbar_view)
                         C_view = C_buf[:g_cur * f_cur].reshape(
                             g_cur, f_cur, ac_cur, ni)
-                        x_ga = self._x_aG[a_slice, g0:g1].T
+                        x_ga = self._get_phase_tile(a_slice, slice(g0, g1)).T
                         np.multiply(
                             Cbar_view.reshape(
                                 g_cur, ni, ac_cur, f_cur
@@ -1040,7 +1153,8 @@ class MatrixElementPAWCorrectionData(Sequence):
 
 
 def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
-                                       comm=None):
+                                       comm=None, *,
+                                       max_phase_bytes: int | None = None):
     r"""Calculate the PAW correction to a generalized matrix element.
 
     For a given functional of the electron (spin-)density f[n](r), the PAW
@@ -1101,10 +1215,22 @@ def get_matrix_element_paw_corrections(qpd, pawdata_a, rshe_a, spos_ac,
                 _shared_cache=shared_cache))
         Fbar_rGii.append(Fbar_Gii)
 
-    if len(spos_ac) > 0:
-        pos_av = spos_ac @ qpd.gd.cell_cv
-        x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
-    else:
+    limit = (_MAX_RESIDENT_PHASE_BYTES if max_phase_bytes is None
+             else int(max_phase_bytes))
+    phase_bytes = len(spos_ac) * len(qG_Gv) * 16
+    if len(spos_ac) == 0:
         x_aG = np.zeros((0, len(qG_Gv)), dtype=complex)
+        phase_terms = None
+    else:
+        pos_av = spos_ac @ qpd.gd.cell_cv
+        if phase_bytes <= limit:
+            x_aG = np.ascontiguousarray(np.exp(-1j * (pos_av @ qG_Gv.T)))
+            phase_terms = None
+        else:
+            x_aG = None
+            phase_terms = (
+                (np.ascontiguousarray(pos_av, dtype=float),
+                 np.ascontiguousarray(-qG_Gv, dtype=float)),)
 
-    return MatrixElementPAWCorrectionData(Fbar_rGii, r_by_atom_arr, x_aG)
+    return MatrixElementPAWCorrectionData(
+        Fbar_rGii, r_by_atom_arr, x_aG, phase_terms=phase_terms)
