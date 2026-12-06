@@ -13,9 +13,9 @@ from gpaw.response.chi0 import Chi0Calculator, get_frequency_descriptor
 from gpaw.response.chi0_data import Chi0Data
 from gpaw.response.coulomb_kernels import CoulombKernel
 from gpaw.response.density_kernels import DensityXCKernel
-from gpaw.response.dyson import DysonEquation
 from gpaw.response.pair import get_gs_and_context
 from gpaw.response.pw_parallelization import Blocks1D
+from gpaw.utilities.blas import mmm
 
 if TYPE_CHECKING:
     from gpaw.response.frequencies import FrequencyDescriptor
@@ -81,6 +81,20 @@ class Chi0DysonEquations:
             chi0_wGG[:, 0, 0] = np.dot(d_v, np.dot(chi0.chi0_Wvv[W_w], d_v).T)
         return chi0_wGG
 
+    def _get_coulomb_scaled_kernel_diag(self, modified=False):
+        """Return (v_G, K_diag_G) for diagonal Hartree-only kernels."""
+        qpd = self.chi0.qpd
+        if self.coulomb is self.bare_coulomb:
+            v_G = self.coulomb.V(qpd)  # bare Coulomb interaction
+            K_diag_G = np.ones(len(v_G), dtype=complex)
+        else:
+            v_G = self.bare_coulomb.V(qpd)
+            V_G = self.coulomb.V(qpd)
+            K_diag_G = V_G / v_G
+        if modified:
+            K_diag_G[0] = 0.
+        return v_G, K_diag_G
+
     def get_coulomb_scaled_kernel(self, modified=False, Kxc_GG=None):
         """Get the Hxc kernel rescaled by the bare Coulomb potential v(q).
 
@@ -97,19 +111,13 @@ class Chi0DysonEquations:
                 ˍ
         V(q) -> V(q)
         """
-        qpd = self.chi0.qpd
-        if self.coulomb is self.bare_coulomb:
-            v_G = self.coulomb.V(qpd)  # bare Coulomb interaction
-            K_GG = np.eye(len(v_G), dtype=complex)
+        v_G, K_diag_G = self._get_coulomb_scaled_kernel_diag(modified=modified)
+        if Kxc_GG is None:
+            K_GG = np.diag(K_diag_G)
         else:
-            v_G = self.bare_coulomb.V(qpd)
-            V_G = self.coulomb.V(qpd)
-            K_GG = np.diag(V_G / v_G)
-        if modified:
-            K_GG[0, 0] = 0.
-        if Kxc_GG is not None:
             sqrtv_G = v_G**0.5
-            K_GG += Kxc_GG / sqrtv_G / sqrtv_G[:, np.newaxis]
+            K_GG = Kxc_GG / sqrtv_G / sqrtv_G[:, np.newaxis]
+            K_GG.ravel()[::len(v_G) + 1] += K_diag_G
         return v_G, K_GG
 
     @staticmethod
@@ -121,13 +129,43 @@ class Chi0DysonEquations:
         B(q,ω) = [1 - A(q,ω) K(q)]⁻¹ A(q,ω)
 
         while possibly storing the output B(q,ω) in the input A(q,ω) buffer.
+        If ``K_GG`` is 1D, it is treated as a diagonal kernel without forming
+        or multiplying dense ``(nG, nG)`` kernel matrices.
         """
-        if reuse_buffer:
+        K_arr = np.asarray(K_GG)
+        work_dtype = np.result_type(in_wGG.dtype, K_arr.dtype)
+        if reuse_buffer and work_dtype == in_wGG.dtype:
             out_wGG = in_wGG
         else:
-            out_wGG = np.zeros_like(in_wGG)
-        for w, in_GG in enumerate(in_wGG):
-            out_wGG[w] = DysonEquation(in_GG, in_GG @ K_GG).invert()
+            out_wGG = np.empty(in_wGG.shape, dtype=work_dtype)
+
+        nw, nG = in_wGG.shape[:2]
+        if nw == 0 or nG == 0:
+            return out_wGG
+
+        leftside_GG = np.empty((nG, nG), dtype=work_dtype)
+        diag_slice = slice(0, nG * nG, nG + 1)
+
+        if K_arr.ndim == 1:
+            K_row = -K_arr[np.newaxis, :]
+            for w, in_GG in enumerate(in_wGG):
+                np.multiply(in_GG, K_row, out=leftside_GG)
+                leftside_GG.ravel()[diag_slice] += 1.0
+                out_wGG[w] = np.linalg.solve(leftside_GG, in_GG)
+        else:
+            use_mmm = (
+                in_wGG.dtype == complex and K_arr.dtype == complex
+                and work_dtype == complex and nG * nG * nG >= 2_000_000)
+            K_c = np.ascontiguousarray(K_arr) if use_mmm else K_arr
+            for w, in_GG in enumerate(in_wGG):
+                if use_mmm:
+                    mmm(-1.0, np.ascontiguousarray(in_GG), 'N',
+                        K_c, 'N', 0.0, leftside_GG)
+                else:
+                    np.matmul(in_GG, K_c, out=leftside_GG)
+                    leftside_GG *= -1.0
+                leftside_GG.ravel()[diag_slice] += 1.0
+                out_wGG[w] = np.linalg.solve(leftside_GG, in_GG)
         return out_wGG
 
     def rpa_density_response(self, direction='x', qinf_v=None):
@@ -152,14 +190,82 @@ class Chi0DysonEquations:
             chi0_wGG[:, 0, 1:] *= np.dot(qinf_v, d_v)
             chi0_wGG[:, 0, 0] *= np.dot(qinf_v, d_v)**2
         # Invert Dyson equation, χ(q,ω) = [1 - χ₀(q,ω) V(q)]⁻¹ χ₀(q,ω)
-        V_GG = self.coulomb.kernel(qpd, q_v=qinf_v)
-        chi_wGG = self.invert_dyson_like_equation(chi0_wGG, V_GG)
+        V_G = self.coulomb.V(qpd, q_v=qinf_v)
+        chi_wGG = self.invert_dyson_like_equation(chi0_wGG, V_G)
         return qpd, chi_wGG, self.wblocks
 
     def inverse_dielectric_function(self, direction='x'):
         """Calculate v^(1/2) χ v^(1/2), from which ε⁻¹(q,ω) is constructed."""
         return InverseDielectricFunction.from_chi0_dyson_eqs(
             self, *self.calculate_vchi_symm(direction=direction))
+
+    def macroscopic_inverse_dielectric_function(self, direction='x'):
+        """Calculate macroscopic [0, 0] components of v^(1/2) χ v^(1/2)."""
+        vchi0_W, vchi_W = self.calculate_vchi_symm_head(direction=direction)
+        return MacroscopicInverseDielectricFunction.from_chi0_dyson_eqs(
+            self, vchi0_W, vchi_W)
+
+    def calculate_vchi_symm_head(self, direction='x', modified=False):
+        """Calculate macroscopic [0, 0] components of v^(1/2) χ₀ v^(1/2) and
+        v^(1/2) χ v^(1/2) using a single-RHS linear solve per frequency."""
+        chi0_wGG = self.get_chi0_wGG(direction=direction)
+        Kxc_GG = self.xc_kernel(self.chi0.qpd, chi0_wGG=chi0_wGG) \
+            if self.xc_kernel else None
+
+        nw_loc = self.wblocks.nlocal
+        nG = self.chi0.qpd.ngmax
+        if nw_loc == 0 or nG == 0:
+            vchi0_w = np.empty(nw_loc, dtype=complex)
+            vchi_w = np.empty(nw_loc, dtype=complex)
+            return (self.wblocks.all_gather(vchi0_w),
+                    self.wblocks.all_gather(vchi_w))
+
+        if Kxc_GG is None:
+            v_G, K_diag_G = self._get_coulomb_scaled_kernel_diag(
+                modified=modified)
+            K_GG = None
+        else:
+            v_G, K_GG = self.get_coulomb_scaled_kernel(
+                modified=modified, Kxc_GG=Kxc_GG)
+            K_GG = np.ascontiguousarray(K_GG, dtype=complex)
+            M_GG = np.empty((nG, nG), dtype=complex)
+
+        sqrtv_G = v_G**0.5
+        sqrtv_row = sqrtv_G[np.newaxis, :]
+        sqrtv_col = sqrtv_G[:, np.newaxis]
+        vchi0_w = np.empty(nw_loc, dtype=complex)
+        vchi_w = np.empty(nw_loc, dtype=complex)
+        rhs = np.empty(nG, dtype=complex)
+        diag_slice = slice(0, nG * nG, nG + 1)
+        use_mmm = (K_GG is not None and nG * nG * nG >= 2_000_000)
+
+        for w, chi0_GG in enumerate(chi0_wGG):
+            # chi0_wGG is a fresh copy, so overwrite in place to avoid extra
+            # (nG, nG) allocations.
+            chi0_GG *= sqrtv_row
+            chi0_GG *= sqrtv_col
+            vchi0_w[w] = chi0_GG[0, 0]
+            rhs[:] = chi0_GG[:, 0]
+            if nG == 1:
+                k00 = K_diag_G[0] if K_GG is None else K_GG[0, 0]
+                vchi_w[w] = rhs[0] / (1.0 - rhs[0] * k00)
+                continue
+            if K_GG is None:
+                chi0_GG *= -K_diag_G[np.newaxis, :]
+                chi0_GG.ravel()[diag_slice] += 1.0
+                vchi_w[w] = np.linalg.solve(chi0_GG, rhs)[0]
+            else:
+                if use_mmm:
+                    mmm(-1.0, np.ascontiguousarray(chi0_GG, dtype=complex),
+                        'N', K_GG, 'N', 0.0, M_GG)
+                else:
+                    np.matmul(chi0_GG, K_GG, out=M_GG)
+                    M_GG *= -1.0
+                M_GG.ravel()[diag_slice] += 1.0
+                vchi_w[w] = np.linalg.solve(M_GG, rhs)[0]
+
+        return (self.wblocks.all_gather(vchi0_w),
+                self.wblocks.all_gather(vchi_w))
 
     def calculate_vchi_symm(self, direction='x', modified=False):
         """Calculate v^(1/2) χ v^(1/2).
@@ -191,8 +297,12 @@ class Chi0DysonEquations:
         chi0_wGG = self.get_chi0_wGG(direction=direction)
         Kxc_GG = self.xc_kernel(self.chi0.qpd, chi0_wGG=chi0_wGG) \
             if self.xc_kernel else None
-        v_G, K_GG = self.get_coulomb_scaled_kernel(
-            modified=modified, Kxc_GG=Kxc_GG)
+        if Kxc_GG is None:
+            v_G, K_kernel = self._get_coulomb_scaled_kernel_diag(
+                modified=modified)
+        else:
+            v_G, K_kernel = self.get_coulomb_scaled_kernel(
+                modified=modified, Kxc_GG=Kxc_GG)
         # Calculate v^(1/2)(q) χ₀(q,ω) v^(1/2)(q)
         sqrtv_G = v_G**0.5
         vchi0_symm_wGG = chi0_wGG  # reuse buffer
@@ -200,18 +310,20 @@ class Chi0DysonEquations:
             vchi0_symm_wGG[w] = chi0_GG * sqrtv_G * sqrtv_G[:, np.newaxis]
         # Invert Dyson equation
         vchi_symm_wGG = self.invert_dyson_like_equation(
-            vchi0_symm_wGG, K_GG, reuse_buffer=False)
+            vchi0_symm_wGG, K_kernel, reuse_buffer=False)
         return vchi0_symm_wGG, vchi_symm_wGG
 
     def customized_dielectric_function(self, direction='x'):
         """Calculate Ε(q,ω) = 1 - V(q) P(q,ω)."""
-        V_GG = self.coulomb.kernel(self.chi0.qpd)
+        V_G = self.coulomb.V(self.chi0.qpd)
         P_wGG = self.polarizability_operator(direction=direction)
-        nG = len(V_GG)
+        nG = len(V_G)
         eps_wGG = P_wGG  # reuse buffer
+        V_col = -V_G[:, np.newaxis]
+        diag_slice = slice(0, nG * nG, nG + 1)
         for w, P_GG in enumerate(P_wGG):
-            eps_GG = -(V_GG @ P_GG)
-            eps_GG.ravel()[::nG + 1] += 1.0
+            eps_GG = V_col * P_GG
+            eps_GG.ravel()[diag_slice] += 1.0
             eps_wGG[w] = eps_GG
         return CustomizableDielectricFunction.from_chi0_dyson_eqs(
             self, eps_wGG)
@@ -438,6 +550,26 @@ class InverseDielectricFunction(DielectricFunctionData):
 
 
 @dataclass
+class MacroscopicInverseDielectricFunction(DielectricFunctionData):
+    """Macroscopic (G=G'=0) inverse dielectric function data."""
+    vchi0_W: np.ndarray
+    vchi_W: np.ndarray
+
+    def macroscopic_components(self):
+        return self.vchi0_W, self.vchi_W
+
+    def macroscopic_dielectric_function(self):
+        eps0_W = 1 - self.vchi0_W
+        eps_W = 1 / (1 + self.vchi_W)
+        return ScalarResponseFunctionSet(self.wd, eps0_W, eps_W)
+
+    def dynamic_susceptibility(self):
+        v0 = self.v_G[0]
+        return ScalarResponseFunctionSet(
+            self.wd, self.vchi0_W / v0, self.vchi_W / v0)
+
+
+@dataclass
 class CustomizableDielectricFunction(DielectricFunctionData):
     """Data class for customized dielectric functions Ε(q,ω).
 
@@ -470,10 +602,18 @@ class CustomizableDielectricFunction(DielectricFunctionData):
          M              00        00
         """
         eps0_W = self._macroscopic_component(self.eps_wGG)
-        # Invert Ε(q,ω) one frequency at a time to compute Ε_M(q,ω)
+        # Invert Ε(q,ω) one frequency at a time to compute Ε_M(q,ω) via a
+        # single-RHS linear solve instead of a full matrix inversion.
         eps_w = np.zeros((self.wblocks.nlocal,), complex)
-        for w, eps_GG in enumerate(self.eps_wGG):
-            eps_w[w] = 1 / np.linalg.inv(eps_GG)[0, 0]
+        if self.wblocks.nlocal > 0:
+            nG = self.eps_wGG.shape[1]
+            if nG == 1:
+                eps_w[:] = self.eps_wGG[:, 0, 0]
+            else:
+                e0 = np.zeros(nG, dtype=complex)
+                e0[0] = 1.0
+                for w, eps_GG in enumerate(self.eps_wGG):
+                    eps_w[w] = 1.0 / np.linalg.solve(eps_GG, e0)[0]
         eps_W = self.wblocks.all_gather(eps_w)
         return ScalarResponseFunctionSet(self.wd, eps0_W, eps_W)
 
@@ -656,6 +796,15 @@ class DielectricFunctionCalculator:
         return self.get_chi0_dyson_eqs(
             **kwargs).inverse_dielectric_function(direction=direction)
 
+    def get_macroscopic_inverse_dielectric_function(
+            self, direction='x', **kwargs
+    ) -> MacroscopicInverseDielectricFunction:
+        """Calculate only the macroscopic (0, 0) inverse dielectric components.
+        """
+        return self.get_chi0_dyson_eqs(
+            **kwargs).macroscopic_inverse_dielectric_function(
+                direction=direction)
+
 
 class DielectricFunction(DielectricFunctionCalculator):
     """This class defines dielectric function related physical quantities."""
@@ -738,7 +887,7 @@ class DielectricFunction(DielectricFunctionCalculator):
     def get_dynamic_susceptibility(self, *args, xc='ALDA',
                                    filename='chiM_w.csv',
                                    **kwargs):
-        dynsus = self.get_inverse_dielectric_function(
+        dynsus = self.get_macroscopic_inverse_dielectric_function(
             *args, xc=xc, truncation=self.truncation,
             **kwargs).dynamic_susceptibility()
         if filename:
@@ -757,7 +906,7 @@ class DielectricFunction(DielectricFunctionCalculator):
         df_LFC_w: np.ndarray
             Dielectric function with local field corrections.
         """
-        df = self.get_inverse_dielectric_function(
+        df = self.get_macroscopic_inverse_dielectric_function(
             *args, truncation=self.truncation,
             **kwargs).macroscopic_dielectric_function()
         if filename:
@@ -776,7 +925,7 @@ class DielectricFunction(DielectricFunctionCalculator):
         eels_w: np.ndarray
             Fully screened EELS spectrum.
         """
-        eels = self.get_inverse_dielectric_function(
+        eels = self.get_macroscopic_inverse_dielectric_function(
             *args, truncation=self.truncation, **kwargs).eels_spectrum()
         if filename:
             eels.write(filename, comm=self.context.comm)
@@ -823,7 +972,7 @@ class DielectricFunction(DielectricFunctionCalculator):
         eps: float
             Dielectric constant with local field correction. (RPA, ALDA)
         """
-        return self.get_inverse_dielectric_function(
+        return self.get_macroscopic_inverse_dielectric_function(
             xc=xc, direction=direction).dielectric_constant()
 
 

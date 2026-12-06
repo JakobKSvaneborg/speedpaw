@@ -1545,9 +1545,54 @@ class BSEBackend:
         mySsize = self.myKsize * self.nv * self.nc
         iS0 = self.myKrange[0] * self.nv * self.nc if self.myKsize > 0 else 0
         df_sqrt_loc = df_sqrt_S[iS0:iS0 + mySsize]
+        df_sqrt_R_loc = df_sqrt_S[keep_loc]
         nG_ex = len(self.v_G)
         vol = self.gs.volume
         kblocks = Blocks1D(comm, self.nK) if comm.size > 1 else None
+        nvc = self.nv * self.nc
+
+        if comm.size > 1:
+            my_k0 = iS0
+            my_k1 = iS0 + mySsize
+            kr0_me = int(np.searchsorted(keep_idx, my_k0, side='left'))
+            kr1_me = int(np.searchsorted(keep_idx, my_k1, side='left'))
+            active_k_loc = np.ascontiguousarray(
+                keep_idx[kr0_me:kr1_me] - my_k0, dtype=int)
+            n_active_k = len(active_k_loc)
+
+            rk_scounts = np.zeros(comm.size, dtype=int)
+            rk_rcounts = np.zeros(comm.size, dtype=int)
+            ra_me, rb_me = rblocks.a, rblocks.b
+            for p in range(comm.size):
+                ka_p = min(p * kblocks.blocksize, self.nK)
+                kb_p = min(ka_p + kblocks.blocksize, self.nK)
+                kr0_p = int(np.searchsorted(keep_idx, ka_p * nvc, side='left'))
+                kr1_p = int(np.searchsorted(keep_idx, kb_p * nvc, side='left'))
+                rk_scounts[p] = max(0, min(rb_me, kr1_p) - max(ra_me, kr0_p))
+
+                ra_p = min(p * rblocks.blocksize, nR)
+                rb_p = min(ra_p + rblocks.blocksize, nR)
+                rk_rcounts[p] = max(0, min(rb_p, kr1_me) - max(ra_p, kr0_me))
+
+            rk_sdispls = np.zeros(comm.size, dtype=int)
+            rk_sdispls[1:] = np.cumsum(rk_scounts[:-1])
+            rk_rdispls = np.zeros(comm.size, dtype=int)
+            rk_rdispls[1:] = np.cumsum(rk_rcounts[:-1])
+            kr_scounts = rk_rcounts
+            kr_sdispls = rk_rdispls
+            kr_rcounts = rk_scounts
+            kr_rdispls = rk_sdispls
+
+            sx_r_send = np.empty(rblocks.nlocal, dtype=complex)
+            sx_k_recv = np.empty(n_active_k, dtype=complex)
+            sx_k_loc = np.zeros(mySsize, dtype=complex)
+            y_k_send = np.empty(n_active_k, dtype=complex)
+            y_r_recv = np.empty(rblocks.nlocal, dtype=complex)
+
+        y_loc = np.zeros(mySsize, dtype=complex)
+        y_dir_loc = None
+        dir_send_buf = None
+        sx_needed_buf = None
 
         w_spill_dir = None
         evals = np.empty(0)
@@ -1702,7 +1747,7 @@ class BSEBackend:
                                 shift_cache[kc] = I_Gc
                                 paw_cache_bytes += int(I_Gc.nbytes)
 
-                            k_entries.append((ik1, iK1, iK2, I_Gv, I_Gc))
+                            k_entries.append((ik1, iK1, iK2, I_Gv, I_Gc, iK2))
                         iq_bz_list.append(
                             (iQ, sign, symop, M_vv, mypawcorr, k_entries))
 
@@ -1723,8 +1768,9 @@ class BSEBackend:
                     has_spill = bool(W_spill)
 
                 if self.myKsize > 0 and iq_entries:
+                    y_dir_loc = np.zeros(
+                        (self.myKsize, self.nv, self.nc), dtype=complex)
                     max_nG = max(e[1].ngmax for e in iq_entries)
-                    nvc = self.nv * self.nc
                     pair_scratch = max(1, 2 * nvc * max_nG * 16)
                     budget_scratch = max(
                         pair_scratch,
@@ -1748,37 +1794,111 @@ class BSEBackend:
                         scratch_bytes += int(
                             rho3_out_flat.nbytes + rho4_out_flat.nbytes)
 
+                if comm.size > 1:
+                    if self.myKsize > 0 and iq_entries:
+                        needed_set = {
+                            k_e[2] for _, _, _, _, bz_list in iq_entries
+                            for _, _, _, _, _, k_list in bz_list
+                            for k_e in k_list}
+                        needed_K2 = np.array(sorted(needed_set), dtype=int)
+                    else:
+                        needed_K2 = np.empty(0, dtype=int)
+                    k2_pos_map = {
+                        int(k): idx for idx, k in enumerate(needed_K2)}
+                    for _, _, _, _, bz_list in iq_entries:
+                        for _, _, _, _, _, k_list in bz_list:
+                            for idx, (ik1, iK1, iK2, I_Gv, I_Gc, _) in (
+                                    enumerate(k_list)):
+                                k_list[idx] = (
+                                    ik1, iK1, iK2, I_Gv, I_Gc,
+                                    k2_pos_map[int(iK2)])
+
+                    req_k_rcounts = (
+                        np.bincount(
+                            needed_K2 // kblocks.blocksize,
+                            minlength=comm.size).astype(int)
+                        if len(needed_K2) > 0
+                        else np.zeros(comm.size, dtype=int))
+                    req_k_rdispls = np.zeros(comm.size, dtype=int)
+                    req_k_rdispls[1:] = np.cumsum(req_k_rcounts[:-1])
+
+                    ones = np.ones(comm.size, dtype=int)
+                    displs_1 = np.arange(comm.size, dtype=int)
+                    send_k_counts = np.empty(comm.size, dtype=int)
+                    comm.alltoallv(
+                        req_k_rcounts, ones, displs_1,
+                        send_k_counts, ones, displs_1)
+                    send_k_sdispls = np.zeros(comm.size, dtype=int)
+                    send_k_sdispls[1:] = np.cumsum(send_k_counts[:-1])
+                    n_send_k = int(send_k_counts.sum())
+                    send_k_global = np.empty(n_send_k, dtype=int)
+                    comm.alltoallv(
+                        needed_K2, req_k_rcounts, req_k_rdispls,
+                        send_k_global, send_k_counts, send_k_sdispls)
+                    ka_me = self.myKrange[0] if self.myKsize > 0 else 0
+                    send_k_local = np.ascontiguousarray(
+                        send_k_global - ka_me, dtype=int)
+
+                    dir_scounts = send_k_counts * nvc
+                    dir_sdispls = send_k_sdispls * nvc
+                    dir_rcounts = req_k_rcounts * nvc
+                    dir_rdispls = req_k_rdispls * nvc
+                    dir_send_buf = np.empty(n_send_k * nvc, dtype=complex)
+                    sx_needed_buf = np.empty(
+                        (len(needed_K2), self.nv, self.nc), dtype=complex)
+
             def matvec(x_loc: np.ndarray) -> np.ndarray:
                 nonlocal rho_cache_bytes
                 y_loc_R = deps_loc * x_loc
-                x_R = x_loc if comm.size == 1 else rblocks.all_gather(x_loc)
-                x_S = np.zeros(self.nS, dtype=complex)
-                x_S[keep_idx] = x_R
-                sx_S = df_sqrt_S * x_S
+                if comm.size == 1:
+                    if nR == self.nS:
+                        x_S = x_loc
+                    else:
+                        x_S = np.zeros(self.nS, dtype=complex)
+                        x_S[keep_idx] = x_loc
+                    sx_k_cur = df_sqrt_S * x_S
+                else:
+                    if rblocks.nlocal > 0:
+                        np.multiply(df_sqrt_R_loc, x_loc, out=sx_r_send)
+                    comm.alltoallv(
+                        sx_r_send, rk_scounts, rk_sdispls,
+                        sx_k_recv, rk_rcounts, rk_rdispls)
+                    if n_active_k > 0:
+                        sx_k_loc[active_k_loc] = sx_k_recv
+                    sx_k_cur = sx_k_loc
 
-                y_loc = np.zeros(mySsize, dtype=complex)
                 if not irreducible and nG_ex > 0:
                     if mySsize > 0:
-                        u_loc = self._rho_k_sG.T @ sx_S[iS0:iS0 + mySsize]
+                        u_loc = self._rho_k_sG.T @ sx_k_cur
                     else:
                         u_loc = np.zeros(nG_ex, dtype=complex)
                     if comm.size > 1:
                         comm.sum(u_loc)
                     if mySsize > 0:
-                        y_loc += (df_sqrt_loc / vol) * (
-                            self._rho_k_sG.conj() @ (self.v_G * u_loc))
+                        v_u_conj = (self.v_G * u_loc).conj()
+                        y_loc[:] = (df_sqrt_loc / vol) * (
+                            self._rho_k_sG @ v_u_conj).conj()
+                elif mySsize > 0:
+                    y_loc.fill(0.0)
 
                 if self.mode != 'RPA':
-                    sx_Kvc = sx_S.reshape((self.nK, self.nv, self.nc))
+                    if comm.size == 1:
+                        sx_Kvc = sx_k_cur.reshape((self.nK, self.nv, self.nc))
+                    else:
+                        if n_send_k > 0:
+                            dir_send_buf[:] = sx_k_cur.reshape(
+                                (self.myKsize, nvc))[send_k_local].ravel()
+                        comm.alltoallv(
+                            dir_send_buf, dir_scounts, dir_sdispls,
+                            sx_needed_buf.ravel(), dir_rcounts, dir_rdispls)
+                        sx_Kvc = sx_needed_buf
                     factor = -0.5 * (self.add_soc + 1)
                     nv_out = self.nv
                     nc_out = self.nc
-                    nvc = nv_out * nc_out
 
                     spill_err: Exception | None = None
                     if self.myKsize > 0 and iq_entries:
-                        y_dir_loc = np.zeros(
-                            (self.myKsize, nv_out, nc_out), dtype=complex)
+                        y_dir_loc.fill(0.0)
 
                         for (iq_idx, qpd_q, pawcorr_q,
                              qG_Gv, iq_bz_list) in iq_entries:
@@ -1870,7 +1990,8 @@ class BSEBackend:
                                 cur_group_sign = q_sign
                                 cur_pawcorr = mypawcorr
 
-                                for ik1, iK1, iK2, I_Gv, I_Gc in k_entries:
+                                for (ik1, iK1, iK2, I_Gv, I_Gc,
+                                     k2_pos) in k_entries:
                                     cache_key = (iQ, iK1)
                                     cached = rho_cache.get(cache_key)
                                     if cached is not None:
@@ -1977,7 +2098,7 @@ class BSEBackend:
                                             rho_cache_bytes += entry_bytes
 
                                     np.matmul(
-                                        sx_Kvc[iK2], rho4_c2,
+                                        sx_Kvc[k2_pos], rho4_c2,
                                         out=T_batch[cur].reshape(
                                             (nv_out, nc_out * nG)))
                                     ik1_list.append(ik1)
@@ -1990,8 +2111,11 @@ class BSEBackend:
                             _flush_batch()
 
                         if spill_err is None:
-                            y_dir_loc *= (factor / vol)
-                            y_loc += df_sqrt_loc * y_dir_loc.reshape(mySsize)
+                            np.multiply(
+                                y_dir_loc, factor / vol, out=y_dir_loc)
+                            y_dir_flat = y_dir_loc.reshape(mySsize)
+                            y_dir_flat *= df_sqrt_loc
+                            np.add(y_loc, y_dir_flat, out=y_loc)
 
                     if has_spill:
                         if comm.size > 1:
@@ -2006,11 +2130,14 @@ class BSEBackend:
                             raise spill_err
 
                 if comm.size == 1:
-                    y_S = y_loc
+                    y_loc_R += y_loc if nR == self.nS else y_loc[keep_loc]
                 else:
-                    y_kmm = y_loc.reshape((self.myKsize, self.nv, self.nc))
-                    y_S = kblocks.all_gather(y_kmm).reshape(self.nS)
-                y_loc_R += y_S[keep_loc]
+                    if n_active_k > 0:
+                        np.take(y_loc, active_k_loc, out=y_k_send)
+                    comm.alltoallv(
+                        y_k_send, kr_scounts, kr_sdispls,
+                        y_r_recv, kr_rcounts, kr_rdispls)
+                    y_loc_R += y_r_recv
                 return y_loc_R
 
             Q_basis_loc = np.empty((n_basis, rblocks.nlocal), dtype=complex)

@@ -153,6 +153,24 @@ class ActualPairDensityCalculator:
         self.blockcomm = blockcomm
         self.ut_sKnvR = None  # gradient of wave functions for optical limit
         self._deriv_range = None
+        self._work_bufs: dict[str, np.ndarray] = {}
+        self._inv_cell_T = np.linalg.inv(self.gs.gd.cell_cv).T
+
+    def _get_work_buf(self, key: str, shape: tuple[int, ...],
+                      dtype) -> np.ndarray:
+        """Return a bounded reusable scratch buffer of the requested shape."""
+        needed = int(np.prod(shape))
+        dt = np.dtype(dtype)
+        if needed == 0:
+            return np.empty(shape, dtype=dt)
+        arr = self._work_bufs.get(key)
+        if arr is None or arr.dtype != dt or arr.size < needed:
+            if needed * dt.itemsize <= 64 * 1024 * 1024:
+                arr = np.empty(needed, dtype=dt)
+                self._work_bufs[key] = arr
+            else:
+                return np.empty(shape, dtype=dt)
+        return arr[:needed].reshape(shape)
 
     def get_optical_pair_density(self, qpd, kptpair, n_n, m_m, *,
                                  pawcorr, block=False):
@@ -195,8 +213,11 @@ class ActualPairDensityCalculator:
             return n_nmG
 
         M_full = kpt2.n2 - kpt2.n1
-        full_m_range = (Bm == M_full and np.array_equal(
-            m_m, np.arange(kpt2.n1, kpt2.n2)))
+        full_m_range = (
+            Bm == M_full and (
+                Bm == 0 or (
+                    m_m[0] == kpt2.n1 and m_m[-1] == kpt2.n2 - 1
+                    and (Bm <= 2 or np.all(m_m[1:] - m_m[:-1] == 1)))))
         if not full_m_range:
             cpd = self.calculate_pair_density
             for j, n in enumerate(n_n):
@@ -214,7 +235,10 @@ class ActualPairDensityCalculator:
         myblocksize = kpt2.nb - kpt2.na
         use_block_gather = block and self.blockcomm.size > 1
         if use_block_gather:
-            n_local_nmG = np.zeros((Bn, kpt2.blocksize, nG), dtype=qpd.dtype)
+            n_local_nmG = self._get_work_buf(
+                'local_nmG', (Bn, kpt2.blocksize, nG), qpd.dtype)
+            if n_local_nmG.size:
+                n_local_nmG.fill(0.0)
         elif n_nmG.flags.c_contiguous:
             n_local_nmG = n_nmG
             if n_local_nmG.size:
@@ -231,9 +255,10 @@ class ActualPairDensityCalculator:
                     ut1cc_nR = kpt1.ut_nR[n_idx].conj()
                 if myblocksize <= max_pairs:
                     n_chunk = max(1, max_pairs // myblocksize)
-                    buf = np.empty(
+                    buf = self._get_work_buf(
+                        'fft',
                         (min(n_chunk, Bn) * myblocksize, *qpd.gd.N_c),
-                        dtype=complex)
+                        complex)
                     for j0 in range(0, Bn, n_chunk):
                         j1 = min(j0 + n_chunk, Bn)
                         cnt = (j1 - j0) * myblocksize
@@ -247,7 +272,8 @@ class ActualPairDensityCalculator:
                                 buf[:cnt], 0, Q_G).reshape(
                                     j1 - j0, myblocksize, nG)
                 else:
-                    buf = np.empty((max_pairs, *qpd.gd.N_c), dtype=complex)
+                    buf = self._get_work_buf(
+                        'fft', (max_pairs, *qpd.gd.N_c), complex)
                     for j in range(Bn):
                         ut1cc_R = ut1cc_nR[j]
                         for m0 in range(0, myblocksize, max_pairs):
@@ -266,10 +292,13 @@ class ActualPairDensityCalculator:
                         P1_sub_ani, kpt2.P_ani, n_local_nmG[:, :myblocksize])
 
         if use_block_gather:
-            n_send = np.ascontiguousarray(n_local_nmG.transpose(1, 0, 2))
-            n_recv = np.empty(
+            n_send = self._get_work_buf(
+                'send_nmG', (kpt2.blocksize, Bn, nG), qpd.dtype)
+            n_send[:] = n_local_nmG.transpose(1, 0, 2)
+            n_recv = self._get_work_buf(
+                'recv_nmG',
                 (kpt2.blocksize * self.blockcomm.size, Bn, nG),
-                dtype=qpd.dtype)
+                qpd.dtype)
             with self.context.timer('all_gather'):
                 self.blockcomm.all_gather(n_send, n_recv)
             n_nmG[:] = n_recv[:M_full].transpose(1, 0, 2)
@@ -304,8 +333,11 @@ class ActualPairDensityCalculator:
             return n_nmv
 
         M_full = kpt2.n2 - kpt2.n1
-        full_m_range = (Bm == M_full and np.array_equal(
-            m_m, np.arange(kpt2.n1, kpt2.n2)))
+        full_m_range = (
+            Bm == M_full and (
+                Bm == 0 or (
+                    m_m[0] == kpt2.n1 and m_m[-1] == kpt2.n2 - 1
+                    and (Bm <= 2 or np.all(m_m[1:] - m_m[:-1] == 1)))))
         if not full_m_range or Bn == 1:
             for j, n in enumerate(n_n):
                 n_nmv[j] = self.calculate_optical_pair_density_head(
@@ -334,12 +366,12 @@ class ActualPairDensityCalculator:
         blockbands = kpt2.nb - kpt2.na
         use_block_gather = block and self.blockcomm.size > 1
         m_dim = kpt2.blocksize if use_block_gather else blockbands
-        n0_local = np.empty((Bn, m_dim, 3), dtype=complex)
+        n0_local = self._get_work_buf('opt_local', (Bn, m_dim, 3), complex)
 
         bytes_per_band = max(1, int(np.prod(self.gs.gd.N_c)) * 3 * 16)
         bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
         gd = self.gs.gd
-        k_v = 2 * np.pi * np.dot(kpt1.k_c, np.linalg.inv(gd.cell_cv).T)
+        k_v = 2 * np.pi * np.dot(kpt1.k_c, self._inv_cell_T)
         atomdata_a = self.gs.pawdatasets.by_atom
 
         # Process in contiguous groups aligned with derivative cache blocks
@@ -393,9 +425,13 @@ class ActualPairDensityCalculator:
             pos = pos_end
 
         if use_block_gather:
-            n0_send = np.ascontiguousarray(n0_local.transpose(1, 0, 2))
-            n0_recv = np.empty(
-                (kpt2.blocksize * self.blockcomm.size, Bn, 3), dtype=complex)
+            n0_send = self._get_work_buf(
+                'opt_send', (kpt2.blocksize, Bn, 3), complex)
+            n0_send[:] = n0_local.transpose(1, 0, 2)
+            n0_recv = self._get_work_buf(
+                'opt_recv',
+                (kpt2.blocksize * self.blockcomm.size, Bn, 3),
+                complex)
             with self.context.timer('all_gather optical'):
                 self.blockcomm.all_gather(n0_send, n0_recv)
             n0_nmv = n0_recv[:M_full].transpose(1, 0, 2)
@@ -427,8 +463,8 @@ class ActualPairDensityCalculator:
 
         if myblocksize > 0:
             bchunk = 16
-            n_mR_buf = np.empty((min(bchunk, myblocksize), *qpd.gd.N_c),
-                                dtype=complex)
+            n_mR_buf = self._get_work_buf(
+                'fft', (min(bchunk, myblocksize), *qpd.gd.N_c), complex)
             for m0 in range(0, myblocksize, bchunk):
                 m1 = min(m0 + bchunk, myblocksize)
                 buf = n_mR_buf[:m1 - m0]
