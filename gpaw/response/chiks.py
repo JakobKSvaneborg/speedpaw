@@ -148,6 +148,18 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
 
         return chiks, transitions
 
+    def _can_use_shared_ifft(self) -> bool:
+        return (
+            isinstance(self.matrix_element_calc1,
+                       PlaneWaveMatrixElementCalculator)
+            and isinstance(self.matrix_element_calc2,
+                           PlaneWaveMatrixElementCalculator)
+            and isinstance(self.gs, ResponseGroundStateAdapter)
+            and self.gs.kd.comm.size == 1
+            and hasattr(self.gs, 'kpt_ks')
+            and hasattr(self.gs, 'ibz2bz')
+            and hasattr(self.gs, 'pd'))
+
     def _calculate(self, chiks: Chi, transitions: PairTransitions):
         r"""Integrate ̄x_KS according to the specified transitions."""
         self.context.print('Initializing the matrix element PAW corrections')
@@ -156,7 +168,12 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
             self.matrix_element_calc2.initialize_paw_corrections(chiks.qpd)
 
         # Perform the actual integration
-        symmetries = self._integrate(chiks, transitions)
+        prev_lazy = getattr(self.kptpair_extractor, 'lazy_psit', False)
+        self.kptpair_extractor.lazy_psit = self._can_use_shared_ifft()
+        try:
+            symmetries = self._integrate(chiks, transitions)
+        finally:
+            self.kptpair_extractor.lazy_psit = prev_lazy
 
         # Symmetrize chiks according to the symmetries of the ground state
         self.symmetrize(chiks, symmetries)
@@ -424,8 +441,16 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         B_h = max(1, min(64, (32 * 1024 * 1024) // grid_bytes))
         fft_chunk = max(1, min(64, (16 * 1024 * 1024) // grid_bytes))
 
-        use_direct_fft = (
+        use_pruned_fft = (
             qpd.gd.comm.size == 1
+            and np.dtype(qpd.dtype) == np.complex128
+            and getattr(qpd, 'blocksize', None) is None
+            and hasattr(qpd, '_get_pruned_fft_plan')
+            and qpd._get_pruned_fft_plan(
+                Q_G, is_real=False, for_ifft=False) is not None)
+        use_direct_fft = (
+            not use_pruned_fft
+            and qpd.gd.comm.size == 1
             and getattr(qpd, 'blocksize', None) is None
             and hasattr(qpd, '_get_batch_fftplans')
             and hasattr(qpd, 'max_fft_batch_size'))
@@ -500,12 +525,7 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                 fft_plans.fft()
             return plan_Q_2d[:kc, Q_G]
 
-        use_shared_ifft = (
-            isinstance(self.gs, ResponseGroundStateAdapter)
-            and self.gs.kd.comm.size == 1
-            and hasattr(self.gs, 'kpt_ks')
-            and hasattr(self.gs, 'ibz2bz')
-            and hasattr(self.gs, 'pd'))
+        use_shared_ifft = self._can_use_shared_ifft()
         if use_shared_ifft:
             ifft_cache = get_ifft_cache(self.gs)
             n1_myt, n2_myt = kptpair.get_local_band_indices()

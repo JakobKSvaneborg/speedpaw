@@ -1,18 +1,58 @@
 from functools import cached_property
 
 import numpy as np
-from scipy.linalg.lapack import zpotrf, zpotri
+from scipy.linalg.lapack import (zgetrf, zgetri, zgetri_lwork,
+                                 zpotrf, zpotri)
 
 from gpaw.response.gamma_int import GammaIntegral
 from gpaw.response.pw_parallelization import Blocks1D
 
 
-def _invert_eps_GG(mat_GG, is_imag_or_static=False):
-    """Invert dielectric matrix, using Cholesky for HPD matrices."""
+def _query_zgetri_lwork(nG: int) -> int:
+    if nG <= 1:
+        return 1
+    lwork_val, info = zgetri_lwork(nG)
+    if info != 0:
+        return max(1, nG)
+    return max(1, int(np.real(lwork_val)))
+
+
+def _invert_general_inplace(mat_GG: np.ndarray,
+                            lwork: int | None = None) -> np.ndarray:
+    """Invert C-contiguous complex128 matrix in-place via zgetrf/zgetri.
+
+    Since a C-contiguous array ``A`` views ``A.T`` in Fortran order without
+    copying and ``(A.T)^-1 = (A^-1).T``, calling LAPACK on ``mat_GG.T``
+    directly computes ``mat_GG^-1`` in-place in C order.
+    """
+    nG = mat_GG.shape[0]
+    if lwork is None:
+        lwork = _query_zgetri_lwork(nG)
+    lu, piv, info = zgetrf(mat_GG.T, overwrite_a=True)
+    if info > 0:
+        raise np.linalg.LinAlgError('Singular matrix')
+    if info < 0:
+        raise ValueError(f'zgetrf failed with info={info}')
+    inv_T, info = zgetri(lu, piv, lwork=lwork, overwrite_lu=True)
+    if info > 0:
+        raise np.linalg.LinAlgError('Singular matrix')
+    if info < 0:
+        raise ValueError(f'zgetri failed with info={info}')
+    if not np.shares_memory(inv_T, mat_GG):
+        mat_GG[:] = inv_T.T
+    return mat_GG
+
+
+def _invert_eps_GG(mat_GG, is_imag_or_static=False, *,
+                   overwrite_a: bool = False, lwork: int | None = None):
+    """Invert dielectric matrix, using Cholesky for HPD or LAPACK LU."""
     nG = mat_GG.shape[0]
     if nG == 0:
         return np.empty((0, 0), dtype=complex)
     if nG == 1:
+        if overwrite_a and mat_GG.flags.writeable:
+            mat_GG[0, 0] = 1.0 / mat_GG[0, 0]
+            return mat_GG
         return 1.0 / mat_GG
     if is_imag_or_static and np.allclose(mat_GG, mat_GG.conj().T,
                                          rtol=0.0, atol=1e-11):
@@ -22,7 +62,18 @@ def _invert_eps_GG(mat_GG, is_imag_or_static=False):
             if info2 == 0:
                 iu = np.triu_indices(nG, 1)
                 inv_GG[iu[1], iu[0]] = inv_GG[iu].conj()
+                if overwrite_a and mat_GG.flags.writeable:
+                    mat_GG[:] = inv_GG
+                    return mat_GG
                 return inv_GG
+    if (isinstance(mat_GG, np.ndarray)
+            and mat_GG.dtype == np.complex128
+            and mat_GG.dtype.isnative
+            and mat_GG.flags.c_contiguous
+            and mat_GG.flags.aligned):
+        work = (mat_GG if (overwrite_a and mat_GG.flags.writeable)
+                else mat_GG.copy())
+        return _invert_general_inplace(work, lwork=lwork)
     return np.linalg.inv(mat_GG)
 
 
@@ -98,29 +149,21 @@ class DielectricFunctionCalculator:
             wchunk = max(
                 1, min(nlocal, (32 * 1024 * 1024) // max(1, nG * nG * 16)))
             diag = np.arange(nG)
-            eps_buf = np.empty((wchunk, nG, nG), dtype=complex)
+            lwork = _query_zgetri_lwork(nG)
             for w0 in range(0, nlocal, wchunk):
                 w1 = min(w0 + wchunk, nlocal)
                 wc = w1 - w0
-                eps_sub = eps_buf[:wc]
+                eps_sub = epsinv_wGG[w0:w1]
                 np.multiply(
                     chi0_wGG[w0:w1], -sqrtV_G[np.newaxis, :, np.newaxis],
                     out=eps_sub)
                 eps_sub *= sqrtV_G[np.newaxis, np.newaxis, :]
                 eps_sub[:, diag, diag] += 1.0
-                hpd_idx = [
-                    i for i in range(wc) if self._is_imag_or_static(w0 + i)]
-                if not hpd_idx:
-                    epsinv_wGG[w0:w1] = np.linalg.inv(eps_sub)
-                else:
-                    hpd_set = set(hpd_idx)
-                    gen_idx = [i for i in range(wc) if i not in hpd_set]
-                    for i in hpd_idx:
-                        epsinv_wGG[w0 + i] = _invert_eps_GG(
-                            eps_sub[i], is_imag_or_static=True)
-                    if gen_idx:
-                        epsinv_wGG[w0 + np.asarray(gen_idx)] = np.linalg.inv(
-                            eps_sub[gen_idx])
+                for i in range(wc):
+                    _invert_eps_GG(
+                        eps_sub[i],
+                        is_imag_or_static=self._is_imag_or_static(w0 + i),
+                        overwrite_a=True, lwork=lwork)
                 if only_correlation:
                     epsinv_wGG[w0:w1, diag, diag] -= 1.0
             return epsinv_wGG
@@ -138,7 +181,7 @@ class DielectricFunctionCalculator:
             diag_m = np.arange(mG)
             diag_n = np.arange(nG)
             B_buf = np.empty((wchunk, mG, mG), dtype=complex)
-            Binv_buf = np.empty((wchunk, mG, mG), dtype=complex)
+            lwork = _query_zgetri_lwork(mG)
             qf_qv = self.gamma_int.qf_qv
             qweights = self.gamma_int.qweights
             sqrtV_qG = self.gamma_int.sqrtV_qG
@@ -155,19 +198,12 @@ class DielectricFunctionCalculator:
                     out=B_sub)
                 B_sub *= sqrtV0_1[np.newaxis, np.newaxis, :]
                 B_sub[:, diag_m, diag_m] += 1.0
-                hpd_idx = [
-                    i for i in range(wc) if self._is_imag_or_static(w0 + i)]
-                if not hpd_idx:
-                    Binv_sub = np.linalg.inv(B_sub)
-                else:
-                    Binv_sub = Binv_buf[:wc]
-                    hpd_set = set(hpd_idx)
-                    gen_idx = [i for i in range(wc) if i not in hpd_set]
-                    for i in hpd_idx:
-                        Binv_sub[i] = _invert_eps_GG(
-                            B_sub[i], is_imag_or_static=True)
-                    if gen_idx:
-                        Binv_sub[gen_idx] = np.linalg.inv(B_sub[gen_idx])
+                for i in range(wc):
+                    _invert_eps_GG(
+                        B_sub[i],
+                        is_imag_or_static=self._is_imag_or_static(w0 + i),
+                        overwrite_a=True, lwork=lwork)
+                Binv_sub = B_sub
                 for i in range(wc):
                     W = self.wblocks.a + w0 + i
                     Binv_GG = Binv_sub[i]
@@ -310,7 +346,8 @@ class _DielectricFunctionCalculator:
 
     def get_epsinv_GG(self):
         eps_GG = self.get_eps_GG()
-        return _invert_eps_GG(eps_GG, is_imag_or_static=self.is_imag_or_static)
+        return _invert_eps_GG(eps_GG, is_imag_or_static=self.is_imag_or_static,
+                              overwrite_a=True)
 
 
 class _GammaDielectricFunctionCalculator:
@@ -366,7 +403,7 @@ class _GammaDielectricFunctionCalculator:
         B_GG = -(self.chi0_GG[1:, 1:] * sqrtV0_1[:, np.newaxis]) * sqrtV0_1
         B_GG.flat[::nG] += 1.0
         Binv_GG = _invert_eps_GG(
-            B_GG, is_imag_or_static=self.is_imag_or_static)
+            B_GG, is_imag_or_static=self.is_imag_or_static, overwrite_a=True)
 
         qf_qv = self.gamma_int.qf_qv
         qweights = self.gamma_int.qweights
