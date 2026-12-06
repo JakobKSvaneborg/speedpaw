@@ -523,3 +523,63 @@ def test_gpu_lfc_empty_mloc_skips_device_calls(monkeypatch):
         basis._gpu_x_W = None
         basis._gpu_x_map = None
         basis.set_matrix_distribution(*old_m)
+
+
+def test_to_pw_expansion_uneven_domain_batch_parity():
+    """to_pw_expansion must use uniform batch size across uneven domain ranks."""
+    from gpaw.mpi import serial_comm
+    import gpaw.new.lcao.wave_functions as lwf_mod
+
+    atoms = Atoms('C4',
+                  positions=[[0.5, 0.5, 0.5],
+                             [1.9, 0.5, 0.5],
+                             [0.5, 1.9, 0.5],
+                             [1.9, 1.9, 0.5]],
+                  cell=[4.1, 4.3, 4.0],
+                  pbc=True)
+    # Odd/prime-ish grid dimensions force uneven mysize_c across domain ranks
+    # while checking LCAO->PW conversion parity with serial reference.
+    seen_batches: list[int] = []
+    orig_fft = None
+    from gpaw.core.uniform_grid import UGArray
+    orig_fft = UGArray.fft
+
+    def _spy_fft(self, *args, **kwargs):
+        seen_batches.append(int(self.dims[0]) if self.dims else 1)
+        return orig_fft(self, *args, **kwargs)
+
+    UGArray.fft = _spy_fft
+    try:
+        atoms.calc = GPAW(
+            mode={'name': 'pw', 'ecut': 250.0},
+            xc='LDA',
+            gpts=(13, 15, 12),
+            kpts=(1, 1, 1),
+            nbands=36,
+            parallel={'domain': world.size},
+            convergence={'maximum iterations': 2},
+            txt=None)
+        e_dom = atoms.get_potential_energy()
+    finally:
+        UGArray.fft = orig_fft
+
+    assert np.isfinite(e_dom)
+    assert len(seen_batches) > 0
+    for nb in seen_batches:
+        assert world.min_scalar(nb) == world.max_scalar(nb), (
+            f'Domain ranks passed mismatched batch sizes to UGArray.fft: {nb}')
+
+    if world.rank == 0:
+        a_ref = atoms.copy()
+        a_ref.calc = GPAW(
+            mode={'name': 'pw', 'ecut': 250.0},
+            xc='LDA',
+            gpts=(13, 15, 12),
+            kpts=(1, 1, 1),
+            nbands=36,
+            communicator=serial_comm,
+            convergence={'maximum iterations': 2},
+            txt=None)
+        e_ref = a_ref.get_potential_energy()
+        assert abs(e_dom - e_ref) < 1e-8
+    assert hasattr(lwf_mod, 'LCAOWaveFunctions')

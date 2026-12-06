@@ -1026,8 +1026,11 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             psit_nG = pw.empty(nbands, self.band_comm)
             assert mynbands <= psit_nG.data.shape[0]
 
-            band_bytes = int(np.prod(grid.mysize_c)) * np.dtype(
-                self.dtype).itemsize
+            max_local_pts = 1
+            for d_p in grid.decomp_cp:
+                max_local_pts *= (int(np.max(np.diff(d_p)))
+                                  if len(d_p) > 1 else 0)
+            band_bytes = max_local_pts * np.dtype(self.dtype).itemsize
             b_cap = max(30, min(128, (64 * 1024 * 1024) // max(1, band_bytes)))
             B = max(min(mynbands, b_cap), 1)
             psit_bR = grid.empty(B)
