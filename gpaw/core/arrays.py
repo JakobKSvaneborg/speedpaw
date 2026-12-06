@@ -10,6 +10,7 @@ import gpaw.fftw as fftw
 from gpaw.core.domain import Domain
 from gpaw.core.matrix import Matrix
 from gpaw.gpu import XP
+from gpaw.gpu.mpi import CuPyMPI
 from gpaw.mpi import MPIComm
 from gpaw.typing import Array1D, ArrayND, Self, Any
 
@@ -176,8 +177,18 @@ class XArray(Generic[DomainType], XP):
         supports_64bit = (
             getattr(comm, 'backend', None) == 'cgpaw' or
             getattr(getattr(comm, 'comm', None), 'backend', None) == 'cgpaw')
+        supports_fast_32bit = (
+            getattr(comm, 'backend', None) == 'cgpaw' or
+            (isinstance(comm, CuPyMPI) and
+             getattr(comm.comm, 'backend', None) == 'cgpaw'))
         itemsize = self.data.dtype.itemsize
         limit_32 = 2**31 - 1
+
+        def _call_alltoallv(sbuf, sc, sd, rbuf, rc, rd, fits_32: bool):
+            if supports_fast_32bit and fits_32:
+                comm.alltoallv(sbuf, sc, sd, rbuf, rc, rd, 1)
+            else:
+                comm.alltoallv(sbuf, sc, sd, rbuf, rc, rd)
 
         def _get_staging(attr: str, needed: int):
             buf = getattr(self, attr)
@@ -218,6 +229,8 @@ class XArray(Generic[DomainType], XP):
                 m_sub = o1 - o0
                 n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r = (
                     self._batch_a2a_info(n_sub))
+                fits_32 = (max(n_sub * maxmyng, m_sub * ng) * itemsize
+                           <= limit_32)
 
                 if m_sub <= 1 and in_sub.flags.c_contiguous:
                     send_buf = in_sub.ravel()
@@ -244,25 +257,24 @@ class XArray(Generic[DomainType], XP):
 
                 if n_my_sub == 0:
                     recv_buf = buffer_data[:0].ravel()
-                    comm.alltoallv(send_buf, ssize_r, soffset_r,
-                                   recv_buf, rsize_r, roffset_r)
+                    _call_alltoallv(send_buf, ssize_r, soffset_r,
+                                    recv_buf, rsize_r, roffset_r, fits_32)
                 elif (n_my_sub == 1 and
                       buffer_data[o_dst:o_dst + 1].flags.c_contiguous):
                     recv_buf = buffer_data[o_dst:o_dst + 1].ravel()
-                    comm.alltoallv(send_buf, ssize_r, soffset_r,
-                                   recv_buf, rsize_r, roffset_r)
+                    _call_alltoallv(send_buf, ssize_r, soffset_r,
+                                    recv_buf, rsize_r, roffset_r, fits_32)
                 else:
                     recv_buf = _get_staging('_a2a_recv_buf', n_my_sub * ng)
-                    comm.alltoallv(send_buf, ssize_r, soffset_r,
-                                   recv_buf, rsize_r, roffset_r)
+                    _call_alltoallv(send_buf, ssize_r, soffset_r,
+                                    recv_buf, rsize_r, roffset_r, fits_32)
                     dst = buffer_data[o_dst:o_dst + n_my_sub]
                     off = n_full_g * n_my_sub * maxmyng
                     if n_full_g > 0:
-                        dst[:, :n_full_g * maxmyng].reshape(
-                            (n_my_sub, n_full_g, maxmyng))[:] = xp.moveaxis(
-                                recv_buf[:off]
-                                .reshape((n_full_g, n_my_sub, maxmyng)),
-                                0, 1)
+                        dst[:, :n_full_g * maxmyng] = xp.moveaxis(
+                            recv_buf[:off]
+                            .reshape((n_full_g, n_my_sub, maxmyng)),
+                            0, 1).reshape((n_my_sub, n_full_g * maxmyng))
                     if rem_g > 0:
                         dst[:, n_full_g * maxmyng:] = recv_buf[off:].reshape(
                             (n_my_sub, rem_g))
@@ -283,6 +295,8 @@ class XArray(Generic[DomainType], XP):
                 m_sub = o1 - o0
                 n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r = (
                     self._batch_a2a_info(n_sub))
+                fits_32 = (max(n_sub * maxmyng, m_sub * ng) * itemsize
+                           <= limit_32)
 
                 if n_my_sub == 0:
                     recv_buf = buffer_data[:0].ravel()
@@ -300,32 +314,48 @@ class XArray(Generic[DomainType], XP):
                                 .reshape((n_my_sub, n_full_g, maxmyng)),
                                 0, 1)
                     if rem_g > 0:
-                        recv_buf[off:] = src[:, n_full_g * maxmyng:].ravel()
+                        recv_buf[off:].reshape((n_my_sub, rem_g))[:] = (
+                            src[:, n_full_g * maxmyng:])
 
                 if m_sub <= 1 and out_sub.flags.c_contiguous:
-                    comm.alltoallv(recv_buf, rsize_r, roffset_r,
-                                   out_sub.ravel(), ssize_r, soffset_r)
+                    _call_alltoallv(recv_buf, rsize_r, roffset_r,
+                                    out_sub.ravel(), ssize_r, soffset_r,
+                                    fits_32)
                 else:
                     send_buf = _get_staging('_a2a_send_buf', n_sub * myng)
-                    comm.alltoallv(recv_buf, rsize_r, roffset_r,
-                                   send_buf, ssize_r, soffset_r)
+                    _call_alltoallv(recv_buf, rsize_r, roffset_r,
+                                    send_buf, ssize_r, soffset_r, fits_32)
                     if n_sub > 0 and myng > 0:
                         rem = n_sub % P
                         if rem == 0:
-                            out_sub.reshape((m_sub, P, myng))[:] = xp.moveaxis(
-                                send_buf.reshape((P, m_sub, myng)), 0, 1)
+                            out_sub[:] = xp.moveaxis(
+                                send_buf.reshape((P, m_sub, myng)), 0, 1
+                            ).reshape((n_sub, myng))
                         else:
                             n_full_rows = (m_sub - 1) * P
-                            out_full = out_sub[:n_full_rows].reshape(
-                                (m_sub - 1, P, myng))
                             p1 = send_buf[:rem * m_sub * myng].reshape(
                                 (rem, m_sub, myng))
-                            out_full[:, :rem, :] = xp.moveaxis(
-                                p1[:, :-1, :], 0, 1)
                             out_sub[n_full_rows:] = p1[:, -1, :]
-                            p2 = send_buf[rem * m_sub * myng:].reshape(
-                                (P - rem, m_sub - 1, myng))
-                            out_full[:, rem:, :] = xp.moveaxis(p2, 0, 1)
+                            if n_full_rows > 0:
+                                p2 = send_buf[rem * m_sub * myng:].reshape(
+                                    (P - rem, m_sub - 1, myng))
+                                if out_sub.flags.c_contiguous:
+                                    out_full = out_sub[:n_full_rows].reshape(
+                                        (m_sub - 1, P, myng))
+                                    out_full[:, :rem, :] = xp.moveaxis(
+                                        p1[:, :-1, :], 0, 1)
+                                    out_full[:, rem:, :] = xp.moveaxis(
+                                        p2, 0, 1)
+                                else:
+                                    out_full = xp.empty(
+                                        (m_sub - 1, P, myng),
+                                        dtype=out_sub.dtype)
+                                    out_full[:, :rem, :] = xp.moveaxis(
+                                        p1[:, :-1, :], 0, 1)
+                                    out_full[:, rem:, :] = xp.moveaxis(
+                                        p2, 0, 1)
+                                    out_sub[:n_full_rows] = out_full.reshape(
+                                        (n_full_rows, myng))
                 o_src += n_my_sub
 
     def sanity_check(self) -> None:
@@ -571,12 +601,13 @@ class XArray(Generic[DomainType], XP):
         ssize_r = np.zeros(comm.size, int)
         ssize_r[:N] = myng
         soffset_r = np.arange(comm.size) * myng
-        soffset_r[N:] = 0
+        soffset_r[ssize_r == 0] = 0
         roffset_r = (np.arange(comm.size) * maxmyng).clip(max=ng)
         rsize_r = np.zeros(comm.size, int)
         if comm.rank < N:
             rsize_r[:-1] = roffset_r[1:] - roffset_r[:-1]
             rsize_r[-1] = ng - roffset_r[-1]
+        roffset_r[rsize_r == 0] = 0
         info = (ssize_r, soffset_r, rsize_r, roffset_r)
         self._a2a_stuff[N] = info
         return info
@@ -597,6 +628,7 @@ class XArray(Generic[DomainType], XP):
         soffset_r = np.zeros(P, dtype=int)
         if P > 1:
             np.cumsum(ssize_r[:-1], out=soffset_r[1:])
+        soffset_r[ssize_r == 0] = 0
 
         n_my_sub = int(counts_p[comm.rank])
         rsize_1_r = self.a2a_stuff(P)[2]
@@ -604,6 +636,7 @@ class XArray(Generic[DomainType], XP):
         roffset_r = np.zeros(P, dtype=int)
         if P > 1:
             np.cumsum(rsize_r[:-1], out=roffset_r[1:])
+        roffset_r[rsize_r == 0] = 0
 
         info = (n_my_sub, ssize_r, soffset_r, rsize_r, roffset_r)
         self._batch_a2a_stuff[n_sub] = info

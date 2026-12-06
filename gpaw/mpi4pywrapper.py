@@ -55,15 +55,19 @@ class MPI4PYWrapper:
         return self.sum_scalar(a, root=root, _op=self._MPI.MIN)
 
     def sum_scalar(self, a, root=-1, _op=None):
+        assert isinstance(a, (int, float, complex))
+        if self.size == 1:
+            return a
         if _op is None:
             _op = self._MPI.SUM
-        assert isinstance(a, (int, float, complex))
         if root == -1:
             return self.comm.allreduce(a, op=_op)
         else:
             return self.comm.reduce(a, root=root, op=_op)
 
     def sum(self, a, root=-1, _op=None):
+        if self.size == 1:
+            return
         if _op is None:
             _op = self._MPI.SUM
 
@@ -90,6 +94,24 @@ class MPI4PYWrapper:
         self.comm.Scatter(a, b, root)
 
     def alltoallv(self, sbuffer, scounts, sdispls, rbuffer, rcounts, rdispls):
+        if self.size == 1:
+            sc = int(scounts[0])
+            rc = int(rcounts[0])
+            if sc != rc:
+                raise ValueError(
+                    f'alltoallv: mismatched counts {sc} != {rc}')
+            if sc == 0:
+                return
+            sd = int(sdispls[0])
+            rd = int(rdispls[0])
+            src = sbuffer.ravel()[sd:sd + sc]
+            dst = rbuffer.ravel()[rd:rd + rc]
+            if sbuffer is rbuffer:
+                if sd != rd:
+                    dst[...] = src.copy()
+            else:
+                dst[...] = src
+            return
         maybe_sync(sbuffer)
         self.comm.Alltoallv((sbuffer, (scounts, sdispls), sbuffer.dtype.char),
                             (rbuffer, (rcounts, rdispls), rbuffer.dtype.char))
@@ -103,6 +125,8 @@ class MPI4PYWrapper:
         self.comm.Gather(a, b, root)
 
     def broadcast(self, a, root):
+        if self.size == 1:
+            return
         maybe_sync(a)
         self.comm.Bcast(a, root)
 

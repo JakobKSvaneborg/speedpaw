@@ -175,13 +175,16 @@ class PWFDEigensolver(Eigensolver):
         hamiltonian.update_wave_functions(ibzwfs)
 
         vt_sR = potential.vt_sR
-        if (isinstance(hamiltonian, (PWHamiltonian, SpinorPWHamiltonian)) and
-                vt_sR.desc.comm.size > 1):
-            vt_sR = vt_sR.gather(broadcast=True)
+        dedtaut_sR = potential.dedtaut_sR
+        if isinstance(hamiltonian, (PWHamiltonian, SpinorPWHamiltonian)):
+            if vt_sR.desc.comm.size > 1:
+                vt_sR = vt_sR.gather(broadcast=True)
+            if dedtaut_sR is not None and dedtaut_sR.desc.comm.size > 1:
+                dedtaut_sR = dedtaut_sR.gather(broadcast=True)
 
         apply = partial(hamiltonian.apply,
                         vt_sR,
-                        potential.dedtaut_sR,
+                        dedtaut_sR,
                         ibzwfs, density.D_asii)  # used by hybrids
 
         weight_un = calculate_weights(self.converge_bands, ibzwfs)
