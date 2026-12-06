@@ -168,7 +168,8 @@ class Chi0Integrand(Integrand):
         return kpt1.eps_n[self.n1:self.n2], kpt2.eps_n[self.m1:self.m2]
 
     def iter_tiles(self, point, pair_calc=None,
-                   max_tile_bytes=128 * 1024 * 1024):
+                   max_tile_bytes=128 * 1024 * 1024,
+                   filter_zero_df=False):
         """Yield bounded ``(n0, n1, m0, m1, n_tile_MG, deps_tile_M)`` tiles.
 
         Keeps every materialized pair-density tile at or below
@@ -281,9 +282,16 @@ class Chi0Integrand(Integrand):
                         kpt1.eps_n[n0 - kpt1.n1:n1 - kpt1.n1, np.newaxis]
                         - kpt2.eps_n[np.newaxis, :])
 
-                yield (n0, n1, m0, m1,
-                       n_nmG.reshape(-1, out_ngmax),
-                       deps_nm.reshape(-1))
+                n_flat = n_nmG.reshape(-1, out_ngmax)
+                deps_flat = deps_nm.reshape(-1)
+                if filter_zero_df:
+                    df_flat = df_nm.reshape(-1)
+                    nz = np.flatnonzero(df_flat > 0.0)
+                    if len(nz) < len(df_flat):
+                        n_flat = n_flat[nz]
+                        deps_flat = deps_flat[nz]
+
+                yield (n0, n1, m0, m1, n_flat, deps_flat)
 
     @timer('Get eigenvalues')
     def eigenvalues(self, point):
@@ -337,8 +345,9 @@ class TiledPointIntegrator(PointIntegrator):
         pb = ProgressBar(self.context.fd)
         for _, point in pb.enumerate(mydomain):
             for _, _, _, _, n_MG, deps_M in integrand.iter_tiles(
-                    point, pair_calc=pair_calc):
-                task.run(wd, n_MG, deps_M, out_wxx)
+                    point, pair_calc=pair_calc, filter_zero_df=True):
+                task.accumulate(wd, n_MG, deps_M, out_wxx)
+        task.finish(wd, out_wxx)
 
         self.kncomm.sum(out_wxx)
 

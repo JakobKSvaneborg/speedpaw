@@ -424,6 +424,28 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         B_h = max(1, min(64, (32 * 1024 * 1024) // grid_bytes))
         fft_chunk = max(1, min(64, (16 * 1024 * 1024) // grid_bytes))
 
+        use_direct_fft = (
+            qpd.gd.comm.size == 1
+            and getattr(qpd, 'blocksize', None) is None
+            and hasattr(qpd, '_get_batch_fftplans')
+            and hasattr(qpd, 'max_fft_batch_size'))
+        if use_direct_fft:
+            max_batch = qpd.max_fft_batch_size()
+            fft_chunk = min(fft_chunk, max_batch)
+            if max_batch > 1:
+                fft_plans = qpd._get_batch_fftplans(max_batch)
+                plan_R = fft_plans.tmp_R
+                plan_Q_2d = fft_plans.tmp_Q.reshape(max_batch, -1)
+            else:
+                fft_plans = qpd._get_batch_fftplans(None)
+                plan_R = fft_plans.tmp_R[np.newaxis]
+                plan_Q_2d = fft_plans.tmp_Q.ravel()[np.newaxis]
+        else:
+            max_batch = 0
+            fft_plans = None
+            plan_R = None
+            plan_Q_2d = None
+
         tc_max = min(T_loc, max_active)
         xf_tchunk = max(
             1, min(512, (16 * 1024 * 1024) // max(1, nZ * ng * 16)))
@@ -441,6 +463,42 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
         gcc_buf = ws.get('g_chunk') if chiks.distribution == 'ZgG' else None
         g_chunk_buf = (ws.get('g_chunk')
                        if chiks.distribution != 'ZgG' else None)
+
+        def _pack_product(out_R, u1_arr, u2_arr, l1_s, l2_s):
+            """Pack u1_arr[l1_s] * u2_arr[l2_s] into out_R without temps."""
+            m_len = len(l1_s)
+            r0 = 0
+            while r0 < m_len:
+                v1 = l1_s[r0]
+                if l1_s[-1] == v1:
+                    r1 = m_len
+                else:
+                    r1 = r0 + 1
+                    while r1 < m_len and l1_s[r1] == v1:
+                        r1 += 1
+                u1_single = u1_arr[v1]
+                l2_run = l2_s[r0:r1]
+                rl = r1 - r0
+                if rl == 1:
+                    np.multiply(u1_single, u2_arr[l2_run[0]], out=out_R[r0])
+                elif (l2_run[-1] - l2_run[0] + 1 == rl
+                      and (rl <= 2
+                           or np.all(l2_run[1:] - l2_run[:-1] == 1))):
+                    np.multiply(
+                        u1_single, u2_arr[l2_run[0]:l2_run[-1] + 1],
+                        out=out_R[r0:r1])
+                else:
+                    for off, idx2_v in enumerate(l2_run):
+                        np.multiply(
+                            u1_single, u2_arr[idx2_v], out=out_R[r0 + off])
+                r0 = r1
+
+        def _exec_direct_fft(kc):
+            if max_batch > 1:
+                fft_plans.fft(kc)
+            else:
+                fft_plans.fft()
+            return plan_Q_2d[:kc, Q_G]
 
         use_shared_ifft = (
             isinstance(self.gs, ResponseGroundStateAdapter)
@@ -494,6 +552,8 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                                     ikpt1.psit_hG[h1_chunk], ikpt1.ik))
                         ut1_conj = np.conj(
                             ut1_chunk, out=ut1_conj_buf[:len(ut1_chunk)])
+                        if same_calc and f1_R is not None:
+                            ut1_conj *= f1_R[np.newaxis]
 
                         p0 = int(np.searchsorted(
                             h1_sub, h1_chunk[0], side='left'))
@@ -518,66 +578,113 @@ class GeneralizedSuscetibilityCalculator(PairFunctionIntegrator):
                                 ut2_chunk = ibz2bz2.map_pseudo_waves(
                                     global_pd.ifft_many(
                                         ikpt2.psit_hG[h2_chunk], ikpt2.ik))
-                            idx2 = np.flatnonzero(
-                                (inv2 >= i2_0) & (inv2 < i2_1))
-                            t_dst = p0 + idx2
-                            l1 = h1_p[idx2]
-                            l2 = inv2[idx2] - i2_0
-                            for k0 in range(0, len(t_dst), fft_chunk):
-                                k1 = min(k0 + fft_chunk, len(t_dst))
+                            all_u2 = (i2_0 == 0 and i2_1 == len(u2))
+                            if all_u2:
+                                n_dst = p1 - p0
+                                l1 = h1_p
+                                l2 = inv2
+                                t_dst = None
+                            else:
+                                idx2 = np.flatnonzero(
+                                    (inv2 >= i2_0) & (inv2 < i2_1))
+                                n_dst = len(idx2)
+                                t_dst = p0 + idx2
+                                l1 = h1_p[idx2]
+                                l2 = inv2[idx2] - i2_0
+                            for k0 in range(0, n_dst, fft_chunk):
+                                k1 = min(k0 + fft_chunk, n_dst)
                                 kc = k1 - k0
-                                buf = ft_buf[:kc]
                                 l1_sub = l1[k0:k1]
                                 l2_sub = l2[k0:k1]
-                                if l1_sub[0] == l1_sub[-1]:
-                                    u1_single = ut1_conj[l1_sub[0]]
-                                    if (l2_sub[-1] - l2_sub[0] + 1 == kc
-                                            and (kc <= 2
-                                                 or np.all(l2_sub[1:]
-                                                           - l2_sub[:-1] == 1)
-                                                 )):
+                                dst_slice = (
+                                    slice(p0 + k0, p0 + k1)
+                                    if all_u2 else t_dst[k0:k1])
+                                if use_direct_fft:
+                                    if same_calc:
+                                        _pack_product(
+                                            plan_R[:kc], ut1_conj, ut2_chunk,
+                                            l1_sub, l2_sub)
+                                        f1_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
+                                    elif f1_R is None and f2_R is None:
+                                        _pack_product(
+                                            plan_R[:kc], ut1_conj, ut2_chunk,
+                                            l1_sub, l2_sub)
+                                        f_tmp = _exec_direct_fft(kc)
+                                        f1_loc[dst_slice] = f_tmp
+                                        f2_loc[dst_slice] = f_tmp
+                                    elif f1_R is None and f2_R is not None:
+                                        buf = ft_buf[:kc]
+                                        _pack_product(
+                                            buf, ut1_conj, ut2_chunk,
+                                            l1_sub, l2_sub)
+                                        plan_R[:kc] = buf
+                                        f1_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
                                         np.multiply(
-                                            u1_single,
-                                            ut2_chunk[
-                                                l2_sub[0]:l2_sub[-1] + 1],
-                                            out=buf)
+                                            buf, f2_R[np.newaxis],
+                                            out=plan_R[:kc])
+                                        f2_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
+                                    elif f1_R is not None and f2_R is None:
+                                        buf = ft_buf[:kc]
+                                        _pack_product(
+                                            buf, ut1_conj, ut2_chunk,
+                                            l1_sub, l2_sub)
+                                        plan_R[:kc] = buf
+                                        f2_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
+                                        np.multiply(
+                                            buf, f1_R[np.newaxis],
+                                            out=plan_R[:kc])
+                                        f1_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
                                     else:
+                                        buf = ft_buf[:kc]
+                                        _pack_product(
+                                            buf, ut1_conj, ut2_chunk,
+                                            l1_sub, l2_sub)
                                         np.multiply(
-                                            u1_single, ut2_chunk[l2_sub],
-                                            out=buf)
+                                            buf, f1_R[np.newaxis],
+                                            out=plan_R[:kc])
+                                        f1_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
+                                        np.multiply(
+                                            buf, f2_R[np.newaxis],
+                                            out=plan_R[:kc])
+                                        f2_loc[dst_slice] = _exec_direct_fft(
+                                            kc)
                                 else:
-                                    np.multiply(
-                                        ut1_conj[l1_sub], ut2_chunk[l2_sub],
-                                        out=buf)
-                                dst_slice = t_dst[k0:k1]
-                                if same_calc:
-                                    if f1_R is not None:
+                                    buf = ft_buf[:kc]
+                                    _pack_product(
+                                        buf, ut1_conj, ut2_chunk,
+                                        l1_sub, l2_sub)
+                                    if same_calc:
+                                        f1_loc[dst_slice] = qpd.fft_many(
+                                            buf, 0, Q_G)
+                                    elif f1_R is None and f2_R is not None:
+                                        f1_loc[dst_slice] = qpd.fft_many(
+                                            buf, 0, Q_G)
+                                        buf *= f2_R[np.newaxis]
+                                        f2_loc[dst_slice] = qpd.fft_many(
+                                            buf, 0, Q_G)
+                                    elif f1_R is not None and f2_R is None:
+                                        f2_loc[dst_slice] = qpd.fft_many(
+                                            buf, 0, Q_G)
                                         buf *= f1_R[np.newaxis]
-                                    f1_loc[dst_slice] = qpd.fft_many(
-                                        buf, 0, Q_G)
-                                elif f1_R is None and f2_R is not None:
-                                    f1_loc[dst_slice] = qpd.fft_many(
-                                        buf, 0, Q_G)
-                                    buf *= f2_R[np.newaxis]
-                                    f2_loc[dst_slice] = qpd.fft_many(
-                                        buf, 0, Q_G)
-                                elif f1_R is not None and f2_R is None:
-                                    f2_loc[dst_slice] = qpd.fft_many(
-                                        buf, 0, Q_G)
-                                    buf *= f1_R[np.newaxis]
-                                    f1_loc[dst_slice] = qpd.fft_many(
-                                        buf, 0, Q_G)
-                                elif f1_R is not None:
-                                    buf2 = buf * f2_R[np.newaxis]
-                                    buf *= f1_R[np.newaxis]
-                                    f1_loc[dst_slice] = qpd.fft_many(
-                                        buf, 0, Q_G)
-                                    f2_loc[dst_slice] = qpd.fft_many(
-                                        buf2, 0, Q_G)
-                                else:
-                                    f_tmp = qpd.fft_many(buf, 0, Q_G)
-                                    f1_loc[dst_slice] = f_tmp
-                                    f2_loc[dst_slice] = f_tmp
+                                        f1_loc[dst_slice] = qpd.fft_many(
+                                            buf, 0, Q_G)
+                                    elif f1_R is not None:
+                                        buf2 = buf * f2_R[np.newaxis]
+                                        buf *= f1_R[np.newaxis]
+                                        f1_loc[dst_slice] = qpd.fft_many(
+                                            buf, 0, Q_G)
+                                        f2_loc[dst_slice] = qpd.fft_many(
+                                            buf2, 0, Q_G)
+                                    else:
+                                        f_tmp = qpd.fft_many(buf, 0, Q_G)
+                                        f1_loc[dst_slice] = f_tmp
+                                        f2_loc[dst_slice] = f_tmp
 
                     f1_loc *= dv
                     if f2_loc is not None:

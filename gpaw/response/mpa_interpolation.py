@@ -20,18 +20,19 @@ from gpaw.cgpaw import evaluate_mpa_poly
 from gpaw.typing import Array1D, Array2D, Array3D
 
 
-def fit_residue(
-    npr_GG: Array2D, omega_w: Array1D, X_wGG: Array3D, E_pGG: Array3D
+def fit_residue_pole_last(
+    npr_GG: Array2D, omega_w: Array1D, X_wGG: Array3D, E_GGp: Array3D
 ) -> Array3D:
-    npols, nG1, nG2 = E_pGG.shape
+    """Fit MPA residues returning C-contiguous ``(nG1, nG2, npols)``."""
+    nG1, nG2, npols = E_GGp.shape
     nw = len(omega_w)
     ntot = nG1 * nG2
     if ntot == 0 or npols == 0:
-        return np.zeros((npols, nG1, nG2), dtype=np.complex128)
+        return np.zeros((nG1, nG2, npols), dtype=np.complex128)
 
     w2_w = omega_w**2
-    E_flat = np.ascontiguousarray(
-        E_pGG.reshape((npols, ntot)).T, dtype=np.complex128)
+    E_flat = np.ascontiguousarray(E_GGp, dtype=np.complex128).reshape(
+        (ntot, npols))
     npr_flat = np.asarray(npr_GG).reshape(ntot)
     b_flat = np.ascontiguousarray(
         X_wGG.reshape((nw, ntot)).T, dtype=np.complex128)
@@ -72,7 +73,16 @@ def fit_residue(
                     XTX_pinv, temp_sub[..., np.newaxis])[..., 0]
         R_flat[i0:i1] = R_sub
 
-    return np.ascontiguousarray(R_flat.T.reshape((npols, nG1, nG2)))
+    return R_flat.reshape((nG1, nG2, npols))
+
+
+def fit_residue(
+    npr_GG: Array2D, omega_w: Array1D, X_wGG: Array3D, E_pGG: Array3D
+) -> Array3D:
+    E_GGp = np.ascontiguousarray(np.moveaxis(E_pGG, 0, -1),
+                                 dtype=np.complex128)
+    R_GGp = fit_residue_pole_last(npr_GG, omega_w, X_wGG, E_GGp)
+    return np.ascontiguousarray(np.moveaxis(R_GGp, -1, 0))
 
 
 class Solver:
@@ -105,15 +115,19 @@ class Solver:
         """
         raise NotImplementedError
 
+    def solve_pole_last(self, X_wGG):
+        """Return poles and residues in pole-last ``(nG1, nG2, p)``."""
+        E_pGG, R_pGG = self.solve(X_wGG)
+        return (np.ascontiguousarray(np.moveaxis(E_pGG, 0, -1)),
+                np.ascontiguousarray(np.moveaxis(R_pGG, 0, -1)))
+
 
 class SinglePoleSolver(Solver):
     def __init__(self, omega_w: Array1D):
         super().__init__(omega_w=omega_w)
 
-    def solve(self, X_wGG: Array3D) -> tuple[Array2D, Array2D]:
-        """
-        This interpolates X_wGG using a single pole (E_GG, R_GG)
-        """
+    def solve_pole_last(self, X_wGG: Array3D) -> tuple[Array3D, Array3D]:
+        """Interpolate X_wGG using a single pole in ``(G, G', 1)``."""
         assert len(X_wGG) == 2
 
         omega_w = self.omega_w
@@ -122,41 +136,49 @@ class SinglePoleSolver(Solver):
                 (X_wGG[0, :, :] - X_wGG[1, :, :])
                 )  # analytical solution
 
-        def branch_sqrt_inplace(E_GG: Array2D):
-            E_GG.real = np.abs(E_GG.real)  # physical pole
-            E_GG.imag = -np.abs(E_GG.imag)  # correct time ordering
-            E_GG[:] = np.emath.sqrt(E_GG)
+        E_GG.real = np.abs(E_GG.real)  # physical pole
+        E_GG.imag = -np.abs(E_GG.imag)  # correct time ordering
+        E_GG[:] = np.emath.sqrt(E_GG)
 
-        branch_sqrt_inplace(E_GG)
         mask = E_GG < self.threshold  # null pole
         E_GG[mask] = self.threshold - 1j * self.epsilon
 
-        R_GG = fit_residue(
-            npr_GG=np.zeros_like(E_GG) + 1,
+        E_GGp = np.ascontiguousarray(
+            E_GG.reshape((*E_GG.shape, 1)), dtype=np.complex128)
+        R_GGp = fit_residue_pole_last(
+            npr_GG=np.ones(E_GG.shape, dtype=int),
             omega_w=omega_w,
             X_wGG=X_wGG,
-            E_pGG=E_GG.reshape((1, *E_GG.shape)))[0, :, :]
+            E_GGp=E_GGp)
+        return E_GGp, R_GGp
 
-        return E_GG.reshape((1, *E_GG.shape)), R_GG.reshape((1, *R_GG.shape))
+    def solve(self, X_wGG: Array3D) -> tuple[Array2D, Array2D]:
+        """
+        This interpolates X_wGG using a single pole (E_GG, R_GG)
+        """
+        E_GGp, R_GGp = self.solve_pole_last(X_wGG)
+        return (np.ascontiguousarray(np.moveaxis(E_GGp, -1, 0)),
+                np.ascontiguousarray(np.moveaxis(R_GGp, -1, 0)))
 
 
 class MultipoleSolver(Solver):
     def __init__(self, omega_w: Array1D):
         super().__init__(omega_w=omega_w)
 
+    def solve_pole_last(self, X_wGG: Array3D) -> tuple[Array3D, Array3D]:
+        """Interpolate X_wGG in pole-last ``(nG1, nG2, npols)`` layout."""
+        assert len(X_wGG) == 2 * self.npoles
+        E_GGp, npr_GG = pade_solve(X_wGG, self.omega_w**2)
+        R_GGp = fit_residue_pole_last(npr_GG, self.omega_w, X_wGG, E_GGp)
+        return E_GGp, R_GGp
+
     def solve(self, X_wGG: Array3D) -> tuple[Array3D, Array3D]:
         """
         This interpolates X_wGG using a sveral poles (E_pGG, R_pGG)
         """
-        assert len(X_wGG) == 2 * self.npoles
-
-        # First the poles are obtained (non linear part of the problem)
-        E_GGp, npr_GG = pade_solve(X_wGG, self.omega_w**2)
-        E_pGG = E_GGp.transpose((2, 0, 1))
-        # The residues are obtained in a linear least square problem with
-        # complex variables
-        R_pGG = fit_residue(npr_GG, self.omega_w, X_wGG, E_pGG)
-        return E_pGG, R_pGG
+        E_GGp, R_GGp = self.solve_pole_last(X_wGG)
+        return (np.ascontiguousarray(np.moveaxis(E_GGp, -1, 0)),
+                np.ascontiguousarray(np.moveaxis(R_GGp, -1, 0)))
 
 
 def RESolver(omega_w: Array1D):
