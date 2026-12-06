@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <climits>
+#include <vector>
 
 template <typename T>
 bool _pw_insert(npy_intp nG,
@@ -393,6 +394,105 @@ PyObject *pwlfc_expand(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+template <bool is_complex, bool do_cc>
+static void pwlfc_expand_old_impl(
+    int nG,
+    int nJ,
+    int nL,
+    int nsplines,
+    int nI,
+    int natoms,
+    const double* __restrict f_Gs,
+    const double* __restrict emiGR_Ga,
+    const double* __restrict Y_GL,
+    const npy_int32* __restrict l_s,
+    const npy_int32* __restrict a_J,
+    const npy_int32* __restrict s_J,
+    double* __restrict f_GI)
+{
+    for (int G = 0; G < nG; G++) {
+        const double* __restrict f_row = f_Gs + (size_t)G * nsplines;
+        const double* __restrict emi_row = emiGR_Ga + 2 * (size_t)G * natoms;
+        const double* __restrict Y_row = Y_GL + (size_t)G * nL;
+        double* __restrict out_base = f_GI + 2 * (size_t)G * nI;
+
+        int J1 = 0;
+        int I1 = 0;
+        while (J1 < nJ) {
+            const int a = a_J[J1];
+            int J2 = J1 + 1;
+            while (J2 < nJ && a_J[J2] == a)
+                J2++;
+
+            const double er = emi_row[2 * a + 0];
+            const double ei = emi_row[2 * a + 1];
+
+            for (int J = J1; J < J2; J++) {
+                const int s = s_J[J];
+                const int l = l_s[s];
+                if (l < 0)
+                    continue;
+                const int mod4 = l & 3;
+                const double fs = f_row[s];
+                double f1_r, f1_i;
+                if (mod4 == 0) {
+                    f1_r = er * fs;
+                    f1_i = (do_cc ? -ei : ei) * fs;
+                } else if (mod4 == 1) {
+                    f1_r = ei * fs;
+                    f1_i = (do_cc ? er : -er) * fs;
+                } else if (mod4 == 2) {
+                    f1_r = -er * fs;
+                    f1_i = (do_cc ? ei : -ei) * fs;
+                } else {
+                    f1_r = -ei * fs;
+                    f1_i = (do_cc ? -er : er) * fs;
+                }
+                const double* __restrict Y = Y_row + l * l;
+                const int nm = 2 * l + 1;
+                if constexpr (is_complex) {
+                    double* __restrict out = out_base + 2 * I1;
+                    if (l == 0) {
+                        const double y0 = Y[0];
+                        out[0] = f1_r * y0;
+                        out[1] = f1_i * y0;
+                    } else if (l == 1) {
+                        out[0] = f1_r * Y[0]; out[1] = f1_i * Y[0];
+                        out[2] = f1_r * Y[1]; out[3] = f1_i * Y[1];
+                        out[4] = f1_r * Y[2]; out[5] = f1_i * Y[2];
+                    } else {
+                        for (int m = 0; m < nm; m++) {
+                            const double y = Y[m];
+                            out[2 * m + 0] = f1_r * y;
+                            out[2 * m + 1] = f1_i * y;
+                        }
+                    }
+                } else {
+                    double* __restrict out_r = out_base + I1;
+                    double* __restrict out_i = out_r + nI;
+                    if (l == 0) {
+                        const double y0 = Y[0];
+                        out_r[0] = f1_r * y0;
+                        out_i[0] = f1_i * y0;
+                    } else if (l == 1) {
+                        out_r[0] = f1_r * Y[0]; out_i[0] = f1_i * Y[0];
+                        out_r[1] = f1_r * Y[1]; out_i[1] = f1_i * Y[1];
+                        out_r[2] = f1_r * Y[2]; out_i[2] = f1_i * Y[2];
+                    } else {
+                        for (int m = 0; m < nm; m++) {
+                            const double y = Y[m];
+                            out_r[m] = f1_r * y;
+                            out_i[m] = f1_i * y;
+                        }
+                    }
+                }
+                I1 += nm;
+            }
+            J1 = J2;
+        }
+    }
+}
+
 PyObject *pwlfc_expand_old(PyObject *self, PyObject *args)
 {
     PyArrayObject *f_Gs_obj;
@@ -429,60 +529,44 @@ PyObject *pwlfc_expand_old(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    double *f_Gs = (double*) PyArray_DATA(f_Gs_obj);
-    double_complex *emiGR_Ga = (double_complex*) PyArray_DATA(emiGR_Ga_obj);
-    double *Y_GL = (double*) PyArray_DATA(Y_GL_obj);
-    npy_int32 *l_s = (npy_int32*) PyArray_DATA(l_s_obj);
-    npy_int32 *a_J = (npy_int32*) PyArray_DATA(a_J_obj);
-    npy_int32 *s_J = (npy_int32*) PyArray_DATA(s_J_obj);
+    const double *f_Gs = (const double*) PyArray_DATA(f_Gs_obj);
+    const double *emiGR_Ga = (const double*) PyArray_DATA(emiGR_Ga_obj);
+    const double *Y_GL = (const double*) PyArray_DATA(Y_GL_obj);
+    const npy_int32 *l_s = (const npy_int32*) PyArray_DATA(l_s_obj);
+    const npy_int32 *a_J = (const npy_int32*) PyArray_DATA(a_J_obj);
+    const npy_int32 *s_J = (const npy_int32*) PyArray_DATA(s_J_obj);
     double *f_GI = (double*) PyArray_DATA(f_GI_obj);
 
-    int nG = PyArray_DIM(emiGR_Ga_obj, 0);
-    int nJ = PyArray_DIM(a_J_obj, 0);
-    int nL = PyArray_DIM(Y_GL_obj, 1);
-    int natoms = PyArray_DIM(emiGR_Ga_obj, 1);
-    int nsplines = PyArray_DIM(f_Gs_obj, 1);
+    const int nG = PyArray_DIM(emiGR_Ga_obj, 0);
+    const int nJ = PyArray_DIM(a_J_obj, 0);
+    const int nL = PyArray_DIM(Y_GL_obj, 1);
+    const int natoms = PyArray_DIM(emiGR_Ga_obj, 1);
+    const int nsplines = PyArray_DIM(f_Gs_obj, 1);
+    const int nI = PyArray_DIM(f_GI_obj, 1);
 
-    double_complex imag_powers[4] = {1.0, -I, -1.0, I};
+    if (nG == 0 || nJ == 0)
+        Py_RETURN_NONE;
 
-    if (PyArray_ITEMSIZE(f_GI_obj) == 16)
-        for(int G = 0; G < nG; G++) {
-            for (int J = 0; J < nJ; J++) {
-                int s = s_J[J];
-                int l = l_s[s];
-                double_complex f1 = (emiGR_Ga[a_J[J]] *
-                                     f_Gs[s] *
-                                     imag_powers[l % 4]);
-                for (int m = 0; m < 2 * l + 1; m++) {
-                    double_complex f = f1 * Y_GL[l * l + m];
-                    *f_GI++ = creal(f);
-                    *f_GI++ = cc ? -cimag(f) : cimag(f);
-                }
-            }
-            f_Gs += nsplines;
-            emiGR_Ga += natoms;
-            Y_GL += nL;
+    const bool is_complex = (PyArray_ITEMSIZE(f_GI_obj) == 16);
+    if (is_complex) {
+        if (cc) {
+            pwlfc_expand_old_impl<true, true>(
+                nG, nJ, nL, nsplines, nI, natoms,
+                f_Gs, emiGR_Ga, Y_GL, l_s, a_J, s_J, f_GI);
+        } else {
+            pwlfc_expand_old_impl<true, false>(
+                nG, nJ, nL, nsplines, nI, natoms,
+                f_Gs, emiGR_Ga, Y_GL, l_s, a_J, s_J, f_GI);
         }
-    else {
-        int nI = PyArray_DIM(f_GI_obj, 1);
-        for(int G = 0; G < nG; G++) {
-            for (int J = 0; J < nJ; J++) {
-                int s = s_J[J];
-                int l = l_s[s];
-                double_complex f1 = (emiGR_Ga[a_J[J]] *
-                                     f_Gs[s] *
-                                     imag_powers[l % 4]);
-                for (int m = 0; m < 2 * l + 1; m++) {
-                    double_complex f = f1 * Y_GL[l * l + m];
-                    f_GI[0] = creal(f);
-                    f_GI[nI] = cc ? -cimag(f) : cimag(f);
-                    f_GI++;
-                }
-            }
-            f_Gs += nsplines;
-            emiGR_Ga += natoms;
-            Y_GL += nL;
-            f_GI += nI;
+    } else {
+        if (cc) {
+            pwlfc_expand_old_impl<false, true>(
+                nG, nJ, nL, nsplines, nI, natoms,
+                f_Gs, emiGR_Ga, Y_GL, l_s, a_J, s_J, f_GI);
+        } else {
+            pwlfc_expand_old_impl<false, false>(
+                nG, nJ, nL, nsplines, nI, natoms,
+                f_Gs, emiGR_Ga, Y_GL, l_s, a_J, s_J, f_GI);
         }
     }
 
@@ -498,22 +582,46 @@ static void pwlfc_expand_sep_impl(
     int nI,
     int natoms,
     bool cc,
-    const TReal* f_Gs,
-    const TReal* p0,
-    const TReal* p1,
-    const TReal* p2,
-    const TIdx* i0,
-    const TIdx* i1,
-    const TIdx* i2,
-    const TReal* Y_GL,
-    const npy_int32* l_s,
-    const npy_int32* a_J,
-    const npy_int32* s_J,
-    TReal* f_GI)
+    const TReal* __restrict f_Gs,
+    const TReal* __restrict p0,
+    const TReal* __restrict p1,
+    const TReal* __restrict p2,
+    const TIdx* __restrict i0,
+    const TIdx* __restrict i1,
+    const TIdx* __restrict i2,
+    const TReal* __restrict Y_GL,
+    const npy_int32* __restrict l_s,
+    const npy_int32* __restrict a_J,
+    const npy_int32* __restrict s_J,
+    TReal* __restrict f_GI)
 {
+    if (nG <= 0 || nJ <= 0)
+        return;
+
+    std::vector<double> p01_r(natoms);
+    std::vector<double> p01_i(natoms);
+    double* __restrict r01_ptr = p01_r.data();
+    double* __restrict i01_ptr = p01_i.data();
+    npy_intp prev_i0 = -1;
+    npy_intp prev_i1 = -1;
+
     for (int G = 0; G < nG; G++) {
-        const TReal* __restrict p0_row = p0 + 2 * (size_t)i0[G] * natoms;
-        const TReal* __restrict p1_row = p1 + 2 * (size_t)i1[G] * natoms;
+        const npy_intp cur_i0 = (npy_intp)i0[G];
+        const npy_intp cur_i1 = (npy_intp)i1[G];
+        if (cur_i0 != prev_i0 || cur_i1 != prev_i1) {
+            const TReal* __restrict p0_row = p0 + 2 * (size_t)cur_i0 * natoms;
+            const TReal* __restrict p1_row = p1 + 2 * (size_t)cur_i1 * natoms;
+            for (int a = 0; a < natoms; a++) {
+                const double a0r = static_cast<double>(p0_row[2 * a + 0]);
+                const double a0i = static_cast<double>(p0_row[2 * a + 1]);
+                const double a1r = static_cast<double>(p1_row[2 * a + 0]);
+                const double a1i = static_cast<double>(p1_row[2 * a + 1]);
+                r01_ptr[a] = a0r * a1r - a0i * a1i;
+                i01_ptr[a] = a0r * a1i + a0i * a1r;
+            }
+            prev_i0 = cur_i0;
+            prev_i1 = cur_i1;
+        }
         const TReal* __restrict p2_row = p2 + 2 * (size_t)i2[G] * natoms;
         const TReal* __restrict f_row = f_Gs + (size_t)G * nsplines;
         const TReal* __restrict Y_row = Y_GL + (size_t)G * nL;
@@ -527,14 +635,10 @@ static void pwlfc_expand_sep_impl(
             while (J2 < nJ && a_J[J2] == a)
                 J2++;
 
-            const double p0r = static_cast<double>(p0_row[2 * a + 0]);
-            const double p0i = static_cast<double>(p0_row[2 * a + 1]);
-            const double p1r = static_cast<double>(p1_row[2 * a + 0]);
-            const double p1i = static_cast<double>(p1_row[2 * a + 1]);
+            const double r01 = r01_ptr[a];
+            const double i01 = i01_ptr[a];
             const double p2r = static_cast<double>(p2_row[2 * a + 0]);
             const double p2i = static_cast<double>(p2_row[2 * a + 1]);
-            const double r01 = p0r * p1r - p0i * p1i;
-            const double i01 = p0r * p1i + p0i * p1r;
             const double er = r01 * p2r - i01 * p2i;
             const double ei = r01 * p2i + i01 * p2r;
 
@@ -544,31 +648,69 @@ static void pwlfc_expand_sep_impl(
                 if (l < 0)
                     continue;
                 const int mod4 = l & 3;
-                const bool swap_ri = (mod4 & 1) != 0;
-                const double sr = (mod4 >= 2) ? -1.0 : 1.0;
-                double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
-                if (cc)
-                    si = -si;
-
                 const double fs = static_cast<double>(f_row[s]);
-                const double f1_r = (swap_ri ? ei : er) * (sr * fs);
-                const double f1_i = (swap_ri ? er : ei) * (si * fs);
+                double f1_r, f1_i;
+                if (mod4 == 0) {
+                    f1_r = er * fs;
+                    f1_i = (cc ? -ei : ei) * fs;
+                } else if (mod4 == 1) {
+                    f1_r = ei * fs;
+                    f1_i = (cc ? er : -er) * fs;
+                } else if (mod4 == 2) {
+                    f1_r = -er * fs;
+                    f1_i = (cc ? ei : -ei) * fs;
+                } else {
+                    f1_r = -ei * fs;
+                    f1_i = (cc ? -er : er) * fs;
+                }
                 const TReal* __restrict Y = Y_row + l * l;
                 const int nm = 2 * l + 1;
                 if constexpr (is_complex) {
                     TReal* __restrict out = out_base + 2 * I1;
-                    for (int m = 0; m < nm; m++) {
-                        const double y = static_cast<double>(Y[m]);
-                        out[2 * m + 0] = static_cast<TReal>(f1_r * y);
-                        out[2 * m + 1] = static_cast<TReal>(f1_i * y);
+                    if (l == 0) {
+                        const double y0 = static_cast<double>(Y[0]);
+                        out[0] = static_cast<TReal>(f1_r * y0);
+                        out[1] = static_cast<TReal>(f1_i * y0);
+                    } else if (l == 1) {
+                        const double y0 = static_cast<double>(Y[0]);
+                        const double y1 = static_cast<double>(Y[1]);
+                        const double y2 = static_cast<double>(Y[2]);
+                        out[0] = static_cast<TReal>(f1_r * y0);
+                        out[1] = static_cast<TReal>(f1_i * y0);
+                        out[2] = static_cast<TReal>(f1_r * y1);
+                        out[3] = static_cast<TReal>(f1_i * y1);
+                        out[4] = static_cast<TReal>(f1_r * y2);
+                        out[5] = static_cast<TReal>(f1_i * y2);
+                    } else {
+                        for (int m = 0; m < nm; m++) {
+                            const double y = static_cast<double>(Y[m]);
+                            out[2 * m + 0] = static_cast<TReal>(f1_r * y);
+                            out[2 * m + 1] = static_cast<TReal>(f1_i * y);
+                        }
                     }
                 } else {
                     TReal* __restrict out_r = out_base + I1;
                     TReal* __restrict out_i = out_r + nI;
-                    for (int m = 0; m < nm; m++) {
-                        const double y = static_cast<double>(Y[m]);
-                        out_r[m] = static_cast<TReal>(f1_r * y);
-                        out_i[m] = static_cast<TReal>(f1_i * y);
+                    if (l == 0) {
+                        const double y0 = static_cast<double>(Y[0]);
+                        out_r[0] = static_cast<TReal>(f1_r * y0);
+                        out_i[0] = static_cast<TReal>(f1_i * y0);
+                    } else if (l == 1) {
+                        const double y0 = static_cast<double>(Y[0]);
+                        const double y1 = static_cast<double>(Y[1]);
+                        const double y2 = static_cast<double>(Y[2]);
+                        out_r[0] = static_cast<TReal>(f1_r * y0);
+                        out_i[0] = static_cast<TReal>(f1_i * y0);
+                        out_r[1] = static_cast<TReal>(f1_r * y1);
+                        out_i[1] = static_cast<TReal>(f1_i * y1);
+                        out_r[2] = static_cast<TReal>(f1_r * y2);
+                        out_i[2] = static_cast<TReal>(f1_i * y2);
+                    } else {
+                        for (int m = 0; m < nm; m++) {
+                            const double y = static_cast<double>(Y[m]);
+                            out_r[m] = static_cast<TReal>(f1_r * y);
+                            out_i[m] = static_cast<TReal>(f1_i * y);
+                        }
                     }
                 }
                 I1 += nm;
@@ -587,33 +729,72 @@ static void pwlfc_add_sep_1_impl(
     int natoms,
     bool cc,
     double inv_dv,
-    const TReal* f_Gs,
-    const TReal* p0,
-    const TReal* p1,
-    const TReal* p2,
-    const TIdx* i0,
-    const TIdx* i1,
-    const TIdx* i2,
-    const TReal* Y_GL,
-    const npy_int32* l_s,
-    const npy_int32* a_J,
-    const npy_int32* s_J,
-    const TReal* c_I,
-    TReal* a_G)
+    const TReal* __restrict f_Gs,
+    const TReal* __restrict p0,
+    const TReal* __restrict p1,
+    const TReal* __restrict p2,
+    const TIdx* __restrict i0,
+    const TIdx* __restrict i1,
+    const TIdx* __restrict i2,
+    const TReal* __restrict Y_GL,
+    const npy_int32* __restrict l_s,
+    const npy_int32* __restrict a_J,
+    const npy_int32* __restrict s_J,
+    const TReal* __restrict c_I,
+    TReal* __restrict a_G)
 {
-    constexpr int TILE = 64;
-    double acc_r[TILE];
-    double acc_i[TILE];
-    double atom_r[TILE];
-    double atom_i[TILE];
+    if (nG <= 0 || nJ <= 0)
+        return;
 
-    for (int G0 = 0; G0 < nG; G0 += TILE) {
-        const int len = (G0 + TILE <= nG) ? TILE : (nG - G0);
-        for (int g = 0; g < len; g++) {
-            acc_r[g] = 0.0;
-            acc_i[g] = 0.0;
-        }
+    struct SplineInfo {
+        int s;
+        int l;
+        int l2;
+        int nm;
+        int off;
+        bool swap_ri;
+        double sr;
+        double si;
+    };
+    struct JInfo {
+        int off;
+        int nm;
+        int I1;
+    };
+    struct AtomGroup {
+        int a;
+        int j_begin;
+        int j_end;
+    };
 
+    std::vector<int> ch_off(nsplines, -1);
+    std::vector<SplineInfo> active_splines;
+    active_splines.reserve(nsplines);
+    int nch = 0;
+    for (int s = 0; s < nsplines; s++) {
+        const int l = l_s[s];
+        if (l < 0)
+            continue;
+        const int nm = 2 * l + 1;
+        const int mod4 = l & 3;
+        const bool swap_ri = (mod4 & 1) != 0;
+        const double sr = (mod4 >= 2) ? -1.0 : 1.0;
+        double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
+        if (cc)
+            si = -si;
+        ch_off[s] = nch;
+        active_splines.push_back(
+            {s, l, l * l, nm, nch, swap_ri, sr, si});
+        nch += nm;
+    }
+    if (nch == 0)
+        return;
+
+    std::vector<JInfo> j_list;
+    j_list.reserve(nJ);
+    std::vector<AtomGroup> groups;
+    groups.reserve(natoms);
+    {
         int J1 = 0;
         int I1 = 0;
         while (J1 < nJ) {
@@ -621,102 +802,158 @@ static void pwlfc_add_sep_1_impl(
             int J2 = J1 + 1;
             while (J2 < nJ && a_J[J2] == a)
                 J2++;
-
-            for (int g = 0; g < len; g++) {
-                atom_r[g] = 0.0;
-                atom_i[g] = 0.0;
-            }
-
+            const int jb = (int)j_list.size();
             for (int J = J1; J < J2; J++) {
                 const int s = s_J[J];
                 const int l = l_s[s];
                 if (l < 0)
                     continue;
                 const int nm = 2 * l + 1;
-                const int l2 = l * l;
-                const int mod4 = l & 3;
-                const bool swap_ri = (mod4 & 1) != 0;
-                const double sr = (mod4 >= 2) ? -1.0 : 1.0;
-                double si = (mod4 == 0 || mod4 == 3) ? 1.0 : -1.0;
-                if (cc)
-                    si = -si;
+                j_list.push_back({ch_off[s], nm, I1});
+                I1 += nm;
+            }
+            const int je = (int)j_list.size();
+            if (je > jb)
+                groups.push_back({a, jb, je});
+            J1 = J2;
+        }
+    }
+    if (groups.empty())
+        return;
 
+    constexpr int STACK_NCH = 256;
+    double stack_r[STACK_NCH];
+    double stack_i[STACK_NCH];
+    std::vector<double> heap_r, heap_i;
+    double* __restrict sum_r = stack_r;
+    double* __restrict sum_i = stack_i;
+    if (nch > STACK_NCH) {
+        heap_r.resize(nch);
+        heap_i.resize(nch);
+        sum_r = heap_r.data();
+        sum_i = heap_i.data();
+    }
+
+    const int ngroups = (int)groups.size();
+    const int nsp_act = (int)active_splines.size();
+    const AtomGroup* __restrict grp_ptr = groups.data();
+    const JInfo* __restrict j_ptr = j_list.data();
+    const SplineInfo* __restrict sp_ptr = active_splines.data();
+
+    std::vector<double> p01_r(natoms);
+    std::vector<double> p01_i(natoms);
+    double* __restrict r01_ptr = p01_r.data();
+    double* __restrict i01_ptr = p01_i.data();
+    npy_intp prev_i0 = -1;
+    npy_intp prev_i1 = -1;
+
+    for (int G = 0; G < nG; G++) {
+        for (int ch = 0; ch < nch; ch++) {
+            sum_r[ch] = 0.0;
+            sum_i[ch] = 0.0;
+        }
+
+        const npy_intp cur_i0 = (npy_intp)i0[G];
+        const npy_intp cur_i1 = (npy_intp)i1[G];
+        if (cur_i0 != prev_i0 || cur_i1 != prev_i1) {
+            const TReal* __restrict p0_row = p0 + 2 * (size_t)cur_i0 * natoms;
+            const TReal* __restrict p1_row = p1 + 2 * (size_t)cur_i1 * natoms;
+            for (int a = 0; a < natoms; a++) {
+                const double a0r = static_cast<double>(p0_row[2 * a + 0]);
+                const double a0i = static_cast<double>(p0_row[2 * a + 1]);
+                const double a1r = static_cast<double>(p1_row[2 * a + 0]);
+                const double a1i = static_cast<double>(p1_row[2 * a + 1]);
+                r01_ptr[a] = a0r * a1r - a0i * a1i;
+                i01_ptr[a] = a0r * a1i + a0i * a1r;
+            }
+            prev_i0 = cur_i0;
+            prev_i1 = cur_i1;
+        }
+        const TReal* __restrict p2_row = p2 + 2 * (size_t)i2[G] * natoms;
+
+        for (int gi = 0; gi < ngroups; gi++) {
+            const int a = grp_ptr[gi].a;
+            const double r01 = r01_ptr[a];
+            const double i01 = i01_ptr[a];
+            const double p2r = static_cast<double>(p2_row[2 * a + 0]);
+            const double p2i = static_cast<double>(p2_row[2 * a + 1]);
+            const double er = r01 * p2r - i01 * p2i;
+            const double ei_raw = r01 * p2i + i01 * p2r;
+            const double ei = cc ? -ei_raw : ei_raw;
+
+            const int jb = grp_ptr[gi].j_begin;
+            const int je = grp_ptr[gi].j_end;
+            for (int ji = jb; ji < je; ji++) {
+                const int off = j_ptr[ji].off;
+                const int nm = j_ptr[ji].nm;
+                const int I1 = j_ptr[ji].I1;
+                double* __restrict sr_dst = sum_r + off;
+                double* __restrict si_dst = sum_i + off;
                 if constexpr (is_real_pw) {
                     const TReal* __restrict cJ = c_I + I1;
-                    for (int g = 0; g < len; g++) {
-                        const size_t G = (size_t)(G0 + g);
-                        const TReal* __restrict Y = Y_GL + G * nL + l2;
-                        double yc = 0.0;
-                        for (int m = 0; m < nm; m++)
-                            yc += static_cast<double>(Y[m]) *
-                                  static_cast<double>(cJ[m]);
-                        const double val =
-                            yc * static_cast<double>(f_Gs[G * nsplines + s]);
-                        if (swap_ri)
-                            atom_i[g] += si * val;
-                        else
-                            atom_r[g] += sr * val;
+                    if (nm == 1) {
+                        const double c0 = static_cast<double>(cJ[0]);
+                        sr_dst[0] += c0 * er;
+                        si_dst[0] += c0 * ei;
+                    } else if (nm == 3) {
+                        const double c0 = static_cast<double>(cJ[0]);
+                        const double c1 = static_cast<double>(cJ[1]);
+                        const double c2 = static_cast<double>(cJ[2]);
+                        sr_dst[0] += c0 * er; si_dst[0] += c0 * ei;
+                        sr_dst[1] += c1 * er; si_dst[1] += c1 * ei;
+                        sr_dst[2] += c2 * er; si_dst[2] += c2 * ei;
+                    } else {
+                        for (int m = 0; m < nm; m++) {
+                            const double cm = static_cast<double>(cJ[m]);
+                            sr_dst[m] += cm * er;
+                            si_dst[m] += cm * ei;
+                        }
                     }
                 } else {
                     const TReal* __restrict cJ = c_I + 2 * I1;
-                    for (int g = 0; g < len; g++) {
-                        const size_t G = (size_t)(G0 + g);
-                        const TReal* __restrict Y = Y_GL + G * nL + l2;
-                        double ycr = 0.0;
-                        double yci = 0.0;
-                        for (int m = 0; m < nm; m++) {
-                            const double y = static_cast<double>(Y[m]);
-                            ycr += y * static_cast<double>(cJ[2 * m + 0]);
-                            yci += y * static_cast<double>(cJ[2 * m + 1]);
-                        }
-                        const double fs =
-                            static_cast<double>(f_Gs[G * nsplines + s]);
-                        const double vr = ycr * fs;
-                        const double vi = yci * fs;
-                        if (swap_ri) {
-                            atom_r[g] += -si * vi;
-                            atom_i[g] += si * vr;
-                        } else {
-                            atom_r[g] += sr * vr;
-                            atom_i[g] += sr * vi;
-                        }
+                    for (int m = 0; m < nm; m++) {
+                        const double cr = static_cast<double>(cJ[2 * m + 0]);
+                        const double ci = static_cast<double>(cJ[2 * m + 1]);
+                        sr_dst[m] += cr * er - ci * ei;
+                        si_dst[m] += cr * ei + ci * er;
                     }
                 }
-                I1 += nm;
             }
-
-            for (int g = 0; g < len; g++) {
-                const size_t G = (size_t)(G0 + g);
-                const size_t o0 = (size_t)i0[G] * natoms + a;
-                const size_t o1 = (size_t)i1[G] * natoms + a;
-                const size_t o2 = (size_t)i2[G] * natoms + a;
-                const double p0r = static_cast<double>(p0[2 * o0 + 0]);
-                const double p0i = static_cast<double>(p0[2 * o0 + 1]);
-                const double p1r = static_cast<double>(p1[2 * o1 + 0]);
-                const double p1i = static_cast<double>(p1[2 * o1 + 1]);
-                const double p2r = static_cast<double>(p2[2 * o2 + 0]);
-                const double p2i = static_cast<double>(p2[2 * o2 + 1]);
-                const double r01 = p0r * p1r - p0i * p1i;
-                const double i01 = p0r * p1i + p0i * p1r;
-                const double er = r01 * p2r - i01 * p2i;
-                const double ei_raw = r01 * p2i + i01 * p2r;
-                const double ei = cc ? -ei_raw : ei_raw;
-                const double ar = atom_r[g];
-                const double ai = atom_i[g];
-                acc_r[g] += ar * er - ai * ei;
-                acc_i[g] += ar * ei + ai * er;
-            }
-
-            J1 = J2;
         }
 
-        TReal* __restrict out = a_G + 2 * (size_t)G0;
-        for (int g = 0; g < len; g++) {
-            out[2 * g + 0] = static_cast<TReal>(
-                static_cast<double>(out[2 * g + 0]) + inv_dv * acc_r[g]);
-            out[2 * g + 1] = static_cast<TReal>(
-                static_cast<double>(out[2 * g + 1]) + inv_dv * acc_i[g]);
+        const TReal* __restrict f_row = f_Gs + (size_t)G * nsplines;
+        const TReal* __restrict Y_row = Y_GL + (size_t)G * nL;
+        double acc_r = 0.0;
+        double acc_i = 0.0;
+        for (int si_idx = 0; si_idx < nsp_act; si_idx++) {
+            const SplineInfo& sp = sp_ptr[si_idx];
+            const TReal* __restrict Y = Y_row + sp.l2;
+            const double* __restrict sr_src = sum_r + sp.off;
+            const double* __restrict si_src = sum_i + sp.off;
+            double dr = 0.0;
+            double di = 0.0;
+            for (int m = 0; m < sp.nm; m++) {
+                const double y = static_cast<double>(Y[m]);
+                dr += y * sr_src[m];
+                di += y * si_src[m];
+            }
+            const double fs = static_cast<double>(f_row[sp.s]);
+            dr *= fs;
+            di *= fs;
+            if (sp.swap_ri) {
+                acc_r += -sp.si * di;
+                acc_i += sp.si * dr;
+            } else {
+                acc_r += sp.sr * dr;
+                acc_i += sp.sr * di;
+            }
         }
+
+        TReal* __restrict out = a_G + 2 * (size_t)G;
+        out[0] = static_cast<TReal>(
+            static_cast<double>(out[0]) + inv_dv * acc_r);
+        out[1] = static_cast<TReal>(
+            static_cast<double>(out[1]) + inv_dv * acc_i);
     }
 }
 

@@ -61,9 +61,7 @@ class PWPoissonSolver(PoissonSolver):
         epot = self._solve(vHt_g, rhot_g)
         return epot
 
-    def _solve(self,
-               vHt_g,
-               rhot_g) -> float:
+    def _solve_deferred(self, vHt_g, rhot_g):
         vHt_g.data[:] = 2 * pi * self.strength * rhot_g.data
         if self.pw.comm.rank == 0:
             # Use uniform background charge in case we have a charged system:
@@ -71,7 +69,14 @@ class PWPoissonSolver(PoissonSolver):
         if not isinstance(self.ekin_g, vHt_g.xp.ndarray):
             self.ekin_g = vHt_g.xp.array(self.ekin_g)
         vHt_g.data /= self.ekin_g
-        epot = 0.5 * vHt_g.integrate(rhot_g)
+        return 0.5 * vHt_g._integrate_array(rhot_g)
+
+    def _solve(self,
+               vHt_g,
+               rhot_g) -> float:
+        epot = self._solve_deferred(vHt_g, rhot_g)
+        if epot.ndim == 0:
+            return epot.item()
         return epot
 
 

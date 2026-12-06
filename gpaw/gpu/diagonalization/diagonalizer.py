@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -11,12 +12,266 @@ from scipy.linalg import eigh as scipy_eigh
 
 from gpaw import debug
 from gpaw.gpu import cupy as cp
-from gpaw.gpu import cupy_is_fake
+from gpaw.gpu import cupy_is_fake, cupyx, is_hip
 from gpaw.new.timer import trace
 from gpaw.utilities import as_real_dtype
 
 if TYPE_CHECKING:
     from gpaw.core.matrix import Matrix
+
+_CUSOLVER_DEV_WORK_MAX_BYTES = 64 * 1024 * 1024
+_CUSOLVER_HOST_WORK_MAX_BYTES = 16 * 1024 * 1024
+_CUSOLVER_EYE_MAX_BYTES = 16 * 1024 * 1024
+_CUSOLVER_CACHE_MAX_STREAMS = 8
+_CUSOLVER_EYE_MAX_ENTRIES = 8
+
+_cusolver_stream_cache: OrderedDict[tuple[int, int], dict[str, object]] = (
+    OrderedDict())
+_cusolver_eye_cache: OrderedDict[tuple[int, int, int, np.dtype], object] = (
+    OrderedDict())
+_cpx_linalg_mod = None
+_cusolver_mods = None
+
+
+def _get_gpu_device_stream_key() -> tuple[int, int]:
+    if cupy_is_fake or not hasattr(cp, 'cuda'):
+        return (-1, 0)
+    try:
+        dev = int(cp.cuda.runtime.getDevice())
+    except Exception:
+        dev = 0
+    try:
+        stream_ptr = int(cp.cuda.get_current_stream().ptr)
+    except Exception:
+        stream_ptr = 0
+    return (dev, stream_ptr)
+
+
+def _get_cusolver_stream_cache() -> dict[str, object]:
+    key = _get_gpu_device_stream_key()
+    entry = _cusolver_stream_cache.get(key)
+    if entry is None:
+        entry = {'dev_info': cp.empty(1, dtype=np.int32)}
+        _cusolver_stream_cache[key] = entry
+        while len(_cusolver_stream_cache) > _CUSOLVER_CACHE_MAX_STREAMS:
+            _cusolver_stream_cache.popitem(last=False)
+    else:
+        _cusolver_stream_cache.move_to_end(key)
+    return entry
+
+
+def _get_cusolver_work_dev(cache: dict[str, object], key: str,
+                           nbytes: int):
+    need = max(1, int(nbytes))
+    buf = cache.get(key)
+    if buf is not None and buf.size >= need:
+        return buf[:need]
+    new_buf = cp.empty(need, dtype=np.int8)
+    if need <= _CUSOLVER_DEV_WORK_MAX_BYTES:
+        cache[key] = new_buf
+    return new_buf
+
+
+def _get_cusolver_work_host(cache: dict[str, object], key: str,
+                            nbytes: int) -> np.ndarray:
+    need = max(1, int(nbytes))
+    buf = cache.get(key)
+    if buf is not None and buf.size >= need:
+        return buf[:need]
+    new_buf = np.empty(need, dtype=np.int8)
+    if need <= _CUSOLVER_HOST_WORK_MAX_BYTES:
+        cache[key] = new_buf
+    return new_buf
+
+
+def _get_cusolver_eye(m: int, dtype):
+    dt = np.dtype(dtype)
+    if m * m * dt.itemsize > _CUSOLVER_EYE_MAX_BYTES:
+        return cp.eye(m, dtype=dt)
+    dev, stream_ptr = _get_gpu_device_stream_key()
+    key = (dev, stream_ptr, m, dt)
+    eye = _cusolver_eye_cache.get(key)
+    if eye is None:
+        eye = cp.eye(m, dtype=dt)
+        _cusolver_eye_cache[key] = eye
+        while len(_cusolver_eye_cache) > _CUSOLVER_EYE_MAX_ENTRIES:
+            _cusolver_eye_cache.popitem(last=False)
+    else:
+        _cusolver_eye_cache.move_to_end(key)
+    return eye
+
+
+def _get_cusolver_modules():
+    global _cusolver_mods
+    if _cusolver_mods is not None:
+        return _cusolver_mods
+    if cupy_is_fake or is_hip:
+        _cusolver_mods = False
+        return False
+    try:
+        from cupy.cuda import device as _cp_device
+        from cupy_backends.cuda.libs import cublas as _cublas
+        from cupy_backends.cuda.libs import cusolver as _cusolver
+        try:
+            from cupy._core import _dtype as _cp_dtype
+            to_cuda_dtype = _cp_dtype.to_cuda_dtype
+        except Exception:
+            _cuda_dtype_map = {
+                'f': 0,  # CUDA_R_32F
+                'd': 1,  # CUDA_R_64F
+                'F': 4,  # CUDA_C_32F
+                'D': 5,  # CUDA_C_64F
+            }
+
+            def to_cuda_dtype(dt):
+                return _cuda_dtype_map[np.dtype(dt).char]
+
+        _cusolver_mods = (_cp_device, _cublas, _cusolver, to_cuda_dtype)
+    except Exception:
+        _cusolver_mods = False
+    return _cusolver_mods
+
+
+def _get_cpx_linalg():
+    global _cpx_linalg_mod
+    if _cpx_linalg_mod is None:
+        import cupyx.scipy.linalg as _mod
+        _cpx_linalg_mod = _mod
+    return _cpx_linalg_mod
+
+
+def cusolver_potrf_checked_async(mat):
+    """Checked asynchronous Cholesky factorization on NVIDIA CUDA.
+
+    Returns ``(L_nn, ok_dev)`` where ``L_nn`` is lower-triangular with
+    ``L_nn @ L_nn^H == mat`` and ``ok_dev`` is a 0-d device bool combining
+    input finiteness, explicit cuSOLVER ``dev_info == 0``, output finiteness,
+    and strictly positive diagonal pivots. Performs zero host synchronization.
+    """
+    n = mat.shape[0]
+    dt = np.dtype(mat.dtype)
+    if n == 0:
+        return cp.empty((0, 0), dtype=dt), cp.asarray(True)
+
+    mods = _get_cusolver_modules()
+    if mods and dt.char in ('f', 'd', 'F', 'D'):
+        cp_device, cublas, cusolver, _ = mods
+        potrf_map = {
+            'f': (cusolver.spotrf, cusolver.spotrf_bufferSize),
+            'd': (cusolver.dpotrf, cusolver.dpotrf_bufferSize),
+            'F': (cusolver.cpotrf, cusolver.cpotrf_bufferSize),
+            'D': (cusolver.zpotrf, cusolver.zpotrf_bufferSize),
+        }
+        potrf, potrf_bufferSize = potrf_map[dt.char]
+        x = cp.array(mat, dtype=dt, order='C', copy=True)
+        ok_dev = cp.isfinite(x).all()
+        handle = cp_device.get_cusolver_handle()
+        cache = _get_cusolver_stream_cache()
+        dev_info = cache['dev_info']
+        # C-contiguous x viewed as Fortran-order is x^T; FILL_MODE_UPPER reads
+        # and overwrites the lower triangle of C-order x with L (L @ L^H = x).
+        buffersize = int(potrf_bufferSize(
+            handle, cublas.CUBLAS_FILL_MODE_UPPER, n, x.data.ptr, n))
+        work = _get_cusolver_work_dev(
+            cache, 'potrf_work', max(1, buffersize) * dt.itemsize)
+        potrf(handle, cublas.CUBLAS_FILL_MODE_UPPER, n, x.data.ptr, n,
+              work.data.ptr, buffersize, dev_info.data.ptr)
+        L_nn = cp.tril(x)
+        diag_L = L_nn.ravel()[::n + 1].real
+        ok_dev = (ok_dev & (dev_info[0] == 0) &
+                  cp.isfinite(L_nn).all() & (diag_L > 0).all())
+        return L_nn, ok_dev
+
+    # Fallback path (HIP or non-standard CuPy): keep explicit errstate check
+    ok_dev = cp.isfinite(mat).all()
+    if hasattr(cupyx, 'errstate'):
+        with cupyx.errstate(linalg='raise'):
+            L_nn = cp.linalg.cholesky(mat)
+    else:
+        L_nn = cp.linalg.cholesky(mat)
+    diag_L = L_nn.ravel()[::n + 1].real
+    ok_dev = ok_dev & cp.isfinite(L_nn).all() & (diag_L > 0).all()
+    return L_nn, ok_dev
+
+
+def cusolver_invcholesky_async(mat):
+    """In-place checked asynchronous inverse Cholesky on GPU.
+
+    Expects ``mat`` to be Hermitian with real diagonal and full matrix
+    populated (``tril2full`` already applied). Substitutes an identity factor
+    into the triangular solve on failure so no NaNs/Inf/div-by-zero occur,
+    and returns a 0-d device bool ``ok_dev`` without host synchronization.
+    """
+    n = mat.shape[0]
+    dt = np.dtype(mat.dtype)
+    if n == 0:
+        return cp.asarray(True)
+    L_nn, ok_dev = cusolver_potrf_checked_async(mat)
+    eye_n = _get_cusolver_eye(n, dt)
+    L_safe = cp.where(ok_dev, L_nn, eye_n)
+    cpx_linalg = _get_cpx_linalg()
+    mat[:] = cpx_linalg.solve_triangular(
+        L_safe, eye_n.copy(), lower=True, overwrite_b=True, check_finite=False)
+    ok_dev = ok_dev & cp.isfinite(mat).all()
+    return ok_dev
+
+
+def cusolver_eigh_async(mat, uplo: str = 'L', overwrite_a: bool = False):
+    """Checked asynchronous symmetric/Hermitian eigensolve on NVIDIA CUDA.
+
+    Returns ``(eigvals, eigvecs, ok_dev)`` with ``eigvals`` 1-D real ascending,
+    ``eigvecs`` Fortran-order with eigenvector columns (matching
+    ``cp.linalg.eigh``), and ``ok_dev`` a 0-d device bool combining
+    ``dev_info == 0`` and finiteness checks. Performs zero host sync.
+    """
+    m = mat.shape[0]
+    dt = np.dtype(mat.dtype)
+    rdt = np.dtype(as_real_dtype(dt))
+    if m == 0:
+        return (cp.empty(0, dtype=rdt),
+                cp.empty((0, 0), dtype=dt, order='F'),
+                cp.asarray(True))
+
+    mods = _get_cusolver_modules()
+    if (mods and dt.char in ('f', 'd', 'F', 'D') and
+            hasattr(mods[2], 'xsyevd') and
+            hasattr(mods[2], 'xsyevd_bufferSize') and
+            hasattr(mods[2], 'createParams')):
+        cp_device, cublas, cusolver, to_cuda_dtype = mods
+        v = cp.array(mat, dtype=dt, order='F', copy=not overwrite_a)
+        w = cp.empty(m, dtype=rdt)
+        handle = cp_device.get_cusolver_handle()
+        cache = _get_cusolver_stream_cache()
+        dev_info = cache['dev_info']
+        uplo_code = (cublas.CUBLAS_FILL_MODE_LOWER if uplo == 'L'
+                     else cublas.CUBLAS_FILL_MODE_UPPER)
+        jobz = cusolver.CUSOLVER_EIG_MODE_VECTOR
+        type_v = to_cuda_dtype(dt)
+        type_w = to_cuda_dtype(rdt)
+        params = cusolver.createParams()
+        try:
+            work_dev_size, work_host_size = cusolver.xsyevd_bufferSize(
+                handle, params, jobz, uplo_code, m,
+                type_v, v.data.ptr, m, type_w, w.data.ptr, type_v)
+            work_dev = _get_cusolver_work_dev(
+                cache, 'syevd_work_dev', int(work_dev_size))
+            work_host = _get_cusolver_work_host(
+                cache, 'syevd_work_host', int(work_host_size))
+            cusolver.xsyevd(
+                handle, params, jobz, uplo_code, m,
+                type_v, v.data.ptr, m, type_w, w.data.ptr, type_v,
+                work_dev.data.ptr, int(work_dev_size),
+                work_host.ctypes.data, int(work_host_size),
+                dev_info.data.ptr)
+        finally:
+            cusolver.destroyParams(params)
+        ok_dev = ((dev_info[0] == 0) &
+                  cp.isfinite(w).all() & cp.isfinite(v).all())
+        return w, v, ok_dev
+
+    w, v = cp.linalg.eigh(mat, uplo)
+    ok_dev = cp.isfinite(w).all() & cp.isfinite(v).all()
+    return w, v, ok_dev
 
 
 @dataclass
@@ -196,8 +451,14 @@ class CuPyDiagonalizer(NonDistributedDiagonalizer):
         """CuPy does not support distributed matrices so this operates
         in serial. No memory savings with the 'inplace' option either.
         """
-
-        eigvals, eigvecs = cp.linalg.eigh(inout_matrix, options.uplo)
+        if not is_hip:
+            eigvals, eigvecs, ok_dev = cusolver_eigh_async(
+                inout_matrix, options.uplo, overwrite_a=False)
+            if not bool(ok_dev):
+                raise np.linalg.LinAlgError(
+                    'cuSOLVER eigensolver failed or returned non-finite data')
+        else:
+            eigvals, eigvecs = cp.linalg.eigh(inout_matrix, options.uplo)
 
         if options.inplace:
             # ensure that the input matrix and eigvecs are now the same object

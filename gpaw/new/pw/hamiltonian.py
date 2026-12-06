@@ -22,6 +22,48 @@ _GPU_PW_APPLY_VT_OUT_KERNEL = None
 _GPU_PW_PRECOND_KERNEL = None
 _GPU_SPINOR_POT_KERNEL = None
 _GPU_SPINOR_POT_INPLACE_KERNEL = None
+_GPU_PW_MGGA_ACCUM_KERNEL = None
+_GPU_PW_MGGA_OVERWRITE_KERNEL = None
+
+
+def _get_gpu_pw_mgga_accum_kernel():
+    global _GPU_PW_MGGA_ACCUM_KERNEL
+    if _GPU_PW_MGGA_ACCUM_KERNEL is None:
+        _GPU_PW_MGGA_ACCUM_KERNEL = cp.ElementwiseKernel(
+            'raw C tmp_q, raw int32 q_g, raw C ig_v, '
+            'int64 ny, int64 ng, int64 nq, R coef',
+            'C out',
+            'const long long b = i / ng;'
+            'const long long g = i - b * ng;'
+            'const long long q = q_g[g];'
+            'const long long base = b * nq + q;'
+            'const long long stride = ny * nq;'
+            'const C acc = tmp_q[base] * ig_v[g]'
+            ' + tmp_q[base + stride] * ig_v[ng + g]'
+            ' + tmp_q[base + 2 * stride] * ig_v[2 * ng + g];'
+            'out = out + acc * coef;',
+            'gpaw_pw_mgga_accum')
+    return _GPU_PW_MGGA_ACCUM_KERNEL
+
+
+def _get_gpu_pw_mgga_overwrite_kernel():
+    global _GPU_PW_MGGA_OVERWRITE_KERNEL
+    if _GPU_PW_MGGA_OVERWRITE_KERNEL is None:
+        _GPU_PW_MGGA_OVERWRITE_KERNEL = cp.ElementwiseKernel(
+            'raw C tmp_q, raw int32 q_g, raw C ig_v, '
+            'int64 ny, int64 ng, int64 nq, R coef',
+            'C out',
+            'const long long b = i / ng;'
+            'const long long g = i - b * ng;'
+            'const long long q = q_g[g];'
+            'const long long base = b * nq + q;'
+            'const long long stride = ny * nq;'
+            'const C acc = tmp_q[base] * ig_v[g]'
+            ' + tmp_q[base + stride] * ig_v[ng + g]'
+            ' + tmp_q[base + 2 * stride] * ig_v[2 * ng + g];'
+            'out = acc * coef;',
+            'gpaw_pw_mgga_overwrite')
+    return _GPU_PW_MGGA_OVERWRITE_KERNEL
 
 
 def _get_gpu_pw_apply_vt_kernel():
@@ -343,20 +385,35 @@ class PWHamiltonian(Hamiltonian):
                     out_yG += vtpsit_yG
             return
 
-        needed = self.blocksize * pw_local.myshape[0]
+        use_cpu_fftw_fast = (
+            xp is np and isinstance(plan, FFTWPlans) and
+            psit_nG.data.ndim == 2 and
+            psit_nG.data.dtype == np.complex128 and
+            out_nG.data.dtype == np.complex128 and
+            vt_R.data.dtype in (np.float64, np.complex128))
+        if (use_cpu_fftw_fast and pw.comm.size >= 8 and
+                psit_nG.mydims[0] >= 2 * pw.comm.size):
+            bytes_per_band = max(
+                1, pw_local.myshape[0] * psit_nG.data.dtype.itemsize)
+            # For P >= 8 domain ranks, batch up to 4 bands per rank in
+            # alltoallv under an 8 MiB L3-friendly cap to reduce collective
+            # latency while keeping FFTWPlans at single-band scratch.
+            mpi_batch = max(
+                self.blocksize,
+                min(4, max(1, (8 * 1024 * 1024) // (3 * bytes_per_band))))
+        else:
+            mpi_batch = self.blocksize
+
+        needed = mpi_batch * pw_local.myshape[0]
         if (self._psit_xG_buf is None or
                 self._psit_xG_buf.size < needed or
                 self._psit_xG_buf.dtype != psit_nG.data.dtype):
             self._psit_xG_buf = xp.empty(needed, dtype=psit_nG.data.dtype)
         psit_xG = pw_local.from_data(
             self._psit_xG_buf[:needed].reshape(
-                (self.blocksize, pw_local.myshape[0])))
+                (mpi_batch, pw_local.myshape[0])))
 
-        if (xp is np and isinstance(plan, FFTWPlans) and
-                psit_nG.data.ndim == 2 and
-                psit_nG.data.dtype == np.complex128 and
-                out_nG.data.dtype == np.complex128 and
-                vt_R.data.dtype in (np.float64, np.complex128)):
+        if use_cpu_fftw_fast:
             is_real = bool(np.issubdtype(pw_local.dtype, np.floating))
             vt_arr = np.ascontiguousarray(vt_R.data)
             for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG, out_nG):
@@ -365,7 +422,7 @@ class PWHamiltonian(Hamiltonian):
                     continue
                 plan.apply_local_potential(
                     psit_yG.data, psit_yG.data, Q_G, e_kin_G, vt_arr,
-                    is_real, batched=(ny > 1))
+                    is_real, batched=(self.blocksize > 1 and ny > 1))
             return
 
         # Apply the potential
@@ -447,6 +504,12 @@ class PWHamiltonian(Hamiltonian):
             self._mgga_tmp_buf = xp.empty(
                 needed_tmp, dtype=psit_nG.data.dtype)
 
+        use_gpu_mgga_fused = (
+            xp is not np and xp is not cpupy and not cupy_is_fake and
+            Q_G.dtype == xp.int32 and
+            Q_G.flags.c_contiguous and
+            iG_vG.flags.c_contiguous)
+
         if pw.comm.size == 1:
             for n1 in range(0, nbands, mgga_blocksize):
                 n2 = min(n1 + mgga_blocksize, nbands)
@@ -462,10 +525,51 @@ class PWHamiltonian(Hamiltonian):
                 mgga_plan.tmp_R[:ny3] *= dedtaut_data
                 mgga_plan.fft(ny3)
                 scale = ny3 / mgga_plan.tmp_R[:ny3].size
-                vt_3yG = mgga_plan.tmp_Q[:ny3].reshape(
-                    (3, ny, -1))[:, :, Q_G]
-                vt_3yG *= iG_vG[:, None, :]
-                vt_nG.data[n1:n2] += (-0.5 * scale) * vt_3yG.sum(axis=0)
+                coef = -0.5 * scale
+                tmp_Q_slice = mgga_plan.tmp_Q[:ny3]
+                out_slice = vt_nG.data[n1:n2]
+                if (use_gpu_mgga_fused and
+                        tmp_Q_slice.flags.c_contiguous and
+                        out_slice.flags.c_contiguous and
+                        tmp_Q_slice.dtype == out_slice.dtype and
+                        out_slice.size > 0):
+                    nQ = tmp_Q_slice.size // ny3
+                    _get_gpu_pw_mgga_accum_kernel()(
+                        tmp_Q_slice, Q_G, iG_vG, ny, nG_local, nQ,
+                        coef, out_slice)
+                elif xp is np:
+                    if ny == 1:
+                        tmp_3Q = tmp_Q_slice.reshape((3, -1))
+                        acc_G = tmp_3yG[0, 0]
+                        buf_G = tmp_3yG[1, 0]
+                        np.take(tmp_3Q[0], Q_G, out=acc_G)
+                        acc_G *= iG_vG[0]
+                        np.take(tmp_3Q[1], Q_G, out=buf_G)
+                        buf_G *= iG_vG[1]
+                        acc_G += buf_G
+                        np.take(tmp_3Q[2], Q_G, out=buf_G)
+                        buf_G *= iG_vG[2]
+                        acc_G += buf_G
+                        acc_G *= coef
+                        out_slice[0] += acc_G
+                    else:
+                        tmp_3yQ = tmp_Q_slice.reshape((3, ny, -1))
+                        acc_yG = tmp_3yG[0]
+                        buf_yG = tmp_3yG[1]
+                        np.take(tmp_3yQ[0], Q_G, axis=1, out=acc_yG)
+                        acc_yG *= iG_vG[0]
+                        np.take(tmp_3yQ[1], Q_G, axis=1, out=buf_yG)
+                        buf_yG *= iG_vG[1]
+                        acc_yG += buf_yG
+                        np.take(tmp_3yQ[2], Q_G, axis=1, out=buf_yG)
+                        buf_yG *= iG_vG[2]
+                        acc_yG += buf_yG
+                        acc_yG *= coef
+                        out_slice += acc_yG
+                else:
+                    vt_3yG = tmp_Q_slice.reshape((3, ny, -1))[:, :, Q_G]
+                    vt_3yG *= iG_vG[:, None, :]
+                    out_slice += coef * vt_3yG.sum(axis=0)
             return
 
         need_x = mgga_blocksize * nG_local
@@ -505,11 +609,49 @@ class PWHamiltonian(Hamiltonian):
             mgga_plan.tmp_R[:ny3] *= dedtaut_data
             mgga_plan.fft(ny3)
             scale = ny3 / mgga_plan.tmp_R[:ny3].size
-            vt_3yG = mgga_plan.tmp_Q[:ny3].reshape(
-                (3, ny, -1))[:, :, Q_G]
-            vt_3yG *= iG_vG[:, None, :]
-            vt_3yG.sum(axis=0, out=psit_yG.data)
-            psit_yG.data *= -0.5 * scale
+            coef = -0.5 * scale
+            tmp_Q_slice = mgga_plan.tmp_Q[:ny3]
+            if (use_gpu_mgga_fused and
+                    tmp_Q_slice.flags.c_contiguous and
+                    psit_yG.data.flags.c_contiguous and
+                    tmp_Q_slice.dtype == psit_yG.data.dtype and
+                    psit_yG.data.size > 0):
+                nQ = tmp_Q_slice.size // ny3
+                _get_gpu_pw_mgga_overwrite_kernel()(
+                    tmp_Q_slice, Q_G, iG_vG, ny, nG_local, nQ,
+                    coef, psit_yG.data)
+            elif xp is np:
+                if ny == 1:
+                    tmp_3Q = tmp_Q_slice.reshape((3, -1))
+                    acc_G = tmp_3yG[0, 0]
+                    buf_G = tmp_3yG[1, 0]
+                    np.take(tmp_3Q[0], Q_G, out=acc_G)
+                    acc_G *= iG_vG[0]
+                    np.take(tmp_3Q[1], Q_G, out=buf_G)
+                    buf_G *= iG_vG[1]
+                    acc_G += buf_G
+                    np.take(tmp_3Q[2], Q_G, out=buf_G)
+                    buf_G *= iG_vG[2]
+                    acc_G += buf_G
+                    np.multiply(acc_G, coef, out=psit_yG.data[0])
+                else:
+                    tmp_3yQ = tmp_Q_slice.reshape((3, ny, -1))
+                    acc_yG = tmp_3yG[0]
+                    buf_yG = tmp_3yG[1]
+                    np.take(tmp_3yQ[0], Q_G, axis=1, out=acc_yG)
+                    acc_yG *= iG_vG[0]
+                    np.take(tmp_3yQ[1], Q_G, axis=1, out=buf_yG)
+                    buf_yG *= iG_vG[1]
+                    acc_yG += buf_yG
+                    np.take(tmp_3yQ[2], Q_G, axis=1, out=buf_yG)
+                    buf_yG *= iG_vG[2]
+                    acc_yG += buf_yG
+                    np.multiply(acc_yG, coef, out=psit_yG.data)
+            else:
+                vt_3yG = tmp_Q_slice.reshape((3, ny, -1))[:, :, Q_G]
+                vt_3yG *= iG_vG[:, None, :]
+                vt_3yG.sum(axis=0, out=psit_yG.data)
+                psit_yG.data *= coef
 
         vt_nG.data += mgga_out_nG.data
 

@@ -703,8 +703,8 @@ class PWArray(XArray[PWDesc]):
                     dist=(comm, self.comm.size, self.desc.comm.size))
         fro.redist(to)
 
-    def integrate(self, other: PWArray | None = None) -> np.ndarray:
-        """Integral of self or self times cc(other)."""
+    def _integrate_array(self, other: PWArray | None = None):
+        """Internal integral returning an xp array without host scalar sync."""
         dv = self.dv
         if other is not None:
             assert self.comm.size == 1
@@ -725,12 +725,20 @@ class PWArray(XArray[PWDesc]):
                 result = self.data[..., 0]
             else:
                 result = self.xp.empty(self.mydims, self.complex_dtype)
-            self.desc.comm.broadcast(self.xp.ascontiguousarray(result), 0)
+            if self.desc.comm.size > 1:
+                if result.ndim > 0 and not result.flags.c_contiguous:
+                    result = self.xp.ascontiguousarray(result)
+                self.desc.comm.broadcast(result, 0)
         if self.desc.dtype == self.real_dtype:
             result = result.real
-        if result.ndim == 0:
-            result = result.item()  # convert to scalar
         return result * dv
+
+    def integrate(self, other: PWArray | None = None) -> np.ndarray:
+        """Integral of self or self times cc(other)."""
+        result = self._integrate_array(other)
+        if result.ndim == 0:
+            return result.item()  # convert to scalar
+        return result
 
     def _matrix_elements_correction(self,
                                     M1: Matrix,
