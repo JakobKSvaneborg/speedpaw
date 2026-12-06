@@ -55,21 +55,33 @@ class FDDFTComponentsBuilder(PWFDDFTComponentsBuilder):
     def get_pseudo_core_ked(self):
         if self._tauct_aR is None:
             self._tauct_aR = self.setups.create_pseudo_core_ked(
-                self.grid, self.relpos_ac, atomdist=self.atomdist)
+                self.grid, self.relpos_ac, atomdist=self.atomdist, xp=self.xp)
         return self._tauct_aR
 
     def create_poisson_solver(self, extensions):
-        from gpaw.poisson import PoissonSolver as make_poisson_solver
+        from gpaw.poisson import (
+            BadAxesError, PoissonSolver as make_poisson_solver)
         solver = super().create_poisson_solver(extensions)
         if solver is None:
             ps = self.params.poissonsolver
             if hasattr(ps, 'params'):
                 psparams = ps.params
+                explicit = 'name' in psparams
             else:
                 psparams = {'name': ps}
-            solver = make_poisson_solver(
-                **psparams,
-                xp=self.xp).build(self.fine_grid, self.xp)
+                explicit = True
+            try:
+                solver = make_poisson_solver(
+                    **psparams,
+                    xp=self.xp).build(self.fine_grid, self.xp)
+            except BadAxesError:
+                if explicit:
+                    raise
+                fallback_params = dict(psparams)
+                fallback_params['name'] = 'fd'
+                solver = make_poisson_solver(
+                    **fallback_params,
+                    xp=self.xp).build(self.fine_grid, self.xp)
         return solver
 
     def create_potential_calculator(self):

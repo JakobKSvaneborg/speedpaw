@@ -5,6 +5,7 @@ from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    block_diag_product)
 from gpaw.core.matrix import Matrix
 from gpaw.external import ExternalPotential
+from gpaw.gpu import as_np, cupy_is_fake
 from gpaw.lfc import BasisFunctions
 from gpaw.new.fd.pot_calc import FDPotentialCalculator
 from gpaw.new.hamiltonian import Hamiltonian
@@ -20,6 +21,9 @@ class HamiltonianMatrixCalculator:
         raise NotImplementedError
 
 
+_MAX_V_REST_CACHE_BYTES = 256 * 1024 * 1024
+
+
 class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
     def __init__(self,
                  V_sxMM: list[np.ndarray],
@@ -30,29 +34,181 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         self.dH_asii = dH_asii
         self.basis = basis
         self.include_kinetic = include_kinetic
+        self._V_rest_cache: dict[
+            int, tuple[Array3D, tuple[np.ndarray, Array3D | None], int]] = {}
+        self._V_rest_nz_cache: dict[int, tuple[Array3D, np.ndarray]] = {}
+        self._V_rest_cache_bytes = 0
+
+    def _get_V_rest(self, V_xMM: Array3D):
+        key = id(V_xMM)
+        cached = self._V_rest_cache.get(key)
+        if cached is not None and cached[0] is V_xMM:
+            return cached[1]
+
+        sdisp_rest = self.basis.sdisp_xc[1:]
+        V_rest = V_xMM[1:]
+        if len(sdisp_rest) == 0 or V_rest.size == 0:
+            result = (sdisp_rest[:0], V_rest[:0].reshape((0, 0)))
+            self._V_rest_cache[key] = (V_xMM, result, 0)
+            return result
+
+        cached_bytes = 0
+        nz_idx_stream = None
+        if isinstance(V_rest, np.ndarray):
+            nz = np.any(V_rest != 0.0, axis=(1, 2))
+            n_nz = int(nz.sum())
+            if n_nz == 0:
+                result = (sdisp_rest[:0], V_rest[:0].reshape(0, 0))
+            elif n_nz == len(sdisp_rest):
+                result = (sdisp_rest, V_rest.reshape(n_nz, -1))
+            else:
+                nz_idx = np.flatnonzero(nz)
+                copy_bytes = (n_nz * V_rest.shape[1] * V_rest.shape[2]
+                              * V_rest.itemsize)
+                if copy_bytes <= _MAX_V_REST_CACHE_BYTES:
+                    V_nz = np.ascontiguousarray(V_rest[nz_idx]).reshape(
+                        n_nz, -1)
+                    cached_bytes = V_nz.nbytes
+                    result = (sdisp_rest[nz_idx], V_nz)
+                else:
+                    # Stream over V_rest[nz_idx] without duplicating
+                    # multi-GB matrices
+                    nz_idx_stream = nz_idx
+                    result = (sdisp_rest[nz_idx], None)
+        else:
+            xp = V_rest
+            if cupy_is_fake:
+                nz = np.any(V_rest._data != 0.0, axis=(1, 2))
+            else:
+                import cupy as _cp
+                nz = as_np(_cp.any(V_rest != 0.0, axis=(1, 2)))
+            n_nz = int(nz.sum())
+            if n_nz == 0:
+                result = (sdisp_rest[:0], V_rest[:0].reshape((0, 0)))
+            elif n_nz == len(sdisp_rest):
+                result = (sdisp_rest, V_rest.reshape((n_nz, -1)))
+            else:
+                nz_idx = np.flatnonzero(nz)
+                copy_bytes = (n_nz * V_rest.shape[1] * V_rest.shape[2]
+                              * V_rest.itemsize)
+                if copy_bytes <= _MAX_V_REST_CACHE_BYTES:
+                    if cupy_is_fake:
+                        V_nz = type(xp)(
+                            np.ascontiguousarray(
+                                V_rest._data[nz_idx]).reshape(n_nz, -1))
+                    else:
+                        import cupy as _cp
+                        V_nz = _cp.ascontiguousarray(
+                            V_rest[_cp.asarray(nz_idx)]).reshape((n_nz, -1))
+                    cached_bytes = int(V_nz.nbytes)
+                    result = (sdisp_rest[nz_idx], V_nz)
+                else:
+                    nz_idx_stream = nz_idx
+                    result = (sdisp_rest[nz_idx], None)
+
+        while self._V_rest_cache and (
+                self._V_rest_cache_bytes + cached_bytes
+                > _MAX_V_REST_CACHE_BYTES):
+            old_key, (_, _, old_bytes) = self._V_rest_cache.popitem()
+            self._V_rest_nz_cache.pop(old_key, None)
+            self._V_rest_cache_bytes = max(
+                0, self._V_rest_cache_bytes - old_bytes)
+
+        self._V_rest_cache[key] = (V_xMM, result, cached_bytes)
+        self._V_rest_cache_bytes += cached_bytes
+        if nz_idx_stream is not None:
+            self._V_rest_nz_cache[key] = (V_xMM, nz_idx_stream)
+        else:
+            self._V_rest_nz_cache.pop(key, None)
+        return result
 
     def calculate_matrix(self,
                          wfs: LCAOWaveFunctions) -> Matrix:
         if self.include_kinetic:
             return self._calculate_matrix_with_kinetic(wfs)
-        return self._calculate_matrix_without_kinetic(wfs)
+        H_MM = self._calculate_matrix_without_kinetic(wfs)
+        wfs.domain_comm.sum(H_MM.data, 0)
+        if wfs.domain_comm.rank == 0:
+            if np.issubdtype(wfs.dtype, np.complexfloating):
+                H_MM.add_hermitian_conjugate(scale=0.5)
+            else:
+                H_MM.tril2full()
+        return H_MM
 
     def _calculate_potential_matrix(self,
                                     wfs: LCAOWaveFunctions,
                                     V_xMM: Array3D) -> Matrix:
+        if hasattr(V_xMM, 'accumulate_kpt'):
+            myM, M = V_xMM.Mloc, V_xMM.Mmax
+            if np.issubdtype(wfs.dtype, np.complexfloating):
+                V_MM = Matrix(M, M, dtype=complex,
+                              dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
+                V_xMM.accumulate_kpt(wfs.kpt_c, V_MM.data)
+                return V_MM
+            return Matrix(M, M, data=wfs.xp.asarray(V_xMM.V_0).copy(),
+                          dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
+
         data = V_xMM[0]
-        _, M = data.shape
-        if wfs.dtype == complex:
-            data = data.astype(complex)
-        V_MM = Matrix(M, M, data=data, dist=(wfs.band_comm, -1, 1))
-        if wfs.dtype == complex:
-            phase_x = np.exp(-2j * np.pi *
-                             self.basis.sdisp_xc[1:] @ wfs.kpt_c)
-            xp = V_MM.xp
-            V_MM.data += xp.einsum('x, xMN -> MN',
-                                   xp.asarray(2 * phase_x), V_xMM[1:],
-                                   optimize=True)
-        return V_MM
+        myM, M = data.shape
+        if np.issubdtype(wfs.dtype, np.complexfloating):
+            V_MM = Matrix(M, M, dtype=complex, dist=(wfs.band_comm, -1, 1),
+                          xp=wfs.xp)
+            sdisp_xc, V_xN = self._get_V_rest(V_xMM)
+            if len(sdisp_xc) > 0 and myM > 0 and M > 0:
+                phase_x = np.exp(-2j * np.pi * (sdisp_xc @ wfs.kpt_c))
+                if V_xN is None:
+                    nz_entry = self._V_rest_nz_cache.get(id(V_xMM))
+                    if nz_entry is not None and nz_entry[0] is V_xMM:
+                        nz_idx = nz_entry[1]
+                    else:
+                        nz_idx = np.flatnonzero(
+                            np.any(V_xMM[1:] != 0.0, axis=(1, 2)))
+                if V_MM.xp is np:
+                    if V_xN is not None:
+                        P_2x = np.empty((2, len(phase_x)), dtype=float)
+                        P_2x[0] = 2.0 * phase_x.real
+                        P_2x[1] = 2.0 * phase_x.imag
+                        res_2N = (P_2x @ V_xN).reshape(2, myM, M)
+                        np.add(data, res_2N[0], out=V_MM.data.real)
+                        V_MM.data.imag[:] = res_2N[1]
+                    else:
+                        V_MM.data.real[:] = data
+                        V_MM.data.imag[:] = 0.0
+                        V_rest = V_xMM[1:]
+                        row_bytes = max(1, myM * M * V_rest.itemsize)
+                        chunk_x = max(1, (32 * 1024 * 1024) // row_bytes)
+                        for i0 in range(0, len(nz_idx), chunk_x):
+                            sl = slice(i0, min(i0 + chunk_x, len(nz_idx)))
+                            idx_c = nz_idx[sl]
+                            ph_c = phase_x[sl]
+                            P_2c = np.empty((2, len(idx_c)), dtype=float)
+                            P_2c[0] = 2.0 * ph_c.real
+                            P_2c[1] = 2.0 * ph_c.imag
+                            V_cN = np.ascontiguousarray(V_rest[idx_c]).reshape(
+                                len(idx_c), -1)
+                            res_2N = (P_2c @ V_cN).reshape(2, myM, M)
+                            V_MM.data.real += res_2N[0]
+                            V_MM.data.imag += res_2N[1]
+                else:
+                    xp = V_MM.xp
+                    V_MM.data[:] = xp.asarray(data)
+                    if V_xN is not None:
+                        P_2x = np.empty((2, len(phase_x)), dtype=float)
+                        P_2x[0] = 2.0 * phase_x.real
+                        P_2x[1] = 2.0 * phase_x.imag
+                        res_2N = (xp.asarray(P_2x) @ xp.asarray(V_xN)).reshape(
+                            (2, myM, M))
+                        V_MM.data += res_2N[0] + 1j * res_2N[1]
+                    else:
+                        V_rest = V_xMM[1:]
+                        for idx_c, ph in zip(nz_idx, phase_x):
+                            V_MM.data += (2.0 * ph) * xp.asarray(V_rest[idx_c])
+            else:
+                V_MM.data.real[:] = V_MM.xp.asarray(data)
+                V_MM.data.imag[:] = 0.0
+            return V_MM
+        return Matrix(M, M, data=wfs.xp.asarray(data).copy(),
+                      dist=(wfs.band_comm, -1, 1), xp=wfs.xp)
 
     def _calculate_matrix_without_kinetic(self,
                                           wfs: LCAOWaveFunctions,
@@ -79,7 +235,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
         wfs.domain_comm.sum(H_MM.data, 0)
 
         if wfs.domain_comm.rank == 0:
-            if wfs.dtype == complex:
+            if np.issubdtype(wfs.dtype, np.complexfloating):
                 H_MM.add_hermitian_conjugate(scale=0.5)
             else:
                 H_MM.tril2full()
@@ -97,27 +253,46 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                 wfs, V_xMM, self.matcalc.dH_asii[:, s])
             for s, V_xMM in enumerate(self.matcalc.V_sxMM)]
 
-        V_sMM[0] += wfs.T_MM
-
-        # assert wfs.domain_comm.size == 1
-        assert wfs.band_comm.size == 1
+        V_sMM[0].data += wfs.T_MM.data
 
         for V_MM in V_sMM:
             wfs.domain_comm.sum(V_MM.data, 0)
 
             if wfs.domain_comm.rank == 0:
-                if wfs.dtype == complex:
+                if np.issubdtype(wfs.dtype, np.complexfloating):
                     V_MM.add_hermitian_conjugate(scale=0.5)
                 else:
                     V_MM.tril2full()
 
-        _, M = V_MM.shape
-        v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
-        H_sMsM = Matrix(2 * M, 2 * M, dtype=complex, dist=(wfs.band_comm,))
-        H_sMsM.data[:M, :M] = v_MM + z_MM
-        H_sMsM.data[:M, M:] = x_MM + 1j * y_MM
-        H_sMsM.data[M:, :M] = x_MM - 1j * y_MM
-        H_sMsM.data[M:, M:] = v_MM - z_MM
+        _, M = V_sMM[0].shape
+        if wfs.band_comm.size == 1:
+            v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
+            H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                            dist=(wfs.band_comm,), xp=wfs.xp)
+            H_sMsM.data[:M, :M] = v_MM + z_MM
+            H_sMsM.data[:M, M:] = x_MM - 1j * y_MM
+            H_sMsM.data[M:, :M] = x_MM + 1j * y_MM
+            H_sMsM.data[M:, M:] = v_MM - z_MM
+            return H_sMsM
+
+        v_MM, x_MM, y_MM, z_MM = (
+            V_MM.gather(broadcast=True).data for V_MM in V_sMM)
+        H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                        dist=(wfs.band_comm, wfs.band_comm.size, 1),
+                        xp=wfs.xp)
+        r1, r2 = H_sMsM.dist.my_row_range()
+        if r1 < M and r2 > 0:
+            a1 = max(r1, 0)
+            a2 = min(r2, M)
+            H_sMsM.data[a1 - r1:a2 - r1, :M] = v_MM[a1:a2] + z_MM[a1:a2]
+            H_sMsM.data[a1 - r1:a2 - r1, M:] = x_MM[a1:a2] - 1j * y_MM[a1:a2]
+        if r2 > M:
+            b1 = max(r1, M)
+            b2 = min(r2, 2 * M)
+            H_sMsM.data[b1 - r1:b2 - r1, :M] = (
+                x_MM[b1 - M:b2 - M] + 1j * y_MM[b1 - M:b2 - M])
+            H_sMsM.data[b1 - r1:b2 - r1, M:] = (
+                v_MM[b1 - M:b2 - M] - z_MM[b1 - M:b2 - M])
         return H_sMsM
 
 
@@ -129,7 +304,8 @@ class LCAOHamiltonian(Hamiltonian):
     def create_hamiltonian_matrix_calculator(self,
                                              potential
                                              ) -> HamiltonianMatrixCalculator:
-        V_sxMM = [self.basis.calculate_potential_matrices(vt_R.data)
+        V_sxMM = [self.basis.calculate_potential_matrices(vt_R.data,
+                                                          allow_sparse=True)
                   for vt_R in potential.vt_sR]
 
         dH_asii = potential.dH_asii
@@ -161,7 +337,8 @@ class LCAOKickHamiltonian(LCAOHamiltonian):
 
         self.nspins = ibzwfs.nspins
 
-        V_MM = self.basis.calculate_potential_matrices(vext_R.data)
+        V_MM = self.basis.calculate_potential_matrices(vext_R.data,
+                                                       allow_sparse=True)
 
         W_aL = pot_calc.ghat_aLr.integrate(vext_r)
 

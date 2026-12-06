@@ -60,6 +60,9 @@ PyObject* plane_wave_grid(PyObject *self, PyObject *args);
 PyObject* tci_overlap(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand_old(PyObject *self, PyObject *args);
+PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args);
+PyObject *pwlfc_add_sep_1(PyObject *self, PyObject *args);
+PyObject *pwlfc_integrate_sep_1(PyObject *self, PyObject *args);
 PyObject *pw_insert(PyObject *self, PyObject *args);
 PyObject *pw_precond(PyObject *self, PyObject *args);
 PyObject *fd_precond(PyObject *self, PyObject *args);
@@ -187,6 +190,9 @@ static PyMethodDef functions[] = {
     {"plane_wave_grid", plane_wave_grid, METH_VARARGS, 0},
     {"pwlfc_expand", pwlfc_expand, METH_VARARGS, 0},
     {"pwlfc_expand_old", pwlfc_expand_old, METH_VARARGS, 0},
+    {"pwlfc_expand_sep", pwlfc_expand_sep, METH_VARARGS, 0},
+    {"pwlfc_add_sep_1", pwlfc_add_sep_1, METH_VARARGS, 0},
+    {"pwlfc_integrate_sep_1", pwlfc_integrate_sep_1, METH_VARARGS, 0},
     {"pw_insert", pw_insert, METH_VARARGS, 0},
     {"pw_precond", pw_precond, METH_VARARGS, 0},
     {"fd_precond", fd_precond, METH_VARARGS, 0},

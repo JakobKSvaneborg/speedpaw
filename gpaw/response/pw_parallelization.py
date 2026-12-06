@@ -1,6 +1,12 @@
+from collections import OrderedDict
+
 import numpy as np
 
 from gpaw.blacs import BlacsDescriptor, BlacsGrid, Redistributor
+
+# Keep BLACS global column count well below int32 limits (2**31 - 1)
+# even when nG >= 46,341 (where nG**2 overflows signed 32-bit int).
+_MAX_BLACS_ELEMS = 2**26
 
 
 class Blocks1D:
@@ -132,6 +138,12 @@ class PlaneWaveBlockDistributor:
         self.world = world
         self.blockcomm = blockcomm
         self.intrablockcomm = intrablockcomm
+        self._bg1 = None
+        self._bg2 = None
+        self._redist_cache = OrderedDict()
+        self._freq_bg1 = None
+        self._freq_bg2 = None
+        self._freq_redist_cache = OrderedDict()
 
     @property
     def fully_block_distributed(self):
@@ -146,7 +158,7 @@ class PlaneWaveBlockDistributor:
 
         return blockdist
 
-    def _redistribute(self, in_wGG, nw):
+    def _redistribute(self, in_wGG, nw, to_freq=None):
         """Redistribute array.
 
         Switch between two kinds of parallel distributions:
@@ -166,19 +178,82 @@ class PlaneWaveBlockDistributor:
         nG = in_wGG.shape[2]
         mynG = (nG + comm.size - 1) // comm.size
 
-        bg1 = BlacsGrid(comm, comm.size, 1)
-        bg2 = BlacsGrid(comm, 1, comm.size)
-        md1 = BlacsDescriptor(bg1, nw, nG**2, mynw, nG**2)
-        md2 = BlacsDescriptor(bg2, nw, nG**2, nw, mynG * nG)
+        if to_freq is None:
+            to_freq = (len(in_wGG) == nw)
 
-        if len(in_wGG) == nw:
-            mdin = md2
-            mdout = md1
+        if nw == 0 or nG == 0:
+            if to_freq:
+                wblocks = Blocks1D(comm, nw)
+                return np.empty((wblocks.nlocal, nG, nG), dtype=in_wGG.dtype)
+            gblocks = Blocks1D(comm, nG)
+            return np.empty((nw, gblocks.nlocal, nG), dtype=in_wGG.dtype)
+
+        # Keep BLACS global column count well below int32 limits (2**31 - 1)
+        # even when nG >= 46,341 (where nG**2 overflows signed 32-bit int).
+        max_blacs_elems = _MAX_BLACS_ELEMS
+        if nG * nG > max_blacs_elems:
+            if self._bg1 is None:
+                self._bg1 = BlacsGrid(comm, comm.size, 1)
+                self._bg2 = BlacsGrid(comm, 1, comm.size)
+            if to_freq:
+                wa = min(comm.rank * mynw, nw)
+                wb = min(wa + mynw, nw)
+                outshape = (wb - wa, nG, nG)
+            else:
+                ga = min(comm.rank * mynG, nG)
+                gb = min(ga + mynG, nG)
+                outshape = (nw, gb - ga, nG)
+            out_wGG = np.empty(outshape, complex)
+            g2_chunk = max(1, min(nG, max_blacs_elems // max(1, nG)))
+            for c0 in range(0, nG, g2_chunk):
+                c1 = min(c0 + g2_chunk, nG)
+                cc = c1 - c0
+                ncols = nG * cc
+                key = (nw, nG, cc, to_freq)
+                cached = self._redist_cache.get(key)
+                if cached is None:
+                    md1 = BlacsDescriptor(
+                        self._bg1, nw, ncols, mynw, ncols)
+                    md2 = BlacsDescriptor(
+                        self._bg2, nw, ncols, nw, mynG * cc)
+                    mdin, mdout = (md2, md1) if to_freq else (md1, md2)
+                    r = Redistributor(comm, mdin, mdout)
+                    cached = (mdin, mdout, r)
+                    if len(self._redist_cache) >= 16:
+                        self._redist_cache.popitem(last=False)
+                    self._redist_cache[key] = cached
+                else:
+                    self._redist_cache.move_to_end(key)
+                    mdin, mdout, r = cached
+                assert mdout.shape[1] % cc == 0
+                in_sub = np.ascontiguousarray(
+                    in_wGG[:, :, c0:c1]).reshape(mdin.shape)
+                out_sub = np.empty(mdout.shape, complex)
+                r.redistribute(in_sub, out_sub)
+                out_wGG[:, :, c0:c1] = out_sub.reshape(
+                    (outshape[0], outshape[1], cc))
+            return out_wGG
+
+        key = (nw, nG, to_freq)
+        cached = self._redist_cache.get(key)
+        if cached is None:
+            if self._bg1 is None:
+                self._bg1 = BlacsGrid(comm, comm.size, 1)
+                self._bg2 = BlacsGrid(comm, 1, comm.size)
+            md1 = BlacsDescriptor(self._bg1, nw, nG**2, mynw, nG**2)
+            md2 = BlacsDescriptor(self._bg2, nw, nG**2, nw, mynG * nG)
+            if to_freq:
+                mdin, mdout = md2, md1
+            else:
+                mdin, mdout = md1, md2
+            r = Redistributor(comm, mdin, mdout)
+            cached = (mdin, mdout, r)
+            if len(self._redist_cache) >= 16:
+                self._redist_cache.popitem(last=False)
+            self._redist_cache[key] = cached
         else:
-            mdin = md1
-            mdout = md2
-
-        r = Redistributor(comm, mdin, mdout)
+            self._redist_cache.move_to_end(key)
+            mdin, mdout, r = cached
 
         # mdout.shape[1] is always divisible by nG because
         # every block starts at a multiple of nG, and the last block
@@ -218,16 +293,17 @@ class PlaneWaveBlockDistributor:
         # ZgG are complex frequency aliases for wGG and WgG respectively
         assert len(array.shape) == 3
         nG = array.shape[2]
-        if array.shape[1] < array.shape[2]:
-            # Looks like array is WgG/ZgG distributed
-            gblocks = Blocks1D(comm, nG)
-            assert array.shape == (nw, gblocks.nlocal, nG)
-            return distribution in ['WgG', 'ZgG']
-        else:
-            # Looks like array is wGG/zGG distributed
-            wblocks = Blocks1D(comm, nw)
-            assert array.shape == (wblocks.nlocal, nG, nG)
-            return distribution in ['wGG', 'zGG']
+        wblocks = Blocks1D(comm, nw)
+        gblocks = Blocks1D(comm, nG)
+        is_wGG = bool(
+            comm.min_scalar(int(array.shape == (wblocks.nlocal, nG, nG))))
+        is_WgG = bool(
+            comm.min_scalar(int(array.shape == (nw, gblocks.nlocal, nG))))
+        assert is_wGG or is_WgG, (
+            f'Unexpected array shape {array.shape} for nw={nw}, nG={nG}')
+        if distribution in ['WgG', 'ZgG']:
+            return is_WgG
+        return is_wGG
 
     def distribute_as(self, array, nw, distribution):
         """Redistribute array.
@@ -241,7 +317,8 @@ class PlaneWaveBlockDistributor:
             # If the array already has the requested distribution, do nothing
             return array
         else:
-            return self._redistribute(array, nw)
+            return self._redistribute(
+                array, nw, to_freq=(distribution in ['wGG', 'zGG']))
 
     def distribute_frequencies(self, in_wGG, nw):
         """Distribute frequencies to all cores."""
@@ -262,19 +339,65 @@ class PlaneWaveBlockDistributor:
         if self.blockcomm.size == 1:
             return in_wGG[wa:wb].copy()
 
+        max_blacs_elems = _MAX_BLACS_ELEMS
+        if nG * nG > max_blacs_elems:
+            if self._freq_bg1 is None:
+                if self.intrablockcomm.rank == 0:
+                    self._freq_bg1 = BlacsGrid(comm, 1, comm.size)
+                else:
+                    self._freq_bg1 = BlacsGrid(None, 1, 1)
+                self._freq_bg2 = BlacsGrid(world, world.size, 1)
+            out_wGG = np.empty((wb - wa, nG, nG), complex)
+            g2_chunk = max(1, min(nG, max_blacs_elems // max(1, nG)))
+            for c0 in range(0, nG, g2_chunk):
+                c1 = min(c0 + g2_chunk, nG)
+                cc = c1 - c0
+                ncols = nG * cc
+                key = (nw, nG, cc)
+                r = self._freq_redist_cache.get(key)
+                if r is None:
+                    md1 = BlacsDescriptor(
+                        self._freq_bg1, nw, ncols, nw, mynG * cc)
+                    md2 = BlacsDescriptor(
+                        self._freq_bg2, nw, ncols, mynw, ncols)
+                    r = Redistributor(world, md1, md2)
+                    if len(self._freq_redist_cache) >= 16:
+                        self._freq_redist_cache.popitem(last=False)
+                    self._freq_redist_cache[key] = r
+                else:
+                    self._freq_redist_cache.move_to_end(key)
+                if self.intrablockcomm.rank == 0:
+                    in_sub = np.ascontiguousarray(
+                        in_wGG[:, :, c0:c1]).reshape((nw, -1))
+                else:
+                    in_sub = np.zeros((0, 0), complex)
+                out_sub = np.empty((wb - wa, ncols), complex)
+                r.redistribute(in_sub, out_sub)
+                out_wGG[:, :, c0:c1] = out_sub.reshape((wb - wa, nG, cc))
+            return out_wGG
+
         if self.intrablockcomm.rank == 0:
-            bg1 = BlacsGrid(comm, 1, comm.size)
             in_wGG = in_wGG.reshape((nw, -1))
         else:
-            bg1 = BlacsGrid(None, 1, 1)
-            # bg1 = DryRunBlacsGrid(mpi.serial_comm, 1, 1)
             in_wGG = np.zeros((0, 0), complex)
-        md1 = BlacsDescriptor(bg1, nw, nG**2, nw, mynG * nG)
 
-        bg2 = BlacsGrid(world, world.size, 1)
-        md2 = BlacsDescriptor(bg2, nw, nG**2, mynw, nG**2)
-
-        r = Redistributor(world, md1, md2)
+        key = (nw, nG)
+        r = self._freq_redist_cache.get(key)
+        if r is None:
+            if self._freq_bg1 is None:
+                if self.intrablockcomm.rank == 0:
+                    self._freq_bg1 = BlacsGrid(comm, 1, comm.size)
+                else:
+                    self._freq_bg1 = BlacsGrid(None, 1, 1)
+                self._freq_bg2 = BlacsGrid(world, world.size, 1)
+            md1 = BlacsDescriptor(self._freq_bg1, nw, nG**2, nw, mynG * nG)
+            md2 = BlacsDescriptor(self._freq_bg2, nw, nG**2, mynw, nG**2)
+            r = Redistributor(world, md1, md2)
+            if len(self._freq_redist_cache) >= 16:
+                self._freq_redist_cache.popitem(last=False)
+            self._freq_redist_cache[key] = r
+        else:
+            self._freq_redist_cache.move_to_end(key)
         shape = (wb - wa, nG, nG)
         out_wGG = np.empty(shape, complex)
         r.redistribute(in_wGG, out_wGG.reshape((wb - wa, nG**2)))

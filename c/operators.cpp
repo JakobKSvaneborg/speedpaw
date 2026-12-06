@@ -33,6 +33,32 @@ PyObject* Operator_apply_gpu(OperatorObject *self, PyObject *args);
 
 #include <stdlib.h>
 
+void bmgs_fd_vt(const bmgsstencil* s, const double* a, const double* vt,
+                double* b);
+void bmgs_fd_vtz(const bmgsstencil* s, const double_complex* a, const double* vt,
+                 double_complex* b);
+
+static inline void eval_fd_stencil(const bmgsstencil* stencil,
+                                   const double* buf_m,
+                                   const double* vt,
+                                   double* out_m,
+                                   bool real)
+{
+  if (real) {
+    if (vt)
+      bmgs_fd_vt(stencil, buf_m, vt, out_m);
+    else
+      bmgs_fd(stencil, buf_m, out_m);
+  } else {
+    if (vt)
+      bmgs_fd_vtz(stencil, (const double_complex*)buf_m, vt,
+                  (double_complex*)out_m);
+    else
+      bmgs_fdz(stencil, (const double_complex*)buf_m,
+               (double_complex*)out_m);
+  }
+}
+
 static void Operator_dealloc(OperatorObject *self)
 {
 
@@ -42,7 +68,7 @@ static void Operator_dealloc(OperatorObject *self)
     bc_dealloc_gpu(0);
   }
 #endif
-  free(self->bc);
+  bc_free(self->bc);
   PyObject_DEL(self);
 }
 
@@ -59,17 +85,19 @@ static PyObject * Operator_relax(OperatorObject *self,
                         &nrelax, &w))
     return NULL;
 
-  const boundary_conditions* bc = self->bc;
+  boundary_conditions* bc = self->bc;
 
   double* fun = DOUBLEP(func);
   const double* src = DOUBLEP(source);
   const double_complex* ph;
 
   const int* size2 = bc->size2;
-  double* buf = GPAW_MALLOC(double, size2[0] * size2[1] * size2[2] *
-                            bc->ndouble);
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv);
+  size_t ng2 = (size_t)size2[0] * size2[1] * size2[2] * bc->ndouble;
+  double* buf = NULL;
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  bc_get_buffers(bc, 0, (size_t)bc->maxsend, (size_t)bc->maxrecv, ng2, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
 
   ph = 0;
 
@@ -85,9 +113,6 @@ static PyObject * Operator_relax(OperatorObject *self,
         }
       bmgs_relax(relax_method, &self->stencil, buf, fun, src, w);
     }
-  free(recvbuf);
-  free(sendbuf);
-  free(buf);
   Py_RETURN_NONE;
 }
 
@@ -95,23 +120,31 @@ static PyObject * Operator_relax(OperatorObject *self,
 // The actual computation routine for simple finite difference operation
 // Separating this routine helps using the same code in
 // C-preconditioner
-void apply_worker(OperatorObject *self, int chunksize, int start,
-		  int end, int thread_id, int nthreads,
-		  const double* in, double* out,
-		  bool real, const double_complex* ph)
+static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
+                              int end, int thread_id, int nthreads,
+                              const double* in, double* out,
+                              bool real, const double_complex* ph,
+                              const double* vt)
 {
+  if (start >= end)
+    return;
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
-  int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-  int ng2 = bc->ndouble * size2[0] * size2[1] * size2[2];
+  ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+  ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
   MPI_Request recvreq[2];
   MPI_Request sendreq[2];
 
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend * chunksize);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv * chunksize);
-  double* buf = GPAW_MALLOC(double, ng2 * chunksize);
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  double* buf = NULL;
+  bc_get_buffers(bc, thread_id,
+                 (size_t)bc->maxsend * chunksize,
+                 (size_t)bc->maxrecv * chunksize,
+                 (size_t)ng2 * chunksize, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
 
   const double* my_in;
   double* my_out;
@@ -120,8 +153,8 @@ void apply_worker(OperatorObject *self, int chunksize, int start,
     {
       if (n + chunksize >= end && chunksize > 1)
         chunksize = end - n;
-      my_in = in + n * ng;
-      my_out = out + n * ng;
+      my_in = in + (ptrdiff_t)n * ng;
+      my_out = out + (ptrdiff_t)n * ng;
       for (int i = 0; i < 3; i++)
         {
           bc_unpack1(bc, my_in, buf, i,
@@ -131,57 +164,67 @@ void apply_worker(OperatorObject *self, int chunksize, int start,
           bc_unpack2(bc, buf, i, recvreq, sendreq, recvbuf, chunksize);
         }
       for (int m = 0; m < chunksize; m++)
-        if (real)
-          bmgs_fd(&self->stencil, buf + m * ng2, my_out + m * ng);
-        else
-          bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2),
-                                         (double_complex*) (my_out + m * ng));
+        eval_fd_stencil(&self->stencil, buf + (ptrdiff_t)m * ng2, vt,
+                        my_out + (ptrdiff_t)m * ng, real);
     }
-  free(buf);
-  free(recvbuf);
-  free(sendbuf);
+}
 
+void apply_worker(OperatorObject *self, int chunksize, int start,
+                  int end, int thread_id, int nthreads,
+                  const double* in, double* out,
+                  bool real, const double_complex* ph)
+{
+  apply_worker_impl(self, chunksize, start, end, thread_id, nthreads,
+                    in, out, real, ph, NULL);
 }
 
 // Double buffering async worker for central difference stencils
 // based on original code by Mads R. B. Kristensen - madsbk@diku.dk
-void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
-      int start, int end, int thread_id, int nthreads,
-		  const double* in, double* out,
-		  bool real, const double_complex* ph)
+static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunkinc,
+                                  int start, int end, int thread_id, int nthreads,
+                                  const double* in, double* out,
+                                  bool real, const double_complex* ph,
+                                  const double* vt)
 {
   if (start >= end)
     return;
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
-  int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-  int ng2 = bc->ndouble * size2[0] * size2[1] * size2[2];
+  ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+  ptrdiff_t ng2 = (ptrdiff_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
   MPI_Request recvreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
   MPI_Request sendreq[2 * GPAW_ASYNC3 * GPAW_ASYNC2];
 
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend * chunksize
-                                * GPAW_ASYNC3 * GPAW_ASYNC2);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv * chunksize
-                                * GPAW_ASYNC3 * GPAW_ASYNC2);
-  double* buf = GPAW_MALLOC(double, ng2 * chunksize * GPAW_ASYNC2);
-
   if ((end - start) < chunksize)
     chunksize = end - start;
+
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  double* buf = NULL;
+  bc_get_buffers(bc, thread_id,
+                 (size_t)bc->maxsend * chunksize * GPAW_ASYNC3 * GPAW_ASYNC2,
+                 (size_t)bc->maxrecv * chunksize * GPAW_ASYNC3 * GPAW_ASYNC2,
+                 (size_t)ng2 * chunksize * GPAW_ASYNC2, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
 
   int chunk = chunkinc;
   if (chunk > chunksize)
     chunk = chunksize;
 
+  const ptrdiff_t cs_ng2 = ng2 * (ptrdiff_t)chunksize;
+  const ptrdiff_t cs_maxrecv = bc->maxrecv * (ptrdiff_t)chunksize;
+  const ptrdiff_t cs_maxsend = bc->maxsend * (ptrdiff_t)chunksize;
+
   int odd = 0;
-  const double* my_in = in + start * ng;
+  const double* my_in = in + (ptrdiff_t)start * ng;
   double* my_out;
   for (int i = 0; i < 3; i++)
-    bc_unpack1(bc, my_in, buf + odd * ng2 * chunksize, i,
+    bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
                recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-               recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2,
-               sendbuf + odd * bc->maxsend * chunksize + i * bc->maxsend * chunksize * GPAW_ASYNC2,
+               recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+               sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
                ph + 2 * i, thread_id, chunk);
   odd = odd ^ 1;
   int last_chunk = chunk;
@@ -193,53 +236,42 @@ void apply_worker_cfd(OperatorObject *self, int chunksize, int chunkinc,
 
       if (n + last_chunk >= end && last_chunk > 1)
         last_chunk = end - n;
-      my_in = in + n * ng;
-      my_out = out + (n-chunk) * ng;
+      my_in = in + (ptrdiff_t)n * ng;
+      my_out = out + (ptrdiff_t)(n - chunk) * ng;
       for (int i = 0; i < 3; i++)
         {
-          bc_unpack1(bc, my_in, buf + odd * ng2 * chunksize, i,
+          bc_unpack1(bc, my_in, buf + (ptrdiff_t)odd * cs_ng2, i,
                      recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-                     recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2,
-                     sendbuf + odd * bc->maxsend * chunksize + i * bc->maxsend * chunksize * GPAW_ASYNC2,
+                     recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2,
+                     sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
                      ph + 2 * i, thread_id, last_chunk);
         }
       odd = odd ^ 1;
       for (int i = 0; i < 3; i++)
         {
-          bc_unpack2(bc, buf + odd * ng2 * chunksize, i,
+          bc_unpack2(bc, buf + (ptrdiff_t)odd * cs_ng2, i,
                      recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-                     recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2, chunk);
+                     recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, chunk);
         }
       for (int m = 0; m < chunk; m++)
-        if (real)
-          bmgs_fd(&self->stencil, buf + m * ng2 + odd * ng2 * chunksize,
-                                        my_out + m * ng);
-        else
-          bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2 + odd * ng2 * chunksize),
-                                         (double_complex*) (my_out + m * ng));
+        eval_fd_stencil(&self->stencil,
+                        buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+                        vt, my_out + (ptrdiff_t)m * ng, real);
       chunk = last_chunk;
     }
 
   odd = odd ^ 1;
-  my_out = out + (end-last_chunk) * ng;
+  my_out = out + (ptrdiff_t)(end - last_chunk) * ng;
   for (int i = 0; i < 3; i++)
     {
-      bc_unpack2(bc, buf + odd * ng2 * chunksize, i,
+      bc_unpack2(bc, buf + (ptrdiff_t)odd * cs_ng2, i,
                  recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
-                 recvbuf + odd * bc->maxrecv * chunksize + i * bc->maxrecv * chunksize * GPAW_ASYNC2, last_chunk);
+                 recvbuf + (ptrdiff_t)odd * cs_maxrecv + (ptrdiff_t)i * cs_maxrecv * GPAW_ASYNC2, last_chunk);
     }
   for (int m = 0; m < last_chunk; m++)
-    if (real)
-      bmgs_fd(&self->stencil, buf + m * ng2 + odd * ng2 * chunksize,
-                                    my_out + m * ng);
-    else
-      bmgs_fdz(&self->stencil, (const double_complex*) (buf + m * ng2 + odd * ng2 * chunksize),
-                                     (double_complex*) (my_out + m * ng));
-
-  free(buf);
-  free(recvbuf);
-  free(sendbuf);
-
+    eval_fd_stencil(&self->stencil,
+                    buf + (ptrdiff_t)m * ng2 + (ptrdiff_t)odd * cs_ng2,
+                    vt, my_out + (ptrdiff_t)m * ng, real);
 }
 
 static PyObject * Operator_apply(OperatorObject *self,
@@ -247,44 +279,124 @@ static PyObject * Operator_apply(OperatorObject *self,
 {
   PyArrayObject* input;
   PyArrayObject* output;
-  PyArrayObject* phases = 0;
-  if (!PyArg_ParseTuple(args, "OO|O", &input, &output, &phases))
+  PyObject* phases_obj = Py_None;
+  PyObject* vt_obj = Py_None;
+  if (!PyArg_ParseTuple(args, "OO|OO", &input, &output, &phases_obj, &vt_obj))
     return NULL;
 
-  int nin = 1;
-  if (PyArray_NDIM(input) == 4)
-    nin = PyArray_DIMS(input)[0];
+  if (!PyArray_Check((PyObject*)input) || !PyArray_Check((PyObject*)output)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input and output must be numpy arrays.");
+    return NULL;
+  }
 
   boundary_conditions* bc = self->bc;
+  const int expected_type = (bc->ndouble == 1) ? NPY_DOUBLE : NPY_CDOUBLE;
+
+  if (!PyArray_ISCARRAY_RO(input) || !PyArray_ISCARRAY(output)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input and output must be contiguous arrays.");
+    return NULL;
+  }
+  if (PyArray_TYPE(input) != expected_type ||
+      PyArray_TYPE(output) != expected_type) {
+    PyErr_SetString(PyExc_TypeError,
+                    "input/output dtype does not match operator precision.");
+    return NULL;
+  }
+
+  const int ndim = PyArray_NDIM(input);
+  if ((ndim != 3 && ndim != 4) || PyArray_NDIM(output) != ndim) {
+    PyErr_SetString(PyExc_ValueError,
+                    "input and output must be matching 3D or 4D arrays.");
+    return NULL;
+  }
+  for (int d = 0; d < ndim; d++) {
+    if (PyArray_DIM(input, d) != PyArray_DIM(output, d)) {
+      PyErr_SetString(PyExc_ValueError,
+                      "input and output shapes do not match.");
+      return NULL;
+    }
+  }
+  const int g_off = ndim - 3;
+  if (PyArray_DIM(input, g_off + 0) != bc->size1[0] ||
+      PyArray_DIM(input, g_off + 1) != bc->size1[1] ||
+      PyArray_DIM(input, g_off + 2) != bc->size1[2]) {
+    PyErr_SetString(PyExc_ValueError,
+                    "input/output grid shape does not match operator grid.");
+    return NULL;
+  }
+
+  int nin = (ndim == 4) ? (int)PyArray_DIM(input, 0) : 1;
+  bool real = (bc->ndouble == 1);
 
   const double* in = DOUBLEP(input);
   double* out = DOUBLEP(output);
   const double_complex* ph;
 
-  bool real = (PyArray_DESCR(input)->type_num == NPY_DOUBLE);
-
   if (real)
     ph = 0;
-  else
-    ph = COMPLEXP(phases);
-
-  int chunksize = 1;
-  if (getenv("GPAW_MPI_OPTIMAL_MSG_SIZE") != NULL)
-    {
-      int opt_msg_size = atoi(getenv("GPAW_MPI_OPTIMAL_MSG_SIZE"));
-      if (bc->maxsend > 0 )
-          chunksize = opt_msg_size * 1024 / (bc->maxsend / 2 * (2 - (int)real) *
-                                             sizeof(double));
-      chunksize = (chunksize > 0) ? chunksize : 1;
-      chunksize = (chunksize < nin) ? chunksize : nin;
+  else {
+    if (phases_obj == NULL || phases_obj == Py_None ||
+        !PyArray_Check(phases_obj)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "phases must be a numpy array for complex inputs.");
+      return NULL;
     }
+    PyArrayObject* ph_arr = (PyArrayObject*)phases_obj;
+    if (PyArray_TYPE(ph_arr) != NPY_CDOUBLE ||
+        !PyArray_ISCARRAY_RO(ph_arr) ||
+        PyArray_SIZE(ph_arr) != 6) {
+      PyErr_SetString(PyExc_ValueError,
+                      "phases must be a contiguous complex128 array of size 6.");
+      return NULL;
+    }
+    ph = COMPLEXP(ph_arr);
+  }
+
+  const double* vt = NULL;
+  if (vt_obj != NULL && vt_obj != Py_None) {
+    if (!PyArray_Check(vt_obj)) {
+      PyErr_SetString(PyExc_TypeError, "vt must be a numpy array.");
+      return NULL;
+    }
+    PyArrayObject* vt_arr = (PyArrayObject*)vt_obj;
+    const npy_intp expected =
+        (npy_intp)bc->size1[0] * bc->size1[1] * bc->size1[2];
+    if (PyArray_DESCR(vt_arr)->type_num != NPY_DOUBLE ||
+        !PyArray_IS_C_CONTIGUOUS(vt_arr) ||
+        PyArray_SIZE(vt_arr) != expected) {
+      PyErr_SetString(PyExc_ValueError,
+                      "vt must be a contiguous float64 grid array.");
+      return NULL;
+    }
+    vt = DOUBLEP(vt_arr);
+  }
+
+  if (nin <= 0)
+    Py_RETURN_NONE;
+
+  // Chunk size must depend only on domain-invariant inputs so all MPI domain
+  // ranks agree on message sizes and tag counts.
+#ifdef GPAW_ASYNC
+  const size_t buf_mult = (bc->cfd == 0) ? 1 : (size_t)GPAW_ASYNC2;
+#else
+  const size_t buf_mult = 1;
+#endif
+  constexpr size_t MAX_BYTES_PER_THREAD = 64ULL * 1024ULL * 1024ULL;
+  int chunksize = bc_compute_chunksize(bc, nin, real, buf_mult,
+                                       MAX_BYTES_PER_THREAD);
 
   int chunkinc = chunksize;
   if (getenv("GPAW_CHUNK_INC") != NULL)
     chunkinc = atoi(getenv("GPAW_CHUNK_INC"));
+  if (chunkinc < 1)
+    chunkinc = 1;
 
 #ifdef _OPENMP
-  #pragma omp parallel
+  int max_threads = omp_get_max_threads();
+  int safe_threads = bc_safe_threads(bc, max_threads);
+  #pragma omp parallel num_threads(safe_threads)
 #endif
 {
   int thread_id = 0;
@@ -302,14 +414,13 @@ static PyObject * Operator_apply(OperatorObject *self,
   if (bc->cfd == 0)
 #endif
     {
-      apply_worker(self, chunksize, start, end, thread_id, nthreads,
-	       in, out, real, ph);
+      apply_worker_impl(self, chunksize, start, end, thread_id, nthreads,
+                        in, out, real, ph, vt);
     }
   else
     {
-
-      apply_worker_cfd(self, chunksize, chunkinc, start, end, thread_id, nthreads,
-	      in, out, real, ph);
+      apply_worker_cfd_impl(self, chunksize, chunkinc, start, end,
+                            thread_id, nthreads, in, out, real, ph, vt);
     }
 }
   Py_RETURN_NONE;

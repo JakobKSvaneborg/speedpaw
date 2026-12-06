@@ -29,6 +29,8 @@ typedef struct
 #endif
 } TransformerObject;
 
+extern PyTypeObject TransformerType;
+
 #ifdef GPAW_GPU
 void transformer_init_gpu(TransformerObject *self);
 void transformer_dealloc_gpu(int force);

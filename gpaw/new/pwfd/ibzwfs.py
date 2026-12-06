@@ -1,3 +1,6 @@
+from collections import OrderedDict
+from functools import partial
+
 from gpaw.new.ibzwfs import IBZWaveFunctions
 from gpaw.new.pwfd.move_wfs import move_wave_functions
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
@@ -6,7 +9,11 @@ from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
 class PWFDIBZWaveFunctions(IBZWaveFunctions[PWFDWaveFunctions]):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.move_wave_functions = move_wave_functions
+        self._phit_cache: OrderedDict = OrderedDict()
+        self.move_wave_functions = partial(
+            move_wave_functions,
+            phit_cache=self._phit_cache,
+            phit_cache_maxsize=max(8, len(self._wfs_u)))
 
         # Allow sharing of PAW-projectors between spin up and down:
         if self.nspins == 2:

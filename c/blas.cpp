@@ -66,11 +66,45 @@ PyObject* mmm(PyObject *self, PyObject *args)
                           &alpha, &M1, &trans1, &M2, &trans2, &beta, &M3))
         return NULL;
 
+    if (!PyArray_Check(M1) || !PyArray_Check(M2) || !PyArray_Check(M3)) {
+        PyErr_SetString(PyExc_TypeError, "mmm arguments must be NumPy arrays.");
+        return NULL;
+    }
+    if (PyArray_NDIM(M1) != 2 || PyArray_NDIM(M2) != 2 ||
+        PyArray_NDIM(M3) != 2) {
+        PyErr_SetString(PyExc_ValueError, "mmm requires 2D arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(M3)) {
+        PyErr_SetString(PyExc_ValueError, "mmm output array M3 is read-only.");
+        return NULL;
+    }
+
+    int t1 = PyArray_TYPE(M1);
+    int t2 = PyArray_TYPE(M2);
+    int t3 = PyArray_TYPE(M3);
+    if (t1 != t2 || t1 != t3 || (t1 != NPY_DOUBLE && t1 != NPY_CDOUBLE)) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "mmm requires matching float64 or complex128 array dtypes.");
+        return NULL;
+    }
+
     double* a = (double*) PyArray_DATA(M2);
     double* b = (double*) PyArray_DATA(M1);
     double* c = (double*) PyArray_DATA(M3);
 
     int bytes = PyArray_ITEMSIZE(M3);
+    if ((PyArray_DIM(M1, 0) > 0 && PyArray_DIM(M1, 1) > 1 &&
+         PyArray_STRIDE(M1, 1) != bytes) ||
+        (PyArray_DIM(M2, 0) > 0 && PyArray_DIM(M2, 1) > 1 &&
+         PyArray_STRIDE(M2, 1) != bytes) ||
+        (PyArray_DIM(M3, 0) > 0 && PyArray_DIM(M3, 1) > 1 &&
+         PyArray_STRIDE(M3, 1) != bytes)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "mmm requires C-contiguous inner dimensions.");
+        return NULL;
+    }
 
     int m = PyArray_DIM(M3, 1);
     int n = PyArray_DIM(M3, 0);
@@ -79,20 +113,36 @@ PyObject* mmm(PyObject *self, PyObject *args)
     int ldc = MAX(MAX(1, m), PyArray_STRIDE(M3, 0) / bytes);
 
     int k;
-
+    int m2_other;
     if (*trans2 == 'N' || *trans2 == 'n') {
         k = PyArray_DIM(M2, 0);
+        m2_other = PyArray_DIM(M2, 1);
         lda = MAX(MAX(1, m), lda);
     }
     else {
         k = PyArray_DIM(M2, 1);
+        m2_other = PyArray_DIM(M2, 0);
         lda = MAX(MAX(1, k), lda);
     }
 
-    if (*trans1 == 'N' || *trans1 == 'n')
+    int k1, n1;
+    if (*trans1 == 'N' || *trans1 == 'n') {
+        n1 = PyArray_DIM(M1, 0);
+        k1 = PyArray_DIM(M1, 1);
         ldb = MAX(MAX(1, k), ldb);
-    else
+    }
+    else {
+        k1 = PyArray_DIM(M1, 0);
+        n1 = PyArray_DIM(M1, 1);
         ldb = MAX(MAX(1, n), ldb);
+    }
+
+    if (m != m2_other || k != k1 || n != n1) {
+        PyErr_SetString(PyExc_ValueError, "mmm matrix dimension mismatch.");
+        return NULL;
+    }
+    if (m == 0 || n == 0)
+        Py_RETURN_NONE;
 
     if (bytes == 8)
         dgemm_(trans2, trans1, &m, &n, &k,

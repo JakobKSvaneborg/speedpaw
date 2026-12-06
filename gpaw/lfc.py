@@ -1,4 +1,5 @@
 from math import pi
+import numbers
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -146,12 +147,13 @@ class Sphere:
             I_M[M:M + len(I_m)] += I_m * dv
 
         requests = []
+        tag = a & 0x7fff
         if len(self.ranks) > 0:
             I_rM = np.empty((len(self.ranks), self.Mmax))
             for r, J_M in zip(self.ranks, I_rM):
-                requests.append(comm.receive(J_M, r, a, False))
+                requests.append(comm.receive(J_M, r, tag, False))
         if self.rank != comm.rank:
-            requests.append(comm.send(I_M, self.rank, a, False))
+            requests.append(comm.send(I_M, self.rank, tag, False))
 
         yield None
 
@@ -162,9 +164,9 @@ class Sphere:
         if len(self.ranks) > 0:
             I_M += I_rM.sum(axis=0)
             for r in self.ranks:
-                requests.append(comm.send(I_M, r, a, False))
+                requests.append(comm.send(I_M, r, tag, False))
         if self.rank != comm.rank:
-            requests.append(comm.receive(I_M, self.rank, a, False))
+            requests.append(comm.receive(I_M, self.rank, tag, False))
 
         yield None
 
@@ -236,7 +238,12 @@ class LocalizedFunctionsCollection(BaseLFC):
         self.kd = kd
         self.sphere_a = [Sphere(spline_j) for spline_j in spline_aj]
         self.cut = cut
-        self.dtype = dtype
+        if np.issubdtype(dtype, np.floating):
+            self.dtype = float
+        elif np.issubdtype(dtype, np.complexfloating):
+            self.dtype = complex
+        else:
+            self.dtype = dtype
         self.Mmax = None
         self.xp = xp
 
@@ -461,13 +468,14 @@ class LocalizedFunctionsCollection(BaseLFC):
             c_xi = c_axi.get(a)
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if c_xi is None:
                 c_xi = self.xp.empty(xshape + (sphere.Mmax,), dtype)
                 b_axi[a] = c_xi
-                requests.append(comm.receive(c_xi, sphere.rank, a, False))
+                requests.append(comm.receive(c_xi, sphere.rank, tag, False))
             else:
                 for r in sphere.ranks:
-                    requests.append(comm.send(c_xi.copy(), r, a, False))
+                    requests.append(comm.send(c_xi.copy(), r, tag, False))
 
             M1 = M2
 
@@ -622,11 +630,12 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_xi = c_xM[..., M1:M2].copy()
                 b_axi[a] = c_xi
                 srequests.append(comm.send(c_xi,
-                                           sphere.rank, a, False))
+                                           sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_rxi = self.xp.empty(
@@ -634,7 +643,7 @@ class LocalizedFunctionsCollection(BaseLFC):
                         dtype)
                     c_arxi[a] = c_rxi
                     for r, b_xi in zip(sphere.ranks, c_rxi):
-                        rrequests.append(comm.receive(b_xi, r, a, False))
+                        rrequests.append(comm.receive(b_xi, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -689,12 +698,16 @@ class LocalizedFunctionsCollection(BaseLFC):
             # assert q == -1
             assert a_xG.ndim == 3
             assert a_xG.dtype == float
-            self._normalized_derivative(a_xG, c_axiv)
+            a_cpu = (a_xG if self.xp is np
+                     else np.ascontiguousarray(as_np(a_xG)))
+            self._normalized_derivative(a_cpu, c_axiv)
             return
 
         dtype = a_xG.dtype
+        a_xG_cpu = (a_xG if self.xp is np
+                    else np.ascontiguousarray(as_np(a_xG)))
 
-        xshape = a_xG.shape[:-3]
+        xshape = a_xG_cpu.shape[:-3]
         c_xMv = np.zeros(xshape + (self.Mmax, 3), dtype)
         cspline_M = []
         for a in self.atom_indices:
@@ -703,7 +716,7 @@ class LocalizedFunctionsCollection(BaseLFC):
                 cspline_M.extend([spline.spline] * nm)
 
         gd = self.gd
-        self.lfc.derivative(a_xG, c_xMv, np.ascontiguousarray(gd.h_cv),
+        self.lfc.derivative(a_xG_cpu, c_xMv, np.ascontiguousarray(gd.h_cv),
                             gd.n_c, cspline_M,
                             gd.beg_c, self.pos_Wv, q)
 
@@ -717,18 +730,19 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_xiv = c_xMv[..., M1:M2, :].copy()
                 b_axiv[a] = c_xiv
                 srequests.append(comm.send(c_xiv,
-                                           sphere.rank, a, False))
+                                           sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_rxiv = np.empty(sphere.ranks.shape + xshape +
                                       (M2 - M1, 3), dtype)
                     c_arxiv[a] = c_rxiv
                     for r, b_xiv in zip(sphere.ranks, c_rxiv):
-                        rrequests.append(comm.receive(b_xiv, r, a, False))
+                        rrequests.append(comm.receive(b_xiv, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -741,9 +755,10 @@ class LocalizedFunctionsCollection(BaseLFC):
             M2 = M1 + sphere.Mmax
             if c_xiv is not None:
                 if len(sphere.ranks) > 0:
-                    c_xiv[:] = c_xMv[..., M1:M2, :] + c_arxiv[a].sum(axis=0)
+                    val = c_xMv[..., M1:M2, :] + c_arxiv[a].sum(axis=0)
                 else:
-                    c_xiv[:] = c_xMv[..., M1:M2, :]
+                    val = c_xMv[..., M1:M2, :]
+                c_xiv[:] = val if self.xp is np else as_xp(val, self.xp)
             M1 = M2
 
         for request in srequests:
@@ -806,7 +821,8 @@ class LocalizedFunctionsCollection(BaseLFC):
                 nm = 2 * spline.get_angular_momentum_number() + 1
                 cspline_M.extend([spline.spline] * nm)
         gd = self.gd
-        self.lfc.normalized_derivative(a_G, c_Mv,
+        a_cpu = a_G if self.xp is np else np.ascontiguousarray(as_np(a_G))
+        self.lfc.normalized_derivative(a_cpu, c_Mv,
                                        np.ascontiguousarray(gd.h_cv), gd.n_c,
                                        cspline_M,
                                        gd.beg_c, self.pos_Wv)
@@ -821,16 +837,17 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_iv = c_Mv[M1:M2].copy()
                 b_aiv[a] = c_iv
-                srequests.append(comm.send(c_iv, sphere.rank, a, False))
+                srequests.append(comm.send(c_iv, sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_riv = np.empty((len(sphere.ranks), M2 - M1, 7))
                     c_ariv[a] = c_riv
                     for r, b_iv in zip(sphere.ranks, c_riv):
-                        rrequests.append(comm.receive(b_iv, r, a, False))
+                        rrequests.append(comm.receive(b_iv, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -851,12 +868,14 @@ class LocalizedFunctionsCollection(BaseLFC):
                     c_Lv = c_Mv[M1:M2, :3]
                     b_Lv = c_Mv[M1:M2, 3:6]
                     A0 = c_Mv[M1, 6]
-                    c_iv[0, :] = (I / I0 * c_Lv[0] -
-                                  I / I0**2 * b_Lv[0] * A0)
-                    c_iv[1:, :] = (c_Lv[1:] -
-                                   np.outer(I_L[1:] / I0, c_Lv[0]) -
-                                   A0 / I0 * b_Lv[1:] +
-                                   A0 / I0**2 * np.outer(I_L[1:], b_Lv[0]))
+                    val = np.empty((M2 - M1, 3), dtype=c_iv.dtype)
+                    val[0, :] = (I / I0 * c_Lv[0] -
+                                 I / I0**2 * b_Lv[0] * A0)
+                    val[1:, :] = (c_Lv[1:] -
+                                  np.outer(I_L[1:] / I0, c_Lv[0]) -
+                                  A0 / I0 * b_Lv[1:] +
+                                  A0 / I0**2 * np.outer(I_L[1:], b_Lv[0]))
+                    c_iv[:] = val if self.xp is np else as_xp(val, self.xp)
                 else:
                     c_iv[:] = 0.0
 
@@ -919,16 +938,17 @@ class LocalizedFunctionsCollection(BaseLFC):
         for a in self.atom_indices:
             sphere = self.sphere_a[a]
             M2 = M1 + sphere.Mmax
+            tag = a & 0x7fff
             if sphere.rank != rank:
                 c_vv = c_Mvv[M1:M2].copy()
                 b_avv[a] = c_vv
-                srequests.append(comm.send(c_vv, sphere.rank, a, False))
+                srequests.append(comm.send(c_vv, sphere.rank, tag, False))
             else:
                 if len(sphere.ranks) > 0:
                     c_rvv = np.empty(sphere.ranks.shape + (3, 3), dtype)
                     c_arvv[a] = c_rvv
                     for r, b_vv in zip(sphere.ranks, c_rvv):
-                        rrequests.append(comm.receive(b_vv, r, a, False))
+                        rrequests.append(comm.receive(b_vv, r, tag, False))
             M1 = M2
 
         for request in rrequests:
@@ -972,6 +992,132 @@ class LocalizedFunctionsCollection(BaseLFC):
         return self.sphere_a[a].get_function_count()
 
 
+_MAX_DENSE_VXMM_BYTES = 128 * 1024 * 1024
+
+
+def _coalesce_mask_slices(
+        mask_1d: np.ndarray
+) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
+    idx = np.flatnonzero(mask_1d)
+    n = len(idx)
+    if n == 0:
+        return np.empty(0, dtype=np.intc), []
+    breaks = np.flatnonzero(np.diff(idx) > 1)
+    starts = np.concatenate(([0], breaks + 1))
+    ends = np.concatenate((breaks + 1, [n]))
+    slices = [(int(idx[s]), int(idx[e - 1]) + 1, int(s), int(e))
+              for s, e in zip(starts, ends)]
+    return idx.astype(np.intc), slices
+
+
+class SparseDisplacedPotentialMatrices:
+    """Memory-bounded potential matrix storage for displaced periodic images.
+
+    Stores ``V_0`` (``x = 0``) densely of shape ``(Mloc, Mmax)`` and each
+    active ``x > 0`` slice compressed to only its active ``(rows_x, cols_x)``
+    submatrix.
+    """
+
+    def __init__(self,
+                 V_0: np.ndarray,
+                 V_sub: list[np.ndarray | None],
+                 row_slices_x: list[list[tuple[int, int, int, int]]],
+                 col_slices_x: list[list[tuple[int, int, int, int]]],
+                 sdisp_xc: np.ndarray,
+                 Mloc: int,
+                 Mmax: int,
+                 xp=np):
+        self.V_0 = V_0
+        self.V_sub = V_sub
+        self.row_slices_x = row_slices_x
+        self.col_slices_x = col_slices_x
+        self.sdisp_xc = sdisp_xc
+        self.Mloc = Mloc
+        self.Mmax = Mmax
+        self.xp = xp
+        self.shape = (len(sdisp_xc), Mloc, Mmax)
+        self.dtype = V_0.dtype
+
+    def __len__(self) -> int:
+        return len(self.sdisp_xc)
+
+    def __getitem__(self, x):
+        if isinstance(x, slice):
+            start, stop, step = x.indices(len(self.sdisp_xc))
+            indices = range(start, stop, step)
+            if not indices:
+                out = np.empty((0, self.Mloc, self.Mmax), dtype=self.dtype)
+            else:
+                out = np.stack([self._get_single(i) for i in indices], axis=0)
+            return out if self.xp is np else self.xp.asarray(out)
+        if isinstance(x, numbers.Integral):
+            out = self._get_single(int(x))
+            return out if self.xp is np else self.xp.asarray(out)
+        raise TypeError(f'Unsupported index type: {type(x)!r}')
+
+    def _get_single(self, x: int) -> np.ndarray:
+        nx = len(self.sdisp_xc)
+        if x < 0:
+            x += nx
+        if x < 0 or x >= nx:
+            raise IndexError(f'index {x} out of range for length {nx}')
+        if x == 0:
+            return self.V_0
+        out = np.zeros((self.Mloc, self.Mmax), dtype=self.dtype)
+        V_sub = self.V_sub[x]
+        if V_sub is not None and V_sub.size > 0:
+            for r0, r1, ri0, ri1 in self.row_slices_x[x]:
+                dst_r = out[r0:r1]
+                src_r = V_sub[ri0:ri1]
+                for c0, c1, ci0, ci1 in self.col_slices_x[x]:
+                    dst_r[:, c0:c1] = src_r[:, ci0:ci1]
+        return out
+
+    def to_dense(self):
+        out = np.zeros(self.shape, dtype=self.dtype)
+        out[0] = self.V_0
+        for x in range(1, len(self.sdisp_xc)):
+            if self.V_sub[x] is not None and self.V_sub[x].size > 0:
+                out[x] = self._get_single(x)
+        return out if self.xp is np else self.xp.asarray(out)
+
+    def _accumulate_kpt_cpu(self, kpt_c: np.ndarray,
+                            out_MM_data: np.ndarray) -> None:
+        out_MM_data.real[:] = self.V_0
+        out_MM_data.imag[:] = 0.0
+        if len(self.sdisp_xc) <= 1:
+            return
+        phase_x = np.exp(-2j * np.pi * (self.sdisp_xc[1:] @ kpt_c))
+        for x in range(1, len(self.sdisp_xc)):
+            V_sub = self.V_sub[x]
+            if V_sub is None or V_sub.size == 0:
+                continue
+            ph = 2.0 * phase_x[x - 1]
+            r_slices = self.row_slices_x[x]
+            c_slices = self.col_slices_x[x]
+            if len(r_slices) == 1 and len(c_slices) == 1:
+                r0, r1, ri0, ri1 = r_slices[0]
+                c0, c1, ci0, ci1 = c_slices[0]
+                out_MM_data[r0:r1, c0:c1] += ph * V_sub[ri0:ri1, ci0:ci1]
+            else:
+                scaled = ph * V_sub
+                for r0, r1, ri0, ri1 in r_slices:
+                    dst_r = out_MM_data[r0:r1]
+                    src_r = scaled[ri0:ri1]
+                    for c0, c1, ci0, ci1 in c_slices:
+                        dst_r[:, c0:c1] += src_r[:, ci0:ci1]
+
+    def accumulate_kpt(self, kpt_c: np.ndarray, out_MM_data) -> None:
+        if self.Mloc == 0 or self.Mmax == 0:
+            return
+        if self.xp is np:
+            self._accumulate_kpt_cpu(kpt_c, out_MM_data)
+        else:
+            tmp_MM = np.empty((self.Mloc, self.Mmax), dtype=complex)
+            self._accumulate_kpt_cpu(kpt_c, tmp_MM)
+            out_MM_data[:] = self.xp.asarray(tmp_MM)
+
+
 class BasisFunctions(LocalizedFunctionsCollection):
     def __init__(self,
                  gd: GridDescriptor,
@@ -985,18 +1131,32 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self.Mstop = None
         self.grid: UGDesc
         self.kpt_band_comm: MPIComm
+        self._x_sparse_cache: dict = {}
 
     @trace
     def set_positions(self, spos_ac):
         super().set_positions(spos_ac)
         self.Mstart = 0
         self.Mstop = self.Mmax
+        self._x_sparse_cache = {}
 
     def _update(self, spos_ac):
         sdisp_Wc = super()._update(spos_ac)
+        self._x_sparse_cache = {}
 
         if not self.gamma or self.dtype == complex:
-            self.x_W, self.sdisp_xc = self.create_displacement_arrays(sdisp_Wc)
+            x_W, sdisp_xc = self.create_displacement_arrays(sdisp_Wc)
+            if (len(sdisp_xc) > 1 and
+                    hasattr(self.lfc, 'active_x_displacements')):
+                mask = self.lfc.active_x_displacements(x_W, len(sdisp_xc))
+                used_idx = np.flatnonzero(mask)
+                self._x_map = np.full(len(sdisp_xc), -1, dtype=np.intc)
+                self._x_map[used_idx] = np.arange(len(used_idx), dtype=np.intc)
+                self.sdisp_xc = np.ascontiguousarray(sdisp_xc[used_idx])
+            else:
+                self._x_map = None
+                self.sdisp_xc = sdisp_xc
+            self.x_W = x_W
         return sdisp_Wc
 
     def create_displacement_arrays(self, sdisp_Wc=None):
@@ -1030,6 +1190,7 @@ class BasisFunctions(LocalizedFunctionsCollection):
         assert self.Mmax is not None
         self.Mstart = Mstart
         self.Mstop = Mstop
+        self._x_sparse_cache = {}
 
     def add_to_density(self, nt_sG, f_asi):
         r"""Add linear combination of squared localized functions to density.
@@ -1075,6 +1236,36 @@ class BasisFunctions(LocalizedFunctionsCollection):
             self.lfc.construct_density(
                 rho_MM, nt_G, q, self.Mstart, self.Mstop)
 
+    def construct_density_x(self, rho_xMM, nt_G):
+        """Calculate electron density from k-summed real displaced rho_xMM."""
+        rho_xMM = np.ascontiguousarray(as_np(rho_xMM), dtype=float)
+        if self.gamma and self.dtype == float:
+            assert rho_xMM.shape[0] == 1
+            self.construct_density(rho_xMM[0], nt_G, -1)
+            return
+        with as_numpy(nt_G) as nt_G:
+            x_map = getattr(self, '_x_map', None)
+            if x_map is not None:
+                self.lfc.construct_density_x(
+                    rho_xMM, nt_G, self.x_W, self.Mstart, self.Mstop, x_map)
+            else:
+                self.lfc.construct_density_x(
+                    rho_xMM, nt_G, self.x_W, self.Mstart, self.Mstop)
+
+    def construct_density_x_sparse(self, rho_0, rho_sub_list,
+                                   row_map, col_map, nt_G):
+        """Calculate electron density from sparse k-summed rho_xMM."""
+        with as_numpy(nt_G) as nt_G:
+            x_map = getattr(self, '_x_map', None)
+            if x_map is not None:
+                self.lfc.construct_density_x_sparse(
+                    rho_0, rho_sub_list, row_map, col_map, nt_G,
+                    self.x_W, self.Mstart, self.Mstop, x_map)
+            else:
+                self.lfc.construct_density_x_sparse(
+                    rho_0, rho_sub_list, row_map, col_map, nt_G,
+                    self.x_W, self.Mstart, self.Mstop)
+
     def integrate2(self, a_xG, c_xM, q=-1):
         """Calculate integrals of arrays times localized functions.
 
@@ -1086,12 +1277,62 @@ class BasisFunctions(LocalizedFunctionsCollection):
         """
         xshape, Gshape = a_xG.shape[:-3], a_xG.shape[-3:]
         Nx = int(np.prod(xshape))
-        a_xG = a_xG.reshape((Nx,) + Gshape)
-        c_xM = c_xM.reshape(Nx, -1)
-        for a_G, c_M in zip(a_xG, c_xM):
-            self.lfc.integrate(a_G, c_M, q)
+        if Nx == 0:
+            return
+        if (a_xG.flags.c_contiguous and c_xM.flags.c_contiguous and
+                c_xM.ndim >= 1 and c_xM.shape[-1] == self.Mmax):
+            self.lfc.integrate(a_xG.reshape((Nx,) + Gshape),
+                               c_xM.reshape(Nx, self.Mmax), q)
+            return
+        for idx in np.ndindex(xshape):
+            self.lfc.integrate(np.ascontiguousarray(a_xG[idx]), c_xM[idx], q)
 
-    def calculate_potential_matrices(self, vt_G):
+    def _get_x_sparse_layout(self, reverse_x: bool = False):
+        Mstart = self.Mstart
+        Mstop = self.Mstop
+        Mloc = Mstop - Mstart
+        n_x = len(self.sdisp_xc)
+        key = (Mstart, Mstop, n_x, self.Mmax, reverse_x)
+        cached = self._x_sparse_cache.get(key)
+        if cached is not None:
+            return cached
+
+        x_map = getattr(self, '_x_map', None)
+        if reverse_x:
+            row_mask, col_mask = self.lfc.active_x_masks(
+                self.x_W, n_x, Mstart, Mstop, self.Mmax, x_map, 1)
+        elif x_map is not None:
+            row_mask, col_mask = self.lfc.active_x_masks(
+                self.x_W, n_x, Mstart, Mstop, self.Mmax, x_map)
+        else:
+            row_mask, col_mask = self.lfc.active_x_masks(
+                self.x_W, n_x, Mstart, Mstop, self.Mmax)
+
+        row_map = np.full((n_x, Mloc), -1, dtype=np.intc)
+        col_map = np.full((n_x, self.Mmax), -1, dtype=np.intc)
+        row_slices_x: list[list[tuple[int, int, int, int]]] = [[]]
+        col_slices_x: list[list[tuple[int, int, int, int]]] = [[]]
+        sub_shapes: list[tuple[int, int]] = [(Mloc, self.Mmax)]
+        for x in range(1, n_x):
+            r_idx, r_sl = _coalesce_mask_slices(row_mask[x])
+            c_idx, c_sl = _coalesce_mask_slices(col_mask[x])
+            if len(r_idx) > 0 and len(c_idx) > 0:
+                row_map[x, r_idx] = np.arange(len(r_idx), dtype=np.intc)
+                col_map[x, c_idx] = np.arange(len(c_idx), dtype=np.intc)
+                sub_shapes.append((len(r_idx), len(c_idx)))
+            else:
+                sub_shapes.append((0, 0))
+            row_slices_x.append(r_sl)
+            col_slices_x.append(c_sl)
+
+        layout = (row_map, col_map, row_slices_x, col_slices_x, sub_shapes)
+        self._x_sparse_cache[key] = layout
+        return layout
+
+    def calculate_potential_matrices(self,
+                                     vt_G,
+                                     *,
+                                     allow_sparse: bool = False):
         """Calculate lower part of potential matrix.
 
         ::
@@ -1111,11 +1352,45 @@ class BasisFunctions(LocalizedFunctionsCollection):
             self.lfc.calculate_potential_matrix(vt_G, Vt_xMM[0], -1,
                                                 self.Mstart, self.Mstop)
         else:
-            Vt_xMM = np.zeros((len(self.sdisp_xc),
-                               self.Mstop - self.Mstart,
-                               self.Mmax))
-            self.lfc.calculate_potential_matrices(vt_G, Vt_xMM, self.x_W,
-                                                  self.Mstart, self.Mstop)
+            Mloc = self.Mstop - self.Mstart
+            n_x = len(self.sdisp_xc)
+            rest_bytes = max(0, n_x - 1) * Mloc * self.Mmax * 8
+            if (allow_sparse and
+                    n_x > 1 and
+                    rest_bytes > _MAX_DENSE_VXMM_BYTES and
+                    hasattr(self.lfc,
+                            'calculate_potential_matrices_sparse') and
+                    hasattr(self.lfc, 'active_x_masks')):
+                row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
+                    self._get_x_sparse_layout())
+                Vt_0 = np.zeros((Mloc, self.Mmax))
+                V_sub_list: list[np.ndarray | None] = [None]
+                for nr, nc in sub_shapes[1:]:
+                    if nr > 0 and nc > 0:
+                        V_sub_list.append(np.zeros((nr, nc)))
+                    else:
+                        V_sub_list.append(None)
+                x_map = getattr(self, '_x_map', None)
+                if x_map is not None:
+                    self.lfc.calculate_potential_matrices_sparse(
+                        vt_G, Vt_0, V_sub_list, row_map, col_map,
+                        self.x_W, self.Mstart, self.Mstop, x_map)
+                else:
+                    self.lfc.calculate_potential_matrices_sparse(
+                        vt_G, Vt_0, V_sub_list, row_map, col_map,
+                        self.x_W, self.Mstart, self.Mstop)
+                return SparseDisplacedPotentialMatrices(
+                    Vt_0, V_sub_list, row_slices_x, col_slices_x,
+                    self.sdisp_xc, Mloc, self.Mmax, xp=self.xp)
+
+            Vt_xMM = np.zeros((n_x, Mloc, self.Mmax))
+            if getattr(self, '_x_map', None) is not None:
+                self.lfc.calculate_potential_matrices(
+                    vt_G, Vt_xMM, self.x_W,
+                    self.Mstart, self.Mstop, self._x_map)
+            else:
+                self.lfc.calculate_potential_matrices(
+                    vt_G, Vt_xMM, self.x_W, self.Mstart, self.Mstop)
 
         return as_xp(Vt_xMM, self.xp)
 
@@ -1174,15 +1449,26 @@ class BasisFunctions(LocalizedFunctionsCollection):
         C_xM = C_xM.reshape((-1,) + C_xM.shape[-1:])
         psit_xG = psit_xG.reshape((-1,) + psit_xG.shape[-3:])
 
-        if self.gamma or len(C_xM) == 1:
-            for C_M, psit_G in zip(C_xM, psit_xG):
-                self.lfc.lcao_to_grid(C_M, psit_G, q)
-        else:
+        k_arg = 0 if (self.gamma and self.kd is not None) else q
+        if len(C_xM) == 1:
+            C_0 = np.ascontiguousarray(C_xM[0])
+            if psit_xG[0].flags.contiguous:
+                self.lfc.lcao_to_grid(C_0, psit_xG[0], k_arg)
+            else:
+                tmp = np.array(psit_xG[0], copy=True, order='C')
+                self.lfc.lcao_to_grid(C_0, tmp, k_arg)
+                psit_xG[0] = tmp
+        elif self.dtype == complex and self.kd is not None:
             # Do sum over unit cells first followed by sum over bands
             # in blocks of block_size orbitals at the time:
             assert C_xM.flags.contiguous
             assert psit_xG.flags.contiguous
-            self.lfc.lcao_to_grid_k(C_xM, psit_xG, q, block_size)
+            self.lfc.lcao_to_grid_k(
+                C_xM, psit_xG, k_arg, block_size)
+        else:
+            assert C_xM.flags.contiguous
+            assert psit_xG.flags.contiguous
+            self.lfc.lcao_to_grid(C_xM, psit_xG, k_arg)
 
     def calculate_potential_matrix_derivative(self, vt_G, DVt_vMM, q):
         """Calculate derivatives of potential matrix elements.
@@ -1204,9 +1490,13 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 nm = 2 * spline.get_angular_momentum_number() + 1
                 cspline_M.extend([spline.spline] * nm)
         gd = self.gd
+        vt_cpu = np.ascontiguousarray(as_np(vt_G))
+        is_np_dst = isinstance(DVt_vMM, np.ndarray)
+        DVt_cpu = (DVt_vMM if is_np_dst
+                   else np.ascontiguousarray(as_np(DVt_vMM)))
         for v in range(3):
             self.lfc.calculate_potential_matrix_derivative(
-                vt_G, DVt_vMM[v],
+                vt_cpu, DVt_cpu[v],
                 np.ascontiguousarray(gd.h_cv),
                 gd.n_c, q, v,
                 np.array(cspline_M),
@@ -1214,6 +1504,35 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 self.pos_Wv,
                 self.Mstart,
                 self.Mstop)
+        if not is_np_dst:
+            DVt_vMM[:] = as_xp(DVt_cpu, self.xp)
+
+    def _get_force_spline_and_h(self):
+        cspline_M = getattr(self, '_cspline_M_arr', None)
+        if cspline_M is None:
+            cspline_list = []
+            for sphere in self.sphere_a:
+                for spline in sphere.spline_j:
+                    nm = 2 * spline.get_angular_momentum_number() + 1
+                    cspline_list.extend([spline.spline] * nm)
+            cspline_M = np.array(cspline_list)
+            self._cspline_M_arr = cspline_M
+        h_cv = getattr(self, '_h_cv_c', None)
+        if h_cv is None:
+            h_cv = np.ascontiguousarray(self.gd.h_cv)
+            self._h_cv_c = h_cv
+        return cspline_M, h_cv
+
+    def _reduce_force_F_vM(self, F_vM: np.ndarray, Mstart: int) -> np.ndarray:
+        F_av = np.zeros((len(self.M_a), 3))
+        for a, M1 in enumerate(self.M_a):
+            M1 -= Mstart
+            M2 = M1 + self.sphere_a[a].Mmax
+            if M2 < 0:
+                continue
+            M1 = max(0, M1)
+            F_av[a, :] = 2.0 * F_vM[:, M1:M2].sum(axis=1)
+        return F_av
 
     def calculate_force_contribution(self, vt_G, rhoT_MM, q):
         """Calculate derivatives of potential matrix elements.
@@ -1229,12 +1548,10 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
         Results are added to DVt_vMM.
         """
+        vt_G = np.ascontiguousarray(as_np(vt_G))
+        rhoT_MM = np.ascontiguousarray(as_np(rhoT_MM))
         assert np.all(vt_G.shape == self.gd.n_c)
-        cspline_M = []
-        for a, sphere in enumerate(self.sphere_a):
-            for j, spline in enumerate(sphere.spline_j):
-                nm = 2 * spline.get_angular_momentum_number() + 1
-                cspline_M.extend([spline.spline] * nm)
+        cspline_M, h_cv = self._get_force_spline_and_h()
         gd = self.gd
         Mstart = self.Mstart
         Mstop = self.Mstop
@@ -1242,27 +1559,39 @@ class BasisFunctions(LocalizedFunctionsCollection):
         assert self.Mmax == rhoT_MM.shape[1]
         assert Mstop - Mstart == rhoT_MM.shape[0]
         assert rhoT_MM.flags.c_contiguous
-        for v in range(3):
-            self.lfc.calculate_potential_matrix_force_contribution(
-                vt_G, rhoT_MM, F_vM[v],
-                np.ascontiguousarray(gd.h_cv),
-                gd.n_c, q, v,
-                np.array(cspline_M),
-                gd.beg_c,
-                self.pos_Wv,
-                Mstart,
-                Mstop)
+        self.lfc.calculate_potential_matrix_force_contribution(
+            vt_G, rhoT_MM, F_vM,
+            h_cv,
+            gd.n_c, q, -1,
+            cspline_M,
+            gd.beg_c,
+            self.pos_Wv,
+            Mstart,
+            Mstop)
+        return self._reduce_force_F_vM(F_vM, Mstart)
 
-        F_av = np.zeros((len(self.M_a), 3))
-        a = 0
-        for a, M1 in enumerate(self.M_a):
-            M1 -= Mstart
-            M2 = M1 + self.sphere_a[a].Mmax
-            if M2 < 0:
-                continue
-            M1 = max(0, M1)
-            F_av[a, :] = 2.0 * F_vM[:, M1:M2].sum(axis=1)
-        return F_av
+    def calculate_force_contribution_cf(self, vt_G, C_occ, f_occ, q):
+        """Calculate potential force contribution from (C_occ, f_occ)."""
+        vt_G = np.ascontiguousarray(as_np(vt_G))
+        C_occ = np.ascontiguousarray(as_np(C_occ), dtype=self.dtype)
+        f_occ = np.ascontiguousarray(as_np(f_occ), dtype=float)
+        assert np.all(vt_G.shape == self.gd.n_c)
+        cspline_M, h_cv = self._get_force_spline_and_h()
+        gd = self.gd
+        Mstart = self.Mstart
+        Mstop = self.Mstop
+        F_vM = np.zeros((3, Mstop - Mstart))
+        assert self.Mmax == C_occ.shape[1]
+        self.lfc.calculate_potential_matrix_force_contribution_cf(
+            vt_G, C_occ, f_occ, F_vM,
+            h_cv,
+            gd.n_c, q, -1,
+            cspline_M,
+            gd.beg_c,
+            self.pos_Wv,
+            Mstart,
+            Mstop)
+        return self._reduce_force_F_vM(F_vM, Mstart)
 
 
 def LFC(gd, spline_aj, kd=None,

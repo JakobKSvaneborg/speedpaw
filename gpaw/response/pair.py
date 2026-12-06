@@ -95,10 +95,11 @@ class KPointPairFactory:
 
         with self.context.timer('load wfs'):
             psit_nG = kpt.psit_nG
-            ut_nR = gs.gd.empty(nb - na, gs.dtype)
-            for n in range(na, nb):
-                ut_nR[n - na] = self.gs.ibz2bz[K].map_pseudo_wave(
-                    gs.pd.ifft(psit_nG[n], ik))
+            if nb - na > 0:
+                ut_nR = self.gs.ibz2bz[K].map_pseudo_waves(
+                    gs.pd.ifft_many(psit_nG[na:nb], ik))
+            else:
+                ut_nR = gs.gd.empty(0, gs.dtype)
 
         with self.context.timer('Load projections'):
             if nb - na > 0:
@@ -151,6 +152,7 @@ class ActualPairDensityCalculator:
         self.context = kptpair_factory.context
         self.blockcomm = blockcomm
         self.ut_sKnvR = None  # gradient of wave functions for optical limit
+        self._deriv_range = None
 
     def get_optical_pair_density(self, qpd, kptpair, n_n, m_m, *,
                                  pawcorr, block=False):
@@ -174,25 +176,105 @@ class ActualPairDensityCalculator:
     def get_pair_density(self, qpd, kptpair, n_n, m_m, *,
                          pawcorr, block=False, output_buffer=None):
         """Get pair density for a kpoint pair."""
-        cpd = self.calculate_pair_density
-
         kpt1 = kptpair.kpt1
         kpt2 = kptpair.kpt2
         Q_G = kptpair.Q_G  # Fourier components of kpoint pair
         nG = len(Q_G)
+        n_n = np.asarray(n_n, dtype=int)
+        m_m = np.asarray(m_m, dtype=int)
+        Bn = len(n_n)
+        Bm = len(m_m)
         if output_buffer is None:
-            n_nmG = np.zeros((len(n_n), len(m_m), nG), qpd.dtype)
+            n_nmG = np.zeros((Bn, Bm, nG), qpd.dtype)
         else:
-            assert output_buffer.shape == (len(n_n), len(m_m), nG)
+            assert output_buffer.shape == (Bn, Bm, nG)
             assert output_buffer.dtype == qpd.dtype
             n_nmG = output_buffer
-        for j, n in enumerate(n_n):
-            Q_G = kptpair.Q_G
-            with self.context.timer('conj'):
-                ut1cc_R = kpt1.ut_nR[n - kpt1.na].conj()
-            with self.context.timer('paw'):
-                C1_aGi = pawcorr.multiply(kpt1.P_ani, band=n - kpt1.na)
-                n_nmG[j] = cpd(ut1cc_R, C1_aGi, kpt2, qpd, Q_G, block=block)
+
+        if Bn == 0 or Bm == 0:
+            return n_nmG
+
+        M_full = kpt2.n2 - kpt2.n1
+        full_m_range = (Bm == M_full and np.array_equal(
+            m_m, np.arange(kpt2.n1, kpt2.n2)))
+        if not full_m_range:
+            cpd = self.calculate_pair_density
+            for j, n in enumerate(n_n):
+                with self.context.timer('conj'):
+                    ut1cc_R = kpt1.ut_nR[int(n) - kpt1.na].conj()
+                with self.context.timer('paw'):
+                    C1_aGi = pawcorr.multiply(
+                        kpt1.P_ani, band=int(n) - kpt1.na)
+                    n_nmG[j] = cpd(
+                        ut1cc_R, C1_aGi, kpt2, qpd, Q_G,
+                        block=block)[m_m - kpt2.n1]
+            return n_nmG
+
+        n_idx = n_n - kpt1.na
+        myblocksize = kpt2.nb - kpt2.na
+        use_block_gather = block and self.blockcomm.size > 1
+        if use_block_gather:
+            n_local_nmG = np.zeros((Bn, kpt2.blocksize, nG), dtype=qpd.dtype)
+        elif n_nmG.flags.c_contiguous:
+            n_local_nmG = n_nmG
+            if n_local_nmG.size:
+                n_local_nmG.fill(0.0)
+        else:
+            n_local_nmG = np.zeros((Bn, Bm, nG), dtype=qpd.dtype)
+
+        with self.context.timer('Calculate pair-densities'):
+            if myblocksize > 0 and nG > 0:
+                bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+                max_pairs = max(
+                    1, min(32, (16 * 1024 * 1024) // bytes_per_pair))
+                with self.context.timer('conj'):
+                    ut1cc_nR = kpt1.ut_nR[n_idx].conj()
+                if myblocksize <= max_pairs:
+                    n_chunk = max(1, max_pairs // myblocksize)
+                    buf = np.empty(
+                        (min(n_chunk, Bn) * myblocksize, *qpd.gd.N_c),
+                        dtype=complex)
+                    for j0 in range(0, Bn, n_chunk):
+                        j1 = min(j0 + n_chunk, Bn)
+                        cnt = (j1 - j0) * myblocksize
+                        bview = buf[:cnt].reshape(
+                            j1 - j0, myblocksize, *qpd.gd.N_c)
+                        np.multiply(ut1cc_nR[j0:j1, np.newaxis],
+                                    kpt2.ut_nR[np.newaxis, :myblocksize],
+                                    out=bview)
+                        with self.context.timer('fft'):
+                            n_local_nmG[j0:j1, :myblocksize] = qpd.fft_many(
+                                buf[:cnt], 0, Q_G).reshape(
+                                    j1 - j0, myblocksize, nG)
+                else:
+                    buf = np.empty((max_pairs, *qpd.gd.N_c), dtype=complex)
+                    for j in range(Bn):
+                        ut1cc_R = ut1cc_nR[j]
+                        for m0 in range(0, myblocksize, max_pairs):
+                            m1 = min(m0 + max_pairs, myblocksize)
+                            bview = buf[:m1 - m0]
+                            np.multiply(ut1cc_R, kpt2.ut_nR[m0:m1], out=bview)
+                            with self.context.timer('fft'):
+                                n_local_nmG[j, m0:m1] = qpd.fft_many(
+                                    bview, 0, Q_G)
+                n_local_nmG[:, :myblocksize] *= qpd.gd.dv
+
+            if myblocksize > 0 and nG > 0 and len(kpt1.P_ani) > 0:
+                with self.context.timer('gemm'):
+                    P1_sub_ani = [P_ni[n_idx] for P_ni in kpt1.P_ani]
+                    pawcorr.contract(
+                        P1_sub_ani, kpt2.P_ani, n_local_nmG[:, :myblocksize])
+
+        if use_block_gather:
+            n_send = np.ascontiguousarray(n_local_nmG.transpose(1, 0, 2))
+            n_recv = np.empty(
+                (kpt2.blocksize * self.blockcomm.size, Bn, nG),
+                dtype=qpd.dtype)
+            with self.context.timer('all_gather'):
+                self.blockcomm.all_gather(n_send, n_recv)
+            n_nmG[:] = n_recv[:M_full].transpose(1, 0, 2)
+        elif n_local_nmG is not n_nmG:
+            n_nmG[:] = n_local_nmG
 
         return n_nmG
 
@@ -205,21 +287,122 @@ class ActualPairDensityCalculator:
 
         kpt1 = kptpair.kpt1
         kpt2 = kptpair.kpt2
+        n_n = np.asarray(n_n, dtype=int)
+        m_m = np.asarray(m_m, dtype=int)
+        Bn = len(n_n)
+        Bm = len(m_m)
 
         if output_buffer is None:
             # v = (x, y, z)
-            n_nmv = np.zeros((len(n_n), len(m_m), 3), qpd.dtype)
+            n_nmv = np.zeros((Bn, Bm, 3), qpd.dtype)
         else:
-            assert output_buffer.shape == (len(n_n), len(m_m), 3)
+            assert output_buffer.shape == (Bn, Bm, 3)
             assert output_buffer.dtype == qpd.dtype
             n_nmv = output_buffer
 
-        for j, n in enumerate(n_n):
-            n_nmv[j] = self.calculate_optical_pair_density_head(n, m_m,
-                                                                kpt1, kpt2,
-                                                                block=block)
+        if Bn == 0 or Bm == 0:
+            return n_nmv
 
+        M_full = kpt2.n2 - kpt2.n1
+        full_m_range = (Bm == M_full and np.array_equal(
+            m_m, np.arange(kpt2.n1, kpt2.n2)))
+        if not full_m_range or Bn == 1:
+            for j, n in enumerate(n_n):
+                n_nmv[j] = self.calculate_optical_pair_density_head(
+                    int(n), m_m, kpt1, kpt2, block=block)
+            return n_nmv
+
+        # Batched optical limit velocity + head computation
+        n0_nmv = self._calculate_optical_pair_velocity_batch(
+            n_n, kpt1, kpt2, block=block)
+        eps1_n = kpt1.eps_n[n_n - kpt1.n1]
+        deps_nm = (eps1_n[:, np.newaxis]
+                   - kpt2.eps_n[np.newaxis, m_m - kpt2.n1]).copy()
+        deps_nm[deps_nm == 0.0] = np.inf
+        smallness_nmv = np.abs(-1e-3 * n0_nmv / deps_nm[:, :, np.newaxis])
+        inds_nmv = np.logical_and(np.inf > smallness_nmv,
+                                  smallness_nmv > 1)
+        n0_nmv *= -1.0 / deps_nm[:, :, np.newaxis]
+        n0_nmv[inds_nmv] = 0
+        n_nmv[:] = n0_nmv
         return n_nmv
+
+    def _calculate_optical_pair_velocity_batch(self, n_n, kpt1, kpt2,
+                                               block=False):
+        Bn = len(n_n)
+        M_full = kpt2.n2 - kpt2.n1
+        blockbands = kpt2.nb - kpt2.na
+        use_block_gather = block and self.blockcomm.size > 1
+        m_dim = kpt2.blocksize if use_block_gather else blockbands
+        n0_local = np.empty((Bn, m_dim, 3), dtype=complex)
+
+        bytes_per_band = max(1, int(np.prod(self.gs.gd.N_c)) * 3 * 16)
+        bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
+        gd = self.gs.gd
+        k_v = 2 * np.pi * np.dot(kpt1.k_c, np.linalg.inv(gd.cell_cv).T)
+        atomdata_a = self.gs.pawdatasets.by_atom
+
+        # Process in contiguous groups aligned with derivative cache blocks
+        pos = 0
+        while pos < Bn:
+            n_first = int(n_n[pos])
+            if (self.ut_sKnvR is None
+                    or self._deriv_range is None
+                    or self._deriv_range[0] != kpt1.s
+                    or self._deriv_range[1] != kpt1.K
+                    or not (self._deriv_range[2] <= n_first
+                            < self._deriv_range[3])):
+                c0 = kpt1.n1 + ((n_first - kpt1.n1) // bchunk) * bchunk
+                c1 = min(c0 + bchunk, kpt1.n2)
+                self.ut_sKnvR = self.calculate_derivatives(kpt1, n1=c0, n2=c1)
+                self._deriv_range = (kpt1.s, kpt1.K, c0, c1)
+            c0, c1 = self._deriv_range[2], self._deriv_range[3]
+            pos_end = pos + 1
+            while pos_end < Bn and c0 <= int(n_n[pos_end]) < c1:
+                pos_end += 1
+
+            n_sub = n_n[pos:pos_end]
+            bn_sub = pos_end - pos
+            if blockbands > 0:
+                ut_nvR = self.ut_sKnvR[kpt1.s][kpt1.K][n_sub - c0]
+                sub_local = -gd.integrate(ut_nvR, kpt2.ut_nR).transpose(
+                    0, 2, 1)
+                nt_nm = gd.integrate(kpt1.ut_nR[n_sub - kpt1.na], kpt2.ut_nR)
+                sub_local += (1j * nt_nm[:, :, np.newaxis]
+                              * k_v[np.newaxis, np.newaxis, :])
+                sub_flat = sub_local.transpose(1, 0, 2).reshape(
+                    blockbands, bn_sub * 3)
+                n_idx_sub = n_sub - kpt1.na
+                for atomdata, P1_ni, P2_mi in zip(
+                        atomdata_a, kpt1.P_ani, kpt2.P_ani):
+                    ni = P1_ni.shape[1]
+                    if ni == 0:
+                        continue
+                    P1_sub = np.ascontiguousarray(
+                        P1_ni[n_idx_sub], dtype=complex)
+                    nabla_flat = np.ascontiguousarray(
+                        atomdata.nabla_iiv.reshape(ni, ni * 3), dtype=complex)
+                    C_n_iv = (P1_sub @ nabla_flat).reshape(bn_sub, ni, 3)
+                    C_nv_i = np.ascontiguousarray(
+                        C_n_iv.transpose(0, 2, 1).conj().reshape(
+                            bn_sub * 3, ni))
+                    P2_c = np.ascontiguousarray(P2_mi, dtype=complex)
+                    mmm(1.0, P2_c, 'N', C_nv_i, 'T', 1.0, sub_flat)
+                n0_local[pos:pos_end, :blockbands] = sub_flat.reshape(
+                    blockbands, bn_sub, 3).transpose(1, 0, 2)
+            pos = pos_end
+
+        if use_block_gather:
+            n0_send = np.ascontiguousarray(n0_local.transpose(1, 0, 2))
+            n0_recv = np.empty(
+                (kpt2.blocksize * self.blockcomm.size, Bn, 3), dtype=complex)
+            with self.context.timer('all_gather optical'):
+                self.blockcomm.all_gather(n0_send, n0_recv)
+            n0_nmv = n0_recv[:M_full].transpose(1, 0, 2)
+        else:
+            n0_nmv = n0_local
+
+        return -1j * n0_nmv
 
     @timer('Calculate pair-densities')
     def calculate_pair_density(self, ut1cc_R, C1_aGi, kpt2, qpd, Q_G,
@@ -242,10 +425,17 @@ class ActualPairDensityCalculator:
         n_mG = qpd.empty(kpt2.blocksize)
         myblocksize = kpt2.nb - kpt2.na
 
-        for ut_R, n_G in zip(kpt2.ut_nR, n_mG):
-            n_R = ut1cc_R * ut_R
-            with self.context.timer('fft'):
-                n_G[:] = qpd.fft(n_R, 0, Q_G) * dv
+        if myblocksize > 0:
+            bchunk = 16
+            n_mR_buf = np.empty((min(bchunk, myblocksize), *qpd.gd.N_c),
+                                dtype=complex)
+            for m0 in range(0, myblocksize, bchunk):
+                m1 = min(m0 + bchunk, myblocksize)
+                buf = n_mR_buf[:m1 - m0]
+                np.multiply(ut1cc_R, kpt2.ut_nR[m0:m1], out=buf)
+                with self.context.timer('fft'):
+                    n_mG[m0:m1] = qpd.fft_many(buf, 0, Q_G)
+            n_mG[:myblocksize] *= dv
         # PAW corrections:
         with self.context.timer('gemm'):
             for C1_Gi, P2_mi in zip(C1_aGi, kpt2.P_ani):
@@ -270,13 +460,22 @@ class ActualPairDensityCalculator:
         # by the caller providing the right thing.
         #
         # See https://gitlab.com/gpaw/gpaw/-/issues/625
-        if self.ut_sKnvR is None or kpt1.K not in self.ut_sKnvR[kpt1.s]:
-            self.ut_sKnvR = self.calculate_derivatives(kpt1)
+        bytes_per_band = max(1, int(np.prod(self.gs.gd.N_c)) * 3 * 16)
+        bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
+        if (self.ut_sKnvR is None
+                or self._deriv_range is None
+                or self._deriv_range[0] != kpt1.s
+                or self._deriv_range[1] != kpt1.K
+                or not (self._deriv_range[2] <= n < self._deriv_range[3])):
+            c0 = kpt1.n1 + ((n - kpt1.n1) // bchunk) * bchunk
+            c1 = min(c0 + bchunk, kpt1.n2)
+            self.ut_sKnvR = self.calculate_derivatives(kpt1, n1=c0, n2=c1)
+            self._deriv_range = (kpt1.s, kpt1.K, c0, c1)
 
         gd = self.gs.gd
         k_v = 2 * np.pi * np.dot(kpt1.k_c, np.linalg.inv(gd.cell_cv).T)
 
-        ut_vR = self.ut_sKnvR[kpt1.s][kpt1.K][n - kpt1.n1]
+        ut_vR = self.ut_sKnvR[kpt1.s][kpt1.K][n - self._deriv_range[2]]
         atomdata_a = self.gs.pawdatasets.by_atom
         C_avi = [np.dot(atomdata.nabla_iiv.T, P_ni[n - kpt1.na])
                  for atomdata, P_ni in zip(atomdata_a, kpt1.P_ani)]
@@ -391,9 +590,13 @@ class ActualPairDensityCalculator:
 
         return vel_nv[n_n - na]
 
-    def calculate_derivatives(self, kpt):
+    def calculate_derivatives(self, kpt, n1=None, n2=None):
         ut_sKnvR = [{}, {}]
-        ut_nvR = self.make_derivative(kpt.s, kpt.K, kpt.n1, kpt.n2)
+        if n1 is None:
+            n1 = kpt.n1
+        if n2 is None:
+            n2 = kpt.n2
+        ut_nvR = self.make_derivative(kpt.s, kpt.K, n1, n2)
         ut_sKnvR[kpt.s][kpt.K] = ut_nvR
 
         return ut_sKnvR
@@ -401,7 +604,8 @@ class ActualPairDensityCalculator:
     @timer('Derivatives')
     def make_derivative(self, s, K, n1, n2):
         gs = self.gs
-        U_cc = gs.ibz2bz[K].U_cc
+        ibz2bz = gs.ibz2bz[K]
+        U_cc = ibz2bz.U_cc
         A_cv = gs.gd.cell_cv
         M_vv = np.dot(np.dot(A_cv.T, U_cc.T), np.linalg.inv(A_cv).T)
         ik = gs.kd.bz2ibz_k[K]
@@ -409,13 +613,21 @@ class ActualPairDensityCalculator:
         kpt = gs.kpt_ks[ik][s]
         psit_nG = kpt.psit_nG
         iG_Gv = 1j * gs.pd.get_reciprocal_vectors(q=ik, add_q=False)
+        iGM_vG = np.ascontiguousarray((iG_Gv @ M_vv).T)
         ut_nvR = gs.gd.zeros((n2 - n1, 3), complex)
-        for n in range(n1, n2):
-            for v in range(3):
-                ut_R = gs.ibz2bz[K].map_pseudo_wave(
-                    gs.pd.ifft(iG_Gv[:, v] * psit_nG[n], ik))
-                for v2 in range(3):
-                    ut_nvR[n - n1, v2] += ut_R * M_vv[v, v2]
+        if n2 <= n1:
+            return ut_nvR
+        bytes_per_band = max(1, int(np.prod(gs.gd.N_c)) * 3 * 16)
+        bchunk = max(1, min(32, (64 * 1024 * 1024) // bytes_per_band))
+        for b0 in range(n1, n2, bchunk):
+            b1 = min(b0 + bchunk, n2)
+            bc = b1 - b0
+            psit_bG = np.asarray(psit_nG[b0:b1], dtype=complex)
+            dpsit_bvG = (psit_bG[:, np.newaxis, :]
+                         * iGM_vG[np.newaxis, :, :]).reshape((bc * 3, -1))
+            ut_bR = gs.pd.ifft_many(dpsit_bvG, ik)
+            ut_nvR[b0 - n1:b1 - n1] = ibz2bz.map_pseudo_waves(
+                ut_bR).reshape((bc, 3, *gs.gd.N_c))
 
         return ut_nvR
 

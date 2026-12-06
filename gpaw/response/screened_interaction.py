@@ -10,6 +10,7 @@ from gpaw.response.dielectric_calculator import DielectricFunctionCalculator
 from gpaw.response.hilbert import GWHilbertTransforms
 from gpaw.response.mpa_interpolation import RESolver
 from gpaw.response.q0_correction import Q0Correction
+from gpaw.utilities.blas import mmm
 
 
 class GammaIntegrationMode:
@@ -155,6 +156,7 @@ class WBaseCalculator():
         self.xckernel = xckernel
         self.integrate_gamma = integrate_gamma
         self.eta = eta
+        self._wstc_cache = {}
 
         if q0_correction:
             assert self.coulomb.truncation == '2D'
@@ -170,6 +172,17 @@ class WBaseCalculator():
                                + 'on a %dx%dx%d grid' % tuple(npts_c))
         else:
             self.q0_corrector = None
+
+    def get_wstc(self, cell_cv, N_c):
+        """Return a cached WignerSeitzTruncatedCoulomb for (cell_cv, N_c)."""
+        key = (tuple(np.round(np.asarray(cell_cv, dtype=float).ravel(), 12)),
+               tuple(int(x) for x in N_c))
+        wstc = self._wstc_cache.get(key)
+        if wstc is None:
+            from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
+            wstc = WignerSeitzTruncatedCoulomb(cell_cv, N_c)
+            self._wstc_cache[key] = wstc
+        return wstc
 
     def get_V0sqrtV0(self, chi0):
         """
@@ -225,7 +238,7 @@ class WCalculator(WBaseCalculator):
         # HT used to calculate convulution between time-ordered G and W
         hilbert_transform = GWHilbertTransforms(chi0.wd.omega_w, self.eta)
         with self.context.timer('Hilbert'):
-            HW_swgG = hilbert_transform(W_WgG)
+            HW_swgG = hilbert_transform.transform_inplace_pair(W_WgG)
 
         factor = 1.0 / (self.qd.nbzkpts * 2 * pi * self.gs.volume)
         return FullFrequencyHWModel(chi0.wd, HW_swgG, factor)
@@ -245,6 +258,8 @@ class WCalculator(WBaseCalculator):
         W_wGG = self.calculate_W_wGG(chi0, fxc_mode,
                                      only_correlation=only_correlation)
 
+        if chi0.qpd.ngmax == 0:
+            return np.empty((chi0.body.nw, 0, 0), dtype=complex)
         W_WgG = chi0.body.blockdist.distribute_as(W_wGG, chi0.body.nw, 'WgG')
         return W_WgG
 
@@ -255,24 +270,50 @@ class WCalculator(WBaseCalculator):
                                            self.xckernel, fxc_mode)
         self.context.timer.start('Dyson eq.')
 
+        # Complete collective XC-kernel evaluation and input redistribution
+        # on all ranks first; frequency-idle ranks then exit without
+        # allocating dense (nG, nG) workspaces or V_GG outer products.
+        if dfc.mode != 'GW':
+            _ = dfc.fxc_GG
+        einv_wGG = dfc.get_epsinv_wGG(only_correlation=False)
+        if dfc.wblocks.nlocal == 0:
+            self.context.timer.stop('Dyson eq.')
+            return einv_wGG
+
         if self.integrate_gamma.is_Wigner_Seitz:
-            from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
-            wstc = WignerSeitzTruncatedCoulomb(chi0.qpd.gd.cell_cv,
-                                               dfc.coulomb.N_c)
+            wstc = self.get_wstc(chi0.qpd.gd.cell_cv, dfc.coulomb.N_c)
             sqrtV_G = wstc.get_potential(chi0.qpd)**0.5
+            V0, sqrtV0 = None, None
         else:
             sqrtV_G = dfc.sqrtV_G
             V0, sqrtV0 = self.get_V0sqrtV0(chi0)
 
-        einv_wGG = dfc.get_epsinv_wGG(only_correlation=False)
-        W_wGG = np.empty_like(einv_wGG)
+        nG = chi0.qpd.ngmax
+        if only_correlation and self.q0_corrector is None:
+            W_wGG = einv_wGG
+        else:
+            W_wGG = np.empty_like(einv_wGG)
+
+        use_q0_corr = (
+            self.q0_corrector is not None and chi0.optical_limit)
+        gamma_corr = (
+            not use_q0_corr
+            and ((self.integrate_gamma.is_analytical and chi0.optical_limit)
+                 or self.integrate_gamma.is_numerical))
         for iw, (einv_GG, W_GG) in enumerate(zip(einv_wGG, W_wGG)):
             # If only_correlation = True function spits out
             # W^c = sqrt(V)(epsinv - delta_GG')sqrt(V). However, full epsinv
             # is still needed for q0_corrector.
-            einvt_GG = (einv_GG - dfc.I_GG) if only_correlation else einv_GG
-            W_GG[:] = einvt_GG * (sqrtV_G *
-                                  sqrtV_G[:, np.newaxis])
+            if gamma_corr and nG > 0:
+                einvt_00 = einv_GG[0, 0] - (1.0 if only_correlation else 0.0)
+                einvt_0G = einv_GG[0, 1:].copy()
+                einvt_G0 = einv_GG[1:, 0].copy()
+            if W_GG is not einv_GG:
+                W_GG[:] = einv_GG
+            if only_correlation and nG > 0:
+                W_GG.flat[::nG + 1] -= 1.0
+            W_GG *= sqrtV_G[:, np.newaxis]
+            W_GG *= sqrtV_G
             if self.q0_corrector is not None and chi0.optical_limit:
                 W = dfc.wblocks.a + iw
                 self.q0_corrector.add_q0_correction(chi0.qpd, W_GG,
@@ -283,14 +324,16 @@ class WCalculator(WBaseCalculator):
 
                 # The q0 correction returns only correlation results
                 # and thus we add the Coulomb interaction here manually
-                if not only_correlation:
+                if not only_correlation and nG > 0:
                     W_GG[0, 0] += V0
-                    W_GG[1:, 1:] += np.diag(sqrtV_G[1:]**2)
+                    if nG > 1:
+                        diag_idx = np.arange(1, nG)
+                        W_GG[diag_idx, diag_idx] += sqrtV_G[1:]**2
 
-            elif (self.integrate_gamma.is_analytical and chi0.optical_limit) \
-                    or self.integrate_gamma.is_numerical:
-                self.apply_gamma_correction(W_GG, einvt_GG,
-                                            V0, sqrtV0, dfc.sqrtV_G)
+            elif gamma_corr and nG > 0:
+                W_GG[0, 0] = einvt_00 * V0
+                W_GG[0, 1:] = einvt_0G * sqrtV_G[1:] * sqrtV0
+                W_GG[1:, 0] = einvt_G0 * sqrtV0 * sqrtV_G[1:]
 
         self.context.timer.stop('Dyson eq.')
         return W_wGG
@@ -431,58 +474,211 @@ class FullFrequencyHWModel(HWModel):
     def contract_HW(self, deps_m, occ_m, n_mG, myslice):
         # Efficient contraction of HW with pair densities
         # which avoids explicit construction of sigma_gG and dsigma_gG
+        M = len(deps_m)
+        sigma_m = np.zeros(M, complex)
+        dsigma_m = np.zeros(M, complex)
+        if M == 0:
+            return sigma_m, dsigma_m
+
+        nG = n_mG.shape[1]
+        max_bytes = 64 * 1024 * 1024
+        chunk = max(1, max_bytes // max(1, nG * 16))
+        if M > chunk:
+            for m0 in range(0, M, chunk):
+                m1 = min(m0 + chunk, M)
+                s_sub, ds_sub = self.contract_HW(
+                    deps_m[m0:m1], occ_m[m0:m1], n_mG[m0:m1], myslice)
+                sigma_m[m0:m1] = s_sub
+                dsigma_m[m0:m1] = ds_sub
+            return sigma_m, dsigma_m
+
         wd = self.wd
         wsign_m, s_m, w_m, o_m = self._get_signs_and_indices(deps_m, occ_m)
 
-        sigma_m = np.zeros(len(deps_m), complex)
-        dsigma_m = np.zeros(len(deps_m), complex)
-
         myn_mg = n_mG[:, myslice]
-        nc_mG = n_mG.conj()
+        nG_loc = myn_mg.shape[1]
 
         # Interpolation indexes w + 1, therefore - 2 here
         valid_m = (w_m <= len(wd) - 2)
 
-        # Bands sharing s and w are grouped together so we only get
-        # one matrix multiplication for each s and w
+        # Sort bands by w_m within each branch so every active frequency
+        # grid point HW_swgG[s][wg] is contracted in one contiguous GEMM
+        # across both [wg - 1, wg] (upper) and [wg, wg + 1] (lower) brackets.
+        Y_buf = None
         for s in range(len(self.HW_swgG)):
-            in_branch_m = valid_m * (s_m == s)
-            for w in np.unique(w_m[in_branch_m]):
-                idxs = np.flatnonzero(in_branch_m * (w_m == w))
-                o1 = wd.omega_w[w]
-                o2 = wd.omega_w[w + 1]
-                # The contraction is linear in HW, so contract with the
-                # two bracketing frequency points and interpolate the
-                # scalars.
-                x1_r = np.einsum('rG,rG->r',
-                                 myn_mg[idxs] @ self.HW_swgG[s][w],
-                                 nc_mG[idxs])
-                x2_r = np.einsum('rG,rG->r',
-                                 myn_mg[idxs] @ self.HW_swgG[s][w + 1],
-                                 nc_mG[idxs])
-                p_r = self.factor * wsign_m[idxs]
-                o_r = o_m[idxs]
-                sigma_m[idxs] = -1j * p_r * (
-                    (o_r - o1) * x2_r + (o2 - o_r) * x1_r) / (o2 - o1)
-                dsigma_m[idxs] = -1j * p_r * wsign_m[idxs] * (
-                    x2_r - x1_r) / (o2 - o1)
+            valid_idx = np.flatnonzero(valid_m & (s_m == s))
+            if len(valid_idx) == 0:
+                continue
+
+            order = np.argsort(w_m[valid_idx], kind='mergesort')
+            sorted_idx = valid_idx[order]
+            sorted_w = w_m[sorted_idx]
+            full_slice = (nG_loc == nG and myslice.start == 0)
+            if full_slice:
+                myn_s = np.ascontiguousarray(n_mG[sorted_idx], dtype=complex)
+                nc_s = myn_s.conj()
+            else:
+                myn_s = np.ascontiguousarray(myn_mg[sorted_idx], dtype=complex)
+                nc_s = np.ascontiguousarray(n_mG[sorted_idx], dtype=complex)
+                np.conj(nc_s, out=nc_s)
+
+            unique_w, starts, counts = np.unique(
+                sorted_w, return_index=True, return_counts=True)
+            ranges = {int(w): (int(st), int(st + cnt))
+                      for w, st, cnt in zip(unique_w, starts, counts)}
+            active_wg = sorted({int(w) for w in unique_w}
+                               | {int(w) + 1 for w in unique_w})
+
+            N_s = len(sorted_idx)
+            x1_all = np.empty(N_s, dtype=complex)
+            x2_all = np.empty(N_s, dtype=complex)
+
+            for wg in active_wg:
+                has_prev = (wg - 1) in ranges
+                has_curr = wg in ranges
+                if has_prev and has_curr:
+                    p0, p1 = ranges[wg - 1]
+                    _, p2 = ranges[wg]
+                elif has_prev:
+                    p0, p1 = ranges[wg - 1]
+                    p2 = p1
+                else:
+                    p0, p2 = ranges[wg]
+                    p1 = p0
+
+                nc_blk = p2 - p0
+                if nG_loc == 0 or nG == 0:
+                    dots = np.zeros(nc_blk, dtype=complex)
+                else:
+                    if Y_buf is None or Y_buf.shape[0] < nc_blk:
+                        Y_buf = np.empty((nc_blk, nG), dtype=complex)
+                    Y = Y_buf[:nc_blk]
+                    HW_wg = np.ascontiguousarray(
+                        self.HW_swgG[s][wg], dtype=complex)
+                    mmm(1.0, myn_s[p0:p2], 'N', HW_wg, 'N', 0.0, Y)
+                    dots = np.einsum('rG,rG->r', Y, nc_s[p0:p2])
+
+                if p1 > p0:
+                    x2_all[p0:p1] = dots[:p1 - p0]
+                if p2 > p1:
+                    x1_all[p1:p2] = dots[p1 - p0:]
+
+            o1_s = wd.omega_w[sorted_w]
+            o2_s = wd.omega_w[sorted_w + 1]
+            inv_do = 1.0 / (o2_s - o1_s)
+            wsign_s = wsign_m[sorted_idx]
+            p_s = -1j * self.factor * wsign_s * inv_do
+            o_s = o_m[sorted_idx]
+            sigma_m[sorted_idx] = p_s * (
+                (o_s - o1_s) * x2_all + (o2_s - o_s) * x1_all)
+            dsigma_m[sorted_idx] = p_s * wsign_s * (x2_all - x1_all)
+
         return sigma_m, dsigma_m
 
 
 class MPAHWModel(HWModel):
     def __init__(self, W_nGG, omegat_nGG, eta, factor):
-        self.W_nGG = np.ascontiguousarray(W_nGG)
-        self.omegat_nGG = np.ascontiguousarray(omegat_nGG)
-        self.eta = eta
-        self.factor = factor
+        self.W_GGp = np.ascontiguousarray(
+            np.moveaxis(np.asarray(W_nGG, dtype=complex), 0, -1))
+        self.omegat_GGp = np.ascontiguousarray(
+            np.moveaxis(np.asarray(omegat_nGG, dtype=complex), 0, -1))
+        self.eta = float(eta)
+        self.factor = float(factor)
 
     def get_HW(self, omega, occ):
-        x_GG = np.empty(self.omegat_nGG.shape[1:], dtype=complex)
-        dx_GG = np.empty(self.omegat_nGG.shape[1:], dtype=complex)
-        evaluate_mpa_poly(x_GG, dx_GG, omega, occ, self.omegat_nGG, self.W_nGG,
-                          self.eta, self.factor)
+        x_GG = np.empty(self.omegat_GGp.shape[:2], dtype=complex)
+        dx_GG = np.empty(self.omegat_GGp.shape[:2], dtype=complex)
+        evaluate_mpa_poly(x_GG, dx_GG, float(omega), float(occ),
+                          self.omegat_GGp, self.W_GGp,
+                          self.eta, self.factor, 1)
 
         return x_GG.conj(), dx_GG.conj()  # Why do we have to do a conjugate
+
+    def contract_HW(self, deps_m, occ_m, n_mG, myslice):
+        M = len(deps_m)
+        sigma_m = np.empty(M, dtype=complex)
+        dsigma_m = np.empty(M, dtype=complex)
+        if M == 0:
+            return sigma_m, dsigma_m
+        nG = n_mG.shape[1]
+        full_slice = (myslice.start == 0 and myslice.stop == nG)
+        max_bytes = 64 * 1024 * 1024
+        chunk = max(1, max_bytes // max(1, nG * 16))
+        if M > chunk:
+            for m0 in range(0, M, chunk):
+                m1 = min(m0 + chunk, M)
+                deps_arr = np.ascontiguousarray(deps_m[m0:m1], dtype=float)
+                occ_arr = np.ascontiguousarray(occ_m[m0:m1], dtype=float)
+                n_Gm = np.ascontiguousarray(n_mG[m0:m1].T, dtype=complex)
+                myn_gm = (n_Gm if full_slice else np.ascontiguousarray(
+                    n_mG[m0:m1, myslice].T, dtype=complex))
+                s_sub = np.empty(m1 - m0, dtype=complex)
+                ds_sub = np.empty(m1 - m0, dtype=complex)
+                evaluate_mpa_poly(
+                    s_sub, ds_sub, deps_arr, occ_arr,
+                    myn_gm, n_Gm, self.omegat_GGp, self.W_GGp,
+                    self.eta, self.factor)
+                sigma_m[m0:m1] = s_sub
+                dsigma_m[m0:m1] = ds_sub
+            return sigma_m, dsigma_m
+        deps_arr = np.ascontiguousarray(deps_m, dtype=float)
+        occ_arr = np.ascontiguousarray(occ_m, dtype=float)
+        n_Gm = np.ascontiguousarray(n_mG.T, dtype=complex)
+        myn_gm = (n_Gm if full_slice else np.ascontiguousarray(
+            n_mG[:, myslice].T, dtype=complex))
+        evaluate_mpa_poly(sigma_m, dsigma_m, deps_arr, occ_arr,
+                          myn_gm, n_Gm, self.omegat_GGp, self.W_GGp,
+                          self.eta, self.factor)
+        return sigma_m, dsigma_m
+
+
+def _transpose_WgG(blockcomm, A_pgG: np.ndarray, nG: int) -> np.ndarray:
+    """Transpose (npoles, myng, nG) across (G, G') directly in WgG layout."""
+    if blockcomm.size == 1:
+        return np.ascontiguousarray(np.transpose(A_pgG, (0, 2, 1)))
+
+    size = blockcomm.size
+    npoles, myng, nG_in = A_pgG.shape
+    assert nG_in == nG
+    out_pgG = np.empty((npoles, myng, nG), dtype=A_pgG.dtype)
+    if npoles == 0 or nG == 0:
+        return out_pgG
+
+    blocksize = (nG + size - 1) // size
+    ranges = []
+    counts_r = []
+    for r in range(size):
+        ra = min(r * blocksize, nG)
+        rb = min(ra + blocksize, nG)
+        ranges.append((ra, rb))
+        counts_r.append(rb - ra)
+
+    pchunk = max(1, min(npoles, (16 * 1024 * 1024) // max(
+        1, blocksize * nG * A_pgG.dtype.itemsize)))
+    for p0 in range(0, npoles, pchunk):
+        p1 = min(p0 + pchunk, npoles)
+        pc = p1 - p0
+        scounts = np.array([pc * myng * nr for nr in counts_r], dtype=int)
+        sdispls = np.zeros(size, dtype=int)
+        sdispls[1:] = np.cumsum(scounts[:-1])
+        sendbuf = np.empty(pc * myng * nG, dtype=A_pgG.dtype)
+        for r, (ra, rb) in enumerate(ranges):
+            nr = rb - ra
+            if nr > 0 and myng > 0:
+                sendbuf[sdispls[r]:sdispls[r] + scounts[r]] = (
+                    A_pgG[p0:p1, :, ra:rb].transpose(0, 2, 1).ravel())
+
+        rcounts = scounts
+        rdispls = sdispls
+        recvbuf = np.empty(pc * myng * nG, dtype=A_pgG.dtype)
+        blockcomm.alltoallv(
+            sendbuf, scounts, sdispls, recvbuf, rcounts, rdispls)
+        for r, (ra, rb) in enumerate(ranges):
+            nr = rb - ra
+            if nr > 0 and myng > 0:
+                out_pgG[p0:p1, :, ra:rb] = recvbuf[
+                    rdispls[r]:rdispls[r] + rcounts[r]].reshape((pc, myng, nr))
+    return out_pgG
 
 
 class MPACalculator(WBaseCalculator):
@@ -502,47 +698,54 @@ class MPACalculator(WBaseCalculator):
                                            fxc_mode)
 
         self.context.timer.start('Dyson eq.')
+        # Ensure collective XC-kernel evaluation runs on all ranks even when
+        # nblocks > chi0.nw leaves some ranks with 0 local frequencies.
+        if dfc.mode != 'GW':
+            _ = dfc.fxc_GG
         einv_wGG = dfc.get_epsinv_wGG(only_correlation=True)
-        einv_WgG = chi0.body.blockdist.distribute_as(einv_wGG, chi0.nw, 'WgG')
+        if chi0.qpd.ngmax == 0:
+            einv_WgG = np.empty((chi0.nw, 0, 0), dtype=complex)
+        else:
+            einv_WgG = chi0.body.blockdist.distribute_as(
+                einv_wGG, chi0.nw, 'WgG')
 
         solver = RESolver(chi0.wd.omega_w)
-        E_pGG, R_pGG = solver.solve(einv_WgG)
-        E_pGG -= 1j * self.eta  # DALV: This is just to match the FF results
-
-        R_pGG = chi0.body.blockdist.distribute_as(R_pGG, self.mpa['npoles'],
-                                                  'wGG')
-        E_pGG = chi0.body.blockdist.distribute_as(E_pGG,
-                                                  self.mpa['npoles'], 'wGG')
+        E_pgG, R_pgG = solver.solve(einv_WgG)
+        E_pgG -= 1j * self.eta  # DALV: This is just to match the FF results
 
         if self.integrate_gamma.is_Wigner_Seitz:
-            from gpaw.hybrids.wstc import WignerSeitzTruncatedCoulomb
-            wstc = WignerSeitzTruncatedCoulomb(chi0.qpd.gd.cell_cv,
-                                               dfc.coulomb.N_c)
+            wstc = self.get_wstc(chi0.qpd.gd.cell_cv, dfc.coulomb.N_c)
             sqrtV_G = wstc.get_potential(chi0.qpd)**0.5
         else:
             sqrtV_G = dfc.sqrtV_G
 
-        W_pGG = pi * R_pGG * sqrtV_G[np.newaxis, :, np.newaxis] \
-            * sqrtV_G[np.newaxis, np.newaxis, :]
+        gslice = chi0.body.blocks1d.myslice
+        g0, g1 = gslice.start, gslice.stop
+        W_pgG = (pi * R_pgG
+                 * sqrtV_G[np.newaxis, g0:g1, np.newaxis]
+                 * sqrtV_G[np.newaxis, np.newaxis, :])
 
         assert self.q0_corrector is None
-        if (self.integrate_gamma.is_analytical and chi0.optical_limit)\
+        nG = chi0.qpd.ngmax
+        if (self.integrate_gamma.is_analytical and chi0.optical_limit) \
                 or self.integrate_gamma.is_numerical:
             V0, sqrtV0 = self.get_V0sqrtV0(chi0)
-            for W_GG, R_GG in zip(W_pGG, R_pGG):
-                self.apply_gamma_correction(W_GG, pi * R_GG,
-                                            V0, sqrtV0,
-                                            dfc.sqrtV_G)
+            if g0 == 0 and g1 > 0:
+                W_pgG[:, 0, 0] = pi * R_pgG[:, 0, 0] * V0
+                if nG > 1:
+                    W_pgG[:, 0, 1:] = (
+                        pi * R_pgG[:, 0, 1:] * (sqrtV_G[1:] * sqrtV0))
+            g_off = 1 if g0 == 0 else 0
+            if g1 > g0 + g_off and nG > 0:
+                W_pgG[:, g_off:, 0] = (
+                    pi * R_pgG[:, g_off:, 0]
+                    * (sqrtV0 * sqrtV_G[g0 + g_off:g1])[np.newaxis, :])
 
-        W_pGG = np.transpose(W_pGG, axes=(0, 2, 1))  # Why the transpose
-        E_pGG = np.transpose(E_pGG, axes=(0, 2, 1))
-
-        W_pGG = chi0.body.blockdist.distribute_as(W_pGG, self.mpa['npoles'],
-                                                  'WgG')
-        E_pGG = chi0.body.blockdist.distribute_as(E_pGG,
-                                                  self.mpa['npoles'], 'WgG')
+        blockcomm = chi0.body.blockdist.blockcomm
+        W_pgG = _transpose_WgG(blockcomm, W_pgG, nG)
+        E_pgG = _transpose_WgG(blockcomm, E_pgG, nG)
 
         self.context.timer.stop('Dyson eq.')
 
         factor = 1.0 / (self.qd.nbzkpts * 2 * pi * self.gs.volume)
-        return MPAHWModel(W_pGG, E_pGG, self.eta, factor)
+        return MPAHWModel(W_pgG, E_pgG, self.eta, factor)

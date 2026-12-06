@@ -62,13 +62,18 @@ class HilbertTransform:
 
         nw = len(o_w)
         H_ij = np.zeros((nw, nw), complex)
+        if nw <= 1:
+            return H_ij
         do_j = o_w[1:] - o_w[:-1]
-        for i, o in enumerate(o_w):
-            d_j = o_w - o * sign
-            y_j = 1j * np.arctan(d_j / eta) + 0.5 * np.log(d_j**2 + eta**2)
-            y_j = (y_j[1:] - y_j[:-1]) / do_j
-            H_ij[i, :-1] = 1 - (d_j[1:] - 1j * eta) * y_j
-            H_ij[i, 1:] -= 1 - (d_j[:-1] - 1j * eta) * y_j
+        rchunk = 256
+        for i0 in range(0, nw, rchunk):
+            i1 = min(i0 + rchunk, nw)
+            d_ij = o_w[np.newaxis, :] - (sign * o_w[i0:i1])[:, np.newaxis]
+            y_ij = (1j * np.arctan(d_ij / eta)
+                    + 0.5 * np.log(d_ij**2 + eta**2))
+            dy_ij = (y_ij[:, 1:] - y_ij[:, :-1]) / do_j[np.newaxis, :]
+            H_ij[i0:i1, :-1] = 1 - (d_ij[:, 1:] - 1j * eta) * dy_ij
+            H_ij[i0:i1, 1:] -= 1 - (d_ij[:, :-1] - 1j * eta) * dy_ij
         return H_ij
 
     def __call__(self, S_wx):
@@ -87,17 +92,52 @@ class GWHilbertTransforms:
     """Helper class which wraps two transforms using contiguous array.
 
     (This slightly speeds up things.)"""
-    def __init__(self, omega_w, eta):
-        self.htp = htp = HilbertTransform(omega_w, eta, gw=True)
-        self.htm = htm = HilbertTransform(omega_w, -eta, gw=True)
+    def __init__(self, omega_w, eta, blocksize=500):
+        self.htp = htp = HilbertTransform(omega_w, eta, gw=True,
+                                          blocksize=blocksize)
+        self.htm = htm = HilbertTransform(omega_w, -eta, gw=True,
+                                          blocksize=blocksize)
         self._stacked_H_nww = np.array([htp.H_ww, htm.H_ww])
+        self.blocksize = blocksize
+
+    def _transform_columns(self, A_wy, H_xw, xchunk, out_p, out_m):
+        nw, nx = A_wy.shape
+        b_buf = np.empty(nw * xchunk, dtype=complex)
+        c_buf = np.empty(2 * nw * xchunk, dtype=complex)
+        for x in range(0, nx, xchunk):
+            xc = min(xchunk, nx - x)
+            b_wy = b_buf[:nw * xc].reshape(nw, xc)
+            b_wy[:] = A_wy[:, x:x + xc]
+            c_xy = c_buf[:2 * nw * xc].reshape(2 * nw, xc)
+            mmm(1.0, H_xw, 'N', b_wy, 'N', 0.0, c_xy)
+            out_p[:, x:x + xc] = c_xy[:nw]
+            out_m[:, x:x + xc] = c_xy[nw:]
 
     def __call__(self, A_wGG):
         # (Note: This effectively duplicates the Hilbert call)
         nw = len(A_wGG)
-        H_xw = self._stacked_H_nww.reshape(-1, nw)
+        if nw == 0 or A_wGG.size == 0:
+            return np.empty((2, *A_wGG.shape), dtype=complex)
+        H_xw = np.ascontiguousarray(self._stacked_H_nww.reshape(-1, nw))
         A_wy = A_wGG.reshape(nw, -1)
-        tmp_xy = np.zeros((H_xw.shape[0], A_wy.shape[1]), complex)
-        # gemm(1.0, A_wy, H_xw, 0.0, tmp_xy)
-        mmm(1.0, H_xw, 'N', A_wy, 'N', 0.0, tmp_xy)
-        return tmp_xy.reshape((2, *A_wGG.shape))
+        nx = A_wy.shape[1]
+        xchunk = max(1, min(self.blocksize, nx,
+                            (64 * 1024 * 1024) // max(1, 3 * nw * 16)))
+        out = np.empty((2, nw, nx), dtype=complex)
+        self._transform_columns(A_wy, H_xw, xchunk, out[0], out[1])
+        return out.reshape((2, *A_wGG.shape))
+
+    def transform_inplace_pair(self, W_WgG):
+        """Transform W_WgG into (H_plus(W), H_minus(W)) reusing W_WgG."""
+        nw = len(W_WgG)
+        if nw == 0 or W_WgG.size == 0:
+            return W_WgG, np.empty_like(W_WgG)
+        H_xw = np.ascontiguousarray(self._stacked_H_nww.reshape(-1, nw))
+        W_wy = W_WgG.reshape(nw, -1)
+        nx = W_wy.shape[1]
+        xchunk = max(1, min(self.blocksize, nx,
+                            (64 * 1024 * 1024) // max(1, 3 * nw * 16)))
+        Hm_WgG = np.empty_like(W_WgG)
+        Hm_wy = Hm_WgG.reshape(nw, -1)
+        self._transform_columns(W_wy, H_xw, xchunk, W_wy, Hm_wy)
+        return W_WgG, Hm_WgG

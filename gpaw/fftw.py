@@ -7,13 +7,14 @@ Python wrapper for FFTW3 library
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import threading
-import weakref
 from types import ModuleType
+import weakref
 
 import gpaw.cgpaw as cgpaw
 import numpy as np
-from gpaw.gpu import is_hip
+from gpaw.gpu import cpupy, cupy_is_fake, is_hip
 from gpaw.typing import DTypeLike, IntVector
 from gpaw.utilities import as_complex_dtype, as_real_dtype, get_dtype_precision
 from scipy.fft import fftn, ifftn, irfftn, rfftn
@@ -23,7 +24,23 @@ MEASURE = 0
 PATIENT = 32
 EXHAUSTIVE = 8
 
-_plan_cache: dict[tuple, weakref.ReferenceType] = {}
+_MAX_PLAN_CACHE = 16
+_MAX_STRONG_PLAN_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_PLAN_BYTES = 128 * 1024 * 1024
+_plan_cache: OrderedDict[tuple, FFTPlans] = OrderedDict()
+_plan_cache_bytes = 0
+_weak_plan_cache: weakref.WeakValueDictionary[tuple, FFTPlans] = (
+    weakref.WeakValueDictionary())
+_plan_cache_lock = threading.Lock()
+
+
+def clear_plan_cache() -> None:
+    """Clear cached CPU/GPU FFT plan references."""
+    global _plan_cache_bytes
+    with _plan_cache_lock:
+        _plan_cache.clear()
+        _weak_plan_cache.clear()
+        _plan_cache_bytes = 0
 
 
 def have_fftw() -> bool:
@@ -65,15 +82,17 @@ def get_efficient_fft_size(N: int, n=1, factors=[2, 3, 5, 7]) -> int:
 
 
 def empty(shape, dtype=float):
-    """numpy.empty() equivalent with 16 byte alignment."""
+    """numpy.empty() equivalent with 64 byte alignment."""
     assert np.issubdtype(dtype, np.complexfloating)
 
     real_dtype = as_real_dtype(dtype)
     complex_dtype = as_complex_dtype(dtype)
 
-    N = np.prod(shape)
-    a = np.empty(2 * N + 16 // real_dtype.itemsize - 1, real_dtype)
-    offset = (a.ctypes.data % 16) // real_dtype.itemsize
+    N = int(np.prod(shape))
+    align = 64
+    itemsize = real_dtype.itemsize
+    a = np.empty(2 * N + align // itemsize - 1, real_dtype)
+    offset = ((-a.ctypes.data) % align) // itemsize
     a = a[offset:2 * N + offset].view(complex_dtype)
     return a.reshape(shape)
 
@@ -84,23 +103,61 @@ def create_plans(size_c: IntVector,
                  xp: ModuleType = np,
                  blocksize: int | None = None) -> FFTPlans:
     """Create plan-objects for FFT and inverse FFT."""
-    key = (tuple(size_c), dtype, flags, xp, threading.get_ident(),
-           blocksize)
-    # Look up weakref to plan:
-    if key in _plan_cache:
-        plan = _plan_cache[key]()
-        # Check if plan is still "alive":
+    global _plan_cache_bytes
+    norm_size = tuple(int(n) for n in size_c)
+    norm_dtype = np.dtype(dtype)
+    use_fftw = (xp is np and have_fftw() and
+                get_dtype_precision(norm_dtype) != 'single')
+
+    if use_fftw:
+        npts = norm_size[0] * norm_size[1] * norm_size[2]
+        if FFTWPlans._overwrite_flags is not None:
+            effective_flags = FFTWPlans._overwrite_flags
+        elif flags == MEASURE and npts <= 4096:
+            effective_flags = ESTIMATE
+        else:
+            effective_flags = flags
+    else:
+        effective_flags = flags
+
+    tid = threading.get_ident()
+    dev = (int(xp.cuda.runtime.getDevice())
+           if (xp is not np and xp is not cpupy and not cupy_is_fake) else 0)
+    key = (norm_size, norm_dtype, effective_flags, xp, dev, tid, blocksize)
+
+    with _plan_cache_lock:
+        plan = _plan_cache.get(key)
+        if plan is not None:
+            _plan_cache.move_to_end(key)
+            return plan
+        plan = _weak_plan_cache.get(key)
         if plan is not None:
             return plan
-    # Create new plan:
-    if xp is not np:
-        plan = CuPyFFTPlans(size_c, dtype, blocksize=blocksize)
-    elif have_fftw() and get_dtype_precision(dtype) != 'single':
-        plan = FFTWPlans(size_c, dtype, flags, blocksize=blocksize)
-    else:
-        plan = NumpyFFTPlans(size_c, dtype, blocksize=blocksize)
-    _plan_cache[key] = weakref.ref(plan)
-    return plan
+
+        # Create new plan while holding lock so FFTW planner calls are
+        # serialized:
+        if xp is not np:
+            plan = CuPyFFTPlans(norm_size, norm_dtype, blocksize=blocksize)
+        elif use_fftw:
+            plan = FFTWPlans(norm_size, norm_dtype, effective_flags,
+                             blocksize=blocksize)
+        else:
+            plan = NumpyFFTPlans(norm_size, norm_dtype, blocksize=blocksize)
+
+        nbytes = int(plan.tmp_Q.nbytes)
+        if (isinstance(plan, (FFTWPlans, CuPyFFTPlans)) and
+                nbytes <= _MAX_STRONG_PLAN_BYTES):
+            while (_plan_cache and
+                   (len(_plan_cache) >= _MAX_PLAN_CACHE or
+                    _plan_cache_bytes + nbytes > _MAX_TOTAL_PLAN_BYTES)):
+                _, evicted = _plan_cache.popitem(last=False)
+                _plan_cache_bytes = max(
+                    0, _plan_cache_bytes - int(evicted.tmp_Q.nbytes))
+            _plan_cache[key] = plan
+            _plan_cache_bytes += nbytes
+        else:
+            _weak_plan_cache[key] = plan
+        return plan
 
 
 class FFTPlans:
@@ -134,7 +191,7 @@ class FFTPlans:
             self.tmp_Q = empty(self.shape, dtype)
             self.tmp_R = self.tmp_Q
 
-    def fft(self) -> None:
+    def fft(self, n: int | None = None) -> None:
         """Do FFT from ``tmp_R`` to ``tmp_Q``.
 
         >>> plans = create_plans([4, 1, 1], float)
@@ -145,7 +202,7 @@ class FFTPlans:
         """
         raise NotImplementedError
 
-    def ifft(self) -> None:
+    def ifft(self, n: int | None = None) -> None:
         """Do inverse FFT from ``tmp_Q`` to ``tmp_R``.
 
         >>> plans = create_plans([4, 1, 1], complex)
@@ -161,27 +218,31 @@ class FFTPlans:
             out_nR.scatter_from(None)
             return
         if self.blocksize is None:
-            pw.paste(coef_nG, self.tmp_Q, self.size_c)
+            n = None
+            tmp_Q = self.tmp_Q
+            pw.paste(coef_nG, tmp_Q, self.size_c)
         else:
-            blocksize = coef_nG.shape[0]
-            assert self.blocksize >= blocksize
-            pw.paste(coef_nG, self.tmp_Q[:blocksize], self.size_c)
+            n = coef_nG.shape[0]
+            assert self.blocksize >= n
+            tmp_Q = self.tmp_Q[:n]
+            pw.paste(coef_nG, tmp_Q, self.size_c)
 
         if np.issubdtype(pw.dtype, np.floating):
-            t = self.tmp_Q[..., 0]
             if out_nR is not None:
                 assert (
                     out_nR.desc.size_c[:2] == self.tmp_R.shape[-3:-1]).all()
-            n, m = (s // 2 - 1 for s in self.tmp_R.shape[-3:-1])
-            t[..., 0, -m:] = t[..., 0, m:0:-1].conj()
-            t[..., n:0:-1, -m:] = t[..., -n:, m:0:-1].conj()
-            t[..., -n:, -m:] = t[..., n:0:-1, m:0:-1].conj()
-            t[..., -n:, 0] = t[..., n:0:-1, 0].conj()
+            if self.xp is np or self.size_c[2] <= 2:
+                t = tmp_Q[..., 0]
+                nx, ny = (s // 2 - 1 for s in self.tmp_R.shape[-3:-1])
+                t[..., 0, -ny:] = t[..., 0, ny:0:-1].conj()
+                t[..., nx:0:-1, -ny:] = t[..., -nx:, ny:0:-1].conj()
+                t[..., -nx:, -ny:] = t[..., nx:0:-1, ny:0:-1].conj()
+                t[..., -nx:, 0] = t[..., nx:0:-1, 0].conj()
 
-        self.ifft()
+        self.ifft(n)
         if out_nR is not None:
-            out_nR.scatter_from(self.tmp_R if self.blocksize is None
-                                else self.tmp_R[:blocksize])
+            out_nR.scatter_from(self.tmp_R if n is None
+                                else self.tmp_R[:n])
 
     def fft_sphere(self, in_nR, pw):
         self.tmp_R[:] = in_nR
@@ -203,17 +264,105 @@ class FFTWPlans(FFTPlans):
         super().__init__(size_c, dtype, blocksize=blocksize)
         if self._overwrite_flags is not None:
             flags = self._overwrite_flags
+        self._flags = flags
+        self._subplans: dict[int, tuple[int, int]] = {}
 
         assert self.tmp_R.dtype != np.complex64
         assert self.tmp_R.dtype != np.float32
         self._fftplan = cgpaw.FFTWPlan(self.tmp_R, self.tmp_Q, -1, flags)
         self._ifftplan = cgpaw.FFTWPlan(self.tmp_Q, self.tmp_R, 1, flags)
 
-    def fft(self):
-        cgpaw.FFTWExecute(self._fftplan)
+    def _get_subplan(self, n: int) -> tuple[int, int]:
+        plans = self._subplans.get(n)
+        if plans is None:
+            assert self.blocksize is not None and 0 < n < self.blocksize
+            saved_R = self.tmp_R[:n].copy()
+            saved_Q = self.tmp_Q[:n].copy()
+            fftplan = cgpaw.FFTWPlan(self.tmp_R[:n], self.tmp_Q[:n],
+                                     -1, ESTIMATE)
+            ifftplan = cgpaw.FFTWPlan(self.tmp_Q[:n], self.tmp_R[:n],
+                                      1, ESTIMATE)
+            self.tmp_R[:n] = saved_R
+            self.tmp_Q[:n] = saved_Q
+            plans = (fftplan, ifftplan)
+            self._subplans[n] = plans
+        return plans
 
-    def ifft(self):
-        cgpaw.FFTWExecute(self._ifftplan)
+    def fft(self, n: int | None = None):
+        if n is None or self.blocksize is None or n == self.blocksize:
+            cgpaw.FFTWExecute(self._fftplan)
+        else:
+            cgpaw.FFTWExecute(self._get_subplan(n)[0])
+
+    def ifft(self, n: int | None = None):
+        if n is None or self.blocksize is None or n == self.blocksize:
+            cgpaw.FFTWExecute(self._ifftplan)
+        else:
+            cgpaw.FFTWExecute(self._get_subplan(n)[1])
+
+    def apply_local_potential(self, psit_bG, out_bG, Q_G, ekin_G, vt_R,
+                              is_real: bool, batched: bool = False) -> None:
+        if not batched or psit_bG.ndim != 2:
+            if self.blocksize is None or self.blocksize == 1:
+                fftplan, ifftplan = self._fftplan, self._ifftplan
+            else:
+                fftplan, ifftplan = self._get_subplan(1)
+            cgpaw.FFTWExecute(ifftplan, fftplan, psit_bG, out_bG, Q_G, ekin_G,
+                              vt_R, self.tmp_Q, int(is_real), 0)
+            return
+
+        ny = psit_bG.shape[0]
+        if ny == 0:
+            return
+        if self.blocksize is None or self.blocksize == 1:
+            cgpaw.FFTWExecute(self._ifftplan, self._fftplan,
+                              psit_bG, out_bG, Q_G, ekin_G,
+                              vt_R, self.tmp_Q, int(is_real), 0)
+            return
+        if ny > self.blocksize:
+            for start in range(0, ny, self.blocksize):
+                end = min(start + self.blocksize, ny)
+                self.apply_local_potential(
+                    psit_bG[start:end], out_bG[start:end], Q_G, ekin_G,
+                    vt_R, is_real, batched=True)
+            return
+        if ny == self.blocksize:
+            fftplan, ifftplan = self._fftplan, self._ifftplan
+        else:
+            fftplan, ifftplan = self._get_subplan(ny)
+        cgpaw.FFTWExecute(ifftplan, fftplan, psit_bG, out_bG, Q_G, ekin_G,
+                          vt_R, self.tmp_Q, int(is_real), 1)
+
+    def abs_square(self, a_bG, Q_G, weights, out_R,
+                   is_real: bool, batched: bool = False) -> None:
+        if not batched or a_bG.ndim != 2:
+            if self.blocksize is None or self.blocksize == 1:
+                ifftplan = self._ifftplan
+            else:
+                ifftplan = self._get_subplan(1)[1]
+            cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q, out_R,
+                              int(is_real), 0)
+            return
+
+        ny = a_bG.shape[0]
+        if ny == 0:
+            return
+        if self.blocksize is None or self.blocksize == 1:
+            cgpaw.FFTWExecute(self._ifftplan, a_bG, Q_G, weights, self.tmp_Q,
+                              out_R, int(is_real), 0)
+            return
+        if ny > self.blocksize:
+            for start in range(0, ny, self.blocksize):
+                end = min(start + self.blocksize, ny)
+                self.abs_square(a_bG[start:end], Q_G, weights[start:end],
+                                out_R, is_real, batched=True)
+            return
+        if ny == self.blocksize:
+            ifftplan = self._ifftplan
+        else:
+            ifftplan = self._get_subplan(ny)[1]
+        cgpaw.FFTWExecute(ifftplan, a_bG, Q_G, weights, self.tmp_Q, out_R,
+                          int(is_real), 1)
 
     def __del__(self):
         # Attributes will not exist if execution stops during FFTW planning
@@ -221,25 +370,37 @@ class FFTWPlans(FFTPlans):
             cgpaw.FFTWDestroy(self._fftplan)
         if hasattr(self, '_ifftplan'):
             cgpaw.FFTWDestroy(self._ifftplan)
+        if hasattr(self, '_subplans'):
+            for fp, ip in self._subplans.values():
+                cgpaw.FFTWDestroy(fp)
+                cgpaw.FFTWDestroy(ip)
 
 
 class NumpyFFTPlans(FFTPlans):
     """Numpy fallback."""
-    def fft(self):
-        if np.issubdtype(self.tmp_R.dtype, np.floating):
-            self.tmp_Q[:] = rfftn(self.tmp_R, axes=(-3, -2, -1),
-                                  overwrite_x=True)
+    def fft(self, n: int | None = None):
+        if n is None or self.blocksize is None or n == self.blocksize:
+            tmp_R, tmp_Q = self.tmp_R, self.tmp_Q
         else:
-            self.tmp_Q[:] = fftn(self.tmp_R, axes=(-3, -2, -1),
-                                 overwrite_x=True)
+            tmp_R, tmp_Q = self.tmp_R[:n], self.tmp_Q[:n]
+        if np.issubdtype(tmp_R.dtype, np.floating):
+            tmp_Q[:] = rfftn(tmp_R, axes=(-3, -2, -1),
+                             overwrite_x=True)
+        else:
+            tmp_Q[:] = fftn(tmp_R, axes=(-3, -2, -1),
+                            overwrite_x=True)
 
-    def ifft(self):
-        if np.issubdtype(self.tmp_R.dtype, np.floating):
-            self.tmp_R[:] = irfftn(self.tmp_Q, self.tmp_R.shape[-3:],
-                                   norm='forward', overwrite_x=True)
+    def ifft(self, n: int | None = None):
+        if n is None or self.blocksize is None or n == self.blocksize:
+            tmp_R, tmp_Q = self.tmp_R, self.tmp_Q
         else:
-            self.tmp_R[:] = ifftn(self.tmp_Q, self.tmp_R.shape[-3:],
-                                  norm='forward', overwrite_x=True)
+            tmp_R, tmp_Q = self.tmp_R[:n], self.tmp_Q[:n]
+        if np.issubdtype(tmp_R.dtype, np.floating):
+            tmp_R[:] = irfftn(tmp_Q, tmp_R.shape[-3:],
+                              norm='forward', overwrite_x=True)
+        else:
+            tmp_R[:] = ifftn(tmp_Q, tmp_R.shape[-3:],
+                             norm='forward', overwrite_x=True)
 
 
 def rfftn_patch(tmp_R):
@@ -253,10 +414,18 @@ def irfftn_patch(B, shape):
     from gpaw.gpu import cupyx
     A = xp.empty(shape, dtype=as_complex_dtype(B.dtype))
     A[..., :B.shape[-1]] = B
-    inv_ind1 = -xp.arange(B.shape[-3])[:, None, None]
-    inv_ind2 = -xp.arange(B.shape[-2])[None, :, None]
-    inv_ind3 = -xp.arange(1, B.shape[-1])[None, None, :]
-    A[..., -(B.shape[-1] - 1):] = B[..., inv_ind1, inv_ind2, inv_ind3].conj()
+    n_neg = shape[-1] - B.shape[-1]
+    if n_neg > 0:
+        inv_ind1 = xp.arange(B.shape[-3])
+        if B.shape[-3] > 1:
+            inv_ind1[1:] = B.shape[-3] - inv_ind1[1:]
+        inv_ind2 = xp.arange(B.shape[-2])
+        if B.shape[-2] > 1:
+            inv_ind2[1:] = B.shape[-2] - inv_ind2[1:]
+        inv_ind3 = xp.arange(n_neg, 0, -1)
+        A[..., B.shape[-1]:] = B[
+            ..., inv_ind1[:, None, None], inv_ind2[None, :, None],
+            inv_ind3[None, None, :]].conj()
     return cupyx.scipy.fft.ifftn(A, axes=(-3, -2, -1)).real
 
 
@@ -265,36 +434,149 @@ class CuPyFFTPlans(FFTPlans):
                  size_c: IntVector,
                  dtype: DTypeLike,
                  blocksize: int | None = None):
-        from gpaw.gpu import cupy as cp
-        self.dtype = dtype
+        from gpaw.gpu import cupy as cp, cupyx
+        self.dtype = np.dtype(dtype)
         super().__init__(size_c, dtype, empty=cp.empty,
                          blocksize=blocksize)
         self.xp = cp
+        self._cupyx = cupyx
+        self._cufft_plans: dict[tuple, object] = {}
+        self._use_cufft_plan = (not cupy_is_fake and not is_hip)
+        self._cufft = None
+        if self._use_cufft_plan:
+            try:
+                from cupy.cuda import cufft
+                self._cufft = cufft
+            except Exception:
+                self._use_cufft_plan = False
+        self._size_tuple = tuple(int(s) for s in self.size_c)
+        self._has_positive_size = all(s > 0 for s in self._size_tuple)
+        self._r_strides = self.tmp_R.strides
+        self._q_strides = self.tmp_Q.strides
+        self._r_dtype = self.tmp_R.dtype
+        self._q_dtype = self.tmp_Q.dtype
 
-    def fft(self):
-        from gpaw.gpu import cupyx
-        if np.issubdtype(self.tmp_R.dtype, np.floating):
-            if is_hip:
-                self.tmp_Q[:] = rfftn_patch(self.tmp_R)
-            else:
-                self.tmp_Q[:] = cupyx.scipy.fft.rfftn(
-                    self.tmp_R, axes=(-3, -2, -1), overwrite_x=True)
+    def _get_cufft_plan(self, nbatch: int, direction: str, tmp_R, tmp_Q):
+        if (not self._use_cufft_plan or nbatch <= 0 or
+                not self._has_positive_size):
+            return None
+        cufft = self._cufft
+        if cufft is None:
+            self._use_cufft_plan = False
+            return None
+
+        if (tmp_R.strides == self._r_strides and
+                tmp_Q.strides == self._q_strides and
+                tmp_R.dtype == self._r_dtype and
+                tmp_Q.dtype == self._q_dtype):
+            key: tuple = (nbatch, direction)
         else:
-            self.tmp_Q[:] = cupyx.scipy.fft.fftn(
-                self.tmp_R, axes=(-3, -2, -1), overwrite_x=True)
+            key = (nbatch, direction, tmp_R.strides, tmp_Q.strides,
+                   tmp_R.dtype, tmp_Q.dtype)
+        plan = self._cufft_plans.get(key)
+        if plan is not None:
+            return plan
 
-    def ifft(self):
-        from gpaw.gpu import cupyx
-        if np.issubdtype(self.tmp_R.dtype, np.floating):
-            if is_hip:
-                self.tmp_R[:] = irfftn_patch(
-                    self.tmp_Q, self.tmp_R.shape) * (
-                        self.tmp_R.size // (self.blocksize or 1))
+        shape = self._size_tuple
+        is_real = np.issubdtype(tmp_R.dtype, np.floating)
+        try:
+            if not is_real:
+                if not (tmp_R.flags.c_contiguous and tmp_Q.flags.c_contiguous):
+                    return None
+                npts = shape[0] * shape[1] * shape[2]
+                fft_type = (cufft.CUFFT_Z2Z
+                            if tmp_R.dtype == np.complex128
+                            else cufft.CUFFT_C2C)
+                plan = cufft.PlanNd(
+                    shape, shape, 1, npts,
+                    shape, 1, npts,
+                    fft_type, nbatch, 'C', -1, None)
             else:
-                self.tmp_R[:] = cupyx.scipy.fft.irfftn(
-                    self.tmp_Q, self.tmp_R.shape[-3:],
+                itemsize = tmp_R.dtype.itemsize
+                if (not tmp_Q.flags.c_contiguous or
+                        tmp_R.strides[-1] != itemsize or
+                        tmp_R.strides[-2] % itemsize != 0):
+                    return None
+                row_stride = tmp_R.strides[-2] // itemsize
+                if tmp_R.strides[-3] != shape[1] * tmp_R.strides[-2]:
+                    return None
+                if (nbatch > 1 and
+                        tmp_R.strides[0] != shape[0] * tmp_R.strides[-3]):
+                    return None
+                r_embed = (shape[0], shape[1], row_stride)
+                r_dist = shape[0] * shape[1] * row_stride
+                q_embed = (shape[0], shape[1], shape[2] // 2 + 1)
+                q_dist = shape[0] * shape[1] * (shape[2] // 2 + 1)
+                if direction == 'fft':
+                    fft_type = (cufft.CUFFT_D2Z
+                                if tmp_R.dtype == np.float64
+                                else cufft.CUFFT_R2C)
+                    plan = cufft.PlanNd(
+                        shape, r_embed, 1, r_dist,
+                        q_embed, 1, q_dist,
+                        fft_type, nbatch, 'C', -1, shape[2])
+                else:
+                    fft_type = (cufft.CUFFT_Z2D
+                                if tmp_R.dtype == np.float64
+                                else cufft.CUFFT_C2R)
+                    plan = cufft.PlanNd(
+                        shape, q_embed, 1, q_dist,
+                        r_embed, 1, r_dist,
+                        fft_type, nbatch, 'C', -1, shape[2])
+        except Exception:
+            self._use_cufft_plan = False
+            return None
+
+        self._cufft_plans[key] = plan
+        return plan
+
+    def fft(self, n: int | None = None):
+        if n is None or self.blocksize is None or n == self.blocksize:
+            tmp_R, tmp_Q = self.tmp_R, self.tmp_Q
+            nbatch = self.blocksize or 1
+        else:
+            tmp_R, tmp_Q = self.tmp_R[:n], self.tmp_Q[:n]
+            nbatch = n
+        if nbatch == 0:
+            return
+        plan = self._get_cufft_plan(nbatch, 'fft', tmp_R, tmp_Q)
+        if plan is not None:
+            plan.fft(tmp_R, tmp_Q, self._cufft.CUFFT_FORWARD)
+            return
+        cupyx = self._cupyx
+        if np.issubdtype(tmp_R.dtype, np.floating):
+            if is_hip:
+                tmp_Q[:] = rfftn_patch(tmp_R)
+            else:
+                tmp_Q[:] = cupyx.scipy.fft.rfftn(
+                    tmp_R, axes=(-3, -2, -1), overwrite_x=True)
+        else:
+            tmp_Q[:] = cupyx.scipy.fft.fftn(
+                tmp_R, axes=(-3, -2, -1), overwrite_x=True)
+
+    def ifft(self, n: int | None = None):
+        if n is None or self.blocksize is None or n == self.blocksize:
+            tmp_R, tmp_Q = self.tmp_R, self.tmp_Q
+            nbatch = self.blocksize or 1
+        else:
+            tmp_R, tmp_Q = self.tmp_R[:n], self.tmp_Q[:n]
+            nbatch = n
+        if nbatch == 0:
+            return
+        plan = self._get_cufft_plan(nbatch, 'ifft', tmp_R, tmp_Q)
+        if plan is not None:
+            plan.fft(tmp_Q, tmp_R, self._cufft.CUFFT_INVERSE)
+            return
+        cupyx = self._cupyx
+        if np.issubdtype(tmp_R.dtype, np.floating):
+            if is_hip:
+                tmp_R[:] = irfftn_patch(
+                    tmp_Q, tmp_R.shape) * (tmp_R.size // nbatch)
+            else:
+                tmp_R[:] = cupyx.scipy.fft.irfftn(
+                    tmp_Q, tmp_R.shape[-3:],
                     norm='forward', axes=(-3, -2, -1), overwrite_x=True)
         else:
-            self.tmp_R[:] = cupyx.scipy.fft.ifftn(
-                self.tmp_Q, self.tmp_R.shape[-3:],
+            tmp_R[:] = cupyx.scipy.fft.ifftn(
+                tmp_Q, tmp_R.shape[-3:],
                 norm='forward', axes=(-3, -2, -1), overwrite_x=True)

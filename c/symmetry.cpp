@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cassert>
+#include <vector>
 
 
 PyObject* GG_shuffle(PyObject *self, PyObject *args)
@@ -64,45 +65,90 @@ PyObject* GG_shuffle(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    int* G0_G = (int*)malloc(nG * sizeof(int));
-    int* G1_G = (int*)malloc(nG * sizeof(int));
+    if (nG == 0)
+        Py_RETURN_NONE;
 
-    npy_int32* G_G = (npy_int32*)PyArray_DATA(G_G_obj);
-
-    int stride0 = PyArray_STRIDES(A_GG_obj)[0];
-    int stride1 = PyArray_STRIDES(A_GG_obj)[1];
-    for (int G=0; G < nG; G++)
-    {
-        if (sign==1)
-        {
-            G0_G[G] = G_G[G] * stride0;
-            G1_G[G] = G_G[G] * stride1;
-        }
-        else  // Transpose
-        {
-            G0_G[G] = G_G[G] * stride1;
-            G1_G[G] = G_G[G] * stride0;
-        }
-    }
+    const npy_int32* G_G = (const npy_int32*)PyArray_DATA(G_G_obj);
+    const npy_intp stride0 = PyArray_STRIDES(A_GG_obj)[0];
+    const npy_intp stride1 = PyArray_STRIDES(A_GG_obj)[1];
 
     double_complex* A_GG = (double_complex*)PyArray_DATA(A_GG_obj);
     double_complex* B_GG = (double_complex*)PyArray_DATA(B_GG_obj);
 
-    for (int G0=0; G0<nG; G0++)
+    // Fast path: non-transposed and unit-element inner stride in A_GG
+    if (sign == 1 && stride1 == (npy_intp)sizeof(double_complex))
     {
-        int take0 = G0_G[G0];
-        for (int G1=0; G1<nG; G1++)
+        for (int G0 = 0; G0 < nG; G0++)
         {
-            int take1 = G1_G[G1];
-            // Instead of numpy magic, we do some C magic.
-            char* ptr = (char*)A_GG + take0 + take1;
-            double_complex* value_ptr = (double_complex*) ptr;
-            *(B_GG++) += *value_ptr;
+            const double_complex* A_row = (const double_complex*)(
+                (const char*)A_GG + (npy_intp)G_G[G0] * stride0);
+            double_complex* B_row = B_GG + (npy_intp)G0 * nG;
+            for (int G1 = 0; G1 < nG; G1++)
+            {
+                B_row[G1] += A_row[G_G[G1]];
+            }
+        }
+        Py_RETURN_NONE;
+    }
+
+    constexpr int STACK_BUF_LIMIT = 4096;
+    npy_intp G0_stack[STACK_BUF_LIMIT];
+    npy_intp G1_stack[STACK_BUF_LIMIT];
+    std::vector<npy_intp> G0_vec, G1_vec;
+    npy_intp* G0_G = G0_stack;
+    npy_intp* G1_G = G1_stack;
+    if (nG > STACK_BUF_LIMIT)
+    {
+        G0_vec.resize(nG);
+        G1_vec.resize(nG);
+        G0_G = G0_vec.data();
+        G1_G = G1_vec.data();
+    }
+
+    if (sign == 1)
+    {
+        for (int G = 0; G < nG; G++)
+        {
+            G0_G[G] = (npy_intp)G_G[G] * stride0;
+            G1_G[G] = (npy_intp)G_G[G] * stride1;
+        }
+        for (int G0 = 0; G0 < nG; G0++)
+        {
+            const char* A_row = (const char*)A_GG + G0_G[G0];
+            double_complex* B_row = B_GG + (npy_intp)G0 * nG;
+            for (int G1 = 0; G1 < nG; G1++)
+            {
+                B_row[G1] += *(const double_complex*)(A_row + G1_G[G1]);
+            }
+        }
+    }
+    else  // Transpose: block (G0, G1) to reduce cache/TLB misses
+    {
+        for (int G = 0; G < nG; G++)
+        {
+            G0_G[G] = (npy_intp)G_G[G] * stride1;
+            G1_G[G] = (npy_intp)G_G[G] * stride0;
+        }
+        constexpr int TILE = 32;
+        for (int G0_b = 0; G0_b < nG; G0_b += TILE)
+        {
+            const int G0_e = (G0_b + TILE <= nG) ? (G0_b + TILE) : nG;
+            for (int G1_b = 0; G1_b < nG; G1_b += TILE)
+            {
+                const int G1_e = (G1_b + TILE <= nG) ? (G1_b + TILE) : nG;
+                for (int G0 = G0_b; G0 < G0_e; G0++)
+                {
+                    const char* A_base = (const char*)A_GG + G0_G[G0];
+                    double_complex* B_row = B_GG + (npy_intp)G0 * nG;
+                    for (int G1 = G1_b; G1 < G1_e; G1++)
+                    {
+                        B_row[G1] += *(const double_complex*)(A_base + G1_G[G1]);
+                    }
+                }
+            }
         }
     }
 
-    free(G0_G);
-    free(G1_G);
     Py_RETURN_NONE;
 }
 
@@ -163,6 +209,12 @@ PyObject* symmetrize(PyObject *self, PyObject *args)
 }
 
 
+static inline int wrap_mod(long x, int N)
+{
+    int r = (int)(x % N);
+    return (r < 0) ? (r + N) : r;
+}
+
 PyObject* symmetrize_ft(PyObject *self, PyObject *args)
 {
     PyArrayObject* a_g_obj;
@@ -186,28 +238,158 @@ PyObject* symmetrize_ft(PyObject *self, PyObject *args)
     const long* C = (const long*)PyArray_DATA(op_cc_obj);
     const long* o_c = (const long*)PyArray_DATA(offset_c_obj);
 
-    int ng0 = PyArray_DIMS(a_g_obj)[0];
-    int ng1 = PyArray_DIMS(a_g_obj)[1];
-    int ng2 = PyArray_DIMS(a_g_obj)[2];
-    int Ng0 = ng0 + o_c[0];
-    int Ng1 = ng1 + o_c[1];
-    int Ng2 = ng2 + o_c[2];
+    const int ng0 = PyArray_DIMS(a_g_obj)[0];
+    const int ng1 = PyArray_DIMS(a_g_obj)[1];
+    const int ng2 = PyArray_DIMS(a_g_obj)[2];
+    if (ng0 <= 0 || ng1 <= 0 || ng2 <= 0)
+        Py_RETURN_NONE;
+
+    const long o0 = o_c[0];
+    const long o1 = o_c[1];
+    const long o2 = o_c[2];
+    const int Ng0 = ng0 + (int)o0;
+    const int Ng1 = ng1 + (int)o1;
+    const int Ng2 = ng2 + (int)o2;
 
     const double* a_g = (const double*)PyArray_DATA(a_g_obj);
     double* b_g = (double*)PyArray_DATA(b_g_obj);
-    for (int g0 = o_c[0]; g0 < Ng0; g0++)
-        for (int g1 = o_c[1]; g1 < Ng1; g1++)
-            for (int g2 = o_c[2]; g2 < Ng2; g2++) {
-                int p0 = ((C[0] * g0 + C[3] * g1 + C[6] * g2 - t_c[0]) %
-                          Ng0 + Ng0) % Ng0;
-                int p1 = ((C[1] * g0 + C[4] * g1 + C[7] * g2 - t_c[1]) %
-                          Ng1 + Ng1) % Ng1;
-                int p2 = ((C[2] * g0 + C[5] * g1 + C[8] * g2 - t_c[2]) %
-                          Ng2 + Ng2) % Ng2;
-                b_g[((p0 - o_c[0]) * ng1 +
-                     (p1 - o_c[1])) * ng2 +
-                    p2 - o_c[2]] += *a_g++;
+
+    // Fast path: identity rotation with zero translation
+    if (C[0] == 1 && C[1] == 0 && C[2] == 0 &&
+        C[3] == 0 && C[4] == 1 && C[5] == 0 &&
+        C[6] == 0 && C[7] == 0 && C[8] == 1 &&
+        t_c[0] == 0 && t_c[1] == 0 && t_c[2] == 0) {
+        const long n = (long)ng0 * ng1 * ng2;
+        for (long i = 0; i < n; i++)
+            b_g[i] += a_g[i];
+        Py_RETURN_NONE;
+    }
+
+    // Check if A = C^T is unimodular and grid-compatible with o_c == 0
+    // so we can invert p = (A g - t) mod N -> g = (A^{-1} (p + t)) mod N
+    // and write sequentially to b_g.
+    if (o0 == 0 && o1 == 0 && o2 == 0) {
+        const long A00 = C[0], A01 = C[3], A02 = C[6];
+        const long A10 = C[1], A11 = C[4], A12 = C[7];
+        const long A20 = C[2], A21 = C[5], A22 = C[8];
+        const long det = (A00 * (A11 * A22 - A12 * A21) -
+                          A01 * (A10 * A22 - A12 * A20) +
+                          A02 * (A10 * A21 - A11 * A20));
+        if (det == 1 || det == -1) {
+            const long M[3][3] = {
+                {(A11 * A22 - A12 * A21) * det,
+                 (A02 * A21 - A01 * A22) * det,
+                 (A01 * A12 - A02 * A11) * det},
+                {(A12 * A20 - A10 * A22) * det,
+                 (A00 * A22 - A02 * A20) * det,
+                 (A02 * A10 - A00 * A12) * det},
+                {(A10 * A21 - A11 * A20) * det,
+                 (A01 * A20 - A00 * A21) * det,
+                 (A00 * A11 - A01 * A10) * det}
+            };
+            const int Ng[3] = {ng0, ng1, ng2};
+            bool grid_compat = true;
+            for (int i = 0; i < 3 && grid_compat; i++) {
+                for (int j = 0; j < 3; j++) {
+                    if ((M[i][j] * Ng[j]) % Ng[i] != 0) {
+                        grid_compat = false;
+                        break;
+                    }
+                }
             }
+            if (grid_compat) {
+                const int d00 = wrap_mod(M[0][0], ng0);
+                const int d01 = wrap_mod(M[0][1], ng0);
+                const int d02 = wrap_mod(M[0][2], ng0);
+                const int d10 = wrap_mod(M[1][0], ng1);
+                const int d11 = wrap_mod(M[1][1], ng1);
+                const int d12 = wrap_mod(M[1][2], ng1);
+                const int d20 = wrap_mod(M[2][0], ng2);
+                const int d21 = wrap_mod(M[2][1], ng2);
+                const int d22 = wrap_mod(M[2][2], ng2);
+
+                int q0_p0 = wrap_mod(M[0][0] * t_c[0] + M[0][1] * t_c[1] + M[0][2] * t_c[2], ng0);
+                int q1_p0 = wrap_mod(M[1][0] * t_c[0] + M[1][1] * t_c[1] + M[1][2] * t_c[2], ng1);
+                int q2_p0 = wrap_mod(M[2][0] * t_c[0] + M[2][1] * t_c[1] + M[2][2] * t_c[2], ng2);
+
+                long idx = 0;
+                for (int p0 = 0; p0 < ng0; p0++) {
+                    int q0_p1 = q0_p0, q1_p1 = q1_p0, q2_p1 = q2_p0;
+                    for (int p1 = 0; p1 < ng1; p1++) {
+                        int q0 = q0_p1, q1 = q1_p1, q2 = q2_p1;
+                        if (d02 == 0 && d12 == 0) {
+                            const double* a_row = a_g + ((long)q0 * ng1 + q1) * ng2;
+                            double* b_row = b_g + idx;
+                            if (d22 == 1) {
+                                const int first = ng2 - q2;
+                                for (int p2 = 0; p2 < first; p2++)
+                                    b_row[p2] += a_row[q2 + p2];
+                                for (int p2 = first; p2 < ng2; p2++)
+                                    b_row[p2] += a_row[p2 - first];
+                            } else {
+                                for (int p2 = 0; p2 < ng2; p2++) {
+                                    b_row[p2] += a_row[q2];
+                                    q2 += d22;
+                                    if (q2 >= ng2) q2 -= ng2;
+                                }
+                            }
+                            idx += ng2;
+                        } else {
+                            for (int p2 = 0; p2 < ng2; p2++) {
+                                b_g[idx++] += a_g[((long)q0 * ng1 + q1) * ng2 + q2];
+                                q0 += d02; if (q0 >= ng0) q0 -= ng0;
+                                q1 += d12; if (q1 >= ng1) q1 -= ng1;
+                                q2 += d22; if (q2 >= ng2) q2 -= ng2;
+                            }
+                        }
+                        q0_p1 += d01; if (q0_p1 >= ng0) q0_p1 -= ng0;
+                        q1_p1 += d11; if (q1_p1 >= ng1) q1_p1 -= ng1;
+                        q2_p1 += d21; if (q2_p1 >= ng2) q2_p1 -= ng2;
+                    }
+                    q0_p0 += d00; if (q0_p0 >= ng0) q0_p0 -= ng0;
+                    q1_p0 += d10; if (q1_p0 >= ng1) q1_p0 -= ng1;
+                    q2_p0 += d20; if (q2_p0 >= ng2) q2_p0 -= ng2;
+                }
+                Py_RETURN_NONE;
+            }
+        }
+    }
+
+    // General forward path with incremental modular arithmetic (no inner % ops)
+    const int d00 = wrap_mod(C[0], Ng0);
+    const int d01 = wrap_mod(C[3], Ng0);
+    const int d02 = wrap_mod(C[6], Ng0);
+    const int d10 = wrap_mod(C[1], Ng1);
+    const int d11 = wrap_mod(C[4], Ng1);
+    const int d12 = wrap_mod(C[7], Ng1);
+    const int d20 = wrap_mod(C[2], Ng2);
+    const int d21 = wrap_mod(C[5], Ng2);
+    const int d22 = wrap_mod(C[8], Ng2);
+
+    int p0_g0 = wrap_mod(C[0] * o0 + C[3] * o1 + C[6] * o2 - t_c[0], Ng0);
+    int p1_g0 = wrap_mod(C[1] * o0 + C[4] * o1 + C[7] * o2 - t_c[1], Ng1);
+    int p2_g0 = wrap_mod(C[2] * o0 + C[5] * o1 + C[8] * o2 - t_c[2], Ng2);
+
+    for (int g0 = 0; g0 < ng0; g0++) {
+        int p0_g1 = p0_g0, p1_g1 = p1_g0, p2_g1 = p2_g0;
+        for (int g1 = 0; g1 < ng1; g1++) {
+            int p0 = p0_g1, p1 = p1_g1, p2 = p2_g1;
+            for (int g2 = 0; g2 < ng2; g2++) {
+                b_g[((long)(p0 - o0) * ng1 +
+                     (p1 - o1)) * ng2 +
+                    (p2 - o2)] += *a_g++;
+                p0 += d02; if (p0 >= Ng0) p0 -= Ng0;
+                p1 += d12; if (p1 >= Ng1) p1 -= Ng1;
+                p2 += d22; if (p2 >= Ng2) p2 -= Ng2;
+            }
+            p0_g1 += d01; if (p0_g1 >= Ng0) p0_g1 -= Ng0;
+            p1_g1 += d11; if (p1_g1 >= Ng1) p1_g1 -= Ng1;
+            p2_g1 += d21; if (p2_g1 >= Ng2) p2_g1 -= Ng2;
+        }
+        p0_g0 += d00; if (p0_g0 >= Ng0) p0_g0 -= Ng0;
+        p1_g0 += d10; if (p1_g0 >= Ng1) p1_g0 -= Ng1;
+        p2_g0 += d20; if (p2_g0 >= Ng2) p2_g0 -= Ng2;
+    }
 
     Py_RETURN_NONE;
 }

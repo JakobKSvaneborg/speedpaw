@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from gpaw.gpu import as_np
+from functools import partial
+from typing import Any
+
+import numpy as np
+
+from gpaw.gpu import as_np, cpupy, cupy_is_fake
 from gpaw.sphere.lebedev import weight_n
 from gpaw.utilities import pack_hermitian, unpack_hermitian
-
-from typing import Any
 
 
 class PAWXCBatch:
@@ -19,7 +22,8 @@ class PAWXCBatch:
         nspins = D_asii.mydims[0]
         self.spinpol = nspins == 2
         self.atom_indices = c_a
-        self.V_aL = xp.asarray([V_aL[c] for c in c_a])
+        self.V_aL = (xp.stack([V_aL[c] for c in c_a]) if c_a
+                     else xp.empty((0, 0), dtype=float))
         D_asii_range = {a[0]: (a[1], a[2]) for a in D_asii.layout.myindices}
 
         # Construct indices
@@ -79,7 +83,10 @@ class PAWXCBatch:
         self.density_sap = D_saii[:, self.D_indices_ap]
         self.density_sap[..., self.nondiag_p] *= 2
         self.gradient_sap[:] = 0
-        self.V_aL = self.xp.asarray([V_aL[c] for c in self.atom_indices])
+        self.V_aL = (
+            self.xp.stack([V_aL[c] for c in self.atom_indices])
+            if self.atom_indices
+            else self.xp.empty((0, 0), dtype=float))
 
     def evaluate(self):
         if self.setup.xc_correction is None:
@@ -99,23 +106,65 @@ class PAWXCBatch:
         return as_np(ekin_a), as_np(e0_a), as_np(ecou_a), dH_ap
 
 
-def pack_xc_batches(D_asii, V_aL, setups, *, functional) -> list[PAWXCBatch]:
+def _evaluate_lda_gpu_fallback(kernel, density_sx, potential_sx, energy_x):
+    """Evaluate non-PW92 LDA kernels on GPU via LibXC GPU or CPU staging."""
+    if getattr(kernel, 'gpu_available', False):
+        kernel.calculate_gpu(energy_x, density_sx, potential_sx)
+        return
+    e_cpu = np.empty(energy_x.shape, dtype=energy_x.dtype)
+    v_cpu = np.zeros(potential_sx.shape, dtype=potential_sx.dtype)
+    kernel.calculate(e_cpu, as_np(density_sx), v_cpu)
+    energy_x.set(e_cpu)
+    potential_sx.set(v_cpu)
+
+
+def pack_xc_batches(D_asii, V_aL, setups, *, functional,
+                    max_batch_size: int = 32) -> list[PAWXCBatch]:
     """Group local atoms by tensor shape and gather their input arrays."""
+    from gpaw.xc.libvdwxc import VDWXC
+
     myid_a = {ind: setups.id_a[ind] for ind in D_asii.layout.atomdist.indices}
     atoms_batch: dict[int, list[Any]] = {}
     for a, id in myid_a.items():
-        atoms_batch[id] = atoms_batch.get(id, []) + [a]
+        atoms_batch.setdefault(id, []).append(a)
 
-    assert functional.name in {'LDA', 'PBE'}
+    xc = getattr(functional, 'xc', None)
+    xc_base = xc.semilocal_xc if isinstance(xc, VDWXC) else xc
+    xc_type = getattr(xc_base, 'type', None) or getattr(
+        functional, 'type', None)
+    if xc_type is None:
+        if functional.name == 'LDA':
+            xc_type = 'LDA'
+        elif functional.name == 'PBE':
+            xc_type = 'GGA'
 
     cls: type[PAWXCBatch]
-    if functional.name == 'LDA':
+    if xc_type == 'LDA':
         from gpaw.new.xc.lda_xc_batch import LDAXCCorrection as cls
+    elif xc_type == 'GGA':
+        from gpaw.new.xc.gga_xc_batch import GGAXCCorrection as cls
+    elif xc_type == 'MGGA':
+        from gpaw.new.xc.mgga_xc_batch import MGGAXCCorrection as cls
     else:
-        from gpaw.new.xc.gga_xc_batch import PBEXCCorrection as cls
+        raise ValueError(
+            f'Unsupported XC functional for PAW batching: '
+            f'{functional.name} (type={xc_type})')
 
-    return [cls(a_a, D_asii, V_aL, setups, functional=functional)
-            for a_a in atoms_batch.values()]
+    xp = D_asii.layout.xp
+    custom_lda_gpu = (xc_type == 'LDA' and xp is not np and xp is not cpupy
+                      and not cupy_is_fake and functional.name != 'LDA'
+                      and xc_base is not None)
+
+    batches = []
+    for a_a in atoms_batch.values():
+        for start in range(0, len(a_a), max_batch_size):
+            batch = cls(a_a[start:start + max_batch_size],
+                        D_asii, V_aL, setups, functional=functional)
+            if custom_lda_gpu:
+                batch.evaluate_xc = partial(
+                    _evaluate_lda_gpu_fallback, xc_base.kernel)
+            batches.append(batch)
+    return batches
 
 
 def unpack_xc_batches(batches, results) -> dict[int, dict[str, Any]]:

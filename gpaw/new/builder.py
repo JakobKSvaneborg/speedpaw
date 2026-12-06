@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import resource
 import warnings
 from collections.abc import Callable
 from functools import cached_property
@@ -21,7 +23,7 @@ from gpaw.gpu import cpupy as fake_cupy
 from gpaw.gpu.mpi import CuPyMPI
 from gpaw.lfc import BasisFunctions
 from gpaw.mpi import (MPIComm, Parallelization, broadcast,
-                      normalize_communicator, serial_comm, synchronize_atoms)
+                      serial_comm, synchronize_atoms)
 from gpaw.new import prod
 from gpaw.new.basis import create_basis
 from gpaw.new.brillouin import BZPoints, MonkhorstPackKPoints
@@ -34,7 +36,7 @@ from gpaw.new.scf import SCFLoop
 from gpaw.new.smearing import OccupationNumberCalculator
 from gpaw.new.xc import create_functional
 from gpaw.setup import Setups
-from gpaw.typing import Array2D, ArrayLike1D, ArrayLike2D, DTypeLike
+from gpaw.typing import Array1D, Array2D, ArrayLike1D, ArrayLike2D, DTypeLike
 from gpaw.utilities.gpts import get_number_of_grid_points
 from gpaw.utilities import compiled_with_sl
 
@@ -70,7 +72,6 @@ class DFTComponentsBuilder:
         if self.gpu:
             # XXX We should not be setting globals inside library code.
             # It should probably be set by main().
-            world = normalize_communicator(world)
             set_device(log, world)
 
         synchronize_atoms(atoms, comm)
@@ -158,12 +159,53 @@ class DFTComponentsBuilder:
             comm=comm,
             use_time_reversal=use_time_reversal)
 
+        self.nbands = calculate_number_of_bands(params.nbands,
+                                                self.setups,
+                                                params.charge,
+                                                self.initial_magmom_av,
+                                                self.mode == 'lcao')
+        if self.ncomponents == 4:
+            self.nbands *= 2
+
+        size_c = self.calculate_number_of_grid_points()
+
         d = parallel.get('domain', None)
         k = parallel.get('kpt', None)
         b = parallel.get('band', None)
-        self.communicators = create_communicators(
-            comm, len(self.ibz) * self.nspins,
-            d, k, b, self.xp)
+        if hasattr(self, 'builder'):
+            # Keep LCAODFTComponentsBuilder communicators identical to its
+            # inner potential-calculator builder.
+            self.communicators = self.builder.communicators
+        else:
+            es_name = getattr(params.eigensolver, 'name', None)
+            is_lcao = (
+                self.mode == 'lcao'
+                or getattr(params.mode, '_from_lcao', False)
+            )
+            is_hybrid = (
+                getattr(xcfunc, 'type', None) == 'HYB'
+                or getattr(xcfunc, 'exx_fraction', 0.0) > 0.0
+                or es_name in ('hybrid', 'hybrid-lcao')
+            )
+            nao = self.setups.nao
+            allow_band = (
+                es_name not in ('etdm-fdpw', 'hybrid-lcao', 'scissors')
+                and (type(params.eigensolver).__name__
+                     != 'HybridLCAOEigensolver')
+                and self.ncomponents < 4
+                and (
+                    (not is_lcao and es_name != 'lcao')
+                    or (is_lcao and not is_hybrid and nao >= 2000)
+                )
+            )
+            self.communicators = create_communicators(
+                comm, len(self.ibz) * self.nspins,
+                d, k, b, self.xp,
+                nbands=self.nbands,
+                size_c=size_c,
+                mode='lcao' if is_lcao else self.mode,
+                allow_band_parallelization=allow_band,
+                nao=nao)
         k = self.communicators['k'].size
         if len(self.ibz) * self.nspins < k:
             raise ValueError(
@@ -174,14 +216,6 @@ class DFTComponentsBuilder:
         if self.mode == 'fd':
             pass  # filter = create_fourier_filter(grid)
             # setups = setups.filter(filter)
-
-        self.nbands = calculate_number_of_bands(params.nbands,
-                                                self.setups,
-                                                params.charge,
-                                                self.initial_magmom_av,
-                                                self.mode == 'lcao')
-        if self.ncomponents == 4:
-            self.nbands *= 2
 
         self.dtype: DTypeLike
         if params.mode.dtype == 'double':
@@ -202,8 +236,6 @@ class DFTComponentsBuilder:
                     self.dtype = np.complex64
         else:
             raise ValueError(f'Unknown dtype {params.mode.dtype}')
-
-        size_c = self.calculate_number_of_grid_points()
 
         # Figure out if we need to distribute the density
         # from the 'd' to the 'x' communicator:
@@ -463,9 +495,6 @@ class DFTComponentsBuilder:
         domain_comm = self.communicators['d']
         band_comm = self.communicators['b']
 
-        eig_skn = reader.wave_functions.eigenvalues
-        occ_skn = reader.wave_functions.occupations
-
         for wfs in ibzwfs:
             index: tuple[int, ...]
             if self.ncomponents < 4:
@@ -475,8 +504,10 @@ class DFTComponentsBuilder:
                 dims = [self.nbands, 2]
                 index = (wfs.k,)
 
-            wfs.eig_n = eig_skn[index] / ha
-            wfs._occ_n = occ_skn[index]
+            wfs.eig_n = np.asarray(
+                reader.wave_functions.proxy('eigenvalues', *index)[:]) / ha
+            wfs._occ_n = np.asarray(
+                reader.wave_functions.proxy('occupations', *index)[:])
             layout = AtomArraysLayout([(setup.ni,) for setup in self.setups],
                                       atomdist=self.wf_atomdist,
                                       dtype=self.dtype)
@@ -499,7 +530,8 @@ class DFTComponentsBuilder:
 
             if have_projections:
                 P_ani.scatter_from(data)  # distribute over atoms
-                wfs._P_ani = P_ani
+                wfs._P_ani = (
+                    P_ani.to_xp(self.xp) if self.xp is not np else P_ani)
             else:
                 wfs._P_ani = None
 
@@ -511,18 +543,226 @@ class DFTComponentsBuilder:
                 [reader.occupations.fermilevel / ha])
 
 
+def _valid_domain_for_size(size_c, domain: int, mode: str) -> bool:
+    if domain <= 1 or size_c is None:
+        return True
+    if mode not in ('fd', 'lcao', 'pw'):
+        return True
+    from gpaw.old.domain import decompose_domain
+    try:
+        parsize_c = decompose_domain(size_c, domain)
+    except RuntimeError:
+        return False
+    sub_c = np.asarray(size_c) // np.asarray(parsize_c)
+    min_req = 1 if mode == 'pw' else 2
+    return int(sub_c.min()) >= min_req
+
+
+def _available_rank_memory_bytes(xp: ModuleType, comm: MPIComm) -> int | None:
+    """Return conservative available memory per rank in bytes, or None."""
+    avail: float = -1.0
+    if xp is not np:
+        try:
+            free_bytes, _total_bytes = xp.cuda.runtime.memGetInfo()
+            avail = float(free_bytes)
+        except Exception:
+            avail = -1.0
+    else:
+        mem_avail_bytes: int | None = None
+        try:
+            with open('/proc/meminfo', 'r', encoding='utf-8') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        mem_avail_bytes = int(line.split()[1]) * 1024
+                        break
+        except OSError:
+            mem_avail_bytes = None
+        if mem_avail_bytes is None:
+            try:
+                pages = os.sysconf('SC_AVPHYS_PAGES')
+                psize = os.sysconf('SC_PAGE_SIZE')
+                if pages > 0 and psize > 0:
+                    mem_avail_bytes = int(pages) * int(psize)
+            except (AttributeError, ValueError, OSError):
+                mem_avail_bytes = None
+        if mem_avail_bytes is not None:
+            local_ranks = max(1, min(comm.size, os.cpu_count() or comm.size))
+            per_rank = mem_avail_bytes // local_ranks
+            try:
+                soft, _ = resource.getrlimit(resource.RLIMIT_AS)
+                if soft > 0 and soft != resource.RLIM_INFINITY:
+                    per_rank = min(per_rank, int(soft))
+            except (ValueError, OSError):
+                pass
+            avail = float(per_rank)
+
+    min_avail = comm.min_scalar(avail)
+    return int(min_avail) if min_avail >= 0.0 else None
+
+
+def _estimate_rank_memory_bytes(nibzkpts: int,
+                                kpt_size: int,
+                                domain_band: int,
+                                nbands: int,
+                                size_c,
+                                mode: str,
+                                nao: int | None = None) -> int:
+    n_gpts = int(np.prod(size_c))
+    nk_local = (max(1, nibzkpts) + max(1, kpt_size) - 1) // max(1, kpt_size)
+    db = max(1, domain_band)
+    if mode == 'lcao':
+        n_basis = max(1, nao or 1)
+        wf_elems = n_basis
+        wf_band_bytes = wf_elems * 16
+        wfs_mem = nk_local * nbands * wf_band_bytes
+        work_mem = 4 * nbands * wf_band_bytes
+        subspace_mem = 128 * nbands * nbands
+        grid_mem = (12 * n_gpts * 8) // db
+        lcao_mem = (nk_local * 32 + 64) * n_basis * n_basis
+        return int(wfs_mem + work_mem + subspace_mem + grid_mem + lcao_mem)
+    wf_elems = max(1, n_gpts // 4 if mode == 'pw' else n_gpts)
+    wf_band_bytes = wf_elems * 16
+    wfs_mem = (nk_local * nbands * wf_band_bytes) // db
+    work_mem = (4 * nbands * wf_band_bytes) // db
+    subspace_mem = (128 * nbands * nbands) // db
+    grid_mem = (128 * n_gpts) // db
+    return int(wfs_mem + work_mem + subspace_mem + grid_mem)
+
+
+def _choose_band_parallelization(navail: int,
+                                 nbands: int | None,
+                                 size_c,
+                                 mode: str,
+                                 *,
+                                 nao: int | None = None) -> int:
+    """Split remaining cores between domain and band when beneficial."""
+    if navail <= 1 or nbands is None:
+        return 1
+
+    too_small_for_domain = False
+    n_gpts = int(np.prod(size_c)) if size_c is not None else 0
+    if mode in ('fd', 'lcao', 'pw') and size_c is not None:
+        from gpaw.old.domain import decompose_domain
+        try:
+            parsize_c = decompose_domain(size_c, navail)
+        except RuntimeError:
+            too_small_for_domain = True
+        else:
+            sub_c = np.asarray(size_c) // np.asarray(parsize_c)
+            min_sub = 4 if mode == 'pw' else (5 if mode == 'lcao' else 6)
+            too_small_for_domain = (
+                int(sub_c.min()) < min_sub or
+                (mode == 'fd' and n_gpts // navail < 8**3))
+
+    if too_small_for_domain:
+        max_band = min(max(8, navail // 4), max(1, nbands // 4))
+    elif mode == 'pw':
+        gpts_per_rank = (n_gpts / navail) if n_gpts > 0 else np.inf
+        max_band = 1
+        if nbands >= 400 and navail >= 32:
+            max_band = max(max_band, min(nbands // 16,
+                                         max(8, nbands // 64),
+                                         max(8, navail // 4)))
+        if (n_gpts > 0 and gpts_per_rank < 2500 and
+                nbands >= 64 and navail >= 32):
+            needed_domain = max(1, n_gpts // 2500)
+            target_b = max(2, (navail + needed_domain - 1) // needed_domain)
+            max_band = max(max_band, min(nbands // 16, max(2, target_b),
+                                         max(2, navail // 4)))
+        if max_band <= 1:
+            return 1
+    elif mode == 'lcao':
+        if nao is not None and nao >= 2000 and navail >= 4 and nbands >= 64:
+            max_band = min(max(2, navail // 2),
+                           max(2, nbands // 16),
+                           max(2, nao // 500))
+        else:
+            return 1
+    elif navail > 16 and nbands >= 64:
+        max_band = min(8, nbands // 16)
+    else:
+        return 1
+
+    for b in range(max_band, 1, -1):
+        if navail % b == 0 and _valid_domain_for_size(
+                size_c, navail // b, mode):
+            return b
+    return 1
+
+
 def create_communicators(comm: MPIComm,
                          nibzkpts: int = 1,
                          domain: int | tuple[int, int, int] | None = None,
-                         kpt: int = None,
-                         band: int = None,
-                         xp: ModuleType = np) -> dict[str, MPIComm]:
+                         kpt: int | None = None,
+                         band: int | None = None,
+                         xp: ModuleType = np,
+                         *,
+                         nbands: int | None = None,
+                         size_c: Array1D | tuple[int, int, int] | None = None,
+                         mode: str = '',
+                         allow_band_parallelization: bool = True,
+                         nao: int | None = None
+                         ) -> dict[str, MPIComm]:
     parallelization = Parallelization(comm, nibzkpts)
     if domain is not None and not isinstance(domain, int):
         domain = prod(domain)
     parallelization.set(kpt=kpt,
                         domain=domain,
                         band=band)
+    if parallelization.kpt is None:
+        k_opt = parallelization.get_optimal_kpt_parallelization()
+        if (domain is None and band is None and k_opt > 1 and
+                nbands is not None and size_c is not None):
+            avail_bytes = _available_rank_memory_bytes(xp, comm)
+            if avail_bytes is not None and avail_bytes > 0:
+                headroom = int(0.70 * avail_bytes)
+                est_opt = _estimate_rank_memory_bytes(
+                    nibzkpts, k_opt, parallelization.navail // k_opt,
+                    nbands, size_c, mode, nao=nao)
+                if est_opt > headroom:
+                    def _can_split_db(db_size: int) -> bool:
+                        if _valid_domain_for_size(size_c, db_size, mode):
+                            return True
+                        return bool(
+                            allow_band_parallelization
+                            and compiled_with_sl()
+                            and xp is np
+                            and _choose_band_parallelization(
+                                db_size, nbands, size_c, mode, nao=nao) > 1)
+
+                    k_candidates, _ = (
+                        parallelization.find_kpt_parallelizations())
+                    smaller = sorted(
+                        (int(x) for x in k_candidates if int(x) < k_opt),
+                        reverse=True)
+                    valid_smaller = [
+                        k_c for k_c in smaller
+                        if (parallelization.navail // k_c) > 1
+                        and _can_split_db(parallelization.navail // k_c)
+                    ]
+                    chosen = None
+                    for k_cand in valid_smaller:
+                        db = parallelization.navail // k_cand
+                        est_cand = _estimate_rank_memory_bytes(
+                            nibzkpts, k_cand, db, nbands, size_c, mode,
+                            nao=nao)
+                        if est_cand <= headroom:
+                            chosen = k_cand
+                            break
+                    if chosen is None and valid_smaller:
+                        chosen = valid_smaller[-1]
+                    if chosen is not None:
+                        k_opt = chosen
+        parallelization.set(kpt=k_opt)
+    if (band is None and domain is None and
+            parallelization.navail > 1 and
+            allow_band_parallelization and
+            compiled_with_sl() and
+            xp is np):
+        b = _choose_band_parallelization(
+            parallelization.navail, nbands, size_c, mode, nao=nao)
+        if b > 1:
+            parallelization.set(domain=parallelization.navail // b, band=b)
     comms = parallelization.build_communicators()
     if not compiled_with_sl() and comms['b'].size > 1:
         raise ValueError('Parallelization over bands not supported '
@@ -536,9 +776,7 @@ def create_communicators(comm: MPIComm,
              for key, comm in comms.items()}
 
     if xp is not np and not GPU_AWARE_MPI:
-        # comms = {key: comm if isinstance(comm, CuPyMPI) else CuPyMPI(comm)
-        #          for key, comm in comms.items()}
-        comms = {key: CuPyMPI(comm)
+        comms = {key: comm if isinstance(comm, CuPyMPI) else CuPyMPI(comm)
                  for key, comm in comms.items()}
 
     return comms

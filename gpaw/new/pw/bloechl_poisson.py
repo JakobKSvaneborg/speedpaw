@@ -15,6 +15,7 @@ from gpaw.atom.radialgd import EquidistantRadialGridDescriptor as RGD
 from gpaw.atom.shapefunc import shape_functions
 from gpaw.core import PWArray, PWDesc
 from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
+from gpaw.gpu import as_np
 from gpaw.lcao.overlap import (FourierTransformer, LazySphericalHarmonics,
                                LazySphericalHarmonicsDerivative,
                                ManySiteOverlapCalculator,
@@ -129,6 +130,7 @@ class BloechlPAWPoissonSolver(PAWPoissonSolver):
         self._force_av: np.ndarray | None = None
         self._stress_vv: np.ndarray | None = None
         self._v_aaLL = None
+        self._pair_cache = None
 
     def get_neighbors(self):
         if self._neighbors is None:
@@ -151,6 +153,7 @@ class BloechlPAWPoissonSolver(PAWPoissonSolver):
         self._force_av = None
         self._stress_vv = None
         self._v_aaLL = None
+        self._pair_cache = None
 
     def solve(self,
               nt0_g: PWArray,
@@ -202,16 +205,14 @@ class BloechlPAWPoissonSolver(PAWPoissonSolver):
 
         return e_coulomb, vHt_g, V_aL
 
-    def pair_pot_correction(self, Q_aL):
-        Q_all_aL = Q_aL.to_cpu().gather(broadcast=True)
-        dV_all_aL = Q_all_aL.new()
-        dV_all_aL.data[:] = 0.0
-
+    def _ensure_pair_cache(self):
         if self._v_aaLL is None:
             self._v_aaLL = {}
+            ex1, ex2 = self.expansions
             for a1, a2, d, d_v in zip(*self.get_neighbors()):
+                a1 = int(a1)
+                a2 = int(a2)
                 rlY_lm = LazySphericalHarmonics(d_v)
-                ex1, ex2 = self.expansions
                 I1 = self.I_a[a1]
                 I2 = self.I_a[a2]
                 v_LL = (ex1.tsoe_II[I1, I2].evaluate(d, rlY_lm) +
@@ -221,13 +222,63 @@ class BloechlPAWPoissonSolver(PAWPoissonSolver):
                 else:
                     self._v_aaLL[(a1, a2)] = v_LL
 
-        e_coulomb3 = 0.0
+        if self._pair_cache is not None:
+            return self._pair_cache
+
+        if not self._v_aaLL:
+            self._pair_cache = (None, None, 0)
+            return self._pair_cache
+
+        W_sym: dict[tuple[int, int], np.ndarray] = {}
+        nL = 0
         for (a1, a2), v_LL in self._v_aaLL.items():
-            vQ2_L = v_LL @ Q_all_aL[a2]
-            dV_all_aL[a1] += vQ2_L / 2
-            dV_all_aL[a2] += Q_all_aL[a1] @ v_LL / 2
-            e_coulomb3 -= float(Q_all_aL[a1] @ vQ2_L)
-        e_coulomb3 *= -0.5
+            nL = v_LL.shape[0]
+            if (a1, a2) in W_sym:
+                W_sym[(a1, a2)] = W_sym[(a1, a2)] + 0.5 * v_LL
+            else:
+                W_sym[(a1, a2)] = 0.5 * v_LL
+            if (a2, a1) in W_sym:
+                W_sym[(a2, a1)] = W_sym[(a2, a1)] + 0.5 * v_LL.T
+            else:
+                W_sym[(a2, a1)] = 0.5 * v_LL.T
+
+        natoms = len(self.relpos_ac)
+        rows: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(natoms)]
+        for (a1, a2), w_LL in W_sym.items():
+            rows[a1].append((a2, w_LL))
+        max_deg = max((len(r) for r in rows), default=0)
+        if max_deg == 0:
+            self._pair_cache = (None, None, 0)
+            return self._pair_cache
+
+        nbr_aK = np.zeros((natoms, max_deg), dtype=np.intp)
+        W_aKLL = np.zeros((natoms, max_deg, nL, nL), dtype=np.float64)
+        for a, entries in enumerate(rows):
+            for k, (a2, w_LL) in enumerate(entries):
+                nbr_aK[a, k] = a2
+                W_aKLL[a, k] = w_LL
+
+        xp = self.xp
+        self._pair_cache = (xp.asarray(nbr_aK), xp.asarray(W_aKLL), nL)
+        return self._pair_cache
+
+    def pair_pot_correction(self, Q_aL):
+        Q_all_aL = Q_aL.gather(broadcast=True)
+        dV_all_aL = Q_all_aL.new(xp=np)
+
+        nbr_aK, W_aKLL, nL = self._ensure_pair_cache()
+        if nbr_aK is None:
+            dV_all_aL.data[:] = 0.0
+            return 0.0, dV_all_aL
+
+        xp = self.xp
+        Q_xp = xp.asarray(Q_all_aL.data)
+        natoms = len(self.relpos_ac)
+        Q_mat = Q_xp.reshape((natoms, nL))
+        Q_nbr = Q_mat[nbr_aK]
+        dV_xp = xp.einsum('akij,akj->ai', W_aKLL, Q_nbr)
+        e_coulomb3 = 0.5 * float(as_np((Q_mat * dV_xp).sum()))
+        dV_all_aL.data[:] = as_np(dV_xp).reshape(dV_all_aL.data.shape)
 
         return e_coulomb3, dV_all_aL
 

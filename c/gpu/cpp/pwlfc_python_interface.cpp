@@ -35,6 +35,20 @@ static void assert_corresponding_real(int dtypenum, PyObject* array)
     return;
 }
 
+static bool is_c_contiguous_pyobj(PyObject* obj)
+{
+    PyObject* flags = PyObject_GetAttrString(obj, "flags");
+    if (flags == nullptr)
+        return false;
+    PyObject* c_contig = PyObject_GetAttrString(flags, "c_contiguous");
+    Py_DECREF(flags);
+    if (c_contig == nullptr)
+        return false;
+    int res = PyObject_IsTrue(c_contig);
+    Py_DECREF(c_contig);
+    return res > 0;
+}
+
 PyObject* evaluate_lda_gpu(PyObject* self, PyObject* args)
 {
     PyObject* n_obj;
@@ -75,7 +89,7 @@ PyObject* evaluate_lda_gpu(PyObject* self, PyObject* args)
     evaluate_lda_launch_kernel(nspin, ng,
                                n_ptr, v_ptr, e_ptr, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -133,7 +147,7 @@ PyObject* evaluate_pbe_gpu(PyObject* self, PyObject* args)
                                dedsigma_ptr,
                                stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -205,7 +219,7 @@ PyObject* dH_aii_times_P_ani_gpu(PyObject* self, PyObject* args)
 
     dH_aii_times_P_ani_launch_kernel(dtypenum, nA, nn, nI, ni_a, dH_aii_dev, P_ani_dev, outP_ani_dev, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -279,7 +293,7 @@ PyObject* add_to_atomic_density_matrices_gpu(PyObject* self, PyObject* args)
     add_to_atomic_density_matrices_launch_kernel(
         dtypenum, nA, nn, nI, nD, ni_a, occ_n, P_ani_dev, D_aii_dev, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -346,7 +360,7 @@ PyObject* pwlfc_expand_gpu(PyObject* self, PyObject* args)
                                    l_s, a_J, s_J, f_GI,
                                    I_J, nG, nJ, nL, nI, natoms, nsplines, cc, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -410,7 +424,7 @@ PyObject* pw_insert_gpu(PyObject* self, PyObject* args)
                                 scale,
                                 tmp_nQ, rx, ry, rz, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -462,7 +476,7 @@ PyObject* pw_norm_gpu(PyObject* self, PyObject* args)
                               result_x,
                               C_xG, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -516,7 +530,7 @@ PyObject* pw_norm_kinetic_gpu(PyObject* self, PyObject* args)
                                       C_xG,
                                       kin_G, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -559,7 +573,7 @@ PyObject* pw_amend_insert_realwf_gpu(PyObject* self, PyObject* args)
 
     pw_amend_insert_realwf_gpu_launch_kernel(dtypenum, nb, nx, ny, nz, n, m, array_nQ, stream);
 
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -578,6 +592,17 @@ PyObject* add_to_density_gpu(PyObject* self, PyObject* args)
         return NULL;
 
     gpuStream_t stream = (gpuStream_t) PyLong_AsVoidPtr(stream_obj);
+
+    if (!is_c_contiguous_pyobj(f_n_obj) ||
+        !is_c_contiguous_pyobj(psit_nR_obj) ||
+        !is_c_contiguous_pyobj(rho_R_obj))
+    {
+        if (!PyErr_Occurred())
+            PyErr_SetString(
+                PyExc_ValueError,
+                "add_to_density_gpu requires C-contiguous arrays");
+        return NULL;
+    }
 
     int dtypenum = get_dtype(psit_nR_obj);
 
@@ -602,7 +627,7 @@ PyObject* add_to_density_gpu(PyObject* self, PyObject* args)
     pinner.commit();
 
     add_to_density_gpu_launch_kernel(nb, nR, f_n, psit_nR, rho_R, dtypenum, stream);
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {
@@ -642,7 +667,7 @@ PyObject* calculate_residual_gpu(PyObject* self, PyObject* args)
     pinner.commit();
 
     calculate_residual_launch_kernel(dtypenum, nG, nn, residual_nG, eps_n, wf_nG, stream);
-    pinner.schedule_unpin(0);
+    pinner.schedule_unpin(stream);
 
     if (PyErr_Occurred())
     {

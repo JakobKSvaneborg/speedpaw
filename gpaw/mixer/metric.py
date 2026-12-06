@@ -3,6 +3,7 @@ import numpy as np
 from gpaw.core.arrays import XArray
 from gpaw.core.plane_waves import PWDesc
 from gpaw.core.uniform_grid import UGArray, UGDesc
+from gpaw.fftw import ESTIMATE
 from gpaw.typing import ArrayND
 
 
@@ -98,9 +99,10 @@ class FFTMetric(BaseMetric):
         n_sX_pbc = n_sX.to_pbc_grid()
         if n_sX_pbc is n_sX:
             n_sX_pbc = n_sX_pbc.copy()
-        n_sG = n_sX_pbc.fft(pw=self.pw)
+        plan = n_sX_pbc.desc.fft_plans(flags=ESTIMATE, xp=self.xp)
+        n_sG = n_sX_pbc.fft(plan=plan, pw=self.pw)
         n_sG.data[0] *= w_G  # Only the charge density
-        n_sG.ifft(grid=n_sX_pbc, out=n_sX_pbc)
+        n_sG.ifft(plan=plan, grid=n_sX_pbc, out=n_sX_pbc)
         out.from_pbc_grid(n_sX_pbc)
 
         out.matrix.data[:] = self.g_ss @ out.matrix.data

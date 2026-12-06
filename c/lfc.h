@@ -36,12 +36,15 @@ typedef struct ALIGN(16)
 } LFVolume_gpu;
 #endif
 
+typedef struct LFCPlanCache LFCPlanCache;
+
 typedef struct
 {
   PyObject_HEAD
   double dv;                 // volume per grid point
   int nW;                    // number of volumes
   int nB;                    // number of boundary points
+  int nk;                    // number of k-points in phase_kW
   int nimax;                 // maximum number of current volumes
   double* work_gm;           // work space
   LFVolume* volume_W;        // pointers to volumes
@@ -53,6 +56,7 @@ typedef struct
   bool bloch_boundary_conditions;  // Gamma-point calculation?
   double_complex* phase_kW;  // phase factors: exp(ik.R)
   double_complex* phase_i;   // phase factors for current volumes
+  LFCPlanCache* plan_cache;  // lazily built cached volume/batch plans
 
 #ifdef GPAW_GPU
   int use_gpu;

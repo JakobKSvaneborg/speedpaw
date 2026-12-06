@@ -1,26 +1,84 @@
 """BLACS distributed matrix object."""
 from __future__ import annotations
 
+from functools import lru_cache
 from types import ModuleType
 from typing import Literal, overload
 
 import numpy as np
 import scipy.linalg as sla
+import scipy.linalg.blas as sblas
 
 import gpaw.cgpaw as cgpaw
 import gpaw.utilities.blas as blas
 from gpaw import debug
-from gpaw.gpu import XP
+from gpaw.gpu import XP, cupy_is_fake, cupyx, gpu_gemm
 from gpaw.gpu import cupy as cp
-from gpaw.gpu import gpu_gemm
 from gpaw.gpu.diagonalization import suggest_diagonalizer
+from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
+                          copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
 from gpaw.typing import Array1D, Array2D, ArrayLike1D, ArrayLike2D
 from gpaw.utilities import compiled_with_sl
+from gpaw.utilities.elpa import LibElpa
 
 HAS_SCALAPACK = compiled_with_sl()
 
+_MULTI_GPU_SCALAPACK_MIN_M = 1024
+_MULTI_GPU_SCALAPACK_MIN_RANKS = 4
+
+_SUPPORTED_DTYPES = frozenset((
+    np.dtype(np.float32),
+    np.dtype(np.float64),
+    np.dtype(np.complex64),
+    np.dtype(np.complex128),
+))
+
+
+@lru_cache(maxsize=16)
+def _tril_mask(xp, n: int):
+    return xp.tri(n, k=-1, dtype=bool)
+
+
+_GPU_TRIL2FULL_REAL = None
+_GPU_TRIL2FULL_COMPLEX = None
+
+
+def _get_gpu_tril2full_kernel(is_complex: bool):
+    global _GPU_TRIL2FULL_REAL, _GPU_TRIL2FULL_COMPLEX
+    if is_complex:
+        if _GPU_TRIL2FULL_COMPLEX is None:
+            _GPU_TRIL2FULL_COMPLEX = cp.ElementwiseKernel(
+                'int64 M',
+                'raw C a',
+                'const long long r = i / M;'
+                'const long long c = i - r * M;'
+                'if (r < c) {'
+                '  const C v = a[c * M + r];'
+                '  a[i] = C(v.real(), -v.imag());'
+                '}',
+                'gpaw_tril2full_complex')
+        return _GPU_TRIL2FULL_COMPLEX
+    if _GPU_TRIL2FULL_REAL is None:
+        _GPU_TRIL2FULL_REAL = cp.ElementwiseKernel(
+            'int64 M',
+            'raw T a',
+            'const long long r = i / M;'
+            'const long long c = i - r * M;'
+            'if (r < c) {'
+            '  a[i] = a[c * M + r];'
+            '}',
+            'gpaw_tril2full_real')
+    return _GPU_TRIL2FULL_REAL
+
+
 _global_blacs_context_store: dict[tuple[_Communicator, int, int], int] = {}
+
+
+def _unwrap_cpu_comm(comm):
+    while isinstance(comm, CuPyMPI):
+        comm = comm.comm
+    return comm
 
 
 def suggest_blocking(N: int, ncpus: int) -> tuple[int, int, int]:
@@ -126,8 +184,7 @@ class Matrix(XP):
             else:
                 dtype = data.dtype
         self.dtype = np.dtype(dtype)
-        assert np.dtype(self.dtype) in \
-            [np.float32, np.float64, np.complex64, np.complex128], dtype
+        assert self.dtype in _SUPPORTED_DTYPES, dtype
 
         self.xp: ModuleType
         if xp is None:
@@ -142,15 +199,16 @@ class Matrix(XP):
         if isinstance(dist, MatrixDistribution):
             assert self.shape == dist.full_shape
             dist = dist.to_xp(xp)  # make sure xp and dist match
+        elif dist is None:
+            if self.xp is np:
+                dist = NoDistribution(M, N)
+            else:
+                dist = CuPyDistribution(M, N, serial_comm, 1, 1,
+                                        max(1, M), max(1, N))
+        elif isinstance(dist, tuple):
+            dist = create_distribution(M, N, *dist[:5], xp=self.xp)
         else:
-            if dist is None:
-                dist = ()
-            elif not isinstance(dist, tuple):
-                dist = (dist,)
-            kwargs = {
-                key: val for key, val in zip(['comm', 'r', 'c', 'br', 'bc'],
-                                             dist)}
-            dist = create_distribution(M, N, xp=self.xp, **kwargs)
+            dist = create_distribution(M, N, dist, xp=self.xp)
         self.dist = dist
 
         self.data: Array2D
@@ -378,6 +436,8 @@ class Matrix(XP):
                                    overwrite_a=True,
                                    check_finite=debug)
             return
+        if int(dist.desc[1]) < 0:
+            return
         bc, br = dist.desc[4:6]
         assert bc == br
         info = cgpaw.scalapack_inverse(self.data, dist.desc, 'U')
@@ -401,23 +461,132 @@ class Matrix(XP):
         array([[ 1.        ,  0.        ],
                [-0.10050378,  1.00503782]])
         """
+        M, N = self.shape
+        assert M == N
+        comm = self.dist.comm
+        if (self.xp is cp and
+                M >= _MULTI_GPU_SCALAPACK_MIN_M and
+                comm.size >= _MULTI_GPU_SCALAPACK_MIN_RANKS and
+                HAS_SCALAPACK and
+                self.dist.columns == 1 and
+                self.dtype in (np.float64, np.complex128)):
+            cpu_comm = _unwrap_cpu_comm(comm)
+            cpu_dist = create_distribution(
+                M, M, cpu_comm,
+                self.dist.rows, self.dist.columns,
+                self.dist.br, self.dist.bc, xp=np)
+            if self.dist.shape == cpu_dist.shape:
+                if (self.data.size > 0
+                        and cpu_dist.shape[0] * cpu_dist.shape[1] > 0):
+                    h_host = get_pinned_staging_buffer(
+                        self.data.shape, self.dtype, slot=0)
+                    copy_to_host_buffer(self.data, h_host)
+                else:
+                    h_host = np.empty(cpu_dist.shape, dtype=self.dtype)
+                S_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
+                               dist=cpu_dist, xp=np)
+                S_cpu.invcholesky()
+                if self.data.size > 0 and h_host.size > 0:
+                    copy_from_host_buffer(self.data, h_host)
+                return
+
+        if (comm.size > 1 and M > 256 and self.xp is np and HAS_SCALAPACK and
+                self.dtype in (np.float64, np.complex128)):
+            dist = self.dist
+            if dist.br == dist.bc and dist.rows * dist.columns > 1:
+                info = 0
+                if comm.rank < dist.rows * dist.columns:
+                    info = cgpaw.scalapack_inverse_cholesky(
+                        self.data, dist.desc, 'U')
+                err_info = comm.max_scalar(abs(int(info)))
+                if err_info != 0:
+                    raise RuntimeError(
+                        f'scalapack_inverse_cholesky error: {err_info}')
+                return
+            r, c, b = suggest_blocking(M, comm.size)
+            if r * c > 1:
+                S = self.new(dist=(comm, r, c, b))
+                self.redist(S)
+                info = 0
+                if comm.rank < r * c:
+                    info = cgpaw.scalapack_inverse_cholesky(
+                        S.data, S.dist.desc, 'U')
+                err_info = comm.max_scalar(abs(int(info)))
+                if err_info != 0:
+                    raise RuntimeError(
+                        f'scalapack_inverse_cholesky error: {err_info}')
+                S.redist(self)
+                return
+
         S = self.gather()
+        err_flag = 0
+        err_obj = None
         # Skip an empty array (fails for SciPy < 1.14)
         if S is not None and S.data.size > 0:
-            if isinstance(S.data, np.ndarray):
-                if debug:
-                    S.data[np.triu_indices(S.shape[0], 1)] = 42.0
-                L_nn = sla.cholesky(S.data,
-                                    lower=True,
-                                    overwrite_a=True,
-                                    check_finite=debug)
-                S.data[:] = sla.inv(L_nn,
-                                    overwrite_a=True,
-                                    check_finite=debug)
-            else:
-                S.tril2full()
-                L_nn = cp.linalg.cholesky(S.data)
-                S.data[:] = cp.linalg.inv(L_nn)
+            try:
+                if isinstance(S.data, np.ndarray):
+                    if debug:
+                        S.data[np.triu_indices(S.shape[0], 1)] = 42.0
+                    L_nn = sla.cholesky(S.data,
+                                        lower=True,
+                                        overwrite_a=True,
+                                        check_finite=debug)
+                    S.data[:] = sla.inv(L_nn,
+                                        overwrite_a=True,
+                                        check_finite=debug)
+                else:
+                    S.tril2full()
+                    M_loc = S.shape[0]
+                    if np.issubdtype(S.dtype, np.complexfloating):
+                        if S.data.flags.c_contiguous:
+                            diag_view = S.data.reshape(-1)[::M_loc + 1]
+                            diag_view[:] = diag_view.real
+                        else:
+                            d_idx = cp.arange(M_loc)
+                            S.data[d_idx, d_idx] = S.data[d_idx, d_idx].real
+                    if not cupy_is_fake:
+                        import cupyx.scipy.linalg as cpx_linalg
+                        ok_dev = cp.isfinite(S.data).all()
+                        if hasattr(cupyx, 'errstate'):
+                            with cupyx.errstate(linalg='raise'):
+                                L_nn = cp.linalg.cholesky(S.data)
+                        else:
+                            L_nn = cp.linalg.cholesky(S.data)
+                        ok_dev = (ok_dev & cp.isfinite(L_nn).all() &
+                                  (cp.diag(L_nn).real > 0).all())
+                        S.data[:] = cpx_linalg.solve_triangular(
+                            L_nn, cp.eye(M_loc, dtype=S.dtype),
+                            lower=True, overwrite_b=True, check_finite=False)
+                        ok_dev = ok_dev & cp.isfinite(S.data).all()
+                        if not bool(ok_dev):
+                            raise np.linalg.LinAlgError(
+                                'Matrix is not positive definite or '
+                                'non-finite in invcholesky')
+                    else:
+                        if not bool(cp.isfinite(S.data).all()):
+                            raise np.linalg.LinAlgError(
+                                'Non-finite matrix in invcholesky')
+                        L_nn = cp.linalg.cholesky(S.data)
+                        if (not bool(cp.isfinite(L_nn).all()) or
+                                bool((cp.diag(L_nn).real <= 0).any())):
+                            raise np.linalg.LinAlgError(
+                                'Matrix is not positive definite in '
+                                'invcholesky')
+                        S.data[:] = cp.tril(cp.linalg.inv(L_nn))
+                        if not bool(cp.isfinite(S.data).all()):
+                            raise np.linalg.LinAlgError(
+                                'Non-finite inverse Cholesky factor')
+            except Exception as exc:
+                if comm.size == 1:
+                    raise
+                err_flag = 1
+                err_obj = exc
+
+        if comm.size > 1 and comm.sum_scalar(err_flag) > 0:
+            if err_obj is not None:
+                raise err_obj
+            raise np.linalg.LinAlgError(
+                'Matrix is not positive definite in invcholesky')
 
         self.scatter_from(S)
 
@@ -452,6 +621,62 @@ class Matrix(XP):
             eigs = self.xp.empty(self.shape[0])
 
         slcomm, rows, columns, blocksize = scalapack
+        M = self.shape[0]
+        if (self.xp is cp and
+                M >= _MULTI_GPU_SCALAPACK_MIN_M and
+                self.dist.comm.size >= _MULTI_GPU_SCALAPACK_MIN_RANKS and
+                HAS_SCALAPACK and
+                self.dist.columns == 1 and
+                (S is None or S.dist.columns == 1) and
+                self.dtype in (np.float64, np.complex128)):
+            cpu_comm = _unwrap_cpu_comm(self.dist.comm)
+            h_cpu_dist = create_distribution(
+                M, M, cpu_comm,
+                self.dist.rows, self.dist.columns,
+                self.dist.br, self.dist.bc, xp=np)
+            s_cpu_dist = (None if S is None else create_distribution(
+                M, M, _unwrap_cpu_comm(S.dist.comm),
+                S.dist.rows, S.dist.columns,
+                S.dist.br, S.dist.bc, xp=np))
+            if (self.dist.shape == h_cpu_dist.shape and
+                    (S is None or S.dist.shape == s_cpu_dist.shape)):
+                if (self.data.size > 0
+                        and h_cpu_dist.shape[0] * h_cpu_dist.shape[1] > 0):
+                    h_host = get_pinned_staging_buffer(
+                        self.data.shape, self.dtype, slot=0)
+                    copy_to_host_buffer(self.data, h_host)
+                else:
+                    h_host = np.empty(h_cpu_dist.shape, dtype=self.dtype)
+                H_cpu = Matrix(M, M, dtype=self.dtype, data=h_host,
+                               dist=h_cpu_dist, xp=np)
+                if S is not None:
+                    if (S.data.size > 0
+                            and s_cpu_dist.shape[0] * s_cpu_dist.shape[1] > 0):
+                        s_host = get_pinned_staging_buffer(
+                            S.data.shape, S.dtype, slot=1)
+                        copy_to_host_buffer(S.data, s_host)
+                    else:
+                        s_host = np.empty(s_cpu_dist.shape, dtype=S.dtype)
+                    S_cpu = Matrix(M, M, dtype=S.dtype, data=s_host,
+                                   dist=s_cpu_dist, xp=np)
+                else:
+                    S_cpu = None
+
+                if rows * columns > 1:
+                    sl_cpu = (_unwrap_cpu_comm(slcomm)
+                              if slcomm is not None else cpu_comm)
+                    sl_params = (sl_cpu, rows, columns, blocksize)
+                else:
+                    r, c, b = suggest_blocking(M, cpu_comm.size)
+                    sl_params = (cpu_comm, r, c, b)
+
+                eigs_cpu = H_cpu.eigh(
+                    S_cpu, cc=cc, scalapack=sl_params, limit=limit)
+                if self.data.size > 0 and h_host.size > 0:
+                    copy_from_host_buffer(self.data, h_host)
+                eigs[:] = cp.asarray(eigs_cpu)
+                return eigs
+
         serial = rows * columns == 1 or self.xp is cp
 
         if serial:
@@ -460,7 +685,8 @@ class Matrix(XP):
                 S = S.gather()
             if H is not None:
                 H.dist.eigh_serial(H, S, eigs, cc, limit)
-            self.dist.comm.broadcast(eigs, 0)
+            if self.dist.comm.size > 1:
+                self.dist.comm.broadcast(eigs, 0)
             self.scatter_from(H)
             return eigs
 
@@ -471,16 +697,17 @@ class Matrix(XP):
             S = H.new()
             S0.redist(S)
 
-        if self.dist.comm.rank < rows * columns:
+        if slcomm is not None and slcomm.rank < rows * columns:
             eigh_parallel(H, S, eigs, cc, limit)
 
-        # necessary to broadcast eps when some ranks are not used
-        # in current scalapack parameter set
-        # eg. (2, 1, 2) with 4 processes
-        if 1:  # rows * columns < self.dist.comm.size:
-            # looks like scalapack_general_diagonalize_dc needs this
-            # always!  Not sure about scalapack_diagonalize_dc?
-            self.dist.comm.broadcast(eigs, 0)
+        if slcomm is not None and slcomm.size > 1:
+            slcomm.broadcast(eigs, 0)
+        if self.dist.comm is not slcomm and self.dist.comm.size > 1:
+            is_sl_root = slcomm is not None and slcomm.rank == 0
+            root = int(self.dist.comm.max_scalar(
+                self.dist.comm.rank if is_sl_root else -1))
+            if root >= 0:
+                self.dist.comm.broadcast(eigs, root)
 
         H.redist(self)
         return eigs
@@ -488,7 +715,8 @@ class Matrix(XP):
     def eighl(self,
               L: Matrix,
               comm2: MPIComm = serial_comm,
-              parallel_size_limit=500) -> Array1D:
+              parallel_size_limit=500,
+              n_vecs: int | None = None) -> Array1D:
         """Solve generalized eigenvalue problem.
 
         With `H` being self, we solve for the eigenvectors `C` and the
@@ -513,19 +741,127 @@ class Matrix(XP):
         assert M == N
         comm = self.dist.comm
         H = self
+        nv = M if n_vecs is None else min(n_vecs, M)
+        eig_len = M if n_vecs is None else nv
+
+        if M == 0:
+            return self.xp.empty(0)
+
+        if self.xp is cp and comm.size == 1:
+            if comm2.rank == 0:
+                eig_n = self.dist.eighl(H, L, n_vecs=n_vecs)
+            else:
+                eig_n = cp.empty(eig_len)
+            comm2.broadcast(eig_n, 0)
+            comm2.broadcast(H.data, 0)
+            return eig_n
 
         if comm2.rank == 0:
-            LH = L.multiply(H)
-            LH.multiply(L, opb='C', out=H)
-            if M > parallel_size_limit:
-                r, c, b = suggest_blocking(M, comm.size)
-                eig_n = H.eigh(scalapack=(comm, r, c, b))
+            use_trmm = (
+                self.xp is np and
+                self.dist.all_data_on_rank_zero and
+                L.dist.all_data_on_rank_zero and
+                self.dtype in (np.float64, np.complex128))
+            if use_trmm:
+                if comm.rank == 0:
+                    if (H.data.flags.c_contiguous and
+                            L.data.flags.c_contiguous):
+                        trmm = (sblas.dtrmm if self.dtype == np.float64
+                                else sblas.ztrmm)
+                        ta = 1 if self.dtype == np.float64 else 2
+                        # Row-major H <- L @ H via col-major H.T <- H.T @ L.T
+                        trmm(1.0, L.data.T, H.data.T,
+                             side=1, lower=0, trans_a=0, overwrite_b=1)
+                        # Row-major H <- H @ L^H via col-major H.T <- L* @ H.T
+                        trmm(1.0, L.data.T, H.data.T,
+                             side=0, lower=0, trans_a=ta, overwrite_b=1)
+                    else:
+                        H.data[:] = L.data @ H.data @ L.data.T.conj()
+                if M > parallel_size_limit and comm.size > 1:
+                    r, c, b = suggest_blocking(M, comm.size)
+                    if comm.rank == 0 and not H.data.flags.c_contiguous:
+                        H_c = H.new(data=np.ascontiguousarray(H.data))
+                        eig_n = H_c.eigh(
+                            scalapack=(comm, r, c, b),
+                            limit=nv if n_vecs is not None else None)
+                        H.data[:] = H_c.data
+                    else:
+                        eig_n = H.eigh(
+                            scalapack=(comm, r, c, b),
+                            limit=nv if n_vecs is not None else None)
+                else:
+                    if comm.rank > 0 and comm.size > 1:
+                        eig_n = H.eigh()
+                    elif not H.data.flags.c_contiguous:
+                        H_c = H.new(data=np.ascontiguousarray(H.data))
+                        eig_n = H_c.eigh()
+                        H.data[:] = H_c.data
+                    else:
+                        eig_n = H.eigh()
+                    if n_vecs is not None:
+                        eig_n = eig_n[:nv]
+                if comm.rank == 0 and nv > 0:
+                    if (H.data.flags.c_contiguous and
+                            L.data.flags.c_contiguous):
+                        trmm = (sblas.dtrmm if self.dtype == np.float64
+                                else sblas.ztrmm)
+                        ta = 1 if self.dtype == np.float64 else 2
+                        W = np.ascontiguousarray(H.data[:nv, :].T)
+                        trmm(1.0, L.data.T, W.T,
+                             side=1, lower=0, trans_a=ta, overwrite_b=1)
+                        H.data[:, :nv] = W
+                    else:
+                        H.data[:, :nv] = L.data.T.conj() @ H.data[:nv, :].T
             else:
-                eig_n = H.eigh()
-            L.multiply(H, opa='C', opb='T', out=LH)
-            H.data[:] = LH.data
+                LH = H.new()
+                L.multiply(H, out=LH)
+                LH.multiply(L, opb='C', out=H)
+                if M > parallel_size_limit:
+                    r, c, b = suggest_blocking(M, comm.size)
+                    eig_n = H.eigh(scalapack=(comm, r, c, b),
+                                   limit=nv if n_vecs is not None else None)
+                else:
+                    eig_n = H.eigh()
+                    if n_vecs is not None:
+                        eig_n = eig_n[:nv]
+                use_sub_redist = (
+                    nv < M and nv > 0 and self.xp is np and HAS_SCALAPACK and
+                    self.dtype in (np.float64, np.complex128) and
+                    isinstance(H.dist, BLACSDistribution) and
+                    isinstance(L.dist, BLACSDistribution) and
+                    (L.dist.rows, L.dist.columns) ==
+                    (H.dist.rows, H.dist.columns) and
+                    L.dist.rows * L.dist.columns == comm.size and
+                    int(H.dist.desc[1]) >= 0 and
+                    int(L.dist.desc[1]) == int(H.dist.desc[1]))
+                if use_sub_redist:
+                    b_nv = min(nv, L.dist.br)
+                    H_sub = Matrix(
+                        nv, M, dtype=H.dtype,
+                        dist=(comm, L.dist.rows, L.dist.columns,
+                              b_nv, L.dist.br))
+                    ctx = int(H.dist.desc[1])
+                    cgpaw.scalapack_redist(H.dist.desc, H_sub.dist.desc,
+                                           H.data, H_sub.data,
+                                           M, nv, 1, 1, 1, 1, ctx, 'G')
+                    C_out = Matrix(
+                        M, nv, dtype=H.dtype,
+                        dist=(comm, L.dist.rows, L.dist.columns,
+                              L.dist.bc, b_nv))
+                    L.multiply(H_sub, opa='C', opb='T', out=C_out)
+                    if (H.dist.columns == 1 and
+                            C_out.dist.br == H.dist.br and
+                            C_out.dist.bc == nv):
+                        H.data[:, :nv] = C_out.data
+                    else:
+                        cgpaw.scalapack_redist(C_out.dist.desc, H.dist.desc,
+                                               C_out.data, H.data,
+                                               nv, M, 1, 1, 1, 1, ctx, 'G')
+                else:
+                    L.multiply(H, opa='C', opb='T', out=LH)
+                    H.data[:] = LH.data
         else:
-            eig_n = np.empty(M)
+            eig_n = self.xp.empty(eig_len)
 
         comm2.broadcast(eig_n, 0)
         comm2.broadcast(H.data, 0)
@@ -563,9 +899,19 @@ class Matrix(XP):
         dist = self.dist
 
         if dist.all_data_on_rank_zero:
-            if dist.comm.rank == 0:
-                lower = self.xp.tri(M, k=-1, dtype=bool)
-                self.data.T[lower] = self.data[lower].conj()
+            if dist.comm.rank == 0 and M > 0:
+                if (self.xp is cp and not cupy_is_fake and
+                        self.data.flags.c_contiguous):
+                    _get_gpu_tril2full_kernel(
+                        np.issubdtype(self.dtype, np.complexfloating))(
+                        M, self.data.ravel(), size=M * M)
+                    return
+                lower = (_tril_mask(self.xp, M) if M <= 1024
+                         else self.xp.tri(M, k=-1, dtype=bool))
+                if np.issubdtype(self.dtype, np.floating):
+                    self.data.T[lower] = self.data[lower]
+                else:
+                    self.data.T[lower] = self.data[lower].conj()
             return
 
         if self.xp is cp or not HAS_SCALAPACK:
@@ -576,6 +922,8 @@ class Matrix(XP):
             return
 
         desc = dist.desc
+        if int(desc[1]) < 0:
+            return
         cgpaw.scalapack_set(self.data, desc, 0.0, 0.0, 'L', M - 1, M - 1, 2, 1)
         buf = self.data.copy()
         # Set diagonal to zero in the copy:
@@ -588,6 +936,18 @@ class Matrix(XP):
         n1, n2 = self.dist.my_row_range()
         M, N = self.shape
         assert M == N
+        if n1 == n2:
+            return
+        if hasattr(d, '__len__') and getattr(d, 'ndim', 1) > 0:
+            n_local = n2 - n1
+            if len(d) == M and M != n_local:
+                d = d[n1:n2]
+            elif len(d) != n_local:
+                raise ValueError(
+                    f'Expected 1D array of length {M} or {n_local}, '
+                    f'got {len(d)}')
+            if self.xp is not np and not isinstance(d, self.xp.ndarray):
+                d = self.xp.asarray(d)
         self.data.ravel()[n1::N + 1] += d
 
     def to_cpu(self) -> Matrix:
@@ -717,12 +1077,22 @@ class MatrixDistribution:
         if debug:
             H.data[np.triu_indices(H.shape[0], 1)] = 42.0
         if S is None:
-            eigs[:], H.data.T[:] = sla.eigh(
-                H.data,
-                lower=True,
-                overwrite_a=True,
-                check_finite=debug,
-                driver='evx' if H.data.size == 1 else 'evd')
+            if limit:
+                eigs[:], evecs = sla.eigh(
+                    H.data,
+                    lower=True,
+                    overwrite_a=True,
+                    check_finite=debug,
+                    driver='evr',
+                    subset_by_index=(0, limit - 1))
+                H.data.T[:, :limit] = evecs
+            else:
+                eigs[:], H.data.T[:] = sla.eigh(
+                    H.data,
+                    lower=True,
+                    overwrite_a=True,
+                    check_finite=debug,
+                    driver='evx' if H.data.size == 1 else 'evd')
         else:
             if debug:
                 S.data[np.triu_indices(H.shape[0], 1)] = 42.0
@@ -798,7 +1168,19 @@ class NoDistribution(MatrixDistribution):
         if symmetric:
             if opa == 'N':
                 assert opb == 'C' or opb == 'T' and a.dtype == float
-                if a is b:
+                same_data = (
+                    a is b or
+                    (a.data.flags.c_contiguous and
+                     b.data.flags.c_contiguous and
+                     a.data.ctypes.data == b.data.ctypes.data and
+                     a.data.shape == b.data.shape and
+                     a.data.strides == b.data.strides and
+                     a.dtype == b.dtype and
+                     (blas.no_c_blas or
+                      a.dtype in (np.float64, np.complex128))))
+                if same_data:
+                    if beta == 1.0 and a.shape[1] == 0:
+                        return
                     blas.rk(alpha, a.data, beta, c.data)
                 else:
                     if beta == 1.0 and a.shape[1] == 0:
@@ -884,6 +1266,8 @@ class BLACSDistribution(MatrixDistribution):
                     else:
                         return mmm_nc(a, b, c, alpha, beta, blas.mmm)
 
+        if int(c.dist.desc[1]) < 0:
+            return c
         if symmetric:
             assert opa == 'N'
             assert opb == 'C' or opb == 'T' and a.dtype == float
@@ -914,6 +1298,8 @@ class BLACSDistribution(MatrixDistribution):
     def add_hermitian_conjugate(self,
                                 a: Matrix,
                                 scale: float) -> None:
+        if int(self.desc[1]) < 0:
+            return
         tmp = a.copy()
         cgpaw.pblas_tran(*self.full_shape, scale, tmp.data, scale, a.data,
                          self.desc, self.desc, True)
@@ -935,15 +1321,65 @@ class BLACSDistribution(MatrixDistribution):
                                  self.rows, self.columns, self.br, self.bc)
         d2 = create_distribution(M, N, c,
                                  other.rows, other.columns, other.br, other.bc)
-        if d1.rows * d1.columns >= d2.rows * d2.columns:
+        if d1.rows * d1.columns == c.size:
             ctx = d1.desc[1]
-        else:
+        elif d2.rows * d2.columns == c.size:
             ctx = d2.desc[1]
+        else:
+            ctx = create_distribution(M, N, c, c.size, 1).desc[1]
+        m1_c = m1data if m1data.flags.c_contiguous else np.ascontiguousarray(
+            m1data)
+        m2_c = m2data if m2data.flags.c_contiguous else np.empty(
+            m2data.shape, dtype=m2data.dtype)
         cgpaw.scalapack_redist(d1.desc, d2.desc,
-                               m1data, m2data,
+                               m1_c, m2_c,
                                d1.desc[2], d1.desc[3],
                                1, 1, 1, 1,  # 1-indexing
                                ctx, 'G')
+        if m2_c is not m2data:
+            m2data[:] = m2_c
+
+
+class _ElpaBlacsGrid:
+    def __init__(self, comm, context: int, myrow: int, mycol: int):
+        self.comm = comm
+        self.context = context
+        self.myrow = myrow
+        self.mycol = mycol
+
+
+class _ElpaMatrixDesc:
+    """Adapter exposing BLACSDistribution attributes required by LibElpa."""
+    def __init__(self, H: Matrix):
+        dist = H.dist
+        context = int(dist.desc[1])
+        myrow_f, mycol_f = cgpaw.get_blacs_gridinfo(
+            context, dist.columns, dist.rows)
+        # BlacsGrid swaps mycol/myrow relative to Fortran coordinates;
+        # LibElpa swaps them back when calling elpa_set.
+        self.blacsgrid = _ElpaBlacsGrid(dist.comm, context, mycol_f, myrow_f)
+        self.gshape = H.shape
+        self.shape = dist.shape
+        self.mb = dist.br
+        self.nb = dist.bc
+
+    def checkassert(self, array):
+        assert array.shape == self.shape
+
+
+_elpa_cache: dict[tuple, LibElpa] = {}
+
+
+def _get_elpa(H: Matrix, limit: int | None) -> LibElpa:
+    dist = H.dist
+    key = (int(dist.desc[1]), H.shape, dist.shape, dist.br, dist.bc, limit)
+    elpa = _elpa_cache.get(key)
+    if elpa is None:
+        if len(_elpa_cache) >= 8:
+            _elpa_cache.pop(next(iter(_elpa_cache)))
+        elpa = LibElpa(_ElpaMatrixDesc(H), nev=limit)
+        _elpa_cache[key] = elpa
+    return elpa
 
 
 def eigh_parallel(H: Matrix,
@@ -951,6 +1387,31 @@ def eigh_parallel(H: Matrix,
                   eigs: np.ndarray,
                   cc: bool = False,
                   limit: int | None = None) -> None:
+    dist = H.dist
+    if (LibElpa.have_elpa() and
+            dist.rows == dist.columns and
+            dist.rows * dist.columns == dist.comm.size and
+            dist.br == dist.bc and
+            H.shape[0] == H.shape[1] and
+            H.dtype in (np.float64, np.complex128)):
+        H.tril2full()
+        if S is not None:
+            S.tril2full()
+        array = H.data.copy()
+        if not cc and np.issubdtype(H.dtype, np.complexfloating):
+            np.negative(array.imag, array.imag)
+        eigs0 = np.empty(H.shape[0])
+        elpa = _get_elpa(H, limit)
+        if S is None:
+            elpa.diagonalize(array, H.data, eigs0)
+        else:
+            sarray = S.data
+            if not cc and np.issubdtype(H.dtype, np.complexfloating):
+                np.negative(sarray.imag, sarray.imag)
+            elpa.general_diagonalize(array, sarray, H.data, eigs0)
+        eigs[:] = eigs0[:limit] if limit else eigs0
+        return
+
     array = H.data.copy()
     if not cc and np.issubdtype(H.dtype, np.complexfloating):
         np.negative(array.imag, array.imag)
@@ -988,6 +1449,7 @@ class CuPyDistribution(MatrixDistribution):
         self.bc = bc
         assert bc == max(1, N)
         row = comm.rank // c
+        col = comm.rank % c
         if br >= M:
             m = M if row == 0 else 0
         elif br == (M + r - 1) // r:
@@ -995,12 +1457,14 @@ class CuPyDistribution(MatrixDistribution):
             self.all_data_on_rank_zero = False
         else:
             raise ValueError
-        self.shape = (m, N)
+        n = N if col == 0 else 0
+        self.simple = (c == 1 and br == (M + r - 1) // r and bc == max(1, N))
+        self.shape = (m, n)
 
     def __str__(self):
         M, N = self.full_shape
-        m, N = self.shape
-        return f'CuPyDistribution(global={M}x{N}, local={m}x{N})'
+        m, n = self.shape
+        return f'CuPyDistribution(global={M}x{N}, local={m}x{n})'
 
     def to_xp(self, xp):
         if xp is not np:
@@ -1096,7 +1560,7 @@ class CuPyDistribution(MatrixDistribution):
             S.invcholesky()
             H.tril2full()
             limit = limit or self.shape[0]
-            eigs[:] = self.eighl(H, S)[:limit]
+            eigs[:] = self.eighl(H, S, n_vecs=limit)[:limit]
             H.data[:limit] = H.data.T[:limit].copy()
             return
 
@@ -1104,9 +1568,10 @@ class CuPyDistribution(MatrixDistribution):
         diagonalizer, options = suggest_diagonalizer(H)
         options.uplo = 'L'
         options.inplace = True
-        eigs[:], _ = diagonalizer.eigh(H, options)
+        eig_all, _ = diagonalizer.eigh(H, options)
+        eigs[:] = eig_all[:limit] if limit else eig_all
 
-    def eighl(self, H, L):
+    def eighl(self, H, L, n_vecs: int | None = None):
         """
         :::
 
@@ -1114,6 +1579,8 @@ class CuPyDistribution(MatrixDistribution):
            H = LHL ,  HC = CΛ,  C = L C.
         """
         assert self.comm.size == 1
+        M = H.shape[0]
+        nv = M if n_vecs is None else min(n_vecs, M)
         tmp = H.new()
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
@@ -1122,13 +1589,48 @@ class CuPyDistribution(MatrixDistribution):
         options.inplace = False
         options.uplo = 'L'
         eig_M, Ct = diagonalizer.eigh(H, options)
-        Ct_MM = Ct.data.T
 
-        assert Ct_MM.flags.f_contiguous
+        if nv < M:
+            if nv > 0:
+                ct_sub = Ct.data[:nv]
+                if not ct_sub.flags.c_contiguous:
+                    ct_sub = cp.ascontiguousarray(ct_sub)
+                Ct_sub = Matrix(nv, M, dtype=H.dtype,
+                                dist=(self.comm, 1, 1),
+                                data=ct_sub,
+                                xp=cp)
+                C_out = Matrix(M, nv, dtype=H.dtype,
+                               dist=(self.comm, 1, 1), xp=cp)
+                self.multiply(1.0, L, 'C', Ct_sub, 'T', 0.0, C_out)
+                H.data[:, :nv] = C_out.data
+            return eig_M[:nv]
+        Ct_MM = Ct.data.T
+        if not Ct_MM.flags.f_contiguous:
+            Ct_MM = cp.ascontiguousarray(Ct.data).T
         Ct = H.new(data=Ct_MM.T)
         self.multiply(1.0, L, 'C', Ct, 'T', 0.0, H)
         # H.complex_conjugate()
         return eig_M
+
+
+def root_invcholesky(matrix: Matrix, domain_comm) -> None:
+    """Run ``matrix.invcholesky()`` on root rank and propagate errors."""
+    if domain_comm.size <= 1:
+        matrix.invcholesky()
+        return
+    err: BaseException | None = None
+    ok = np.ones(1, dtype=int)
+    if domain_comm.rank == 0:
+        try:
+            matrix.invcholesky()
+        except BaseException as exc:
+            ok[0] = 0
+            err = exc
+    domain_comm.broadcast(ok, 0)
+    if ok[0] == 0:
+        if err is not None:
+            raise err
+        raise RuntimeError('Matrix invcholesky failed on root domain rank')
 
 
 def mmm_nn(m1, m2, m3, alpha, beta, mmm):

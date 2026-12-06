@@ -62,8 +62,7 @@ class BaseMixer:
         self.ghat_aLr = setups.create_compensation_charges(desc,
                                                            relpos_ac,
                                                            atomdist,
-                                                           xp=np)
-        # XXX: np -> xp once the GPU LFC kernels work
+                                                           xp=self.xp)
         self._initialize_history_()
 
     def _initialize_history_(self):
@@ -116,10 +115,17 @@ class BaseMixer:
         return dNt
 
     def calculate_charge_sloshing(self, res_sX: XArray) -> float:
-        slosh_sX = self.desc.empty(self.ncomponents, xp=self.xp)
-        slosh_sX.data[:] = self.xp.abs(res_sX.data)
-        dNt = slosh_sX.integrate().sum()
-        return dNt if self.xp == np else dNt.get()
+        if self.xp is np:
+            local_sum = 0.0
+            if res_sX.data.ndim >= 2:
+                for arr in res_sX.data:
+                    for plane in arr:
+                        local_sum += float(np.abs(plane).sum())
+            else:
+                local_sum = float(np.abs(res_sX.data).sum())
+            return float(self.desc.comm.sum_scalar(local_sum)) * self.desc.dv
+        local_sum = float(self.xp.abs(res_sX.data).sum().get())
+        return float(self.desc.comm.sum_scalar(local_sum)) * self.desc.dv
 
     def calculate_residual(self, ntc_sX: XArray, prev_sX: XArray,
                            res_sX: XArray) -> XArray:
@@ -159,8 +165,7 @@ class BaseMixer:
         ccc_asL = AtomArraysLayout(
             [delta_iiL.shape[2] for delta_iiL in density.delta_aiiL],
             atomdist=self.atom_layout.atomdist,
-            xp=np).empty(self.ncomponents)
-        # XXX: np -> self.xp once the GPU LFC kernels work
+            xp=self.xp).empty(self.ncomponents)
 
         if not isinstance(D_asii_data, AtomArrays):
             D_asii = AtomArrays(layout=self.atom_layout,
@@ -177,18 +182,10 @@ class BaseMixer:
                 # Not important for mixing, and should never be done
                 # for residuals.
                 Q_sL[0][0] += density.delta0_a[a]
-            # XXX: Needed since we do compensation on cpu
-            ccc_asL[a] = Q_sL if self.xp is np else Q_sL.get()
+            ccc_asL[a] = Q_sL
 
         # Add compensation charge to output
-        if self.xp is not np:
-            # XXX: Needed since we do compensation on cpu
-            out_cpu = out.to_xp(np)
-            self.ghat_aLr.add_to(out_cpu, ccc_asL)
-            assert not isinstance(out.data, np.ndarray)
-            out.data.set(out_cpu.data)
-        else:
-            self.ghat_aLr.add_to(out, ccc_asL)
+        self.ghat_aLr.add_to(out, ccc_asL)
         return out
 
     def move(self, relpos_ac: ArrayND, atomdist: AtomDistribution):
@@ -204,8 +201,7 @@ class BaseMixer:
             self.desc,
             relpos_ac,
             atomdist,
-            xp=np)
-        # XXX: np -> self.xp when GPU LFC works
+            xp=self.xp)
         self._initialize_history_()
 
     def reset(self):

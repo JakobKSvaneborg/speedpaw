@@ -46,7 +46,7 @@ class LCAOEigensolver(Eigensolver):
         L_MM = wfs.L_MM
         comm = L_MM.dist.comm
         if H_MM.dist.comm.size == comm.size:
-            eig_M = H_MM.eighl(L_MM, wfs.domain_comm)
+            eig_M = H_MM.eighl(L_MM, wfs.domain_comm, n_vecs=wfs.nbands)
         else:
             M, M = H_MM.shape
             # New view into H_MM:
@@ -57,7 +57,7 @@ class LCAOEigensolver(Eigensolver):
                 data=H_MM.data if wfs.domain_comm.rank == 0 else None)
             H2_MM = L_MM.new()
             H1_MM.redist(H2_MM)  # distribute to L_MM layout
-            eig_M = H2_MM.eighl(L_MM)
+            eig_M = H2_MM.eighl(L_MM, n_vecs=wfs.nbands)
             H2_MM.redist(H1_MM)
             wfs.domain_comm.broadcast(H_MM.data, 0)
         C_Mn = H_MM  # rename (H_MM now contains the eigenvectors)
@@ -69,6 +69,48 @@ class LCAOEigensolver(Eigensolver):
             wfs.C_nM = wfs.C_nM.create()
         if comm.size == 1:
             wfs.C_nM.data[:] = C_Mn.data.T[:N]
+        elif (C_Mn.dist.simple and wfs.C_nM.dist.simple and
+              C_Mn.dist.comm is wfs.C_nM.dist.comm and
+              C_Mn.shape[0] > 0 and
+              C_Mn.dist.columns == 1 and wfs.C_nM.dist.columns == 1 and
+              C_Mn.dist.rows == comm.size and wfs.C_nM.dist.rows == comm.size):
+            P = comm.size
+            M_tot = C_Mn.shape[0]
+            xp = wfs.xp
+            m1_my, m2_my = C_Mn.dist.my_row_range()
+            n1_my, n2_my = wfs.C_nM.dist.my_row_range()
+            myM = m2_my - m1_my
+            myN = n2_my - n1_my
+            bm = C_Mn.dist.br
+            bn = wfs.C_nM.dist.br
+
+            sbuf = xp.ascontiguousarray(C_Mn.data[:, :N].T).ravel()
+            rbuf = xp.empty(myN * M_tot, dtype=C_Mn.dtype)
+
+            scounts = np.empty(P, dtype=int)
+            sdispls = np.empty(P, dtype=int)
+            rcounts = np.empty(P, dtype=int)
+            rdispls = np.empty(P, dtype=int)
+            for q in range(P):
+                nq1 = min(q * bn, N)
+                nq2 = min(nq1 + bn, N)
+                mq1 = min(q * bm, M_tot)
+                mq2 = min(mq1 + bm, M_tot)
+                scounts[q] = (nq2 - nq1) * myM
+                sdispls[q] = nq1 * myM
+                rcounts[q] = myN * (mq2 - mq1)
+                rdispls[q] = myN * mq1
+
+            comm.alltoallv(sbuf, scounts, sdispls, rbuf, rcounts, rdispls)
+            if myN > 0:
+                for q in range(P):
+                    mq1 = min(q * bm, M_tot)
+                    mq2 = min(mq1 + bm, M_tot)
+                    cnt_m = mq2 - mq1
+                    if cnt_m > 0:
+                        wfs.C_nM.data[:, mq1:mq2] = rbuf[
+                            rdispls[q]:rdispls[q] + rcounts[q]].reshape(
+                                (myN, cnt_m))
         else:
             C_Mn = C_Mn.gather(broadcast=True)
             n1, n2 = wfs.C_nM.dist.my_row_range()

@@ -1,3 +1,6 @@
+import os
+import tempfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import cached_property
@@ -6,7 +9,7 @@ from time import ctime, time
 import numpy as np
 from ase.dft import monkhorst_pack
 from ase.units import Bohr, Hartree
-from scipy.linalg import eigh
+from scipy.linalg import eigh, eigh_tridiagonal
 
 from gpaw.blacs import BlacsDescriptor, BlacsGrid, Redistributor
 from gpaw.mpi import normalize_communicator, serial_comm
@@ -23,7 +26,65 @@ from gpaw.response.pw_parallelization import Blocks1D
 from gpaw.response.qpd import SingleQPWDescriptor
 from gpaw.response.screened_interaction import (GammaIntegrationMode,
                                                 initialize_w_calculator)
+from gpaw.utilities.blas import mmm, no_c_blas
 from gpaw.utilities.elpa import LibElpa
+
+
+def _fast_mmm(alpha, A, B, trans_b, out):
+    """BLAS GEMM using np.matmul for small sizes to avoid mmm overhead."""
+    m, k = A.shape
+    n = B.shape[0] if trans_b in ('T', 'C') else B.shape[1]
+    if trans_b == 'C':
+        if not no_c_blas:
+            mmm(alpha, A, 'N', B, 'C', 0.0, out)
+        else:
+            np.matmul(A, B.conj().T, out=out)
+            if alpha != 1.0:
+                out *= alpha
+    elif m * k * n < 2_000_000:
+        B_eff = B.T if trans_b == 'T' else B
+        np.matmul(A, B_eff, out=out)
+        if alpha != 1.0:
+            out *= alpha
+    else:
+        mmm(alpha, A, 'N', B, trans_b, 0.0, out)
+
+
+def _pawcorr_nbytes(pawcorr) -> int:
+    """Return resident array byte size of a PAWCorrectionData object."""
+    if pawcorr is None:
+        return 0
+    total = 0
+    qbar = getattr(pawcorr, '_Qbar_sGii', None)
+    if qbar is not None:
+        total += sum(int(arr.nbytes) for arr in qbar.values())
+    x_ag = getattr(pawcorr, '_x_aG', None)
+    if x_ag is not None:
+        total += int(x_ag.nbytes)
+    q_over = getattr(pawcorr, '_Q_aGii_override', None)
+    if q_over is not None:
+        total += sum(int(arr.nbytes) for arr in q_over)
+    return total
+
+
+def _get_local_ranks(comm):
+    """Best-effort count of MPI ranks sharing the same node as this rank."""
+    if comm.size <= 1:
+        return 1
+    for env_var in ('PALS_LOCAL_SIZE', 'OMPI_COMM_WORLD_LOCAL_SIZE',
+                    'MPI_LOCALNRANKS', 'MV2_COMM_WORLD_LOCAL_SIZE',
+                    'PMI_LOCAL_SIZE', 'SLURM_NTASKS_PER_NODE',
+                    'SLURM_TASKS_PER_NODE'):
+        val = os.environ.get(env_var)
+        if val:
+            head = val.split('(', 1)[0].split(',', 1)[0].strip()
+            try:
+                n = int(head)
+                if n > 0:
+                    return min(comm.size, n)
+            except ValueError:
+                pass
+    return min(comm.size, os.cpu_count() or 64)
 
 
 def decide_whether_tammdancoff(val_m, con_m):
@@ -67,6 +128,11 @@ class BSEMatrix:
     def diagonalize_tammdancoff(self, bse, deps_max=None, elpa=False):
         if deps_max is None:
             deps_max = self.deps_max
+        active_mask = np.abs(self.deps_S) <= deps_max
+        if np.any(self.df_S[active_mask] < -1e-12):
+            raise ValueError(
+                'Tamm-Dancoff diagonalization requires non-negative '
+                'occupation differences.')
         exclude_S = np.where(np.abs(self.deps_S) > deps_max)[0]
         H_rr, new_grid_desc = self.exclude_states(bse, exclude_S)
         comm = bse.context.comm
@@ -105,6 +171,9 @@ class BSEMatrix:
         H_sS = self.H_sS
         comm = bse.context.comm
         if comm.size == 1:
+            if len(exclude_S) == 0:
+                bse.context.print('  Eliminated 0 pair orbitals')
+                return np.ascontiguousarray(H_sS), None
             H_rS = np.delete(H_sS, exclude_S, axis=0)
             H_rr = np.delete(H_rS, exclude_S, axis=1)
             bse.context.print('  Eliminated %s pair orbitals' % len(
@@ -152,29 +221,48 @@ def parallel_delete(A_nn: np.ndarray,
 
     R = N - len(deleteN)  # global matrix dimension after deletion
     dtype = A_nn.dtype
+    comm = grid_desc.blacsgrid.comm
+
+    if len(deleteN) == 0:
+        if new_desc is None:
+            nrows, ncols, blocksize = suggest_blocking(R, comm.size)
+            new_grid = BlacsGrid(comm, nrows, ncols)
+            new_desc = new_grid.new_descriptor(R, R, blocksize, blocksize)
+        A_rr = new_desc.zeros(dtype=dtype)
+        Redistributor(comm, grid_desc, new_desc).redistribute(A_nn, A_rr)
+        return A_rr, new_desc
+
+    keep_mask = np.ones(N, dtype=bool)
+    keep_mask[deleteN] = False
+
     # redistribute matrix, so it is distributed over first index only.
     # then we can safely delete entries from the second index.
-    comm = grid_desc.blacsgrid.comm
     grid_mN = BlacsGrid(comm, comm.size, 1)
     m = -((-N) // comm.size)
-    desc_mN = grid_mN.new_descriptor(N, N, m, N)
-    A_mN = desc_mN.zeros(dtype=dtype)
-    Redistributor(comm, grid_desc, desc_mN).redistribute(A_nn, A_mN)
+    if (grid_desc.blacsgrid.nprow == comm.size
+            and grid_desc.blacsgrid.npcol == 1
+            and grid_desc.nb == N):
+        A_mN = A_nn
+        mb = grid_desc.mb
+    else:
+        mb = min(m, max(1, (2**28) // max(1, N)))
+        desc_mN = grid_mN.new_descriptor(N, N, mb, N)
+        A_mN = desc_mN.zeros(dtype=dtype)
+        Redistributor(comm, grid_desc, desc_mN).redistribute(A_nn, A_mN)
 
     # delete, and ensure that array is still contiguous in memory
-    A_mR = np.delete(A_mN, deleteN, axis=1)
-    A_mR = np.ascontiguousarray(A_mR)
-    desc_mR = grid_mN.new_descriptor(N, R, m, R)
+    A_mR = np.ascontiguousarray(A_mN[:, keep_mask])
+    desc_mR = grid_mN.new_descriptor(N, R, mb, R)
 
     # now distribute over second index, so we can delete entries from 1st
     r = -((-R) // comm.size)
+    nb_r = min(r, max(1, (2**28) // max(1, N)))
     grid_Nr = BlacsGrid(comm, 1, comm.size)
-    desc_Nr = grid_Nr.new_descriptor(N, R, N, r)
+    desc_Nr = grid_Nr.new_descriptor(N, R, N, nb_r)
     A_Nr = desc_Nr.zeros(dtype=dtype)
     Redistributor(comm, desc_mR, desc_Nr).redistribute(A_mR, A_Nr)
-    A_Rr = np.delete(A_Nr, deleteN, axis=0)
-    A_Rr = np.ascontiguousarray(A_Rr)
-    desc_Rr = grid_Nr.new_descriptor(R, R, R, r)
+    A_Rr = np.ascontiguousarray(A_Nr[keep_mask, :])
+    desc_Rr = grid_Nr.new_descriptor(R, R, R, nb_r)
 
     # Redistribute to final grid.
     # If this is not specified by the user, we try to find the most
@@ -279,9 +367,20 @@ class BSEBackend:
                  q0_correction=False,
                  mode='BSE',
                  q_c=(0.0, 0.0, 0.0),
-                 direction=0):
+                 direction=0,
+                 solver='dense',
+                 haydock_max_iter=200,
+                 haydock_tol=1e-6):
 
         integrate_gamma = GammaIntegrationMode(integrate_gamma)
+        if solver not in ('dense', 'haydock', 'lanczos'):
+            raise ValueError(
+                f"Invalid BSE solver {solver!r}; expected 'dense', "
+                "'haydock', or 'lanczos'.")
+        self.solver = solver
+        self.haydock_max_iter = int(haydock_max_iter)
+        self.haydock_tol = float(haydock_tol)
+        self._max_w_bytes = None
 
         self.gs = gs
         self.q_c = list(q_c)
@@ -450,6 +549,243 @@ class BSEBackend:
         v_kmn = soc.eigenvectors()
         return SpinorData(self.con_m, self.val_m, e_km, f_km, v_kmn, soc_tol)
 
+    def _create_bse_kpt_caches(self):
+        """Create bounded IBZ/BZ wavefunction caches for direct kernel."""
+        from gpaw.response.pair import KPoint, KPointPairFactory
+
+        local_ranks = _get_local_ranks(self.context.comm)
+        self._max_fft_bytes = min(
+            32 * 1024**2, (512 * 1024**2) // max(1, local_ranks))
+        max_cache_bytes = min(256 * 1024**2,
+                              (2 * 1024**3) // max(1, local_ranks))
+        ibz_ut_cache: OrderedDict[tuple[int, int, int, int],
+                                  tuple[np.ndarray, int]] = OrderedDict()
+        ibz_bytes = 0
+        bz_kpt_cache: OrderedDict[tuple[int, int, int, int],
+                                  tuple[KPoint, int]] = OrderedDict()
+        bz_bytes = 0
+
+        def get_kpt(kpf, s, K, n1, n2):
+            nonlocal ibz_bytes, bz_bytes
+            if type(kpf) is not KPointPairFactory:
+                return kpf.get_k_point(s, K, n1, n2)
+            key = (s, int(K), n1, n2)
+            entry = bz_kpt_cache.get(key)
+            if entry is not None:
+                bz_kpt_cache.move_to_end(key)
+                return entry[0]
+
+            gs = kpf.gs
+            kd = gs.kd
+            ik = int(kd.bz2ibz_k[K])
+            kpt = gs.kpt_ks[ik][s]
+            eps_n = kpt.eps_n[n1:n2]
+            f_n = kpt.f_n[n1:n2] / kpt.weight
+            ibz2bz_k = gs.ibz2bz[K]
+            k_c = ibz2bz_k.map_kpoint()
+
+            ibz_key = (s, ik, n1, n2)
+            ibz_entry = ibz_ut_cache.get(ibz_key)
+            if ibz_entry is not None:
+                ibz_ut_cache.move_to_end(ibz_key)
+                ut_ik_nR = ibz_entry[0]
+            else:
+                with kpf.context.timer('load wfs'):
+                    if n2 > n1:
+                        ut_ik_nR = gs.pd.ifft_many(kpt.psit_nG[n1:n2], ik)
+                    else:
+                        ut_ik_nR = gs.gd.empty(0, gs.dtype)
+                nbytes = ut_ik_nR.nbytes
+                while ibz_bytes + bz_bytes + nbytes > max_cache_bytes:
+                    if ibz_ut_cache:
+                        _, (_, old_bytes) = ibz_ut_cache.popitem(last=False)
+                        ibz_bytes -= old_bytes
+                    elif bz_kpt_cache:
+                        _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
+                        bz_bytes -= old_bytes
+                    else:
+                        break
+                if nbytes <= max_cache_bytes:
+                    ibz_ut_cache[ibz_key] = (ut_ik_nR, nbytes)
+                    ibz_bytes += nbytes
+
+            with kpf.context.timer('load wfs'):
+                ut_nR = ibz2bz_k.map_pseudo_waves(ut_ik_nR)
+
+            with kpf.context.timer('Load projections'):
+                if n2 > n1:
+                    proj = kpt.projections.new(nbands=n2 - n1, bcomm=None)
+                    proj.array[:] = kpt.projections.array[n1:n2]
+                    proj = ibz2bz_k.map_projections(proj)
+                    P_ani = [P_ni for _, P_ni in proj.items()]
+                else:
+                    P_ani = []
+
+            kpt_obj = KPoint(s, K, n1, n2, n2 - n1, n1, n2,
+                             ut_nR, eps_n, f_n, P_ani, k_c)
+            kpt_bytes = ut_nR.nbytes + sum(P.nbytes for P in P_ani)
+            while ibz_bytes + bz_bytes + kpt_bytes > max_cache_bytes:
+                if bz_kpt_cache:
+                    _, (_, old_bytes) = bz_kpt_cache.popitem(last=False)
+                    bz_bytes -= old_bytes
+                elif ibz_ut_cache:
+                    _, (_, old_bytes) = ibz_ut_cache.popitem(last=False)
+                    ibz_bytes -= old_bytes
+                else:
+                    break
+            if kpt_bytes <= max_cache_bytes:
+                bz_kpt_cache[key] = (kpt_obj, kpt_bytes)
+                bz_bytes += kpt_bytes
+            return kpt_obj
+
+        return get_kpt
+
+    def _prepare_pair_densities(self, optical, irreducible=False):
+        """Prepare pair densities, energies, and occupation differences."""
+        qpd0 = SingleQPWDescriptor.from_q(self.q_c, self.ecut, self.gs.gd)
+
+        self.ikq_k = self.kd.find_k_plus_q(self.q_c)
+        if irreducible:
+            self.v_G = np.zeros(qpd0.ng_q[0])
+        else:
+            self.v_G = self.coulomb.V(qpd=qpd0, q_v=None)
+
+        if optical:
+            self.v_G[0] = 0.0
+
+        context = ResponseContext(txt='pair.txt', timer=self.context.timer,
+                                  comm=serial_comm)
+        kptpair_factory = KPointPairFactory(gs=self.gs, context=context)
+        pair_calc = kptpair_factory.pair_calculator()
+        pawcorr = self.gs.pair_density_paw_corrections(qpd0)
+
+        self.context.timer.start('Pair densities')
+        if self.susc_component != '00':
+            assert self.nspins == 2
+            rhomag_kmmG = np.zeros((self.myKsize, self.nv,
+                                    self.nc, len(self.v_G)), complex)
+        rhoex_kmmG = np.zeros((self.myKsize, self.nv,
+                               self.nc, len(self.v_G)), complex)
+        df_kmm = np.zeros((self.myKsize, self.nv,
+                           self.nc), float)
+        deps_kmm = np.zeros((self.myKsize, self.nv,
+                             self.nc), float)
+        optical_limit = np.allclose(self.q_c, 0.0)
+
+        get_pair = kptpair_factory.get_kpoint_pair
+        get_pair_density = pair_calc.get_pair_density
+
+        for ik, iK in enumerate(self.myKrange):
+            pair0 = get_pair(qpd0, 0, iK, self.vi, self.vf,
+                             self.ci, self.cf)
+            v_n = np.arange(self.vi, self.vf)
+            c_n = np.arange(self.ci, self.cf)
+            iKq = self.gs.kd.find_k_plus_q(self.q_c, [iK])[0]
+
+            if self.gw_kn is not None:
+                epsv_m = self.gw_kn[iK, :self.nv]
+                epsc_m = self.gw_kn[iKq, self.nv:]
+                deps_kmm[ik] = -(epsv_m[:, np.newaxis] - epsc_m)
+            elif self.add_soc:
+                deps_kmm[ik] = self.spinors_data.get_deps(iK, iKq)
+            else:
+                deps_kmm[ik] = -pair0.get_transition_energies()
+            if optical_limit:
+                deps_kmm[ik][deps_kmm[ik] == 0] = 1.0e-9
+
+            if self.add_soc:
+                df_kmm[ik] = self.spinors_data.get_df(iK, iKq)
+            else:
+                df_kmm[ik] = pair0.get_occupation_differences()
+
+            rho0_nnG = get_pair_density(qpd0, pair0, v_n, c_n,
+                                        pawcorr=pawcorr)
+            if optical_limit:
+                n0_nnv = pair_calc.get_optical_pair_density_head(
+                    qpd0, pair0, v_n, c_n)
+                rho0_nnG[:, :, 0] = n0_nnv[:, :, self.direction]
+            if self.nspins == 2:
+                pair1 = get_pair(qpd0, 1, iK, self.vi, self.vf,
+                                 self.ci, self.cf)
+                rho1_nnG = get_pair_density(qpd0, pair1, v_n, c_n,
+                                            pawcorr=pawcorr)
+                if optical_limit:
+                    n1_nnv = pair_calc.get_optical_pair_density_head(
+                        qpd0, pair1, v_n, c_n)
+                    rho1_nnG[:, :, 0] = n1_nnv[:, :, self.direction]
+                    deps1_nn = -pair1.get_transition_energies()
+                    rho1_nnG[:, :, 0] *= deps1_nn
+            else:
+                rho1_nnG = None
+
+            if self.add_soc:
+                if optical_limit:
+                    deps0_nn = -pair0.get_transition_energies()
+                    rho0_nnG[:, :, 0] *= deps0_nn
+                rhoex_kmmG[ik] = \
+                    self.spinors_data.rho_valence_conduction(
+                        iK, iKq, rho0_nnG, rho1_nnG)
+                if optical_limit:
+                    rhoex_kmmG[ik, :, :, 0] /= deps_kmm[ik]
+            else:
+                rhoex_kmmG[ik] = rho0_nnG
+
+            if self.susc_component != '00':
+                if self.susc_component == '+-':
+                    s = 0
+                elif self.susc_component == '-+':
+                    s = 1
+                pairflip = get_pair(qpd0, s, iK, self.vi, self.vf,
+                                    self.ci, self.cf, flipspin=True)
+                rhoflip_nnG = get_pair_density(qpd0, pairflip, v_n, c_n,
+                                               pawcorr=pawcorr)
+                rhomag_kmmG[ik] = self.spinors_data.rho_valence_conduction(
+                    iK, iKq, rhoflip_nnG, susc_component=self.susc_component)
+
+        if self.eshift is not None:
+            deps_kmm[df_kmm > 1e-3] += self.eshift
+            deps_kmm[df_kmm < -1e-3] -= self.eshift
+
+        comm = self.context.comm
+        mySsize = self.myKsize * self.nv * self.nc
+        self._rho_k_sG = np.ascontiguousarray(
+            rhoex_kmmG.reshape((mySsize, len(self.v_G))))
+        total_rho_bytes = self.nS * len(self.v_G) * 16
+        if comm.size == 1:
+            deps_Kmm = deps_kmm
+            df_Kmm = df_kmm
+            rhoex_KmmG = rhoex_kmmG
+            self.rho_SG = self._rho_k_sG
+            self._rho_S0 = None
+            if self.susc_component != '00':
+                rhomag_KmmG = rhomag_kmmG
+        else:
+            kblocks = Blocks1D(comm, self.nK)
+            deps_Kmm = kblocks.all_gather(deps_kmm)
+            df_Kmm = kblocks.all_gather(df_kmm)
+            if total_rho_bytes <= 256 * 1024**2:
+                rhoex_KmmG = kblocks.all_gather(rhoex_kmmG)
+                self.rho_SG = rhoex_KmmG.reshape((self.nS, -1))
+                self._rho_S0 = None
+            else:
+                rhoex_KmmG = None
+                self.rho_SG = None
+                self._rho_S0 = kblocks.all_gather(
+                    np.ascontiguousarray(rhoex_kmmG[..., 0])).reshape(self.nS)
+            if self.susc_component != '00':
+                rhomag_KmmG = kblocks.all_gather(rhomag_kmmG)
+
+        if self.susc_component != '00':
+            self.rhomag_SG = np.reshape(rhomag_KmmG, (self.nS, -1))
+            G_Gv = qpd0.get_reciprocal_vectors(add_q=False)
+            self.G_Gc = np.dot(G_Gv, qpd0.gd.cell_cv.T / (2 * np.pi))
+        self.context.timer.stop('Pair densities')
+
+        df_Kmm *= 2.0 / self.nK / (self.add_soc + 1)
+        self.df_S = np.reshape(df_Kmm, -1)
+        self.deps_S = np.reshape(deps_Kmm, -1)
+        return (kptpair_factory, pair_calc, deps_kmm, rhoex_KmmG)
+
     @timer('BSE calculate')
     def calculate(self, optical, irreducible=False):
         """Calculate the BSE Hamiltonian. This includes setting up all
@@ -471,134 +807,9 @@ class BSEBackend:
         The parameter 'irreducible' puts V=0 such that the BSE kernel only
         contians W. It is used for BSE+ calculations.
         """
-        qpd0 = SingleQPWDescriptor.from_q(self.q_c, self.ecut, self.gs.gd)
-
-        self.ikq_k = self.kd.find_k_plus_q(self.q_c)
-        if irreducible:
-            self.v_G = np.zeros(qpd0.ng_q[0])
-        else:
-            self.v_G = self.coulomb.V(qpd=qpd0, q_v=None)
-
-        if optical:
-            self.v_G[0] = 0.0
-
-        context = ResponseContext(txt='pair.txt', timer=self.context.timer,
-                                  comm=serial_comm)
-        kptpair_factory = KPointPairFactory(gs=self.gs, context=context)
-        pair_calc = kptpair_factory.pair_calculator()
-        pawcorr = self.gs.pair_density_paw_corrections(qpd0)
-
-        # Calculate pair densities, eigenvalues and occupations
-        self.context.timer.start('Pair densities')
-        if self.susc_component != '00':
-            assert self.nspins == 2
-            rhomag_KmmG = np.zeros((self.nK, self.nv,
-                                    self.nc, len(self.v_G)), complex)
-        rhoex_KmmG = np.zeros((self.nK, self.nv,
-                               self.nc, len(self.v_G)), complex)
-        df_Kmm = np.zeros((self.nK, self.nv,
-                           self.nc), float)  # (fc - fv)
-        deps_kmm = np.zeros((self.myKsize, self.nv,
-                             self.nc), float)  # (ec - ev)
-        deps_Kmm = np.zeros((self.nK, self.nv, self.nc), float)
-        optical_limit = np.allclose(self.q_c, 0.0)
-
-        get_pair = kptpair_factory.get_kpoint_pair
-        get_pair_density = pair_calc.get_pair_density
-
-        # Calculate all properties diagonal in k-point
-        # These include the indirect (exchange) kernel,
-        # pseudo-energies, and occupation numbers
-        for ik, iK in enumerate(self.myKrange):
-            pair0 = get_pair(qpd0, 0, iK, self.vi, self.vf,
-                             self.ci, self.cf)
-            v_n = np.arange(self.vi, self.vf)
-            c_n = np.arange(self.ci, self.cf)
-            iKq = self.gs.kd.find_k_plus_q(self.q_c, [iK])[0]
-
-            # Energies
-            if self.gw_kn is not None:
-                epsv_m = self.gw_kn[iK, :self.nv]
-                epsc_m = self.gw_kn[iKq, self.nv:]
-                deps_kmm[ik] = -(epsv_m[:, np.newaxis] - epsc_m)
-            elif self.add_soc:
-                deps_kmm[ik] = self.spinors_data.get_deps(iK, iKq)
-            else:
-                deps_kmm[ik] = -pair0.get_transition_energies()
-            if optical_limit:
-                deps_kmm[np.where(deps_kmm == 0)] = 1.0e-9
-
-            # Occupation factors
-            if self.add_soc:
-                df_Kmm[iK] = self.spinors_data.get_df(iK, iKq)
-            else:
-                df_Kmm[iK] = pair0.get_occupation_differences()
-
-            # Pair densities
-            rho0_nnG = get_pair_density(qpd0, pair0, v_n, c_n,
-                                        pawcorr=pawcorr)
-            if optical_limit:
-                n0_nnv = pair_calc.get_optical_pair_density_head(
-                    qpd0, pair0, v_n, c_n)
-                rho0_nnG[:, :, 0] = n0_nnv[:, :, self.direction]
-            if self.nspins == 2:
-                pair1 = get_pair(qpd0, 1, iK, self.vi, self.vf,
-                                 self.ci, self.cf)
-                rho1_nnG = get_pair_density(qpd0, pair1, v_n, c_n,
-                                            pawcorr=pawcorr)
-                if optical_limit:
-                    n1_nnv = pair_calc.get_optical_pair_density_head(
-                        qpd0, pair1, v_n, c_n)
-                    rho1_nnG[:, :, 0] = n1_nnv[:, :, self.direction]
-                    deps1_nn = -pair1.get_transition_energies()
-                    rho1_nnG[:, :, 0] *= deps1_nn
-            else:
-                rho1_nnG = None
-
-            # Generate the pair density matrix (with soc) used below
-            if self.add_soc:
-                if optical_limit:
-                    deps0_nn = -pair0.get_transition_energies()
-                    rho0_nnG[:, :, 0] *= deps0_nn
-                rhoex_KmmG[iK] = \
-                    self.spinors_data.rho_valence_conduction(
-                        iK, iKq, rho0_nnG, rho1_nnG)
-                if optical_limit:
-                    rhoex_KmmG[iK, :, :, 0] /= deps_kmm[ik]
-            else:
-                rhoex_KmmG[iK] = rho0_nnG
-
-            # Generate the magnetic spin flip pair density for magnons
-            if self.susc_component != '00':
-                if self.susc_component == '+-':
-                    s = 0
-                elif self.susc_component == '-+':
-                    s = 1
-                pairflip = get_pair(qpd0, s, iK, self.vi, self.vf,
-                                    self.ci, self.cf, flipspin=True)
-                rhoflip_nnG = get_pair_density(qpd0, pairflip, v_n, c_n,
-                                               pawcorr=pawcorr)
-                rhomag_KmmG[iK] = self.spinors_data.rho_valence_conduction(
-                    iK, iKq, rhoflip_nnG, susc_component=self.susc_component)
-
-        # Scissors operator shift
-        if self.eshift is not None:
-            deps_kmm[np.where(df_Kmm[self.myKrange] > 1e-3)] += self.eshift
-            deps_kmm[np.where(df_Kmm[self.myKrange] < -1e-3)] -= self.eshift
-        deps_Kmm[self.myKrange] = deps_kmm
-
-        comm = self.context.comm
-        comm.sum(deps_Kmm)
-        comm.sum(df_Kmm)
-        comm.sum(rhoex_KmmG)
-
-        self.rho_SG = rhoex_KmmG.reshape((self.nS, -1))
-        if self.susc_component != '00':
-            comm.sum(rhomag_KmmG)
-            self.rhomag_SG = np.reshape(rhomag_KmmG, (self.nS, -1))
-            G_Gv = qpd0.get_reciprocal_vectors(add_q=False)
-            self.G_Gc = np.dot(G_Gv, qpd0.gd.cell_cv.T / (2 * np.pi))
-        self.context.timer.stop('Pair densities')
+        (kptpair_factory, pair_calc,
+         deps_kmm, rhoex_KmmG) = self._prepare_pair_densities(
+            optical=optical, irreducible=irreducible)
 
         # Calculate Hamiltonian
         self.context.timer.start('Calculate Hamiltonian')
@@ -623,21 +834,27 @@ class BSEBackend:
         if self.myKsize > 0:
             iS0 = self.myKrange[0] * self.nv * self.nc
 
-        # multiply by 2 when spin-paired and no SOC
-        df_Kmm *= 2.0 / self.nK / (self.add_soc + 1)
-        df_S = np.reshape(df_Kmm, -1)
-        self.df_S = df_S
-
-        deps_S = np.reshape(deps_Kmm, -1)
+        df_S = self.df_S
+        deps_S = self.deps_S
         deps_s = np.reshape(deps_kmm, -1)
+
+        active_mask = np.abs(deps_S) <= self.deps_max
+        if self.use_tammdancoff and np.any(df_S[active_mask] < -1e-12):
+            self.context.print(
+                'Negative occupation differences detected; disabling '
+                'Tamm-Dancoff approximation for diagonalization.')
+            self.use_tammdancoff = False
 
         mySsize = self.myKsize * self.nv * self.nc
         H_sS = np.reshape(H_kmmKmm, (mySsize, self.nS))
-        for iS in range(mySsize):
-            # Multiply by occupations
-            H_sS[iS] *= df_S[iS0 + iS]
-            # add bare transition energies
-            H_sS[iS, iS0 + iS] += deps_s[iS]
+        if mySsize > 0:
+            if self.use_tammdancoff:
+                df_sqrt_S = np.sqrt(np.maximum(df_S, 0.0))
+                H_sS *= df_sqrt_S[iS0:iS0 + mySsize, np.newaxis]
+                H_sS *= df_sqrt_S[np.newaxis, :]
+            else:
+                H_sS *= df_S[iS0:iS0 + mySsize, np.newaxis]
+            H_sS[np.arange(mySsize), np.arange(iS0, iS0 + mySsize)] += deps_s
 
         return BSEMatrix(df_S, H_sS, deps_S, self.deps_max)
 
@@ -650,101 +867,228 @@ class BSEBackend:
         storing all W_qGG simultaneously, which can require tens of GB for
         dense k-grids with large plane-wave cutoffs.
         """
-        kpf = kptpair_factory
+        from gpaw.response.g0w0 import QSymmetryOp
 
-        # Build reverse mapping from IBZ q-point index to all BZ indices.
-        # (ibz2bz_k maps each IBZ point to one representative BZ point,
-        # but here we need all BZ points that reduce to each IBZ point.)
+        kpf = kptpair_factory
+        get_kpt_cached = self._create_bse_kpt_caches()
+
+        def get_kpt(s, K, n1, n2):
+            return get_kpt_cached(kpf, s, K, n1, n2)
+
         bz2ibz = self.qd.bz2ibz_k
         iq_to_bz_indices = [np.where(bz2ibz == iq)[0]
                             for iq in range(self.qd.nibzkpts)]
 
         n_iterations_done = 0
-        # Total (k, Q) loop iterations for progress tracking
         total_iterations = self.myKsize * len(self.qd.bzk_kc)
 
         self.context.print('Calculating screened potential and direct kernel')
 
-        # Outer loop over IBZ q-points: compute W_GG once per IBZ q-point
         for iq in range(self.qd.nibzkpts):
             q_c = self.qd.ibzk_kc[iq]
             bz_indices = iq_to_bz_indices[iq]
 
-            # Compute W_GG, PAW corrections, and PW descriptor for this
-            # q-point. Only one W_GG is in memory at a time.
             self.context.timer.start('Compute W_GG')
             W_GG, pawcorr_q, qpd_q = \
                 self._compute_screened_potential_for_q(q_c)
             self.context.timer.stop('Compute W_GG')
 
-            # Process all BZ q-points that map to this IBZ q-point
+            nG = qpd_q.ngmax
+            qG_Gv = qpd_q.get_reciprocal_vectors(add_q=True)
+            N_c = qpd_q.gd.N_c
+            i_cG_q = np.unravel_index(qpd_q.Q_qG[0], N_c)
+
+            factor = -0.5 * (self.add_soc + 1)
+            nv_out = self.nv
+            nc_out = self.nc
+            W_GG_c = np.ascontiguousarray(W_GG)
+            W_GG_conj = None
+            nv2 = nv_out * nv_out
+            nc2 = nc_out * nc_out
+            B_k = max(1, min(
+                max(1, self.myKsize),
+                (8 * 1024 * 1024) // max(1, max(nv2, nc2) * nG * 16)))
+            if nv_out <= nc_out:
+                X_batch_buf = np.empty((B_k, nv2, nG), dtype=complex)
+                Y_batch_buf = None
+            else:
+                X_batch_buf = None
+                Y_batch_buf = np.empty((B_k, nc2, nG), dtype=complex)
+            rho3_batch_buf = np.empty((B_k, nv2, nG), dtype=complex)
+            rho4_batch_buf = np.empty((B_k, nc2, nG), dtype=complex)
+            W_buf = np.empty((nv2, nc2), dtype=complex)
+            use_direct_buf = (
+                not self.add_soc and self.nspins == 1
+                and pair_calc.blockcomm.size == 1)
+            rho3_out_buf = (np.empty((nv_out, nv_out, nG), dtype=complex)
+                            if use_direct_buf else None)
+            rho4_out_buf = (np.empty((nc_out, nc_out, nG), dtype=complex)
+                            if use_direct_buf else None)
+
             for iQ in bz_indices:
                 Q_c = self.qd.bzk_kc[iQ]
-                for ik1, iK1 in enumerate(self.myKrange):
-                    kptv1_s = [kpf.get_k_point(s, iK1, self.vi, self.vf)
-                               for s in range(self.nspins)]
-                    kptc1_s = [kpf.get_k_point(s, self.ikq_k[iK1],
-                                               self.ci, self.cf)
-                               for s in range(self.nspins)]
-                    iK2 = self.kd.find_k_plus_q(Q_c, [kptv1_s[0].K])[0]
-                    kptv2_s = [kpf.get_k_point(s, iK2, self.vi, self.vf)
-                               for s in range(self.nspins)]
-                    kptc2_s = [kpf.get_k_point(s, self.ikq_k[iK2],
-                                               self.ci, self.cf)
-                               for s in range(self.nspins)]
+                with self.context.timer('Symop'):
+                    sym = self.qd.sym_k[iQ]
+                    U_cc = self.qd.symmetry.op_scc[sym]
+                    time_reversal = self.qd.time_reversal_k[iQ]
+                    sign = 1 - 2 * time_reversal
+                    symop = QSymmetryOp(sym, U_cc, sign)
+                    symop.check_q_Q_symmetry(Q_c, q_c)
+                    M_vv = symop.get_M_vv(qpd_q.gd.cell_cv)
+                    mypawcorr = pawcorr_q.remap_by_symop(symop, qG_Gv, M_vv)
+                    q_rot_c = symop.apply(qpd_q.q_c)
+                    i_cG_rot = symop.apply(i_cG_q)
+                    shift_cache = {}
 
-                    rho3_nnG, _, sign = self.get_density_matrix(
-                        pair_calc, kptv1_s[0], kptv2_s[0],
-                        pawcorr0=pawcorr_q, qpd=qpd_q)
+                if sign == -1 and W_GG_conj is None:
+                    W_GG_conj = W_GG_c.conj()
 
-                    rho4_nnG, _, _sign4 = self.get_density_matrix(
-                        pair_calc, kptc1_s[0], kptc2_s[0],
-                        pawcorr0=pawcorr_q, qpd=qpd_q)
-                    assert sign == _sign4
+                def get_I_G(k1_c, k2_c):
+                    shift_raw = k1_c + q_rot_c - k2_c
+                    assert np.allclose(shift_raw.round(), shift_raw)
+                    shift_c = shift_raw.round().astype(int)
+                    key = (int(shift_c[0]), int(shift_c[1]), int(shift_c[2]))
+                    I_G = shift_cache.get(key)
+                    if I_G is None:
+                        I_G = np.ravel_multi_index(
+                            i_cG_rot + shift_c[:, np.newaxis], N_c, 'wrap')
+                        shift_cache[key] = I_G
+                    return I_G
 
-                    if self.nspins == 2:
-                        rho3s1_nnG, _, _sign3 = self.get_density_matrix(
-                            pair_calc, kptv1_s[1], kptv2_s[1],
-                            pawcorr0=pawcorr_q, qpd=qpd_q)
+                k_items = list(enumerate(self.myKrange))
+                for b0 in range(0, len(k_items), B_k):
+                    k_chunk = k_items[b0:b0 + B_k]
+                    cur_k = len(k_chunk)
+                    ik1_arr = []
+                    iK2_arr = []
+                    sign_arr = []
+                    for bi, (ik1, iK1) in enumerate(k_chunk):
+                        kptv1_s = [get_kpt(s, iK1, self.vi, self.vf)
+                                   for s in range(self.nspins)]
+                        kptc1_s = [get_kpt(s, self.ikq_k[iK1],
+                                           self.ci, self.cf)
+                                   for s in range(self.nspins)]
+                        iK2 = self.kd.find_k_plus_q(Q_c, [kptv1_s[0].K])[0]
+                        kptv2_s = [get_kpt(s, iK2, self.vi, self.vf)
+                                   for s in range(self.nspins)]
+                        kptc2_s = [get_kpt(s, self.ikq_k[iK2],
+                                           self.ci, self.cf)
+                                   for s in range(self.nspins)]
 
-                        rho4s1_nnG, _, _sign4 = self.get_density_matrix(
-                            pair_calc, kptc1_s[1], kptc2_s[1],
-                            pawcorr0=pawcorr_q, qpd=qpd_q)
-                        assert sign == _sign3
-                        assert sign == _sign4
-                    else:
-                        rho3s1_nnG = None
-                        rho4s1_nnG = None
+                        I_Gv = get_I_G(kptv1_s[0].k_c, kptv2_s[0].k_c)
+                        rho3_nnG, _, eff_sign = self.get_density_matrix(
+                            pair_calc, kptv1_s[0], kptv2_s[0],
+                            pawcorr0=pawcorr_q, qpd=qpd_q,
+                            symop=symop, iq=iq, pawcorr=mypawcorr, I_G=I_Gv,
+                            out=rho3_out_buf)
 
-                    if self.add_soc:
-                        rho3_nnG = self.spinors_data.rho_valence_valence(
-                            kptv1_s[0].K, kptv2_s[0].K,
-                            rho3_nnG, rho3s1_nnG)
+                        I_Gc = get_I_G(kptc1_s[0].k_c, kptc2_s[0].k_c)
+                        rho4_nnG, _, _ = self.get_density_matrix(
+                            pair_calc, kptc1_s[0], kptc2_s[0],
+                            pawcorr0=pawcorr_q, qpd=qpd_q,
+                            symop=symop, iq=iq, pawcorr=mypawcorr, I_G=I_Gc,
+                            out=rho4_out_buf)
 
-                        rho4_nnG = self.spinors_data.rho_conduction_conduction(
-                            kptc1_s[0].K, kptc2_s[0].K,
-                            rho4_nnG, rho4s1_nnG)
+                        if self.nspins == 2:
+                            rho3s1_nnG, _, _ = self.get_density_matrix(
+                                pair_calc, kptv1_s[1], kptv2_s[1],
+                                pawcorr0=pawcorr_q, qpd=qpd_q,
+                                symop=symop, iq=iq, pawcorr=mypawcorr,
+                                I_G=I_Gv)
+                            rho4s1_nnG, _, _ = self.get_density_matrix(
+                                pair_calc, kptc1_s[1], kptc2_s[1],
+                                pawcorr0=pawcorr_q, qpd=qpd_q,
+                                symop=symop, iq=iq, pawcorr=mypawcorr,
+                                I_G=I_Gc)
+                        else:
+                            rho3s1_nnG = None
+                            rho4s1_nnG = None
 
-                    # When the symmetry operation involves time-reversal
-                    # (sign == -1), the physical W at the BZ q-point is the
-                    # complex conjugate of W at the IBZ q-point:
-                    # W(Q+G_BZ, Q+G_BZ') = conj(W_ibz[G, G'])
-                    W_GG_eff = W_GG.conj() if sign == -1 else W_GG
+                        if self.add_soc:
+                            rho3_nnG = self.spinors_data.rho_valence_valence(
+                                kptv1_s[0].K, kptv2_s[0].K,
+                                rho3_nnG, rho3s1_nnG)
+                            rho4_nnG = (
+                                self.spinors_data.rho_conduction_conduction(
+                                    kptc1_s[0].K, kptc2_s[0].K,
+                                    rho4_nnG, rho4s1_nnG))
+
+                        np.conjugate(rho3_nnG.reshape((nv2, nG)),
+                                     out=rho3_batch_buf[bi])
+                        rho4_batch_buf[bi] = rho4_nnG.reshape((nc2, nG))
+                        ik1_arr.append(ik1)
+                        iK2_arr.append(iK2)
+                        sign_arr.append(eff_sign)
 
                     self.context.timer.start('Screened exchange')
-                    W_mmmm = np.einsum(
-                        'ijk,km,pqm->ipjq',
-                        rho3_nnG.conj(),
-                        W_GG_eff,
-                        rho4_nnG,
-                        optimize='optimal')
-                    H_kmmKmm[ik1, :, :, iK2] -= \
-                        W_mmmm * (self.add_soc + 1) / 2
+                    if nG > 0 and nv2 > 0 and nc2 > 0:
+                        if all(s == sign_arr[0] for s in sign_arr):
+                            if sign_arr[0] == -1:
+                                if W_GG_conj is None:
+                                    W_GG_conj = W_GG_c.conj()
+                                W_GG_eff = W_GG_conj
+                            else:
+                                W_GG_eff = W_GG_c
+                            if X_batch_buf is not None:
+                                X_b = X_batch_buf[:cur_k]
+                                _fast_mmm(
+                                    1.0,
+                                    rho3_batch_buf[:cur_k].reshape(
+                                        (cur_k * nv2, nG)),
+                                    W_GG_eff, 'N',
+                                    X_b.reshape((cur_k * nv2, nG)))
+                                for bi in range(cur_k):
+                                    _fast_mmm(factor, X_b[bi],
+                                              rho4_batch_buf[bi], 'T', W_buf)
+                                    H_kmmKmm[
+                                        ik1_arr[bi], :, :, iK2_arr[bi]
+                                    ] += W_buf.reshape(
+                                        (nv_out, nv_out, nc_out, nc_out)
+                                    ).transpose(0, 2, 1, 3)
+                            else:
+                                Y_b = Y_batch_buf[:cur_k]
+                                _fast_mmm(
+                                    1.0,
+                                    rho4_batch_buf[:cur_k].reshape(
+                                        (cur_k * nc2, nG)),
+                                    W_GG_eff, 'T',
+                                    Y_b.reshape((cur_k * nc2, nG)))
+                                for bi in range(cur_k):
+                                    _fast_mmm(factor, rho3_batch_buf[bi],
+                                              Y_b[bi], 'T', W_buf)
+                                    H_kmmKmm[
+                                        ik1_arr[bi], :, :, iK2_arr[bi]
+                                    ] += W_buf.reshape(
+                                        (nv_out, nv_out, nc_out, nc_out)
+                                    ).transpose(0, 2, 1, 3)
+                        else:
+                            for bi in range(cur_k):
+                                if sign_arr[bi] == -1:
+                                    if W_GG_conj is None:
+                                        W_GG_conj = W_GG_c.conj()
+                                    W_GG_eff = W_GG_conj
+                                else:
+                                    W_GG_eff = W_GG_c
+                                if X_batch_buf is not None:
+                                    X0 = X_batch_buf[0]
+                                    _fast_mmm(1.0, rho3_batch_buf[bi],
+                                              W_GG_eff, 'N', X0)
+                                    _fast_mmm(factor, X0,
+                                              rho4_batch_buf[bi], 'T', W_buf)
+                                else:
+                                    Y0 = Y_batch_buf[0]
+                                    _fast_mmm(1.0, rho4_batch_buf[bi],
+                                              W_GG_eff, 'T', Y0)
+                                    _fast_mmm(factor, rho3_batch_buf[bi],
+                                              Y0, 'T', W_buf)
+                                H_kmmKmm[
+                                    ik1_arr[bi], :, :, iK2_arr[bi]
+                                ] += W_buf.reshape(
+                                    (nv_out, nv_out, nc_out, nc_out)
+                                ).transpose(0, 2, 1, 3)
                     self.context.timer.stop('Screened exchange')
+                    n_iterations_done += cur_k
 
-                    n_iterations_done += 1
-
-            # update progress
             if iq % (self.qd.nibzkpts // 5 + 1) == 0:
                 dt = time() - self._direct_kernel_t0
                 if total_iterations > 0:
@@ -764,45 +1108,143 @@ class BSEBackend:
 
     @timer('add_indirect_kernel')
     def add_indirect_kernel(self, kptpair_factory, rhoex_KmmG, H_kmmKmm):
-        for ik1, iK1 in enumerate(self.myKrange):
-            kptv1 = kptpair_factory.get_k_point(
-                0, iK1, self.vi, self.vf)
-            rho1V_mmG = rhoex_KmmG.conj()[iK1, :, :] * self.v_G
-            for Q_c in self.qd.bzk_kc:
-                iK2 = self.kd.find_k_plus_q(Q_c, [kptv1.K])[0]
-                rho2_mmG = rhoex_KmmG[iK2]
-                self.context.timer.start('Coulomb')
-                H_kmmKmm[ik1, :, :, iK2, :, :] += np.einsum(
-                    'ijG,mnG->ijmn', rho1V_mmG, rho2_mmG,
-                    optimize='optimal')
-                self.context.timer.stop('Coulomb')
+        comm = self.context.comm
+        mySsize = self.myKsize * self.nv * self.nc
+        if rhoex_KmmG is not None:
+            if self.myKsize == 0:
+                return
+            rho_SG = np.ascontiguousarray(rhoex_KmmG.reshape((self.nS, -1)))
+            rho_sG = self._rho_k_sG
+            rhoV_sG = np.ascontiguousarray(rho_sG.conj() * self.v_G)
+            H_sS = H_kmmKmm.reshape((mySsize, self.nS))
+            with self.context.timer('Coulomb'):
+                if H_sS.flags.c_contiguous:
+                    mmm(1.0, rhoV_sG, 'N', rho_SG, 'T', 1.0, H_sS)
+                else:
+                    H_sS += rhoV_sG @ rho_SG.T
+            return
+
+        # Large-scale distributed path: stream peer blocks without all_gather
+        nG = len(self.v_G)
+        pair_per_k = self.nv * self.nc
+        kblocks = Blocks1D(comm, self.nK)
+        rhoV_sG = (np.ascontiguousarray(self._rho_k_sG.conj() * self.v_G)
+                   if mySsize > 0 else None)
+        H_sS = H_kmmKmm.reshape((mySsize, self.nS)) if mySsize > 0 else None
+        max_bcast_bytes = 64 * 1024 * 1024
+        row_chunk = max(1, max_bcast_bytes // max(1, nG * 16))
+        with self.context.timer('Coulomb'):
+            for r in range(comm.size):
+                ra = min(r * kblocks.blocksize, self.nK)
+                rb = min(ra + kblocks.blocksize, self.nK)
+                r_rows = (rb - ra) * pair_per_k
+                if r_rows <= 0:
+                    continue
+                s0 = ra * pair_per_k
+                for off0 in range(0, r_rows, row_chunk):
+                    off1 = min(off0 + row_chunk, r_rows)
+                    if comm.rank == r:
+                        peer_chunk = np.ascontiguousarray(
+                            self._rho_k_sG[off0:off1])
+                    else:
+                        peer_chunk = np.empty((off1 - off0, nG), dtype=complex)
+                    comm.broadcast(peer_chunk, r)
+                    if mySsize > 0:
+                        col0 = s0 + off0
+                        col1 = s0 + off1
+                        H_sub = H_sS[:, col0:col1]
+                        if H_sub.flags.c_contiguous:
+                            mmm(1.0, rhoV_sG, 'N', peer_chunk, 'T', 1.0, H_sub)
+                        else:
+                            H_sub += rhoV_sG @ peer_chunk.T
 
     @timer('get_density_matrix')
     def get_density_matrix(self, pair_calc, kpt1, kpt2,
                            pawcorr0=None, qpd=None,
-                           screened_potential=None):
+                           screened_potential=None,
+                           *, symop=None, iq=None, pawcorr=None, I_G=None,
+                           out=None):
         """Compute pair density matrix for a k-point pair.
 
         Either (pawcorr0, qpd) or screened_potential must be provided.
         Using (pawcorr0, qpd) directly avoids the need to store a
         ScreenedPotential object with all W_qGG.
         """
-        self.context.timer.start('Symop')
         from gpaw.response.g0w0 import QSymmetryOp, get_nmG
-        symop, iq = QSymmetryOp.get_symop_from_kpair(self.kd, self.qd,
-                                                     kpt1, kpt2)
+        if symop is None or iq is None:
+            self.context.timer.start('Symop')
+            symop, iq = QSymmetryOp.get_symop_from_kpair(self.kd, self.qd,
+                                                         kpt1, kpt2)
+            self.context.timer.stop('Symop')
         if qpd is None:
             qpd = screened_potential.qpd_q[iq]
-        if pawcorr0 is None:
-            pawcorr0 = screened_potential.pawcorr_q[iq]
         nG = qpd.ngmax
-        pawcorr, I_G = symop.apply_symop_q(qpd, pawcorr0, kpt1, kpt2)
-        self.context.timer.stop('Symop')
+        if pawcorr is None or I_G is None:
+            self.context.timer.start('Symop')
+            if pawcorr0 is None:
+                pawcorr0 = screened_potential.pawcorr_q[iq]
+            pawcorr, I_G = symop.apply_symop_q(qpd, pawcorr0, kpt1, kpt2)
+            self.context.timer.stop('Symop')
 
-        rho_nnG = np.zeros((len(kpt1.eps_n), len(kpt2.eps_n), nG), complex)
-        for n in range(len(rho_nnG)):
-            rho_nnG[n] = get_nmG(kpt1, kpt2, pawcorr, n, qpd, I_G,
-                                 pair_calc, timer=self.context.timer)
+        n1_len = len(kpt1.eps_n)
+        n2_len = len(kpt2.eps_n)
+        if pair_calc.blockcomm.size != 1 or n1_len == 0 or n2_len == 0:
+            rho_nnG = np.zeros((n1_len, n2_len, nG), complex)
+            for n in range(n1_len):
+                rho_nnG[n] = get_nmG(kpt1, kpt2, pawcorr, n, qpd, I_G,
+                                     pair_calc, timer=self.context.timer)
+            return rho_nnG, iq, symop.sign
+
+        if out is not None and out.shape == (n1_len, n2_len, nG):
+            rho_nnG = out
+        else:
+            rho_nnG = np.empty((n1_len, n2_len, nG), dtype=complex)
+        bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+        max_fft_bytes = getattr(self, '_max_fft_bytes', 32 * 1024 * 1024)
+        max_pairs = max(1, min(64, max_fft_bytes // bytes_per_pair))
+        n_chunk = max(1, max_pairs // n2_len)
+
+        with self.context.timer('Calculate pair-densities'):
+            ut1_conj = getattr(kpt1, '_ut_conj_cache', None)
+            if ut1_conj is None:
+                ut1_conj = kpt1.ut_nR[:n1_len].conj()
+                try:
+                    kpt1._ut_conj_cache = ut1_conj
+                except AttributeError:
+                    pass
+            else:
+                ut1_conj = ut1_conj[:n1_len]
+            if n2_len <= max_pairs:
+                buf = np.empty(
+                    (min(n_chunk, n1_len) * n2_len, *qpd.gd.N_c),
+                    dtype=complex)
+                for n0 in range(0, n1_len, n_chunk):
+                    n1 = min(n0 + n_chunk, n1_len)
+                    cnt = (n1 - n0) * n2_len
+                    bview = buf[:cnt].reshape(n1 - n0, n2_len, *qpd.gd.N_c)
+                    np.multiply(ut1_conj[n0:n1, np.newaxis],
+                                kpt2.ut_nR[np.newaxis, :n2_len],
+                                out=bview)
+                    with self.context.timer('fft'):
+                        rho_nnG[n0:n1] = qpd.fft_many(
+                            buf[:cnt], 0, I_G).reshape((n1 - n0, n2_len, nG))
+            else:
+                buf = np.empty((max_pairs, *qpd.gd.N_c), dtype=complex)
+                for n in range(n1_len):
+                    ut1cc_R = ut1_conj[n]
+                    for m0 in range(0, n2_len, max_pairs):
+                        m1 = min(m0 + max_pairs, n2_len)
+                        bview = buf[:m1 - m0]
+                        np.multiply(ut1cc_R, kpt2.ut_nR[m0:m1], out=bview)
+                        with self.context.timer('fft'):
+                            rho_nnG[n, m0:m1] = qpd.fft_many(bview, 0, I_G)
+            rho_nnG *= qpd.gd.dv
+
+            if nG > 0 and len(kpt1.P_ani) > 0:
+                with self.context.timer('gemm'):
+                    P1_ani = [P[:n1_len] for P in kpt1.P_ani]
+                    P2_ami = [P[:n2_len] for P in kpt2.P_ani]
+                    pawcorr.contract(P1_ani, P2_ami, rho_nnG)
 
         return rho_nnG, iq, symop.sign
 
@@ -904,7 +1346,8 @@ class BSEBackend:
     @timer('get_spectral_weights')
     def get_spectral_weights(self, eig_data, df_S, mode_c):
         if mode_c is None:
-            rho_S = self.rho_SG[:, 0]
+            rho_S = (self.rho_SG[:, 0] if self.rho_SG is not None
+                     else self._rho_S0)
         else:
             G_Gc = self.G_Gc
             index = np.where(np.all(np.round(G_Gc) == mode_c, axis=1))[0][0]
@@ -920,15 +1363,15 @@ class BSEBackend:
         C_T = np.zeros(nS, complex)
         # Calculate the spectral weights C_T
         if self.use_tammdancoff:
-            A_t = np.dot(rhot_S, v_St)
-            B_t = np.dot(rhot_S * dft_S, v_St)
+            df_sqrt_S = np.sqrt(np.maximum(dft_S, 0.0))
+            A_t = np.dot(rhot_S * df_sqrt_S, v_St)
             if comm.size == 1:
-                C_T = B_t.conj() * A_t
+                C_T = A_t.conj() * A_t
             else:
                 grid = BlacsGrid(comm, comm.size, 1)
                 desc = grid.new_descriptor(nS, 1, ns, 1)
                 C_t = desc.empty(dtype=complex)
-                C_t[:, 0] = B_t.conj() * A_t
+                C_t[:, 0] = A_t.conj() * A_t
                 C_T = desc.collect_on_master(C_t)[:, 0]
                 if comm.rank != 0:
                     C_T = np.empty(nS, dtype=complex)
@@ -964,31 +1407,13 @@ class BSEBackend:
             prefactor /= np.dot(q_v, q_v)
         return prefactor
 
-    @timer('get_vchi')
-    def get_vchi(self, w_w=None, eta=0.1, optical=True, write_eig=None,
-                 mode_c=None, irreducible=False):
-        """Returns v * chi where v is the bare Coulomb interaction"""
-
-        self._cache_eig_data(irreducible, optical)
-        self.context.print(f'Calculating response function at {len(w_w)} '
-                           'frequency points')
-
-        w_T, C_T = self.get_spectral_weights(self.eig_data,
-                                             self.df_S, mode_c)
-
+    def _finalize_vchi(self, w_w, vchi_w, w_T, C_T,
+                       add_antiresonant, write_eig):
         if write_eig is not None:
             assert isinstance(write_eig, str)
-            filename = write_eig
             if self.context.comm.rank == 0:
-                write_bse_eigenvalues(filename, self.mode,
+                write_bse_eigenvalues(write_eig, self.mode,
                                       w_T * Hartree, C_T)
-
-        # Do not add anti-resonant poles for non-TDA or magnetic susceptibility
-        # XXX: verify that this is correct!
-        add_antiresonant = self.use_tammdancoff and mode_c is None
-        vchi_w = sum_over_poles((w_w + 1j * eta) / Hartree, w_T, C_T,
-                                add_antiresonant=add_antiresonant)
-        vchi_w *= self._vchi_prefactor()
 
         # Check f-sum rule
         nv = self.gs.nvalence
@@ -1005,12 +1430,753 @@ class BSEBackend:
         self.context.print(f'  Sum of weights    : {Nt:f}', flush=False)
         self.context.print('')
 
+    @timer('get_vchi')
+    def get_vchi(self, w_w=None, eta=0.1, optical=True, write_eig=None,
+                 mode_c=None, irreducible=False,
+                 solver=None, max_iter=None, tol=None, max_w_bytes=None):
+        """Returns v * chi where v is the bare Coulomb interaction."""
+        active_solver = self.solver if solver is None else solver
+        if active_solver in ('haydock', 'lanczos'):
+            return self.get_vchi_haydock(
+                w_w=w_w, eta=eta, optical=optical, write_eig=write_eig,
+                mode_c=mode_c, irreducible=irreducible,
+                max_iter=max_iter, tol=tol, max_w_bytes=max_w_bytes)
+        if active_solver != 'dense':
+            raise ValueError(
+                f"Invalid BSE solver {active_solver!r}; expected 'dense', "
+                "'haydock', or 'lanczos'.")
+
+        self._cache_eig_data(irreducible, optical)
+        self.context.print(f'Calculating response function at {len(w_w)} '
+                           'frequency points')
+
+        w_T, C_T = self.get_spectral_weights(self.eig_data,
+                                             self.df_S, mode_c)
+
+        # Do not add anti-resonant poles for non-TDA or magnetic susceptibility
+        # XXX: verify that this is correct!
+        add_antiresonant = self.use_tammdancoff and mode_c is None
+        vchi_w = sum_over_poles((w_w + 1j * eta) / Hartree, w_T, C_T,
+                                add_antiresonant=add_antiresonant)
+        vchi_w *= self._vchi_prefactor()
+        self._finalize_vchi(w_w, vchi_w, w_T, C_T,
+                            add_antiresonant, write_eig)
+        return vchi_w
+
+    @timer('get_vchi_haydock')
+    def get_vchi_haydock(self, w_w=None, eta=0.1, optical=True,
+                         write_eig=None, mode_c=None, irreducible=False,
+                         max_iter=None, tol=None, max_w_bytes=None):
+        """Matrix-free Haydock-Lanczos solver for TDA BSE optical spectra.
+
+        Avoids allocating or diagonalizing the O(N_S^2) BSE Hamiltonian,
+        using O(N_S) vector storage and streaming/bounded-cache kernels.
+        """
+        from gpaw.response.g0w0 import QSymmetryOp
+
+        if not self.use_tammdancoff or mode_c is not None:
+            raise NotImplementedError(
+                'Matrix-free Haydock-Lanczos BSE requires Tamm-Dancoff '
+                'approximation and mode_c=None.')
+
+        max_iter = self.haydock_max_iter if max_iter is None else int(max_iter)
+        if max_iter < 1:
+            raise ValueError('haydock_max_iter must be >= 1')
+        tol = self.haydock_tol if tol is None else float(tol)
+        if max_w_bytes is None:
+            max_w_bytes = self._max_w_bytes
+
+        kptpair_factory, pair_calc, _, _ = self._prepare_pair_densities(
+            optical=optical, irreducible=irreducible)
+
+        w_w = np.asarray(w_w, dtype=float)
+        self.context.print(
+            f'Calculating response function at {len(w_w)} frequency points '
+            f'via matrix-free Haydock-Lanczos (max_iter={max_iter})')
+        if len(w_w) == 0:
+            vchi_w = np.zeros(0, dtype=complex)
+            self._finalize_vchi(
+                w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
+            return vchi_w
+
+        exclude_S = np.where(np.abs(self.deps_S) > self.deps_max)[0]
+        keep_mask = np.ones(self.nS, dtype=bool)
+        keep_mask[exclude_S] = False
+        keep_idx = np.flatnonzero(keep_mask)
+        nR = len(keep_idx)
+        if nR == 0:
+            vchi_w = np.zeros(len(w_w), dtype=complex)
+            self._finalize_vchi(
+                w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
+            return vchi_w
+
+        df_R = self.df_S[keep_idx]
+        if np.any(df_R < -1e-12):
+            raise NotImplementedError(
+                'Matrix-free Haydock-Lanczos BSE requires non-negative '
+                'occupation differences.')
+        df_sqrt_S = np.zeros(self.nS, dtype=float)
+        df_sqrt_S[keep_idx] = np.sqrt(np.maximum(df_R, 0.0))
+
+        comm = self.context.comm
+        rblocks = Blocks1D(comm, nR)
+        keep_loc = keep_idx[rblocks.myslice]
+        deps_loc = self.deps_S[keep_loc]
+        rho_S = self.rho_SG[:, 0] if self.rho_SG is not None else self._rho_S0
+        r0_loc = df_sqrt_S[keep_loc] * rho_S[keep_loc].conj()
+        beta0_sq = np.array(
+            [float(np.vdot(r0_loc, r0_loc).real)
+             if rblocks.nlocal > 0 else 0.0],
+            dtype=np.float64)
+        if comm.size > 1:
+            comm.sum(beta0_sq)
+            if comm.rank == 0:
+                beta0_sq[0] = np.sqrt(max(beta0_sq[0], 0.0))
+            comm.broadcast(beta0_sq, 0)
+        else:
+            beta0_sq[0] = np.sqrt(max(beta0_sq[0], 0.0))
+        beta0 = float(beta0_sq[0])
+        if beta0 == 0.0:
+            vchi_w = np.zeros(len(w_w), dtype=complex)
+            self._finalize_vchi(
+                w_w, vchi_w, np.empty(0), np.empty(0), True, write_eig)
+            return vchi_w
+
+        mySsize = self.myKsize * self.nv * self.nc
+        iS0 = self.myKrange[0] * self.nv * self.nc if self.myKsize > 0 else 0
+        df_sqrt_loc = df_sqrt_S[iS0:iS0 + mySsize]
+        nG_ex = len(self.v_G)
+        vol = self.gs.volume
+        kblocks = Blocks1D(comm, self.nK) if comm.size > 1 else None
+
+        w_spill_dir = None
+        evals = np.empty(0)
+        C_T = np.empty(0)
+        vchi_w = np.zeros(len(w_w), dtype=complex)
+        ctrl = np.zeros(4, dtype=np.float64)
+        root_exc: Exception | None = None
+        it = 0
+        converged = False
+        last_rel = None
+        n_basis = min(max_iter, nR)
+
+        try:
+            # Upfront collective W_GG & symmetry/index preparation.
+            # Zero-work ranks (myKsize == 0) participate in all collective
+            # screening calls while skipping W caching, disk spill, and
+            # pair-density contractions.
+            iq_entries = []
+            W_cache: dict[int, np.ndarray] = {}
+            W_spill: dict[int, str] = {}
+            rho_cache: dict[tuple[int, int],
+                            tuple[np.ndarray, np.ndarray, int]] = {}
+            W_cache_bytes = 0
+            paw_cache_bytes = 0
+            rho_cache_bytes = 0
+            has_spill = False
+            total_budget = 0
+            scratch_bytes = 0
+            max_batch = 1
+            T_flat = np.empty(0, dtype=complex)
+            U_flat = np.empty(0, dtype=complex)
+            U_vGc_flat = np.empty(0, dtype=complex)
+            y_tmp_buf = np.empty((self.nv, self.nc), dtype=complex)
+            rho3_out_flat = None
+            rho4_out_flat = None
+
+            if self.mode != 'RPA':
+                get_kpt_cached = self._create_bse_kpt_caches()
+                bz2ibz = self.qd.bz2ibz_k
+                iq_to_bz_indices = [np.where(bz2ibz == iq)[0]
+                                    for iq in range(self.qd.nibzkpts)]
+                local_ranks = _get_local_ranks(comm)
+                local_budget = (
+                    min(256 * 1024**2, (2 * 1024**3) // max(1, local_ranks))
+                    if max_w_bytes is None else int(max_w_bytes))
+                total_budget = max(0, int(comm.min_scalar(int(local_budget))))
+                reserved_scratch = (
+                    min(16 * 1024**2, total_budget // 4)
+                    if total_budget >= 64 * 1024 else 0)
+
+                kpt_c_by_K = (
+                    [self.gs.ibz2bz[K].map_kpoint() for K in range(self.nK)]
+                    if self.myKsize > 0 else None)
+
+                prep_err: Exception | None = None
+                for iq_idx in range(self.qd.nibzkpts):
+                    q_c = self.qd.ibzk_kc[iq_idx]
+                    W_GG, pawcorr_q, qpd_q = (
+                        self._compute_screened_potential_for_q(q_c))
+                    if self.myKsize == 0:
+                        del W_GG, pawcorr_q, qpd_q
+                        continue
+                    if prep_err is not None:
+                        continue
+                    nG = qpd_q.ngmax
+                    if nG == 0:
+                        continue
+
+                    W_GG_c = np.ascontiguousarray(W_GG)
+                    nbytes_w = int(W_GG_c.nbytes)
+                    if (W_cache_bytes + paw_cache_bytes + nbytes_w
+                            + reserved_scratch <= total_budget):
+                        W_cache[iq_idx] = W_GG_c
+                        W_cache_bytes += nbytes_w
+                    else:
+                        try:
+                            if w_spill_dir is None:
+                                w_spill_dir = tempfile.TemporaryDirectory(
+                                    prefix=f'gpaw_bse_w_r{comm.rank}_')
+                            spill_path = os.path.join(
+                                w_spill_dir.name, f'w_{iq_idx}.npy')
+                            np.save(spill_path, W_GG_c, allow_pickle=False)
+                            W_spill[iq_idx] = spill_path
+                        except Exception as exc:
+                            prep_err = exc
+                            continue
+                    del W_GG, W_GG_c
+
+                    qG_Gv = qpd_q.get_reciprocal_vectors(add_q=True)
+                    paw_cache_bytes += (
+                        int(qG_Gv.nbytes) + _pawcorr_nbytes(pawcorr_q))
+                    N_c = qpd_q.gd.N_c
+                    i_cG_q = np.unravel_index(qpd_q.Q_qG[0], N_c)
+
+                    # Order BZ q-points by time-reversal sign so batched GEMMs
+                    # group (iQ, ik1) pairs with matching effective sign.
+                    bz_indices = sorted(
+                        (int(iQ) for iQ in iq_to_bz_indices[iq_idx]),
+                        key=lambda iQ: int(self.qd.time_reversal_k[iQ]))
+
+                    iq_bz_list = []
+                    for iQ in bz_indices:
+                        Q_c = self.qd.bzk_kc[iQ]
+                        sym = self.qd.sym_k[iQ]
+                        U_cc = self.qd.symmetry.op_scc[sym]
+                        time_reversal = self.qd.time_reversal_k[iQ]
+                        sign = 1 - 2 * time_reversal
+                        symop = QSymmetryOp(sym, U_cc, sign)
+                        symop.check_q_Q_symmetry(Q_c, q_c)
+                        M_vv = symop.get_M_vv(qpd_q.gd.cell_cv)
+                        mypawcorr = pawcorr_q.remap_by_symop(
+                            symop, qG_Gv, M_vv)
+                        pb = _pawcorr_nbytes(mypawcorr)
+                        if (W_cache_bytes + paw_cache_bytes + pb
+                                + reserved_scratch <= total_budget):
+                            paw_cache_bytes += pb
+                        else:
+                            mypawcorr = None
+
+                        q_rot_c = symop.apply(qpd_q.q_c)
+                        i_cG_rot = symop.apply(i_cG_q)
+                        shift_cache = {}
+                        k_entries = []
+                        for ik1, iK1 in enumerate(self.myKrange):
+                            iK2 = int(self.kd.find_k_plus_q(Q_c, [iK1])[0])
+                            k1_v_c = kpt_c_by_K[iK1]
+                            k2_v_c = kpt_c_by_K[iK2]
+                            k1_c_c = kpt_c_by_K[self.ikq_k[iK1]]
+                            k2_c_c = kpt_c_by_K[self.ikq_k[iK2]]
+
+                            shift_v = k1_v_c + q_rot_c - k2_v_c
+                            assert np.allclose(shift_v.round(), shift_v)
+                            sv_c = shift_v.round().astype(int)
+                            kv = (int(sv_c[0]), int(sv_c[1]), int(sv_c[2]))
+                            I_Gv = shift_cache.get(kv)
+                            if I_Gv is None:
+                                I_Gv = np.ravel_multi_index(
+                                    i_cG_rot + sv_c[:, np.newaxis],
+                                    N_c, 'wrap')
+                                shift_cache[kv] = I_Gv
+                                paw_cache_bytes += int(I_Gv.nbytes)
+
+                            shift_c = k1_c_c + q_rot_c - k2_c_c
+                            assert np.allclose(shift_c.round(), shift_c)
+                            sc_c = shift_c.round().astype(int)
+                            kc = (int(sc_c[0]), int(sc_c[1]), int(sc_c[2]))
+                            I_Gc = shift_cache.get(kc)
+                            if I_Gc is None:
+                                I_Gc = np.ravel_multi_index(
+                                    i_cG_rot + sc_c[:, np.newaxis],
+                                    N_c, 'wrap')
+                                shift_cache[kc] = I_Gc
+                                paw_cache_bytes += int(I_Gc.nbytes)
+
+                            k_entries.append((ik1, iK1, iK2, I_Gv, I_Gc))
+                        iq_bz_list.append(
+                            (iQ, sign, symop, M_vv, mypawcorr, k_entries))
+
+                    iq_entries.append(
+                        (iq_idx, qpd_q, pawcorr_q, qG_Gv, iq_bz_list))
+
+                if comm.size > 1:
+                    if comm.max_scalar(1 if prep_err is not None else 0):
+                        if prep_err is not None:
+                            raise prep_err
+                        raise RuntimeError(
+                            'BSE Haydock W spill I/O failed on a peer rank.')
+                    has_spill = bool(
+                        comm.max_scalar(1 if W_spill else 0))
+                elif prep_err is not None:
+                    raise prep_err
+                else:
+                    has_spill = bool(W_spill)
+
+                if self.myKsize > 0 and iq_entries:
+                    max_nG = max(e[1].ngmax for e in iq_entries)
+                    nvc = self.nv * self.nc
+                    pair_scratch = max(1, 2 * nvc * max_nG * 16)
+                    budget_scratch = max(
+                        pair_scratch,
+                        min(16 * 1024**2, max(0, total_budget // 4)))
+                    max_batch = max(
+                        1, min(256, budget_scratch // pair_scratch))
+                    T_flat = np.empty(max_batch * nvc * max_nG, dtype=complex)
+                    U_flat = np.empty(max_batch * nvc * max_nG, dtype=complex)
+                    U_vGc_flat = np.empty(
+                        self.nv * max_nG * self.nc, dtype=complex)
+                    scratch_bytes = int(
+                        T_flat.nbytes + U_flat.nbytes + U_vGc_flat.nbytes)
+                    use_direct_buf = (
+                        not self.add_soc and self.nspins == 1
+                        and pair_calc.blockcomm.size == 1)
+                    if use_direct_buf:
+                        rho3_out_flat = np.empty(
+                            self.nv * self.nv * max_nG, dtype=complex)
+                        rho4_out_flat = np.empty(
+                            self.nc * self.nc * max_nG, dtype=complex)
+                        scratch_bytes += int(
+                            rho3_out_flat.nbytes + rho4_out_flat.nbytes)
+
+            def matvec(x_loc: np.ndarray) -> np.ndarray:
+                nonlocal rho_cache_bytes
+                y_loc_R = deps_loc * x_loc
+                x_R = x_loc if comm.size == 1 else rblocks.all_gather(x_loc)
+                x_S = np.zeros(self.nS, dtype=complex)
+                x_S[keep_idx] = x_R
+                sx_S = df_sqrt_S * x_S
+
+                y_loc = np.zeros(mySsize, dtype=complex)
+                if not irreducible and nG_ex > 0:
+                    if mySsize > 0:
+                        u_loc = self._rho_k_sG.T @ sx_S[iS0:iS0 + mySsize]
+                    else:
+                        u_loc = np.zeros(nG_ex, dtype=complex)
+                    if comm.size > 1:
+                        comm.sum(u_loc)
+                    if mySsize > 0:
+                        y_loc += (df_sqrt_loc / vol) * (
+                            self._rho_k_sG.conj() @ (self.v_G * u_loc))
+
+                if self.mode != 'RPA':
+                    sx_Kvc = sx_S.reshape((self.nK, self.nv, self.nc))
+                    factor = -0.5 * (self.add_soc + 1)
+                    nv_out = self.nv
+                    nc_out = self.nc
+                    nvc = nv_out * nc_out
+
+                    spill_err: Exception | None = None
+                    if self.myKsize > 0 and iq_entries:
+                        y_dir_loc = np.zeros(
+                            (self.myKsize, nv_out, nc_out), dtype=complex)
+
+                        for (iq_idx, qpd_q, pawcorr_q,
+                             qG_Gv, iq_bz_list) in iq_entries:
+                            W_GG_c = W_cache.get(iq_idx)
+                            if W_GG_c is None:
+                                if spill_err is not None:
+                                    continue
+                                try:
+                                    W_GG_c = np.load(
+                                        W_spill[iq_idx], allow_pickle=False)
+                                except Exception as exc:
+                                    spill_err = exc
+                                    continue
+
+                            nG = qpd_q.ngmax
+                            B_iq = max(
+                                1, min(max_batch, len(T_flat) // (nvc * nG)))
+                            T_batch = T_flat[:B_iq * nvc * nG].reshape(
+                                (B_iq, nvc, nG))
+                            U_batch = U_flat[:B_iq * nvc * nG].reshape(
+                                (B_iq, nvc, nG))
+                            U_vGc_buf = U_vGc_flat[
+                                :nv_out * nG * nc_out].reshape(
+                                (nv_out, nG, nc_out))
+                            U_vGc_2d = U_vGc_buf.reshape(
+                                (nv_out * nG, nc_out))
+                            rho3_out_buf = (
+                                rho3_out_flat[:nv_out * nv_out * nG].reshape(
+                                    (nv_out, nv_out, nG))
+                                if rho3_out_flat is not None else None)
+                            rho4_out_buf = (
+                                rho4_out_flat[:nc_out * nc_out * nG].reshape(
+                                    (nc_out, nc_out, nG))
+                                if rho4_out_flat is not None else None)
+
+                            # Split into sign groups (+1, -1) and batch GEMMs
+                            # across (iQ, ik1) within each group.
+                            cur = 0
+                            cur_group_sign = None
+                            ik1_list = []
+                            rho3_list = []
+                            sign_list = []
+
+                            def _flush_batch():
+                                nonlocal cur
+                                if cur == 0:
+                                    return
+                                T_mat = T_batch[:cur].reshape((cur * nvc, nG))
+                                U_mat = U_batch[:cur].reshape((cur * nvc, nG))
+                                if all(s == sign_list[0] for s in sign_list):
+                                    trans_b = (
+                                        'C' if sign_list[0] == -1 else 'T')
+                                    _fast_mmm(
+                                        1.0, T_mat, W_GG_c, trans_b, U_mat)
+                                    for bi in range(cur):
+                                        U_vGc_buf[:] = U_batch[bi].reshape(
+                                            (nv_out, nc_out, nG)
+                                        ).transpose(0, 2, 1)
+                                        np.matmul(
+                                            rho3_list[bi], U_vGc_2d,
+                                            out=y_tmp_buf)
+                                        y_dir_loc[ik1_list[bi]] += y_tmp_buf
+                                else:
+                                    for bi in range(cur):
+                                        trans_b = (
+                                            'C' if sign_list[bi] == -1
+                                            else 'T')
+                                        U0 = U_batch[0]
+                                        _fast_mmm(
+                                            1.0, T_batch[bi], W_GG_c,
+                                            trans_b, U0)
+                                        U_vGc_buf[:] = U0.reshape(
+                                            (nv_out, nc_out, nG)
+                                        ).transpose(0, 2, 1)
+                                        np.matmul(
+                                            rho3_list[bi], U_vGc_2d,
+                                            out=y_tmp_buf)
+                                        y_dir_loc[ik1_list[bi]] += y_tmp_buf
+                                cur = 0
+                                ik1_list.clear()
+                                rho3_list.clear()
+                                sign_list.clear()
+
+                            for (iQ, q_sign, symop, M_vv,
+                                 mypawcorr, k_entries) in iq_bz_list:
+                                if (cur_group_sign is not None
+                                        and q_sign != cur_group_sign):
+                                    _flush_batch()
+                                cur_group_sign = q_sign
+                                cur_pawcorr = mypawcorr
+
+                                for ik1, iK1, iK2, I_Gv, I_Gc in k_entries:
+                                    cache_key = (iQ, iK1)
+                                    cached = rho_cache.get(cache_key)
+                                    if cached is not None:
+                                        rho3_conj, rho4_c2, eff_sign = cached
+                                    else:
+                                        if cur_pawcorr is None:
+                                            cur_pawcorr = (
+                                                pawcorr_q.remap_by_symop(
+                                                    symop, qG_Gv, M_vv))
+                                        kptv1_s = [
+                                            get_kpt_cached(
+                                                kptpair_factory, s, iK1,
+                                                self.vi, self.vf)
+                                            for s in range(self.nspins)]
+                                        kptc1_s = [
+                                            get_kpt_cached(
+                                                kptpair_factory, s,
+                                                self.ikq_k[iK1],
+                                                self.ci, self.cf)
+                                            for s in range(self.nspins)]
+                                        kptv2_s = [
+                                            get_kpt_cached(
+                                                kptpair_factory, s, iK2,
+                                                self.vi, self.vf)
+                                            for s in range(self.nspins)]
+                                        kptc2_s = [
+                                            get_kpt_cached(
+                                                kptpair_factory, s,
+                                                self.ikq_k[iK2],
+                                                self.ci, self.cf)
+                                            for s in range(self.nspins)]
+
+                                        rho3_nnG, _, eff_sign = (
+                                            self.get_density_matrix(
+                                                pair_calc,
+                                                kptv1_s[0], kptv2_s[0],
+                                                pawcorr0=pawcorr_q, qpd=qpd_q,
+                                                symop=symop, iq=iq_idx,
+                                                pawcorr=cur_pawcorr,
+                                                I_G=I_Gv,
+                                                out=rho3_out_buf))
+                                        rho4_nnG, _, _ = (
+                                            self.get_density_matrix(
+                                                pair_calc,
+                                                kptc1_s[0], kptc2_s[0],
+                                                pawcorr0=pawcorr_q, qpd=qpd_q,
+                                                symop=symop, iq=iq_idx,
+                                                pawcorr=cur_pawcorr,
+                                                I_G=I_Gc,
+                                                out=rho4_out_buf))
+
+                                        if self.nspins == 2:
+                                            rho3s1_nnG, _, _ = (
+                                                self.get_density_matrix(
+                                                    pair_calc,
+                                                    kptv1_s[1], kptv2_s[1],
+                                                    pawcorr0=pawcorr_q,
+                                                    qpd=qpd_q,
+                                                    symop=symop, iq=iq_idx,
+                                                    pawcorr=cur_pawcorr,
+                                                    I_G=I_Gv))
+                                            rho4s1_nnG, _, _ = (
+                                                self.get_density_matrix(
+                                                    pair_calc,
+                                                    kptc1_s[1], kptc2_s[1],
+                                                    pawcorr0=pawcorr_q,
+                                                    qpd=qpd_q,
+                                                    symop=symop, iq=iq_idx,
+                                                    pawcorr=cur_pawcorr,
+                                                    I_G=I_Gc))
+                                        else:
+                                            rho3s1_nnG = None
+                                            rho4s1_nnG = None
+
+                                        if self.add_soc:
+                                            rho3_nnG = (
+                                                self.spinors_data
+                                                .rho_valence_valence(
+                                                    kptv1_s[0].K, kptv2_s[0].K,
+                                                    rho3_nnG, rho3s1_nnG))
+                                            rho4_nnG = (
+                                                self.spinors_data
+                                                .rho_conduction_conduction(
+                                                    kptc1_s[0].K, kptc2_s[0].K,
+                                                    rho4_nnG, rho4s1_nnG))
+
+                                        rho3_conj = np.conjugate(
+                                            rho3_nnG).reshape(
+                                                (nv_out, nv_out * nG))
+                                        rho4_c2 = np.ascontiguousarray(
+                                            rho4_nnG.transpose(1, 0, 2)
+                                        ).reshape((nc_out, nc_out * nG))
+
+                                        entry_bytes = int(
+                                            rho3_conj.nbytes + rho4_c2.nbytes)
+                                        if (W_cache_bytes + paw_cache_bytes
+                                                + rho_cache_bytes
+                                                + scratch_bytes
+                                                + entry_bytes <= total_budget):
+                                            rho_cache[cache_key] = (
+                                                rho3_conj.copy(),
+                                                rho4_c2.copy(),
+                                                eff_sign)
+                                            rho_cache_bytes += entry_bytes
+
+                                    np.matmul(
+                                        sx_Kvc[iK2], rho4_c2,
+                                        out=T_batch[cur].reshape(
+                                            (nv_out, nc_out * nG)))
+                                    ik1_list.append(ik1)
+                                    rho3_list.append(rho3_conj)
+                                    sign_list.append(eff_sign)
+                                    cur += 1
+                                    if cur == B_iq:
+                                        _flush_batch()
+
+                            _flush_batch()
+
+                        if spill_err is None:
+                            y_dir_loc *= (factor / vol)
+                            y_loc += df_sqrt_loc * y_dir_loc.reshape(mySsize)
+
+                    if has_spill:
+                        if comm.size > 1:
+                            if comm.max_scalar(
+                                    1 if spill_err is not None else 0):
+                                if spill_err is not None:
+                                    raise spill_err
+                                raise RuntimeError(
+                                    'BSE Haydock W spill I/O failed on '
+                                    'a peer rank.')
+                        elif spill_err is not None:
+                            raise spill_err
+
+                if comm.size == 1:
+                    y_S = y_loc
+                else:
+                    y_kmm = y_loc.reshape((self.myKsize, self.nv, self.nc))
+                    y_S = kblocks.all_gather(y_kmm).reshape(self.nS)
+                y_loc_R += y_S[keep_loc]
+                return y_loc_R
+
+            Q_basis_loc = np.empty((n_basis, rblocks.nlocal), dtype=complex)
+            alphas = []
+            betas = []
+            q_curr = r0_loc / beta0
+            q_prev = None
+            beta_prev = 0.0
+            z_w = (w_w + 1j * eta) / Hartree
+            pref = self._vchi_prefactor()
+            vchi_prev = None
+            conv_hits = 0
+            use_cf = bool(np.all(np.abs(z_w.imag) > 0.0))
+
+            def _eval_cf():
+                m = len(alphas)
+                d_pos = z_w - alphas[-1]
+                d_neg = -z_w - alphas[-1]
+                for k in range(m - 2, -1, -1):
+                    b2 = betas[k]**2
+                    d_pos = z_w - alphas[k] - b2 / d_pos
+                    d_neg = -z_w - alphas[k] - b2 / d_neg
+                return (pref * (beta0**2)) * (1.0 / d_pos + 1.0 / d_neg)
+
+            def _eval_tridiag():
+                m = len(alphas)
+                if m == 1:
+                    ev = np.array(alphas, dtype=float)
+                    ct = np.array([beta0**2], dtype=float)
+                else:
+                    ev, vecs = eigh_tridiagonal(
+                        np.asarray(alphas, dtype=float),
+                        np.asarray(betas[:m - 1], dtype=float))
+                    ct = (beta0**2) * (np.abs(vecs[0])**2)
+                vc = sum_over_poles(
+                    z_w, ev, ct, add_antiresonant=True) * pref
+                return ev, ct, vc
+
+            for it in range(n_basis):
+                Q_basis_loc[it] = q_curr
+                w = matvec(q_curr)
+                if q_prev is not None:
+                    w -= beta_prev * q_prev
+                alpha_buf = np.array(
+                    [float(np.vdot(q_curr, w).real)
+                     if rblocks.nlocal > 0 else 0.0],
+                    dtype=np.float64)
+                if comm.size > 1:
+                    comm.sum(alpha_buf)
+                alpha = float(alpha_buf[0])
+                w -= alpha * q_curr
+
+                # Two-pass distributed modified Gram-Schmidt
+                Q_sub = Q_basis_loc[:it + 1]
+                coeffs = (Q_sub.conj() @ w if rblocks.nlocal > 0
+                          else np.zeros(it + 1, dtype=complex))
+                if comm.size > 1:
+                    comm.sum(coeffs)
+                if rblocks.nlocal > 0:
+                    w -= coeffs @ Q_sub
+                coeffs2 = (Q_sub.conj() @ w if rblocks.nlocal > 0
+                           else np.zeros(it + 1, dtype=complex))
+                if comm.size > 1:
+                    comm.sum(coeffs2)
+                if rblocks.nlocal > 0:
+                    w -= coeffs2 @ Q_sub
+
+                beta_sq_buf = np.array(
+                    [float(np.vdot(w, w).real)
+                     if rblocks.nlocal > 0 else 0.0],
+                    dtype=np.float64)
+                if comm.size > 1:
+                    comm.sum(beta_sq_buf)
+                beta = float(np.sqrt(max(beta_sq_buf[0], 0.0)))
+
+                stop_flag = 0.0
+                err_flag = 0.0
+                if comm.rank == 0:
+                    try:
+                        alphas.append(alpha)
+                        check_now = (
+                            it + 1 == n_basis
+                            or beta < 1e-12
+                            or (it + 1 >= 10 and (it + 1) % 5 == 0))
+                        if check_now:
+                            if use_cf:
+                                vchi_w = _eval_cf()
+                                if not np.isfinite(vchi_w).all():
+                                    evals, C_T, vchi_w = _eval_tridiag()
+                            else:
+                                evals, C_T, vchi_w = _eval_tridiag()
+                            if beta < 1e-12:
+                                stop_flag = 1.0
+                            else:
+                                if vchi_prev is not None:
+                                    denom = max(
+                                        float(np.max(np.abs(vchi_w))), 1e-12)
+                                    last_rel = (
+                                        float(
+                                            np.max(np.abs(vchi_w - vchi_prev)))
+                                        / denom)
+                                    if last_rel < tol:
+                                        conv_hits += 1
+                                    else:
+                                        conv_hits = 0
+                                    if conv_hits >= 2:
+                                        stop_flag = 1.0
+                                vchi_prev = vchi_w
+                            if stop_flag != 0.0 or it + 1 == n_basis:
+                                evals, C_T, vchi_w = _eval_tridiag()
+                    except Exception as exc:
+                        root_exc = exc
+                        stop_flag = 1.0
+                        err_flag = 1.0
+                    ctrl[:] = (alpha, beta, stop_flag, err_flag)
+                if comm.size > 1:
+                    comm.broadcast(ctrl, 0)
+                    if comm.rank != 0:
+                        alphas.append(float(ctrl[0]))
+                if ctrl[3] != 0.0:
+                    if root_exc is not None:
+                        raise root_exc
+                    raise RuntimeError(
+                        'BSE Haydock tridiagonal solve failed on rank 0.')
+                beta = float(ctrl[1])
+                stop_flag = float(ctrl[2])
+                if stop_flag != 0.0:
+                    converged = True
+                    break
+
+                if it + 1 < n_basis:
+                    if comm.rank == 0:
+                        betas.append(beta)
+                    q_prev = q_curr
+                    q_curr = w / beta
+                    beta_prev = beta
+        finally:
+            if w_spill_dir is not None:
+                try:
+                    w_spill_dir.cleanup()
+                except OSError:
+                    pass
+
+        if comm.size > 1:
+            m_final = len(alphas)
+            if comm.rank != 0:
+                evals = np.empty(m_final, dtype=float)
+                C_T = np.empty(m_final, dtype=float)
+            comm.broadcast(vchi_w, 0)
+            comm.broadcast(evals, 0)
+            comm.broadcast(C_T, 0)
+
+        if not converged and it + 1 < nR:
+            rel_str = (f', last rel_diff={last_rel:.3e}'
+                       if last_rel is not None else '')
+            self.context.print(
+                f'WARNING: Haydock BSE did not converge within '
+                f'{max_iter} iterations (tol={tol:.2e}{rel_str}).')
+
+        self._finalize_vchi(w_w, vchi_w, evals, C_T, True, write_eig)
         return vchi_w
 
     @timer('get_chi_wGG')
     def get_chi_wGG(self, w_w=None, eta=0.1, readfile=None, optical=True,
-                    irreducible=False):
-        """Returns chi_wGG'"""
+                    irreducible=False, w_distributed=False):
+        """Returns chi_wGG' (or w-distributed slice if w_distributed)."""
 
         self._cache_eig_data(irreducible, optical)
 
@@ -1018,72 +2184,226 @@ class BSEBackend:
             self.eig_data[0], self.eig_data[1], self.eig_data[2]
         rho_SG = self.rho_SG
         df_S = self.df_S
-        df_R = np.delete(df_S, exclude_S)
-        rho_RG = np.delete(rho_SG, exclude_S, axis=0)
+        nG = (rho_SG.shape[-1] if rho_SG is not None
+              else self._rho_k_sG.shape[-1])
+        nR = self.nS - len(exclude_S)
+        if len(exclude_S) == 0:
+            keep_idx = None
+            keep_mask = None
+            df_R = df_S
+            s_to_r = None
+        else:
+            keep_mask = np.ones(self.nS, dtype=bool)
+            keep_mask[exclude_S] = False
+            keep_idx = np.flatnonzero(keep_mask)
+            df_R = df_S[keep_idx]
+            s_to_r = np.full(self.nS, -1, dtype=int)
+            s_to_r[keep_idx] = np.arange(nR)
 
         comm = self.context.comm
-        nG = rho_RG.shape[-1]
-        nR = self.nS - len(exclude_S)
         nr = -(-nR // comm.size)
         # nr is the local size of the array
 
         self.context.print('Calculating response function at %s frequency '
                            'points' % len(w_w))
         self.blocks = Blocks1D(comm, len(w_T))
-        w_t = w_T[self.blocks.myslice]
+
+        df_sqrt_R = (np.sqrt(np.maximum(df_R, 0.0))
+                     if self.use_tammdancoff else None)
+
+        def _project_rho(v_mat):
+            if rho_SG is not None:
+                ncols = v_mat.shape[1]
+                A_mat = np.zeros((nG, ncols), dtype=complex)
+                B_mat = (None if self.use_tammdancoff
+                         else np.zeros((nG, ncols), dtype=complex))
+                if nR == 0 or nG == 0 or ncols == 0:
+                    return A_mat, B_mat
+                rchunk = max(1, (64 * 1024 * 1024) // max(1, nG * 16))
+                for r0 in range(0, nR, rchunk):
+                    r1 = min(r0 + rchunk, nR)
+                    if keep_idx is None:
+                        rho_chunk = rho_SG[r0:r1]
+                    else:
+                        rho_chunk = rho_SG[keep_idx[r0:r1]]
+                    v_chunk = v_mat[r0:r1]
+                    if self.use_tammdancoff:
+                        A_mat += (
+                            rho_chunk.T * df_sqrt_R[r0:r1][np.newaxis]
+                        ) @ v_chunk
+                    else:
+                        A_mat += rho_chunk.T @ v_chunk
+                        B_mat += (
+                            rho_chunk.T * df_R[r0:r1][np.newaxis]) @ v_chunk
+                return A_mat, B_mat
+
+            ncols = v_mat.shape[1] if v_mat is not None else 0
+            A_mat = (np.zeros((nG, ncols), dtype=complex)
+                     if v_mat is not None else None)
+            B_mat = (np.zeros((nG, ncols), dtype=complex)
+                     if (v_mat is not None and not self.use_tammdancoff)
+                     else None)
+            kblocks = Blocks1D(comm, self.nK)
+            pair_per_k = self.nv * self.nc
+            row_chunk = max(1, (64 * 1024 * 1024) // max(1, nG * 16))
+            for r in range(comm.size):
+                ra = min(r * kblocks.blocksize, self.nK)
+                rb = min(ra + kblocks.blocksize, self.nK)
+                r_rows = (rb - ra) * pair_per_k
+                if r_rows <= 0:
+                    continue
+                s0 = ra * pair_per_k
+                for off0 in range(0, r_rows, row_chunk):
+                    off1 = min(off0 + row_chunk, r_rows)
+                    if comm.rank == r:
+                        peer_chunk = np.ascontiguousarray(
+                            self._rho_k_sG[off0:off1])
+                    else:
+                        peer_chunk = np.empty((off1 - off0, nG), dtype=complex)
+                    comm.broadcast(peer_chunk, r)
+                    if v_mat is None or nR == 0 or nG == 0 or ncols == 0:
+                        continue
+                    g0 = s0 + off0
+                    g1 = s0 + off1
+                    if s_to_r is None:
+                        rho_sub = peer_chunk
+                        r_idx = slice(g0, g1)
+                    else:
+                        local_mask = keep_mask[g0:g1]
+                        if not np.any(local_mask):
+                            continue
+                        rho_sub = peer_chunk[local_mask]
+                        r_idx = s_to_r[g0:g1][local_mask]
+                    v_sub = v_mat[r_idx]
+                    if self.use_tammdancoff:
+                        A_mat += (
+                            rho_sub.T * df_sqrt_R[r_idx][np.newaxis]
+                        ) @ v_sub
+                    else:
+                        A_mat += rho_sub.T @ v_sub
+                        B_mat += (rho_sub.T * df_R[r_idx][np.newaxis]) @ v_sub
+            return A_mat, B_mat
 
         if not self.use_tammdancoff:
-            if comm.rank == 0:
+            if rho_SG is None:
+                v_RT = v_Rt if comm.rank == 0 else None
+                A_GT, B_GT = _project_rho(v_RT)
+                if comm.rank == 0:
+                    tmp = v_RT.conj().T @ v_RT
+                    overlap_tt = np.linalg.inv(tmp)
+                    D_GT = B_GT.conj() @ overlap_tt.T
+                else:
+                    A_GT = np.empty((nG, nR), dtype=complex)
+                    D_GT = np.empty((nG, nR), dtype=complex)
+            elif comm.rank == 0:
                 v_RT = v_Rt
-                A_GT = rho_RG.T @ v_RT
-                B_GT = rho_RG.T * df_R[np.newaxis] @ v_RT
+                A_GT, B_GT = _project_rho(v_RT)
                 tmp = v_RT.conj().T @ v_RT
                 overlap_tt = np.linalg.inv(tmp)
-                C_tGG = ((B_GT.conj() @ overlap_tt.T).T)[..., np.newaxis] *\
-                    A_GT.T[:, np.newaxis]
-                C_tGG = C_tGG[:nR].reshape((nR, nG, nG))
-                flat_C_tGG = C_tGG.ravel()
+                D_GT = B_GT.conj() @ overlap_tt.T
             else:
-                flat_C_tGG = np.empty(nR * nG * nG, dtype=complex)
-            comm.broadcast(flat_C_tGG, 0)
-            C_tGG = flat_C_tGG.reshape((nR, nG, nG))[self.blocks.myslice]
-            C1_tGG = None
+                A_GT = np.empty((nG, nR), dtype=complex)
+                D_GT = np.empty((nG, nR), dtype=complex)
+            if comm.size > 1:
+                comm.broadcast(A_GT, 0)
+                comm.broadcast(D_GT, 0)
+            w_t = w_T[self.blocks.myslice]
+            B1_Gt = D_GT[:, self.blocks.myslice]
+            A1_Gt = A_GT[:, self.blocks.myslice]
+            B2_Gt = None
+            A2_Gt = None
         else:
-            A_Gt = rho_RG.T @ v_Rt
-            B_Gt = (rho_RG.T * df_R[np.newaxis]) @ v_Rt
-            '''The following computes
-               C1_tGG = A_Gt.T.conj()[..., np.newaxis] * B_Gt.T[:, np.newaxis]
-               C_tGG = B_Gt.T.conj()[..., np.newaxis] * A_Gt.T[:, np.newaxis]
-               '''
+            A_Gt, _ = _project_rho(v_Rt)
             if comm.size == 1:
-                C_tGG = np.einsum('Gt,Ht->tGH', B_Gt.conj(), A_Gt)
-                C1_tGG = np.einsum('Gt,Ht->tGH', A_Gt.conj(), B_Gt)
+                w_t = w_T
             else:
-                grid = BlacsGrid(comm, comm.size, 1)
-                desc = grid.new_descriptor(nR, nG * nG, nr, nG * nG)
-                C_tGG = desc.empty(dtype=complex).reshape((-1, nG, nG))
-                np.einsum('Gt,Ht->tGH', B_Gt.conj(), A_Gt, out=C_tGG)
-                C1_tGG = desc.empty(dtype=complex).reshape((-1, nG, nG))
-                np.einsum('Gt,Ht->tGH', A_Gt.conj(), B_Gt, out=C1_tGG)
+                t_start = comm.rank * nr
+                t_end = min(t_start + nr, nR)
+                w_t = w_T[t_start:t_end]
+            B1_Gt = A_Gt.conj()
+            A1_Gt = A_Gt
+            B2_Gt = None
+            A2_Gt = None
 
-        eta /= Hartree
+        eta_ha = eta / Hartree
+        nw = len(w_w)
+        nt_local = len(w_t)
+        wblocks = Blocks1D(comm, nw)
+        if w_distributed:
+            chi_out = np.zeros((wblocks.nlocal, nG, nG), dtype=complex)
+        else:
+            chi_out = np.zeros((nw, nG, nG), dtype=complex)
 
-        if C_tGG is not None:
-            tmp_tw = 1 / (w_w[None, :] / Hartree - w_t[:, None] + 1j * eta)
-            chi_wGG_local = np.einsum('tw,tAB->wAB', tmp_tw, C_tGG)
+        if nw > 0 and nG > 0:
+            max_bytes = 32 * 1024 * 1024
+            gchunk = max(1, min(nG, max_bytes // max(1, nw * nG * 16)))
+            tchunk = max(1, min(128, max_bytes // max(1, gchunk * nG * 16)))
+            chi_buf = np.empty((nw, gchunk, nG), dtype=complex)
+            C_buf = (np.empty((min(tchunk, nt_local), gchunk, nG),
+                              dtype=complex)
+                     if nt_local > 0 else None)
 
-            if C1_tGG is not None:
-                n_tmp_tw = - 1 / (w_w[None, :] / Hartree
-                                  + w_t[:, None] + 1j * eta)
-                chi_wGG_local += np.einsum('tw,tAB->wAB', n_tmp_tw, C1_tGG)
+            if nt_local > 0:
+                w_ha = w_w[None, :] / Hartree
+                if self.use_tammdancoff:
+                    w_pos_tw = np.ascontiguousarray(
+                        (1.0 / (w_ha - w_t[:, None] + 1j * eta_ha)
+                         - 1.0 / (w_ha + w_t[:, None] + 1j * eta_ha)).T)
+                else:
+                    w_pos_tw = np.ascontiguousarray(
+                        (1.0 / (w_ha - w_t[:, None] + 1j * eta_ha)).T)
+                w_neg_tw = None
+            else:
+                w_pos_tw = None
+                w_neg_tw = None
 
-            chi_wGG_local *= 1 / self.gs.volume
+            inv_vol = 1.0 / self.gs.volume
+            for g0 in range(0, nG, gchunk):
+                g1 = min(g0 + gchunk, nG)
+                gc = g1 - g0
+                chi_sub = chi_buf[:, :gc, :]
+                chi_sub.fill(0.0)
+                if nt_local > 0:
+                    C_work = C_buf[:, :gc, :]
+                    for t0 in range(0, nt_local, tchunk):
+                        t1 = min(t0 + tchunk, nt_local)
+                        tc = t1 - t0
+                        C_tgG = C_work[:tc]
+                        C_tgG[:] = (B1_Gt[g0:g1, t0:t1].T[:, :, np.newaxis]
+                                    * A1_Gt[:, t0:t1].T[:, np.newaxis, :])
+                        w_chunk = np.ascontiguousarray(w_pos_tw[:, t0:t1])
+                        mmm(1.0, w_chunk, 'N',
+                            C_tgG.reshape((tc, gc * nG)),
+                            'N', 1.0, chi_sub.reshape((nw, gc * nG)))
 
-        if comm.size > 1:
-            comm.sum(chi_wGG_local)
-        chi_wGG = chi_wGG_local
+                    if B2_Gt is not None:
+                        for t0 in range(0, nt_local, tchunk):
+                            t1 = min(t0 + tchunk, nt_local)
+                            tc = t1 - t0
+                            C_tgG = C_work[:tc]
+                            C_tgG[:] = (B2_Gt[g0:g1, t0:t1].T[:, :, np.newaxis]
+                                        * A2_Gt[:, t0:t1].T[:, np.newaxis, :])
+                            w_chunk = np.ascontiguousarray(w_neg_tw[:, t0:t1])
+                            mmm(1.0, w_chunk, 'N',
+                                C_tgG.reshape((tc, gc * nG)),
+                                'N', 1.0, chi_sub.reshape((nw, gc * nG)))
 
-        return np.swapaxes(chi_wGG, -1, -2)
+                chi_sub *= inv_vol
+                if w_distributed:
+                    for r in range(comm.size):
+                        ra = min(r * wblocks.blocksize, nw)
+                        rb = min(ra + wblocks.blocksize, nw)
+                        if rb > ra:
+                            part = np.ascontiguousarray(chi_sub[ra:rb])
+                            comm.sum(part, root=r)
+                            if comm.rank == r:
+                                chi_out[:, g0:g1, :] = part
+                else:
+                    if comm.size > 1:
+                        comm.sum(chi_sub)
+                    chi_out[:, g0:g1, :] = chi_sub
+
+        return np.swapaxes(chi_out, -1, -2)
 
     def get_dielectric_function(self, *args, filename='df_bse.csv', **kwargs):
         vchi = self.vchi(*args, optical=True, **kwargs)
@@ -1128,9 +2448,9 @@ class BSEBackend:
         return chi_Gw
 
     def vchi(self, w_w=None, eta=0.1, write_eig='eig.dat',
-             optical=None, mode_c=None):
+             optical=None, mode_c=None, **kwargs):
         vchi_w = self.get_vchi(w_w=w_w, eta=eta, optical=optical,
-                               write_eig=write_eig, mode_c=mode_c)
+                               write_eig=write_eig, mode_c=mode_c, **kwargs)
         return VChi(self.gs.cd, self.context, w_w, vchi_w, optical=optical)
 
     def write_excitons(self, filename, optical=True, neigenvectors=0):
@@ -1351,6 +2671,13 @@ class BSE(BSEBackend):
             txt output
         mode: str
             Theory level used. can be RPA TDHF or BSE. Only BSE is screened.
+        solver: str
+            Solver for optical/EELS spectra ('dense', 'haydock', or 'lanczos').
+            Default is 'dense'.
+        haydock_max_iter: int
+            Maximum number of Haydock-Lanczos iterations when solver='haydock'.
+        haydock_tol: float
+            Relative spectrum convergence tolerance for Haydock-Lanczos solver.
         """
         comm = normalize_communicator(comm)
         gs, context = get_gs_and_context(
@@ -1673,13 +3000,14 @@ class BSEPlus:
                           bsep_name='chi_BSEPlus',
                           save_chi_BSE=False, save_chi_RPA=False):
 
-        # irreducibale bse chi
+        # irreducibale bse chi (already frequency-distributed across self.comm)
         bse = self.create_bse_calculator()
-        chi_irr_BSE_WGG = bse.get_chi_wGG(
+        chi_irr_BSE_wGG = bse.get_chi_wGG(
             eta=self.eta,
             optical=optical,
             irreducible=True,
-            w_w=self.w_w)
+            w_w=self.w_w,
+            w_distributed=True)
         del bse
 
         # chi0 calculation with the same bands as in the bse
@@ -1708,7 +3036,7 @@ class BSEPlus:
             chi0_limited_WGG = chi0_limited_WGG * \
                 v_G_bare[np.newaxis, np.newaxis, :]
             chi0_full_WGG = chi0_full_WGG * v_G_bare[np.newaxis, np.newaxis, :]
-            chi_irr_BSE_WGG = chi_irr_BSE_WGG * \
+            chi_irr_BSE_wGG = chi_irr_BSE_wGG * \
                 v_G_bare[np.newaxis, np.newaxis, :]
             cell_cv = self.gs.gd.cell_cv
             V = np.abs(np.linalg.det(cell_cv[~pbc_c][:, ~pbc_c]))
@@ -1722,7 +3050,6 @@ class BSEPlus:
         # XXX Should this be another communicator?
         self.blocks = Blocks1D(self.comm, nR)
 
-        chi_irr_BSE_wGG = chi_irr_BSE_WGG[self.blocks.myslice]
         chi0_full_wGG = chi0_full_WGG[self.blocks.myslice]
         chi0_limited_wGG = chi0_limited_WGG[self.blocks.myslice]
 

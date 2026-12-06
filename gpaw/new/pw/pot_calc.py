@@ -1,6 +1,7 @@
 import numpy as np
 
 from gpaw.core import PWDesc
+from gpaw.fftw import ESTIMATE
 from gpaw.mpi import broadcast_float
 from gpaw.new import spinsum, trace, zips
 from gpaw.new.pot_calc import PotentialCalculator
@@ -47,7 +48,7 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
             pw, relpos_ac, atomdist, xp)
 
         self.fftplan = grid.fft_plans(xp=xp)
-        self.fftplan2 = fine_grid.fft_plans(xp=xp)
+        self.fftplan2 = fine_grid.fft_plans(flags=ESTIMATE, xp=xp)
 
         self.grid = grid
         self.fine_grid = fine_grid

@@ -2,16 +2,33 @@ from __future__ import annotations
 
 import numpy as np
 
+from gpaw.core.atom_arrays import SparseAtomProjectors
+from gpaw.core.matrix import Matrix
 from gpaw.core.uniform_grid import UGArray
+from gpaw.gpu import as_np
 from gpaw.new import zips
 from gpaw.new.lcao.wave_functions import LCAOWaveFunctions
 from gpaw.new.potential import Potential
 from gpaw.typing import Array2D, Array3D
-from gpaw.utilities.blas import mmm
+from gpaw.utilities.tools import tri2full
 
 Derivatives = tuple[Array3D,
                     Array3D,
                     dict[int, Array3D]]
+
+_MAX_TCI_CACHE_BYTES = 256 * 1024 * 1024
+_MAX_SINGLE_Q_CACHE_BYTES = 64 * 1024 * 1024
+
+
+def _antihermitian(src, dst):
+    np.conj(-src, dst)
+
+
+def _fill_diagonal_pair(arr):
+    arr = arr.copy()
+    for tmp_mm in arr.reshape(-1, arr.shape[-2], arr.shape[-1]):
+        tri2full(tmp_mm, UL='L', map=_antihermitian)
+    return arr
 
 
 class TCIDerivatives:
@@ -21,41 +38,175 @@ class TCIDerivatives:
         self.nao = nao
 
         self._derivatives_q: dict[int, Derivatives] = {}
+        self._pair_ot_cache: dict[
+            tuple[int, int], tuple[np.ndarray, np.ndarray] | None] = {}
+        self._pair_p_cache: dict[tuple[int, int], np.ndarray | None] = {}
+        self._pair_cache_bytes = 0
+        self._single_q = -1
+        self._single_q_ot_cache: dict[
+            tuple[int, int], tuple[np.ndarray, np.ndarray] | None] = {}
+        self._single_q_p_cache: dict[tuple[int, int], np.ndarray | None] = {}
+        self._single_q_cache_bytes = 0
+
+    def _reset_single_q_if_needed(self, q: int) -> None:
+        if q != self._single_q:
+            self._single_q = q
+            self._single_q_ot_cache.clear()
+            self._single_q_p_cache.clear()
+            self._single_q_cache_bytes = 0
+
+    def get_pair_OT(
+        self, a1: int, a2: int, q: int
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
+        tci = self.manytci.tci
+        if tci.a1a2.get(a1, a2) is None:
+            return None, None
+        nq = self.manytci.nq
+        key = (a1, a2) if a2 <= a1 else (a2, a1)
+        Mindices = self.manytci.Mindices
+        nm1 = Mindices[key[0]][1] - Mindices[key[0]][0]
+        nm2 = Mindices[key[1]][1] - Mindices[key[1]][0]
+        itemsize = 16 if np.issubdtype(tci.dtype, np.complexfloating) else 8
+        est_bytes = nq * 6 * nm1 * nm2 * itemsize
+        if nq > 1 and key in self._pair_ot_cache:
+            cached = self._pair_ot_cache[key]
+            if cached is None:
+                return None, None
+            dO_vmm, dT_vmm = cached[0][q], cached[1][q]
+        elif (nq > 1 and
+              self._pair_cache_bytes + est_bytes > _MAX_TCI_CACHE_BYTES):
+            self._reset_single_q_if_needed(q)
+            if key in self._single_q_ot_cache:
+                cached = self._single_q_ot_cache[key]
+                if cached is None:
+                    return None, None
+                dO_vmm, dT_vmm = cached
+            else:
+                o_1vmm, t_1vmm = tci.dOdR_dTdR(key[0], key[1], q=q)
+                if o_1vmm is None:
+                    self._single_q_ot_cache[key] = None
+                    return None, None
+                dO_vmm = (_fill_diagonal_pair(o_1vmm[0])
+                          if key[0] == key[1] else o_1vmm[0])
+                dT_vmm = (_fill_diagonal_pair(t_1vmm[0])
+                          if key[0] == key[1] else t_1vmm[0])
+                nbytes = dO_vmm.nbytes + dT_vmm.nbytes
+                if (self._single_q_cache_bytes + nbytes
+                        <= _MAX_SINGLE_Q_CACHE_BYTES):
+                    self._single_q_ot_cache[key] = (dO_vmm, dT_vmm)
+                    self._single_q_cache_bytes += nbytes
+        else:
+            o_qvmm, t_qvmm = tci.dOdR_dTdR(key[0], key[1])
+            if o_qvmm is None:
+                if nq > 1:
+                    self._pair_ot_cache[key] = None
+                return None, None
+            if key[0] == key[1]:
+                o_qvmm = _fill_diagonal_pair(o_qvmm)
+                t_qvmm = _fill_diagonal_pair(t_qvmm)
+            if nq > 1:
+                nbytes = o_qvmm.nbytes + t_qvmm.nbytes
+                if self._pair_cache_bytes + nbytes <= _MAX_TCI_CACHE_BYTES:
+                    self._pair_ot_cache[key] = (o_qvmm, t_qvmm)
+                    self._pair_cache_bytes += nbytes
+                else:
+                    self._reset_single_q_if_needed(q)
+                    sq_bytes = o_qvmm[q].nbytes + t_qvmm[q].nbytes
+                    if (self._single_q_cache_bytes + sq_bytes
+                            <= _MAX_SINGLE_Q_CACHE_BYTES):
+                        self._single_q_ot_cache[key] = (o_qvmm[q], t_qvmm[q])
+                        self._single_q_cache_bytes += sq_bytes
+            dO_vmm, dT_vmm = o_qvmm[q], t_qvmm[q]
+        if a2 <= a1:
+            return dO_vmm, dT_vmm
+        return (-dO_vmm.swapaxes(-2, -1).conj(),
+                -dT_vmm.swapaxes(-2, -1).conj())
+
+    def get_pair_P(self, b: int, a: int, q: int) -> np.ndarray | None:
+        tci = self.manytci.tci
+        if tci.a1a2.get(b, a) is None:
+            return None
+        nq = self.manytci.nq
+        key = (b, a)
+        Mindices = self.manytci.Mindices
+        nm = Mindices[a][1] - Mindices[a][0]
+        ni = self.manytci.setups[b].ni
+        itemsize = 16 if np.issubdtype(tci.dtype, np.complexfloating) else 8
+        est_bytes = nq * 3 * nm * ni * itemsize
+        if nq > 1 and key in self._pair_p_cache:
+            dP_qvmi = self._pair_p_cache[key]
+            return None if dP_qvmi is None else dP_qvmi[q]
+        if (nq > 1 and
+                self._pair_cache_bytes + est_bytes > _MAX_TCI_CACHE_BYTES):
+            self._reset_single_q_if_needed(q)
+            if key in self._single_q_p_cache:
+                return self._single_q_p_cache[key]
+            dP_1vim = tci.dPdR(b, a, q=q)
+            if dP_1vim is None:
+                self._single_q_p_cache[key] = None
+                return None
+            dP_vmi = np.ascontiguousarray(-dP_1vim[0].swapaxes(-2, -1).conj())
+            nbytes = dP_vmi.nbytes
+            if (self._single_q_cache_bytes + nbytes
+                    <= _MAX_SINGLE_Q_CACHE_BYTES):
+                self._single_q_p_cache[key] = dP_vmi
+                self._single_q_cache_bytes += nbytes
+            return dP_vmi
+        dP_qvim = tci.dPdR(b, a)
+        if dP_qvim is None:
+            if nq > 1:
+                self._pair_p_cache[key] = None
+            return None
+        dP_qvmi = np.ascontiguousarray(-dP_qvim.swapaxes(-2, -1).conj())
+        if nq > 1:
+            nbytes = dP_qvmi.nbytes
+            if self._pair_cache_bytes + nbytes <= _MAX_TCI_CACHE_BYTES:
+                self._pair_p_cache[key] = dP_qvmi
+                self._pair_cache_bytes += nbytes
+            else:
+                self._reset_single_q_if_needed(q)
+                sq_bytes = dP_qvmi[q].nbytes
+                if (self._single_q_cache_bytes + sq_bytes
+                        <= _MAX_SINGLE_Q_CACHE_BYTES):
+                    self._single_q_p_cache[key] = dP_qvmi[q]
+                    self._single_q_cache_bytes += sq_bytes
+        return dP_qvmi[q]
 
     def calculate_derivatives(self,
                               q: int) -> Derivatives:
-        if not self._derivatives_q:
-            dThetadR_qvMM, dTdR_qvMM = self.manytci.O_qMM_T_qMM(
-                self.atomdist.comm,
-                0, self.nao,
-                False, derivative=True)
+        if q in self._derivatives_q:
+            return self._derivatives_q[q]
+        dThetadR_qvMM, dTdR_qvMM = self.manytci.O_qMM_T_qMM(
+            self.atomdist.comm,
+            0, self.nao,
+            False, derivative=True)
 
-            self.atomdist.comm.sum(dThetadR_qvMM)
-            self.atomdist.comm.sum(dTdR_qvMM)
+        self.atomdist.comm.sum(dThetadR_qvMM)
+        self.atomdist.comm.sum(dTdR_qvMM)
 
-            dPdR_aqvMi = self.manytci.P_aqMi(
-                self.atomdist.indices,
-                derivative=True)
+        dPdR_aqvMi = self.manytci.P_aqMi(
+            self.atomdist.indices,
+            derivative=True)
 
-            dPdR_qavMi = [{a: dPdR_qvMi[q]
-                           for a, dPdR_qvMi in dPdR_aqvMi.items()}
-                          for q in range(len(dThetadR_qvMM))]
+        dPdR_qavMi = [{a: dPdR_qvMi[q_i]
+                       for a, dPdR_qvMi in dPdR_aqvMi.items()}
+                      for q_i in range(len(dThetadR_qvMM))]
 
+        total_bytes = dThetadR_qvMM.nbytes + dTdR_qvMM.nbytes + sum(
+            arr.nbytes for arr in dPdR_aqvMi.values())
+        if total_bytes <= _MAX_TCI_CACHE_BYTES:
             self._derivatives_q = {
-                q: (dThetadR_vMM, dTdR_vMM, dPdR_avMi)
-                for q, (dThetadR_vMM, dTdR_vMM, dPdR_avMi)
+                q_i: (dThetadR_vMM, dTdR_vMM, dPdR_avMi)
+                for q_i, (dThetadR_vMM, dTdR_vMM, dPdR_avMi)
                 in enumerate(zips(dThetadR_qvMM, dTdR_qvMM, dPdR_qavMi))}
+            return self._derivatives_q[q]
 
-        return self._derivatives_q[q]
+        return dThetadR_qvMM[q], dTdR_qvMM[q], dPdR_qavMi[q]
 
 
 def add_force_contributions(wfs: LCAOWaveFunctions,
                             potential: Potential,
                             F_av: Array2D) -> None:
-    (dThetadR_vMM,
-     dTdR_vMM,
-     dPdR_avMi) = wfs.tci_derivatives.calculate_derivatives(wfs.q)
-
     indices = []
     M1 = 0
     for a, sphere in enumerate(wfs.basis.sphere_a):
@@ -64,35 +215,362 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
         M1 = M2
 
     setups = wfs.setups
-
     my_row_range = wfs.T_MM.dist.my_row_range()
     m1, m2 = my_row_range
-    rhoT_MM = wfs.calculate_density_matrix(transposed=True)
-    erhoT_MM = wfs.calculate_density_matrix(transposed=True, eigs=True)
-    add_kinetic_term(rhoT_MM, dTdR_vMM[:, m1:m2], F_av,
-                     indices, wfs.atomdist.indices, my_row_range)
-    add_pot_term(potential.vt_sR[wfs.spin], wfs.basis, wfs.q, rhoT_MM, F_av)
-    add_den_mat_term(erhoT_MM, dThetadR_vMM[:, m1:m2], F_av, indices,
-                     wfs.atomdist.indices, my_row_range)
 
-    for b in wfs.atomdist.indices:
-        add_den_mat_paw_term(b,
-                             setups[b].dO_ii,
-                             wfs.P_aMi[b],
-                             dPdR_avMi[b],
-                             erhoT_MM,
-                             indices,
-                             F_av,
+    tci_deriv = wfs.tci_derivatives
+    q = wfs.q
+    mya = set(wfs.atomdist.indices)
+
+    nao = tci_deriv.nao
+    nq = tci_deriv.manytci.nq
+    nI = sum(setup.ni for setup in setups)
+    itemsize = 16 if np.issubdtype(wfs.dtype, np.complexfloating) else 8
+    est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
+    is_sparse_p = isinstance(wfs.P_aMi, SparseAtomProjectors)
+
+    if wfs.ncomponents == 4 or est_bytes <= _MAX_TCI_CACHE_BYTES:
+        rhoT_MM = as_np(wfs.calculate_density_matrix(transposed=True))
+        erhoT_MM = as_np(
+            wfs.calculate_density_matrix(transposed=True, eigs=True))
+        if wfs.ncomponents == 4:
+            if wfs.band_comm.size > 1:
+                rhoT_full = Matrix(
+                    2 * nao, 2 * nao, dtype=wfs.dtype, data=rhoT_MM,
+                    dist=(wfs.band_comm, wfs.band_comm.size, 1)
+                ).gather(broadcast=True).data
+                erhoT_full = Matrix(
+                    2 * nao, 2 * nao, dtype=wfs.dtype, data=erhoT_MM,
+                    dist=(wfs.band_comm, wfs.band_comm.size, 1)
+                ).gather(broadcast=True).data
+            else:
+                rhoT_full = rhoT_MM
+                erhoT_full = erhoT_MM
+            rhoT_s_MM = (
+                rhoT_full[m1:m2, :nao] + rhoT_full[nao + m1:nao + m2, nao:],
+                rhoT_full[m1:m2, nao:] + rhoT_full[nao + m1:nao + m2, :nao],
+                1j * (rhoT_full[m1:m2, nao:] -
+                      rhoT_full[nao + m1:nao + m2, :nao]),
+                rhoT_full[m1:m2, :nao] - rhoT_full[nao + m1:nao + m2, nao:],
+            )
+            rhoT_kin = rhoT_s_MM[0]
+            erhoT_ovl = (erhoT_full[m1:m2, :nao] +
+                         erhoT_full[nao + m1:nao + m2, nao:])
+            spin_rho_pairs = list(enumerate(rhoT_s_MM))
+        else:
+            rhoT_kin = rhoT_MM
+            erhoT_ovl = erhoT_MM
+            spin_rho_pairs = [(wfs.spin, rhoT_MM)]
+
+        if est_bytes <= _MAX_TCI_CACHE_BYTES:
+            dThetadR_vMM, dTdR_vMM, dPdR_avMi = (
+                tci_deriv.calculate_derivatives(q))
+            add_kinetic_term(rhoT_kin, dTdR_vMM[:, m1:m2], F_av, indices, mya,
                              my_row_range)
+            for s, rhoT_s in spin_rho_pairs:
+                add_pot_term(potential.vt_sR[s], wfs.basis, q, rhoT_s, F_av)
+            add_den_mat_term(erhoT_ovl, dThetadR_vMM[:, m1:m2], F_av, indices,
+                             mya, my_row_range)
+            for a, dPdR_vMi in dPdR_avMi.items():
+                dO_ii = setups[a].dO_ii
+                if is_sparse_p:
+                    P_Mi, col_idx = wfs.P_aMi.get_sparse(a)
+                    col_idx = as_np(col_idx)
+                else:
+                    P_Mi = wfs.P_aMi[a]
+                    col_idx = None
+                add_den_mat_paw_term(a, dO_ii, P_Mi, dPdR_vMi, erhoT_ovl,
+                                     indices, F_av, my_row_range,
+                                     col_idx=col_idx)
+                for s, rhoT_s in spin_rho_pairs:
+                    dH_ii = potential.dH_asii[a][s]
+                    add_atomic_density_term(a, dH_ii, P_Mi, dPdR_vMi, rhoT_s,
+                                            indices, F_av, my_row_range,
+                                            col_idx=col_idx)
+            return
 
-        add_atomic_density_term(b,
-                                potential.dH_asii[b][wfs.spin],
-                                wfs.P_aMi[b],
-                                dPdR_avMi[b],
-                                rhoT_MM,
-                                indices,
-                                F_av,
-                                my_row_range)
+        # Non-collinear streaming fallback (ncomponents == 4)
+        a1a2 = tci_deriv.manytci.tci.a1a2
+        if m1 == 0 and m2 == nao:
+            for a1, M1, M2 in indices:
+                if a1 not in mya:
+                    continue
+                for a2 in a1a2.get_neighbors(a1):
+                    if a2 > a1:
+                        break
+                    _, N1, N2 = indices[a2]
+                    dO_vmm, dT_vmm = tci_deriv.get_pair_OT(a1, a2, q)
+                    if dO_vmm is None:
+                        continue
+                    dF_v = 2.0 * (
+                        np.einsum(
+                            'vmM, mM -> v',
+                            dT_vmm, rhoT_kin[M1:M2, N1:N2]).real
+                        - np.einsum(
+                            'vmM, mM -> v',
+                            dO_vmm, erhoT_ovl[M1:M2, N1:N2]).real)
+                    F_av[a1] += dF_v
+                    if a2 < a1:
+                        F_av[a2] -= dF_v
+        else:
+            for a1, M1, M2 in indices:
+                if a1 not in mya or M2 <= m1 or M1 >= m2:
+                    continue
+                rm1 = max(M1, m1) - m1
+                rm2 = min(M2, m2) - m1
+                sm1 = max(M1, m1) - M1
+                sm2 = min(M2, m2) - M1
+                for a2 in a1a2.get_neighbors(a1):
+                    _, N1, N2 = indices[a2]
+                    dO_vmm, dT_vmm = tci_deriv.get_pair_OT(a1, a2, q)
+                    if dO_vmm is None:
+                        continue
+                    dT_vmm = dT_vmm[:, sm1:sm2]
+                    dO_vmm = dO_vmm[:, sm1:sm2]
+                    F_av[a1] += 2.0 * np.einsum(
+                        'vmM, mM -> v', dT_vmm, rhoT_kin[rm1:rm2, N1:N2]).real
+                    F_av[a1] -= 2.0 * np.einsum(
+                        'vmM, mM -> v', dO_vmm, erhoT_ovl[rm1:rm2, N1:N2]).real
+
+        for s, rhoT_s in spin_rho_pairs:
+            add_pot_term(potential.vt_sR[s], wfs.basis, q, rhoT_s, F_av)
+
+        if m2 > m1 and nI > 0:
+            if is_sparse_p:
+                for b, _, _ in wfs.P_aMi.layout.myindices:
+                    P_loc, cols = wfs.P_aMi.get_sparse(b)
+                    cols = as_np(cols)
+                    if len(cols) == 0:
+                        continue
+                    P_conj = as_np(P_loc).conj()
+                    dtype = P_conj.dtype
+                    erhoP_mi = (
+                        erhoT_ovl[:, cols].astype(dtype, copy=False) @ P_conj)
+                    rhoP_s_mi = [
+                        (s, rhoT_s[:, cols].astype(dtype, copy=False) @ P_conj)
+                        for s, rhoT_s in spin_rho_pairs]
+                    dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+                    net_mi = erhoP_mi @ dO_ii.T
+                    for s, rhoP_mi in rhoP_s_mi:
+                        dH_ii = as_np(potential.dH_asii[b][s]).astype(
+                            dtype, copy=False)
+                        net_mi -= rhoP_mi @ dH_ii.T
+                    for a in a1a2.get_neighbors(b):
+                        _, M1, M2 = indices[a]
+                        if M2 <= m1 or M1 >= m2:
+                            continue
+                        dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                        if dPdR_vmi is None:
+                            continue
+                        am1 = max(M1, m1) - m1
+                        am2 = min(M2, m2) - m1
+                        sm1 = max(M1, m1) - M1
+                        sm2 = min(M2, m2) - M1
+                        dE_v = 2.0 * np.einsum(
+                            'vmi, mi -> vm',
+                            dPdR_vmi[:, sm1:sm2],
+                            net_mi[am1:am2]).real.sum(axis=1)
+                        F_av[a] -= dE_v
+                        F_av[b] += dE_v
+            else:
+                P_aMi_conj = as_np(wfs.P_aMi.data).conj()
+                erhoP_mI = erhoT_ovl @ P_aMi_conj
+                rhoP_s_mI = [(s, rhoT_s @ P_aMi_conj)
+                             for s, rhoT_s in spin_rho_pairs]
+                dtype = P_aMi_conj.dtype
+                for b, I1, I2 in wfs.P_aMi.layout.myindices:
+                    dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+                    net_mi = erhoP_mI[:, I1:I2] @ dO_ii.T
+                    for s, rhoP_mI in rhoP_s_mI:
+                        dH_ii = as_np(potential.dH_asii[b][s]).astype(
+                            dtype, copy=False)
+                        net_mi -= rhoP_mI[:, I1:I2] @ dH_ii.T
+                    for a in a1a2.get_neighbors(b):
+                        _, M1, M2 = indices[a]
+                        if M2 <= m1 or M1 >= m2:
+                            continue
+                        dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                        if dPdR_vmi is None:
+                            continue
+                        am1 = max(M1, m1) - m1
+                        am2 = min(M2, m2) - m1
+                        sm1 = max(M1, m1) - M1
+                        sm2 = min(M2, m2) - M1
+                        dE_v = 2.0 * np.einsum(
+                            'vmi, mi -> vm',
+                            dPdR_vmi[:, sm1:sm2],
+                            net_mi[am1:am2]).real.sum(axis=1)
+                        F_av[a] -= dE_v
+                        F_av[b] += dE_v
+        return
+
+    # Collinear pairwise streaming without allocating full (nao, nao) rhoT_MM
+    weight_deg = wfs.weight * wfs.spin_degeneracy
+    if weight_deg == 0.0 or nao == 0:
+        return
+    occ_global = np.flatnonzero(wfs.occ_n != 0.0)
+    n_occ = len(occ_global)
+    if n_occ == 0:
+        return
+
+    f_occ = np.ascontiguousarray(
+        weight_deg * wfs.occ_n[occ_global], dtype=float)
+    fe_occ = np.ascontiguousarray(f_occ * wfs.eig_n[occ_global], dtype=float)
+    if wfs.band_comm.size == 1:
+        C_occ = as_np(wfs.C_nM.data[occ_global])
+    elif (wfs.C_nM.dist.simple and wfs.C_nM.dist.columns == 1 and
+          wfs.C_nM.dist.rows == wfs.band_comm.size):
+        P = wfs.band_comm.size
+        nb = wfs.nbands
+        br = wfs.C_nM.dist.br
+        r1, r2 = wfs.C_nM.dist.my_row_range()
+        local_idx = occ_global[(occ_global >= r1) & (occ_global < r2)] - r1
+        local_C = np.ascontiguousarray(as_np(wfs.C_nM.data[local_idx]))
+        counts = np.empty(P, dtype=int)
+        for r in range(P):
+            rr1 = min(r * br, nb)
+            rr2 = min(rr1 + br, nb)
+            counts[r] = int(np.sum((occ_global >= rr1) & (occ_global < rr2)))
+        scounts = np.full(P, len(local_idx) * nao, dtype=int)
+        sdispls = np.zeros(P, dtype=int)
+        rcounts = counts * nao
+        rdispls = np.empty(P, dtype=int)
+        rdispls[0] = 0
+        if P > 1:
+            np.cumsum(rcounts[:-1], out=rdispls[1:])
+        C_occ = np.empty((n_occ, nao), dtype=wfs.dtype)
+        wfs.band_comm.alltoallv(
+            local_C.ravel(), scounts, sdispls,
+            C_occ.ravel(), rcounts, rdispls)
+    else:
+        C_occ = as_np(wfs.C_nM.gather(broadcast=True).data[occ_global])
+
+    a1a2 = tci_deriv.manytci.tci.a1a2
+    if m1 == 0 and m2 == nao:
+        for a1, M1, M2 in indices:
+            if a1 not in mya or M2 <= M1:
+                continue
+            Cf_a1 = None
+            Cfe_a1 = None
+            for a2 in a1a2.get_neighbors(a1):
+                if a2 > a1:
+                    break
+                _, N1, N2 = indices[a2]
+                dO_vmm, dT_vmm = tci_deriv.get_pair_OT(a1, a2, q)
+                if dO_vmm is None:
+                    continue
+                if Cf_a1 is None:
+                    C1 = C_occ[:, M1:M2]
+                    Cf_a1 = (C1 * f_occ[:, None]).T
+                    Cfe_a1 = (C1 * fe_occ[:, None]).T
+                C2_conj = C_occ[:, N1:N2].conj()
+                rho_blk = Cf_a1 @ C2_conj
+                erho_blk = Cfe_a1 @ C2_conj
+                dF_v = 2.0 * (
+                    np.einsum('vmM, mM -> v', dT_vmm, rho_blk).real
+                    - np.einsum('vmM, mM -> v', dO_vmm, erho_blk).real)
+                F_av[a1] += dF_v
+                if a2 < a1:
+                    F_av[a2] -= dF_v
+    else:
+        for a1, M1, M2 in indices:
+            if a1 not in mya or M2 <= m1 or M1 >= m2:
+                continue
+            rm1_g = max(M1, m1)
+            rm2_g = min(M2, m2)
+            sm1 = rm1_g - M1
+            sm2 = rm2_g - M1
+            Cf_a1 = None
+            Cfe_a1 = None
+            for a2 in a1a2.get_neighbors(a1):
+                _, N1, N2 = indices[a2]
+                dO_vmm, dT_vmm = tci_deriv.get_pair_OT(a1, a2, q)
+                if dO_vmm is None:
+                    continue
+                if Cf_a1 is None:
+                    C1 = C_occ[:, rm1_g:rm2_g]
+                    Cf_a1 = (C1 * f_occ[:, None]).T
+                    Cfe_a1 = (C1 * fe_occ[:, None]).T
+                C2_conj = C_occ[:, N1:N2].conj()
+                rho_blk = Cf_a1 @ C2_conj
+                erho_blk = Cfe_a1 @ C2_conj
+                F_av[a1] += 2.0 * np.einsum(
+                    'vmM, mM -> v', dT_vmm[:, sm1:sm2], rho_blk).real
+                F_av[a1] -= 2.0 * np.einsum(
+                    'vmM, mM -> v', dO_vmm[:, sm1:sm2], erho_blk).real
+
+    if hasattr(wfs.basis, 'calculate_force_contribution_cf'):
+        F_av += wfs.basis.calculate_force_contribution_cf(
+            potential.vt_sR[wfs.spin].data, C_occ, f_occ, q)
+    else:
+        rhoT_s = (C_occ[:, m1:m2] * f_occ[:, None]).T @ C_occ.conj()
+        add_pot_term(potential.vt_sR[wfs.spin], wfs.basis, q, rhoT_s, F_av)
+
+    if m2 > m1 and nI > 0:
+        if is_sparse_p:
+            for b, _, _ in wfs.P_aMi.layout.myindices:
+                P_loc, cols = wfs.P_aMi.get_sparse(b)
+                cols = as_np(cols)
+                if len(cols) == 0:
+                    continue
+                P_conj = as_np(P_loc).conj()
+                dtype = P_conj.dtype
+                CP_ni = (
+                    C_occ[:, cols].astype(dtype, copy=False).conj() @ P_conj)
+                dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+                dH_ii = as_np(potential.dH_asii[b][wfs.spin]).astype(
+                    dtype, copy=False)
+                W_ni = ((CP_ni * fe_occ[:, None]) @ dO_ii.T -
+                        (CP_ni * f_occ[:, None]) @ dH_ii.T)
+                for a in a1a2.get_neighbors(b):
+                    _, M1, M2 = indices[a]
+                    if M2 <= m1 or M1 >= m2:
+                        continue
+                    dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                    if dPdR_vmi is None:
+                        continue
+                    rm1_g = max(M1, m1)
+                    rm2_g = min(M2, m2)
+                    sm1 = rm1_g - M1
+                    sm2 = rm2_g - M1
+                    net_ami = (
+                        C_occ[:, rm1_g:rm2_g].astype(dtype, copy=False).T
+                        @ W_ni)
+                    dE_v = 2.0 * np.einsum(
+                        'vmi, mi -> vm',
+                        dPdR_vmi[:, sm1:sm2], net_ami).real.sum(axis=1)
+                    F_av[a] -= dE_v
+                    F_av[b] += dE_v
+        else:
+            P_aMi_conj = as_np(wfs.P_aMi.data).conj()
+            dtype = P_aMi_conj.dtype
+            CP_nI = C_occ.astype(dtype, copy=False).conj() @ P_aMi_conj
+            for b, I1, I2 in wfs.P_aMi.layout.myindices:
+                dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+                dH_ii = as_np(potential.dH_asii[b][wfs.spin]).astype(
+                    dtype, copy=False)
+                CP_b = CP_nI[:, I1:I2]
+                W_ni = ((CP_b * fe_occ[:, None]) @ dO_ii.T -
+                        (CP_b * f_occ[:, None]) @ dH_ii.T)
+                for a in a1a2.get_neighbors(b):
+                    _, M1, M2 = indices[a]
+                    if M2 <= m1 or M1 >= m2:
+                        continue
+                    dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                    if dPdR_vmi is None:
+                        continue
+                    rm1_g = max(M1, m1)
+                    rm2_g = min(M2, m2)
+                    sm1 = rm1_g - M1
+                    sm2 = rm2_g - M1
+                    net_ami = (
+                        C_occ[:, rm1_g:rm2_g].astype(dtype, copy=False).T
+                        @ W_ni)
+                    dE_v = 2.0 * np.einsum(
+                        'vmi, mi -> vm',
+                        dPdR_vmi[:, sm1:sm2], net_ami).real.sum(axis=1)
+                    F_av[a] -= dE_v
+                    F_av[b] += dE_v
 
 
 def add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range):
@@ -108,8 +586,9 @@ def add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range):
                         μν
             """
 
+    rhoT_MM = as_np(rhoT_MM)
     for a, M1, M2 in indices:
-        if a in mya and M2 >= my_row_range[0] and M1 <= my_row_range[1]:
+        if a in mya and M2 > my_row_range[0] and M1 < my_row_range[1]:
             m1 = max(M1, my_row_range[0]) - my_row_range[0]
             m2 = min(M2, my_row_range[1]) - my_row_range[0]
             F_av[a, :] += 2 * np.einsum('vmM, mM -> v',
@@ -148,8 +627,9 @@ def add_den_mat_term(erhoT_MM, dThetadR_vMM, F_av, indices, mya, my_row_range):
     #            -----        mu nu
     #         mu in a; nu
     #
+    erhoT_MM = as_np(erhoT_MM)
     for a, M1, M2 in indices:
-        if a in mya and M2 >= my_row_range[0] and M1 <= my_row_range[1]:
+        if a in mya and M2 > my_row_range[0] and M1 < my_row_range[1]:
             m1 = max(M1, my_row_range[0]) - my_row_range[0]
             m2 = min(M2, my_row_range[1]) - my_row_range[0]
             F_av[a, :] -= 2 * np.einsum('vmM, mM -> v',
@@ -158,7 +638,7 @@ def add_den_mat_term(erhoT_MM, dThetadR_vMM, F_av, indices, mya, my_row_range):
 
 
 def add_den_mat_paw_term(b, dO_ii, P_Mi, dPdR_vMi, erhoT_MM,
-                         indices, F_av, my_row_range):
+                         indices, F_av, my_row_range, *, col_idx=None):
     """Calcualte PAW correction"""
     # TO DO: split this function into
     # _get_den_mat_paw_term (which calculate Frho_av) and
@@ -182,27 +662,31 @@ def add_den_mat_paw_term(b, dO_ii, P_Mi, dPdR_vMi, erhoT_MM,
     #           ij
     #
     m1, m2 = my_row_range
+    if m2 <= m1:
+        return
+    erhoT_MM = as_np(erhoT_MM)
+    P_Mi = as_np(P_Mi)
     dtype = P_Mi.dtype
-    Z_MM = np.zeros((m2 - m1, len(P_Mi)), dtype)
-    dOP_iM = np.zeros((len(dO_ii), len(P_Mi)), dtype)
-    mmm(1.0, dO_ii.astype(dtype), 'N', P_Mi, 'C', 0.0, dOP_iM)
-    for v in range(3):
-        mmm(1.0,
-            dPdR_vMi[v, m1:m2], 'N',
-            dOP_iM, 'N',
-            0.0, Z_MM)
-        ZE_M = np.einsum('MN, MN -> M', Z_MM, erhoT_MM).real
-        for a, M1, M2 in indices:
-            if M2 >= my_row_range[0] and M1 <= my_row_range[1]:
-                am1 = max(M1, my_row_range[0]) - my_row_range[0]
-                am2 = min(M2, my_row_range[1]) - my_row_range[0]
-                dE = 2 * ZE_M[am1:am2].sum()
-                F_av[a, v] -= dE  # the "b; mu in a; nu" term
-                F_av[b, v] += dE  # the "mu nu" term
+    if col_idx is not None:
+        col_idx = as_np(col_idx)
+        if len(col_idx) == 0:
+            return
+        ep = erhoT_MM[:, col_idx] @ P_Mi.conj()
+    else:
+        ep = erhoT_MM @ P_Mi.conj()
+    EdOP_mi = ep @ dO_ii.astype(dtype, copy=False).T
+    ZE_vM = np.einsum('vmi, mi -> vm', dPdR_vMi[:, m1:m2], EdOP_mi).real
+    for a, M1, M2 in indices:
+        if M2 > m1 and M1 < m2:
+            am1 = max(M1, m1) - m1
+            am2 = min(M2, m2) - m1
+            dE_v = 2 * ZE_vM[:, am1:am2].sum(axis=1)
+            F_av[a] -= dE_v  # the "b; mu in a; nu" term
+            F_av[b] += dE_v  # the "mu nu" term
 
 
 def add_atomic_density_term(b, dH_ii, P_Mi, dPdR_vMi, rhoT_MM,
-                            indices, F_av, my_row_range):
+                            indices, F_av, my_row_range, *, col_idx=None):
     # Atomic density contribution
     #            -----                         -----
     #  a          \     a                       \     b
@@ -220,20 +704,25 @@ def add_atomic_density_term(b, dH_ii, P_Mi, dPdR_vMi, rhoT_MM,
     #           ij
     #
     m1, m2 = my_row_range
+    if m2 <= m1:
+        return
+    rhoT_MM = as_np(rhoT_MM)
+    P_Mi = as_np(P_Mi)
+    dH_ii = as_np(dH_ii)
     dtype = P_Mi.dtype
-    A_MM = np.zeros((m2 - m1, len(P_Mi)), dtype)
-    dHP_iM = np.zeros((len(dH_ii), len(P_Mi)), dtype)
-    mmm(1.0, dH_ii.astype(dtype), 'N', P_Mi, 'C', 0.0, dHP_iM)
-    for v in range(3):
-        mmm(1.0,
-            dPdR_vMi[v, m1:m2], 'N',
-            dHP_iM, 'N',
-            0.0, A_MM)
-        AR_M = np.einsum('MN, MN -> M', A_MM, rhoT_MM).real
-        for a, M1, M2 in indices:
-            if M2 >= my_row_range[0] and M1 <= my_row_range[1]:
-                am1 = max(M1, my_row_range[0]) - my_row_range[0]
-                am2 = min(M2, my_row_range[1]) - my_row_range[0]
-                dE = 2 * AR_M[am1:am2].sum()
-                F_av[a, v] += dE  # the "b; mu in a; nu" term
-                F_av[b, v] -= dE  # the "mu nu" term
+    if col_idx is not None:
+        col_idx = as_np(col_idx)
+        if len(col_idx) == 0:
+            return
+        rp = rhoT_MM[:, col_idx] @ P_Mi.conj()
+    else:
+        rp = rhoT_MM @ P_Mi.conj()
+    RHP_mi = rp @ dH_ii.astype(dtype, copy=False).T
+    AR_vM = np.einsum('vmi, mi -> vm', dPdR_vMi[:, m1:m2], RHP_mi).real
+    for a, M1, M2 in indices:
+        if M2 > m1 and M1 < m2:
+            am1 = max(M1, m1) - m1
+            am2 = min(M2, m2) - m1
+            dE_v = 2 * AR_vM[:, am1:am2].sum(axis=1)
+            F_av[a] += dE_v  # the "b; mu in a; nu" term
+            F_av[b] -= dE_v  # the "mu nu" term

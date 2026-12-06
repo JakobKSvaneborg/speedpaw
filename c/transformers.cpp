@@ -32,7 +32,7 @@ static void Transformer_dealloc(TransformerObject *self)
     bc_dealloc_gpu(0);
   }
 #endif
-  free(self->bc);
+  bc_free(self->bc);
   PyObject_DEL(self);
 }
 
@@ -43,72 +43,79 @@ void transapply_worker(TransformerObject *self, int chunksize, int start,
 		       const double* in, double* out,
 		       bool real, const double_complex* ph)
 {
+  if (start >= end)
+    return;
   boundary_conditions* bc = self->bc;
   const int* size1 = bc->size1;
   const int* size2 = bc->size2;
-  int ng = bc->ndouble * size1[0] * size1[1] * size1[2];
-  int ng2 = bc->ndouble * size2[0] * size2[1] * size2[2];
+  size_t ng = (size_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+  size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2];
 
-  double* sendbuf = GPAW_MALLOC(double, bc->maxsend * chunksize);
-  double* recvbuf = GPAW_MALLOC(double, bc->maxrecv * chunksize);
-  double* buf = GPAW_MALLOC(double, ng2 * chunksize);
-  int buf2size = ng2;
+  size_t buf2size = ng2;
   if (self->interpolate)
     buf2size *= 16;
   else
-    buf2size /= 2;
-  double* buf2 = GPAW_MALLOC(double, buf2size * chunksize);
+    buf2size = (buf2size + 1) / 2;
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  double* buf = NULL;
+  double* buf2 = NULL;
+  bc_get_buffers(bc, thread_id,
+                 (size_t)bc->maxsend * chunksize,
+                 (size_t)bc->maxrecv * chunksize,
+                 ng2 * chunksize,
+                 buf2size,
+                 &sendbuf, &recvbuf, &buf, &buf2);
   MPI_Request recvreq[2];
   MPI_Request sendreq[2];
 
   const double* my_in;
   double* my_out;
 
-  int out_ng = bc->ndouble * self->size_out[0] * self->size_out[1]
-               * self->size_out[2];
+  size_t out_ng = ((size_t)bc->ndouble * self->size_out[0] * self->size_out[1]
+                   * self->size_out[2]);
 
   for (int n = start; n < end; n += chunksize)
     {
       if (n + chunksize >= end && chunksize > 1)
         chunksize = end - n;
-      my_in = in + n * ng;
-      my_out = out + n * out_ng;
+      my_in = in + (size_t)n * ng;
+      my_out = out + (size_t)n * out_ng;
       for (int i = 0; i < 3; i++)
         {
           bc_unpack1(bc, my_in, buf, i,
                      recvreq, sendreq,
                      recvbuf, sendbuf, ph + 2 * i,
-                     thread_id, 1);
+                     thread_id, chunksize);
           bc_unpack2(bc, buf, i,
-                     recvreq, sendreq, recvbuf, 1);
+                     recvreq, sendreq, recvbuf, chunksize);
         }
       for (int m = 0; m < chunksize; m++) {
         if (real)
           {
             if (self->interpolate)
-              bmgs_interpolate(self->k, self->skip, buf + m * ng2, bc->size2,
-                               my_out + m * out_ng, buf2 + m * buf2size);
+              bmgs_interpolate(self->k, self->skip, buf + (size_t)m * ng2, bc->size2,
+                               my_out + (size_t)m * out_ng, buf2);
             else
-              bmgs_restrict(self->k, buf + m * ng2, bc->size2,
-                            my_out + m * out_ng, buf2 + m * buf2size);
+              bmgs_restrict(self->k, buf + (size_t)m * ng2, bc->size2,
+                            my_out + (size_t)m * out_ng, buf2);
           }
         else
           {
             if (self->interpolate)
-              bmgs_interpolatez(self->k, self->skip, (double_complex*)(buf + m * ng2),
-                                bc->size2, (double_complex*)(my_out + m * out_ng),
-                                (double_complex*)(buf2 + m * buf2size));
+              bmgs_interpolatez(self->k, self->skip,
+                                (double_complex*)(buf + (size_t)m * ng2),
+                                bc->size2,
+                                (double_complex*)(my_out + (size_t)m * out_ng),
+                                (double_complex*)buf2);
             else
-              bmgs_restrictz(self->k, (double_complex*)(buf + m * ng2),
-                             bc->size2, (double_complex*)(my_out + m * out_ng),
-                             (double_complex*)(buf2 + m * buf2size));
+              bmgs_restrictz(self->k, (double_complex*)(buf + (size_t)m * ng2),
+                             bc->size2,
+                             (double_complex*)(my_out + (size_t)m * out_ng),
+                             (double_complex*)buf2);
           }
       }
     }
-  free(buf2);
-  free(buf);
-  free(recvbuf);
-  free(sendbuf);
 }
 
 
@@ -131,19 +138,17 @@ static PyObject* Transformer_apply(TransformerObject *self, PyObject *args)
   bool real = (PyArray_DESCR(input)->type_num == NPY_DOUBLE);
   const double_complex* ph = (real ? 0 : COMPLEXP(phases));
 
-  int chunksize = 1;
-  if (getenv("GPAW_MPI_OPTIMAL_MSG_SIZE") != NULL)
-    {
-      int opt_msg_size = atoi(getenv("GPAW_MPI_OPTIMAL_MSG_SIZE"));
-      if (bc->maxsend > 0 )
-          chunksize = opt_msg_size * 1024 / (bc->maxsend / 2 *
-                                             (2 - (int)real) * sizeof(double));
-      chunksize = (chunksize > 0) ? chunksize : 1;
-      chunksize = (chunksize < nin) ? chunksize : nin;
-    }
+  if (nin <= 0)
+    Py_RETURN_NONE;
+
+  // Chunk size must depend only on domain-invariant inputs across MPI ranks.
+  constexpr size_t MAX_BYTES_PER_THREAD = 64ULL * 1024ULL * 1024ULL;
+  int chunksize = bc_compute_chunksize(bc, nin, real, 1, MAX_BYTES_PER_THREAD);
 
 #ifdef _OPENMP
-#pragma omp parallel
+  int max_threads = omp_get_max_threads();
+  int safe_threads = bc_safe_threads(bc, max_threads);
+#pragma omp parallel num_threads(safe_threads)
 #endif
   {
   int thread_id = 0;

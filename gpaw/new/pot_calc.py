@@ -123,7 +123,7 @@ class PotentialCalculator:
         xc = self.xc
         if xc.exx_fraction != 0.0:
             from gpaw.new.xc import create_functional
-            self.xc = create_functional('PBE', xc.grid)
+            self.xc = create_functional('PBE', xc.grid, xp=xc.xp)
         potential, energies, V_al = self.calculate(
             density, ibzwfs, vHt_x)
         if xc.exx_fraction != 0.0:
@@ -259,7 +259,7 @@ def calculate_non_local_potential1(setup: Setup,
 
         if soc != 'none':
             dHsoc_sii = soc_terms(setup, xc.xc, D_sp, zora=(soc == 'zora'))
-            e_soc = (D_sii[1:4] * dHsoc_sii).sum().real
+            e_soc = float((as_np(D_sii[1:4]) * dHsoc_sii).sum().real)
             dH_sp[1:4] = pack_hermitian(dHsoc_sii)
 
         e_xc = xc.calculate_paw_correction(
@@ -283,9 +283,18 @@ def calculate_non_local_potential1(setup: Setup,
         else:
             dH_sii += cp.asarray(dHU_sii)
 
-    for extension in extensions:
-        e_xc += extension.update_non_local_hamiltonian(
-            as_np(D_sii), setup, atom_index, as_np(dH_sii))
+    if extensions:
+        D_cpu = as_np(D_sii)
+        if isinstance(dH_sii, np.ndarray):
+            for extension in extensions:
+                e_xc += extension.update_non_local_hamiltonian(
+                    D_cpu, setup, atom_index, dH_sii)
+        else:
+            dH_cpu = as_np(dH_sii).copy()
+            for extension in extensions:
+                e_xc += extension.update_non_local_hamiltonian(
+                    D_cpu, setup, atom_index, dH_cpu)
+            dH_sii[:] = cp.asarray(dH_cpu)
 
     e_kinetic -= as_np((D_sii * dH_sii).sum().real)
 

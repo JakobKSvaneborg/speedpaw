@@ -110,11 +110,28 @@ class LCAONumpyPropagator(WaveFunctionPropagator):
         H_MM = self.ham_calc.calculate_matrix(source_wfs)
 
         # Phi_n <- U[H(t)] Phi_n
-        propagate_wave_functions_numpy(source_wfs.C_nM.data,
-                                       target_wfs.C_nM.data,
-                                       source_wfs.S_MM.data,
-                                       H_MM.data,
-                                       time_step)
+        if source_wfs.band_comm.size > 1 or source_wfs.domain_comm.size > 1:
+            S_full = source_wfs.S_MM.gather()
+            H_full = H_MM.gather()
+            C_src = source_wfs.C_nM.gather()
+            if (source_wfs.domain_comm.rank == 0 and
+                    source_wfs.band_comm.rank == 0):
+                assert C_src is not None
+                C_tgt_full = C_src.new()
+                propagate_wave_functions_numpy(
+                    C_src.data, C_tgt_full.data,
+                    S_full.data, H_full.data, time_step)
+            else:
+                C_tgt_full = None
+            if source_wfs.domain_comm.rank == 0:
+                target_wfs.C_nM.scatter_from(C_tgt_full)
+            source_wfs.domain_comm.broadcast(target_wfs.C_nM.data, 0)
+        else:
+            propagate_wave_functions_numpy(source_wfs.C_nM.data,
+                                           target_wfs.C_nM.data,
+                                           source_wfs.S_MM.data,
+                                           H_MM.data,
+                                           time_step)
 
         # Make sure wfs.C_nM and (lazy) wfs.P_ani are in sync:
         target_wfs._P_ani = None

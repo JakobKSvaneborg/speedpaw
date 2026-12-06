@@ -3,7 +3,7 @@ from scipy.optimize import root_scalar
 
 from gpaw.core.arrays import XArray
 from gpaw.core.atom_arrays import AtomArrays
-from gpaw.core.matrix import eigvals
+from gpaw.gpu import as_np
 from gpaw.mixer.base import BaseMixer, DensityHistory
 from gpaw.new.density import Density
 from gpaw.typing import ArrayND
@@ -128,62 +128,67 @@ class MSR1Mixer(BaseMixer):
         ret_dNt = dNt
         if increased_error > self.soft_lim:
             dNt = self.last_dNt * 1.1  # avoid infinite loop
-            insert_pos = 0 if increased_error > self.hard_lim else -2
+            insert_pos = 0 if increased_error > self.hard_lim else -1
             for hist in self.histories:
                 last_ind = hist.current_indicies.pop(-1)
                 hist.current_indicies.insert(insert_pos, last_ind)
 
-        # Step 3: Calculate the multisecants
+        # Step 3: Calculate the multisecants (avoid allocating my_hsX/t_hsX)
         s_hsX = self.ntc_hsX.to_multisecant()
         y_hsX = self.Rc_hsX.to_multisecant()
         y_hsX.data *= -1
-        my_hsX = self.MRc_hsX.to_multisecant()
-        my_hsX.data *= -1
 
-        Ay_hh = y_hsX.matrix_elements(my_hsX).data
-        As_hh = s_hsX.matrix_elements(my_hsX).data
+        idx = self.MRc_hsX.current_indicies
+        MRc_used = self.MRc_hsX._n_hsX[:max(idx) + 1]
+        Py_full = as_np(y_hsX.matrix_elements(MRc_used).data)
+        Ps_full = as_np(s_hsX.matrix_elements(MRc_used).data)
+        Ay_hh = Py_full[:, idx[-1]][:, None] - Py_full[:, idx[:-1]]
+        As_hh = Ps_full[:, idx[-1]][:, None] - Ps_full[:, idx[:-1]]
+        yR_h = Py_full[:, idx[-1]]
+        sR_h = Ps_full[:, idx[-1]]
 
         # Step 4: Decide on good broydenness
         good_broydenness = self.decide_good_broydenness(
             Ay_hh, As_hh)
 
-        # Step 5: Rescale the multisecants and define t_hsX
-        y_norm = self.xp.diag(Ay_hh)
-        s_norm = self.xp.diag(As_hh)
-        t_norm = y_norm + good_broydenness * s_norm
-        if (t_norm < 0).any():
+        # Step 5: Rescale the multisecants (t_hsX = y_hsX + gb * s_hsX)
+        y_norm = np.diag(Ay_hh)
+        s_norm = np.diag(As_hh)
+        t_norm_np = y_norm + good_broydenness * s_norm
+        if (t_norm_np < 0).any():
             # Somethings gone terribly wrong
-            good_broydenness = 0
-            t_norm = y_norm
-        t_norm = 1 / t_norm**0.5
-        self.world.broadcast(t_norm, 0)
+            good_broydenness = 0.0
+            t_norm_np = y_norm
+        t_norm_np = 1.0 / t_norm_np**0.5
+        self.world.broadcast(t_norm_np, 0)
 
+        t_norm = t_norm_np if self.xp is np else self.xp.asarray(t_norm_np)
         y_hsX.matrix.data *= t_norm[:, None]
         s_hsX.matrix.data *= t_norm[:, None]
-        my_hsX.matrix.data *= t_norm[:, None]
-        t_hsX = y_hsX.copy()
-        t_hsX.data += good_broydenness * s_hsX.data
 
         # Step 6: Calculate the mixing weights
-        A_hh = t_hsX.matrix_elements(my_hsX).data
-        B_hh = t_hsX.matrix_elements(s_hsX).data
+        A_hh = (t_norm_np[:, None] * (
+            Ay_hh + good_broydenness * As_hh)) * t_norm_np[None, :]
+        Ys_hh = as_np(y_hsX.matrix_elements(s_hsX).data)
+        S_hh = s_hsX.matrix_elements(s_hsX)
+        S_hh.tril2full()
+        Ss_hh = as_np(S_hh.data)
+        B_hh = Ys_hh + good_broydenness * Ss_hh
 
-        A_diag = self.xp.mean(self.xp.diag(A_hh))
-        B_diag = self.xp.mean(self.xp.diag(B_hh))
+        A_diag = np.mean(np.diag(A_hh))
+        B_diag = np.mean(np.diag(B_hh))
 
-        S, V, D = self.xp.linalg.svd(B_hh)
+        S, V, D = np.linalg.svd(B_hh)
         V /= V**2 + B_diag**2 * self.reg**2  # Regulalize
         V *= (1 + self.reg**2)               # Renormalize
-        B_hh = D.T @ self.xp.diag(V) @ S.T
+        B_hh = D.T @ np.diag(V) @ S.T
 
-        S, V, D = self.xp.linalg.svd(A_hh)
+        S, V, D = np.linalg.svd(A_hh)
         V /= (V**2 + A_diag**2 * self.reg**2)  # Regularize
         V *= (1 + self.reg**2)               # Renormalize
-        A_hh = D.T @ self.xp.diag(V) @ S.T
+        A_hh = D.T @ np.diag(V) @ S.T
 
-        MRc_sX = self.MRc_hsX[-1]
-        MRc_1sX = MRc_sX.new(data=MRc_sX.data[None], dims=(1,) + MRc_sX.dims)
-        BR_h = t_hsX.matrix_elements(MRc_1sX).data[:, 0]
+        BR_h = t_norm_np * (yR_h + good_broydenness * sR_h)
         alpha_h = A_hh @ BR_h
         self.world.broadcast(alpha_h, 0)
 
@@ -191,25 +196,31 @@ class MSR1Mixer(BaseMixer):
         tmp_1sX = self.uk_1sX.copy()
         tmp_1sX.data -= Rc_last_sX.data
         tmp_1sX.data *= -1
-        A1 = self.uk_1sX.norm2().sum()
-        B1 = tmp_1sX.norm2().sum()
-        A1 = A1 if self.xp is np else A1.get()
-        B1 = B1 if self.xp is np else B1.get()
+        A1 = float(as_np(self.uk_1sX.norm2().sum()))
+        B1 = float(as_np(tmp_1sX.norm2().sum()))
 
-        A2_i = t_hsX.matrix_elements(self.uk_1sX).data[:, 0]
-        A2_j = self.uk_1sX.matrix_elements(y_hsX).data[0, :]
-        A2 = A2_j @ B_hh @ A2_i
-        A2 = A2 if self.xp is np else A2.get()
+        A2_j = as_np(self.uk_1sX.matrix_elements(y_hsX).data[0, :])
+        uk_s = as_np(self.uk_1sX.matrix_elements(s_hsX).data[0, :])
+        A2_i = A2_j + good_broydenness * uk_s
+        A2 = float(A2_j @ B_hh @ A2_i)
 
-        B2_i = t_hsX.matrix_elements(self.pk_1sX).data[:, 0]
-        B2_j = tmp_1sX.matrix_elements(y_hsX).data[0, :]
-        B2 = B2_j @ B_hh @ B2_i
-        B2 = B2 if self.xp is np else B2.get()
+        B2_i = (as_np(y_hsX.matrix_elements(self.pk_1sX).data[:, 0]) +
+                good_broydenness *
+                as_np(s_hsX.matrix_elements(self.pk_1sX).data[:, 0]))
+        B2_j = as_np(tmp_1sX.matrix_elements(y_hsX).data[0, :])
+        B2 = float(B2_j @ B_hh @ B2_i)
 
         trig_fact = self.A_lims[-1] * 2 / np.pi
-        A_target = np.arctan(np.abs(A1 / (A2 * trig_fact))) * trig_fact
+        A2_denom = A2 * trig_fact
+        if abs(A2_denom) > 1e-30:
+            A_target = np.arctan(np.abs(A1 / A2_denom)) * trig_fact
+        else:
+            A_target = self.A_lims[1] if A1 > 0 else self.A_lims[0]
         if nold > 2:
-            B_target = np.abs(B1 / B2) + self.B_boost
+            if abs(B2) > 1e-30:
+                B_target = np.abs(B1 / B2) + self.B_boost
+            else:
+                B_target = self.B_lims[1] if B1 > 0 else self.B
             A_ratio = np.sqrt(A_target * self.A) / self.A
             self.A *= np.clip(
                 A_ratio, self.A_rate_ratio[0],
@@ -240,7 +251,8 @@ class MSR1Mixer(BaseMixer):
         # Step 8: Trust region control
         tmp_1sX.data[:] = self.uk_1sX.data * A
         tmp_1sX.data += self.pk_1sX.data * B
-        trust_radius = self.trust_scale * tmp_1sX.norm2().sum()**0.5
+        trust_radius = (self.trust_scale *
+                        float(as_np(tmp_1sX.norm2().sum()))**0.5)
         if self.trust_radius is None:
             self.trust_radius = trust_radius
         else:
@@ -250,33 +262,34 @@ class MSR1Mixer(BaseMixer):
         self.uk_1sX.data[:] = self.Rc_hsX[-1].data
 
         for h, alpha in enumerate(alpha_h):
-            self.pk_1sX.data[:] += alpha * s_hsX[h].data
-            self.uk_1sX.data[:] -= alpha * y_hsX[h].data
+            a_val = float(alpha)
+            self.pk_1sX.data[:] += a_val * s_hsX[h].data
+            self.uk_1sX.data[:] -= a_val * y_hsX[h].data
 
-        predicted_radius = B * self.pk_1sX.norm2().sum()**0.5
+        predicted_radius = B * float(as_np(self.pk_1sX.norm2().sum()))**0.5
         if predicted_radius > self.trust_radius:
             beta_h, scale_factor = self.apply_trust_radius(
-                B, nold, predicted_radius, alpha_h, s_hsX, A_hh, BR_h)
+                B, nold, predicted_radius, alpha_h, s_hsX, A_hh, BR_h,
+                s_hh=Ss_hh)
             A *= scale_factor
         else:
             scale_factor = 1
             beta_h = alpha_h.copy()
 
         # Rank 0 decides:
-        B = self.xp.asarray([B])
-        self.world.broadcast(B, 0)
-        B = B[0]
+        ba_arr = np.array([float(B), float(A)], dtype=float)
+        self.world.broadcast(ba_arr, 0)
+        B = float(ba_arr[0])
+        A = float(ba_arr[1])
         self.world.broadcast(beta_h, 0)
-        A = self.xp.asarray([A])
-        self.world.broadcast(A, 0)
-        A = A[0]
 
         self.pk_1sX.data[:] = 0
         self.uk_1sX.data[:] = self.Rc_hsX[-1].data
 
         for h, beta in enumerate(beta_h):
-            self.pk_1sX.data[:] += beta * s_hsX[h].data
-            self.uk_1sX.data[:] -= beta * y_hsX[h].data
+            b_val = float(beta)
+            self.pk_1sX.data[:] += b_val * s_hsX[h].data
+            self.uk_1sX.data[:] -= b_val * y_hsX[h].data
 
         # Step 9: Finally mix the densities
         nt_sX.data[:] = self.nt_hsX[-1][0].data
@@ -284,15 +297,16 @@ class MSR1Mixer(BaseMixer):
         D_asii.data[:] = self.nt_hsX[-1][1]
         D_asii.data[:] += self.R_hsX[-1][1] * A
 
-        beta_h *= t_norm
+        beta_h *= t_norm_np
 
         for h, beta in enumerate(beta_h):
-            nt_sX.data += B * beta * (
+            b_val = float(beta)
+            nt_sX.data += B * b_val * (
                 self.nt_hsX[h][0].data - self.nt_hsX[-1][0].data)
-            D_asii.data += B * beta * (self.nt_hsX[h][1] - self.nt_hsX[-1][1])
-            nt_sX.data += A * beta * (
+            D_asii.data += B * b_val * (self.nt_hsX[h][1] - self.nt_hsX[-1][1])
+            nt_sX.data += A * b_val * (
                 self.R_hsX[h][0].data - self.R_hsX[-1][0].data)
-            D_asii.data += A * beta * (self.R_hsX[h][1] - self.R_hsX[-1][1])
+            D_asii.data += A * b_val * (self.R_hsX[h][1] - self.R_hsX[-1][1])
 
         # Step 10: Update density history
         if increased_error > self.hard_lim:
@@ -314,23 +328,28 @@ class MSR1Mixer(BaseMixer):
                            alpha_h: ArrayND,
                            s_hsX: XArray,
                            A_hh: ArrayND,
-                           BR_h: ArrayND):
-        S_hh = s_hsX.matrix_elements(s_hsX)
-        S_hh.tril2full()
-        s_hh = S_hh.data
+                           BR_h: ArrayND,
+                           s_hh: ArrayND | None = None):
+        if s_hh is None:
+            S_hh = s_hsX.matrix_elements(s_hsX)
+            S_hh.tril2full()
+            s_hh = as_np(S_hh.data).copy()
+        else:
+            s_hh = as_np(s_hh).copy()
         s_hh *= B**2
 
-        A_hh = self.xp.linalg.inv(A_hh)
+        alpha_h = as_np(alpha_h)
+        BR_h = as_np(BR_h)
+        A_hh = np.linalg.inv(as_np(A_hh))
+        eye_h = np.eye(nold - 1)
 
         assert self.trust_radius is not None
         self.trust_radius = max(self.trust_radius,
                                 predicted_radius * 0.5)
 
         def errfct(lamb):
-            beta_h = self.xp.linalg.solve(
-                A_hh + lamb * self.xp.eye(nold - 1), BR_h)
-            rtnval = (beta_h @ s_hh @ beta_h) - self.trust_radius**2
-            return rtnval if self.xp is np else rtnval.get()
+            beta_h = np.linalg.solve(A_hh + lamb * eye_h, BR_h)
+            return float((beta_h @ s_hh @ beta_h) - self.trust_radius**2)
 
         if errfct(self.reg) < 0:
             # We are within the trust radius
@@ -350,8 +369,7 @@ class MSR1Mixer(BaseMixer):
             except ValueError:
                 low_lim = upp_lim
 
-        beta_h = self.xp.linalg.solve(
-            A_hh + root * self.xp.eye(nold - 1), BR_h)
+        beta_h = np.linalg.solve(A_hh + root * eye_h, BR_h)
         scale_factor = self.trust_radius / predicted_radius
         return beta_h, scale_factor
 
@@ -362,20 +380,22 @@ class MSR1Mixer(BaseMixer):
             # Multi-secant bad Broyden
             return 0
 
-        Ay_norm = self.xp.linalg.norm(Ay_hh, ord='fro')
-        As_norm = self.xp.linalg.norm(As_hh, ord='fro')
+        Ay_hh = as_np(Ay_hh)
+        As_hh = as_np(As_hh)
+        Ay_norm = np.linalg.norm(Ay_hh, ord='fro')
+        As_norm = np.linalg.norm(As_hh, ord='fro')
         max_gb = max(Ay_norm / As_norm, 0)
 
-        y_norm = self.xp.diag(Ay_hh)
-        s_norm = self.xp.diag(As_hh)
+        y_norm = np.diag(Ay_hh)
+        s_norm = np.diag(As_hh)
         fracs_i = y_norm / s_norm
         if (fracs_i <= 0).any():
             # Handle negative values in fracs_i
             # Set max_gb to a safe value
             max_gb = min(max_gb,
-                         self.xp.min(-fracs_i[fracs_i <= 0]))
+                         np.min(-fracs_i[fracs_i <= 0]))
 
-        good_broydenness = self.xp.asarray(0.5 * max_gb)
+        good_broydenness = 0.5 * max_gb
         for iter in range(2, 12):
             norm_vec = 1 / (y_norm + s_norm *
                             good_broydenness)**0.5
@@ -383,21 +403,21 @@ class MSR1Mixer(BaseMixer):
             A_hh *= norm_vec[None, :]
             A_hh *= norm_vec[:, None]
             try:
-                eigs = eigvals(A_hh)
+                eigs = np.linalg.eigvals(A_hh)
             except np.linalg.LinAlgError:
                 good_broydenness -= 2**(-iter) * max_gb
                 continue
-            min_real = self.xp.min(eigs.real)
-            max_imag = self.xp.max(self.xp.abs(eigs.imag))
+            min_real = np.min(eigs.real)
+            max_imag = np.max(np.abs(eigs.imag))
             if min_real > max_imag:
                 good_broydenness += 2**(-iter) * max_gb
             else:
                 good_broydenness -= 2**(-iter) * max_gb
         good_broydenness -= 2**(-iter) * max_gb
         good_broydenness *= self.gb_scale
-        gb = self.xp.asarray([good_broydenness])
+        gb = np.array([float(good_broydenness)], dtype=float)
         self.world.broadcast(gb, 0)
-        return gb[0]
+        return float(gb[0])
 
     def pratt_step(self, nt_sX: XArray, D_asii: AtomArrays,
                    density: Density) -> float:

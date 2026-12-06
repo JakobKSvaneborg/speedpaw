@@ -88,14 +88,18 @@ class NLOData:
                     else:
                         for ii, arr in enumerate(arr_list):
                             data_k = np.array(arr[s1, kk], dtype=complex)
+                            seq = (s1 * nk + kk) // size
                             comm.send(
-                                data_k, kk % size, tag=ii * nk + kk)
+                                data_k, kk % size,
+                                tag=(seq % 8192) * 4 + ii)
                 else:
                     if kk % size == rank:
                         dataset = []
                         for ii, cshape in enumerate(arr_shape):
                             data_k = np.empty(cshape[2:], dtype=complex)
-                            comm.receive(data_k, 0, tag=ii * nk + kk)
+                            seq = (s1 * nk + kk) // size
+                            comm.receive(
+                                data_k, 0, tag=(seq % 8192) * 4 + ii)
                             dataset.append(data_k)
                         k_info[s1 * nk + kk] = dataset
 

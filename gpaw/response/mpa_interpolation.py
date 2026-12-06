@@ -16,49 +16,63 @@ from typing import no_type_check
 import numpy as np
 from numpy.linalg import eigvals
 
+from gpaw.cgpaw import evaluate_mpa_poly
 from gpaw.typing import Array1D, Array2D, Array3D
 
 
 def fit_residue(
     npr_GG: Array2D, omega_w: Array1D, X_wGG: Array3D, E_pGG: Array3D
 ) -> Array3D:
-    npols = len(E_pGG)
+    npols, nG1, nG2 = E_pGG.shape
     nw = len(omega_w)
-    A_GGwp = np.zeros((*E_pGG.shape[1:], nw, npols), dtype=np.complex128)
-    b_GGw = np.zeros((*E_pGG.shape[1:], nw), dtype=np.complex128)
-    for w in range(nw):
-        A_GGwp[:, :, w, :] = (
-            2 * E_pGG / (omega_w[w]**2 - E_pGG**2)).transpose((1, 2, 0))
-        b_GGw[:, :, w] = X_wGG[w, :, :]
+    ntot = nG1 * nG2
+    if ntot == 0 or npols == 0:
+        return np.zeros((npols, nG1, nG2), dtype=np.complex128)
 
-    for p in range(npols):
-        for w in range(A_GGwp.shape[2]):
-            A_GGwp[:, :, w, p][p >= npr_GG] = 0.0
+    w2_w = omega_w**2
+    E_flat = np.ascontiguousarray(
+        E_pGG.reshape((npols, ntot)).T, dtype=np.complex128)
+    npr_flat = np.asarray(npr_GG).reshape(ntot)
+    b_flat = np.ascontiguousarray(
+        X_wGG.reshape((nw, ntot)).T, dtype=np.complex128)
+    R_flat = np.empty((ntot, npols), dtype=np.complex128)
 
-    temp_GGp = np.einsum('GHwp,GHw->GHp',
-                         A_GGwp.conj(), b_GGw)
-    XTX_GGpp = np.einsum('GHwp,GHwo->GHpo',
-                         A_GGwp.conj(), A_GGwp)
+    # Bound A_sub (chunk, nw, npols) + XTX_sub (chunk, npols, npols) <= 16 MiB
+    bytes_per_pair = max(1, (nw * npols + npols * npols) * 16)
+    chunk = max(1, min(ntot, (16 * 1024 * 1024) // bytes_per_pair))
+    p_idx = np.arange(npols)
 
-    if XTX_GGpp.shape[2] == 1:
-        # 1D matrix, invert the number
-        XTX_GGpp = 1 / XTX_GGpp
-        R_GGp = np.einsum('GHpo,GHo->GHp',
-                          XTX_GGpp, temp_GGp)
-    else:
-        try:
-            # Note: Numpy 2.0 changed the broadcasting rules of
-            # `solve()`;
-            # temporarily pad the array shape with an extra dimension to
-            # emulate the old behavior
-            R_GGp = np.linalg.solve(
-                XTX_GGpp, temp_GGp.reshape(temp_GGp.shape + (1,)))[..., 0]
-        except np.linalg.LinAlgError:
-            XTX_GGpp = np.linalg.pinv(XTX_GGpp)
-            R_GGp = np.einsum('GHpo,GHo->GHp',
-                              XTX_GGpp, temp_GGp)
+    for i0 in range(0, ntot, chunk):
+        i1 = min(ntot, i0 + chunk)
+        E_sub = E_flat[i0:i1]
+        E2_sub = E_sub**2
+        A_sub = (2.0 * E_sub[:, np.newaxis, :]
+                 / (w2_w[np.newaxis, :, np.newaxis]
+                    - E2_sub[:, np.newaxis, :]))
+        inactive_sub = p_idx[np.newaxis, :] >= npr_flat[i0:i1, np.newaxis]
+        A_sub.swapaxes(1, 2)[inactive_sub] = 0.0
 
-    return R_GGp.transpose((2, 0, 1))
+        A_H = A_sub.conj().swapaxes(-1, -2)
+        temp_sub = np.matmul(A_H, b_flat[i0:i1, :, np.newaxis])[..., 0]
+        XTX_sub = np.matmul(A_H, A_sub)
+
+        if npols == 1:
+            R_sub = temp_sub / np.where(inactive_sub, 1.0, XTX_sub[..., 0])
+            R_sub[inactive_sub] = 0.0
+        else:
+            XTX_sub[:, p_idx, p_idx] = np.where(
+                inactive_sub, 1.0, XTX_sub[:, p_idx, p_idx])
+            temp_sub[inactive_sub] = 0.0
+            try:
+                R_sub = np.linalg.solve(
+                    XTX_sub, temp_sub[..., np.newaxis])[..., 0]
+            except np.linalg.LinAlgError:
+                XTX_pinv = np.linalg.pinv(XTX_sub)
+                R_sub = np.matmul(
+                    XTX_pinv, temp_sub[..., np.newaxis])[..., 0]
+        R_flat[i0:i1] = R_sub
+
+    return np.ascontiguousarray(R_flat.T.reshape((npols, nG1, nG2)))
 
 
 class Solver:
@@ -166,7 +180,8 @@ def mpa_cond_vectorized(
     E_GGp.sort(axis=2)  # Sort according to real part
 
     for i in range(npols):
-        out_poles_GG = E_GGp[:, :, i].real > wmax
+        out_poles_GG = ((E_GGp[:, :, i].real > wmax) |
+                        ~np.isfinite(E_GGp[:, :, i]))
         E_GGp[out_poles_GG, i] = 2 * wmax - 0.01j
         for j in range(i + 1, npols):
             diff = E_GGp[:, :, j].real - E_GGp[:, :, i].real
@@ -193,39 +208,96 @@ def mpa_cond_vectorized(
 def pade_solve(X_wGG: Array3D, z_w: Array1D) -> tuple[Array3D, Array2D]:
     nw, nG1, nG2 = X_wGG.shape
     npols = nw // 2
+    if nG1 == 0 or nG2 == 0 or npols == 0:
+        return (np.empty((nG1, nG2, npols), dtype=np.complex128),
+                np.zeros((nG1, nG2), dtype=int))
     nm = npols + 1
-    b_GGm = np.zeros((nG1, nG2, nm), dtype=np.complex128)
-    b_GGm[..., 0] = 1.0
-    bm1_GGm = b_GGm
-    c_GGw = X_wGG.transpose((1, 2, 0)).copy()
+    ntot = nG1 * nG2
+    X_flat = np.ascontiguousarray(
+        X_wGG.reshape((nw, ntot)).T, dtype=np.complex128)
+    b_flat = np.empty((ntot, nm), dtype=np.complex128)
 
-    for i in range(1, 2 * npols):
-        cm1_GGw = np.copy(c_GGw)
-        bm2_GGm = np.copy(bm1_GGm)
-        bm1_GGm = np.copy(b_GGm)
+    bytes_per = max(1, (nw + 3 * nm) * 16)
+    chunk = max(1, min(ntot, (32 * 1024 * 1024) // bytes_per))
+    c_buf = np.empty((chunk, nw), dtype=np.complex128)
+    b0_buf = np.empty((chunk, nm), dtype=np.complex128)
+    b1_buf = np.empty((chunk, nm), dtype=np.complex128)
+    b2_buf = np.empty((chunk, nm), dtype=np.complex128)
 
-        current_z = z_w[i - 1]
+    for p0 in range(0, ntot, chunk):
+        p1 = min(p0 + chunk, ntot)
+        m = p1 - p0
+        c_cur = c_buf[:m]
+        c_cur[:] = X_flat[p0:p1]
+        b0 = b0_buf[:m]
+        b1 = b1_buf[:m]
+        b2 = b2_buf[:m]
+        b0.fill(0.0)
+        b0[:, 0] = 1.0
+        b1.fill(0.0)
+        b1[:, 0] = 1.0
 
-        c_GGw[..., i:] = (
-            (cm1_GGw[..., i - 1, np.newaxis] - cm1_GGw[..., i:]) /
-            ((z_w[i:] - current_z) * cm1_GGw[..., i:]))
+        for i in range(1, 2 * npols):
+            current_z = z_w[i - 1]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                c_cur[:, i:] = (
+                    (c_cur[:, i - 1:i] - c_cur[:, i:])
+                    / ((z_w[i:] - current_z) * c_cur[:, i:]))
 
-        b_GGm -= current_z * c_GGw[..., i, np.newaxis] * bm2_GGm
-        bm2_GGm[..., 1:] = c_GGw[..., i, np.newaxis] * bm2_GGm[..., :-1]
-        b_GGm[..., 1:] += bm2_GGm[..., 1:]
+            c_i = c_cur[:, i:i + 1]
+            b2[:] = b0
+            b2 -= current_z * c_i * b1
+            b2[:, 1:] += c_i * b1[:, :-1]
+            b0, b1, b2 = b2, b0, b1
 
-    companion_GGpp = np.zeros((nG1, nG2, npols, npols),
-                              dtype=np.complex128)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            b0 /= b0[:, -1:]
+        b_flat[p0:p1] = b0
 
-    # Create a poly companion matrix in vectorized form
-    # Equal to following serial code
-    # for i in range(nG):
-    #     for j in range(nG):
-    #         companion_GGpp[i, j] = poly.polycompanion(b_GGm[i, j])
-    b_GGm /= b_GGm[:, :, -1][..., None]
-    companion_GGpp.reshape((nG1, nG2, -1))[:, :, npols::npols + 1] = 1
-    companion_GGpp[:, :, :, -1] = -b_GGm[:, :, :npols]
+    b_GGm = b_flat.reshape((nG1, nG2, nm))
 
-    E_GGp = eigvals(companion_GGpp)
+    def _companion_eigvals(b_sub):
+        n_sub = len(b_sub)
+        if n_sub == 0:
+            return np.empty((0, npols), dtype=np.complex128)
+        out = np.full((n_sub, npols), np.nan + 0j, dtype=np.complex128)
+        finite = np.all(np.isfinite(b_sub), axis=1)
+        idx = np.flatnonzero(finite)
+        if len(idx) == 0:
+            return out
+        b_fin = b_sub[idx]
+        n_fin = len(b_fin)
+        bytes_per = max(1, npols * npols * 16)
+        chunk = max(1, (64 * 1024 * 1024) // bytes_per)
+        if n_fin <= chunk:
+            companion = np.zeros((n_fin, npols, npols), dtype=np.complex128)
+            companion.reshape((n_fin, -1))[:, npols::npols + 1] = 1.0
+            companion[:, :, -1] = -b_fin[:, :npols]
+            out[idx] = eigvals(companion)
+            return out
+        for i0 in range(0, n_fin, chunk):
+            i1 = min(n_fin, i0 + chunk)
+            m = i1 - i0
+            companion = np.zeros((m, npols, npols), dtype=np.complex128)
+            companion.reshape((m, -1))[:, npols::npols + 1] = 1.0
+            companion[:, :, -1] = -b_fin[i0:i1, :npols]
+            out[idx[i0:i1]] = eigvals(companion)
+        return out
+
+    if 1 <= npols <= 16 and nG1 > 0 and nG2 > 0:
+        try:
+            E_GGp = np.empty((nG1, nG2, npols), dtype=np.complex128)
+            fallback_GG = np.empty((nG1, nG2), dtype=np.uint8)
+            evaluate_mpa_poly(np.ascontiguousarray(b_GGm), E_GGp, fallback_GG)
+            if np.any(fallback_GG):
+                mask = fallback_GG.astype(bool)
+                E_GGp[mask] = _companion_eigvals(b_GGm[mask])
+        except (NotImplementedError, TypeError):
+            E_GGp = _companion_eigvals(
+                b_GGm.reshape((-1, nm))).reshape((nG1, nG2, npols))
+    else:
+        E_GGp = _companion_eigvals(
+            b_GGm.reshape((-1, nm))).reshape((nG1, nG2, npols))
+
     E_GGp, npr_GG = mpa_cond_vectorized(npols=npols, z_w=z_w, E_GGp=E_GGp)
     return E_GGp, npr_GG

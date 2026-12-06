@@ -17,26 +17,38 @@ from gpaw.new.eigensolver import Eigensolver, calculate_weights
 from gpaw.new.energies import DFTEnergies
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.new.ibzwfs import IBZWaveFunctions
+from gpaw.new.pw.hamiltonian import PWHamiltonian, SpinorPWHamiltonian
 from gpaw.new.pw.hybrids import PWHybridHamiltonian
 from gpaw.utilities import as_real_dtype
-from gpaw.utilities.blas import axpy
+from gpaw.utilities.blas import axpy, which_axpy
 
 
 def slparams(nbands: int,
              comm: MPIComm,
-             limit: int = 1000) -> tuple[MPIComm, int, int, int]:
+             limit: int = 400) -> tuple[MPIComm, int, int, int]:
     """Decide on scalapack parameters."""
-    if nbands < limit:
+    if nbands < limit or comm.size <= 1:
         return serial_comm, 1, 1, 0
     # How much of comm should we use?
     # At least 30,000 numbers per core, approximately:
-    ncores = nbands**2 / 30_000
-    # We also want ncores to factor into a product of two integers:
-    ncores = int(floor(ncores**0.5) * ceil(ncores**0.5))
-    if ncores < comm.size:
-        pass  # comm = comm.new_communicator(range(ncores))
-    else:
+    ncores_est = nbands**2 / 30_000
+    comm_root = int(comm.size**0.5)
+    # Prefer a square BLACS grid so LibElpa (rows == columns and
+    # rows * columns == comm.size) can activate when possible:
+    if (comm_root * comm_root == comm.size and
+            nbands >= 2 * comm_root and
+            comm.size <= 4 * max(4.0, ncores_est)):
         ncores = comm.size
+    elif ncores_est >= comm.size:
+        ncores = comm.size
+    else:
+        root = max(2, int(round(ncores_est**0.5)))
+        sq = root * root
+        if sq <= comm.size:
+            ncores = sq
+        else:
+            ncores = int(floor(ncores_est**0.5) * ceil(ncores_est**0.5))
+            ncores = min(comm.size, max(1, ncores))
     return (comm, *suggest_blocking(nbands, ncores))
 
 
@@ -150,12 +162,20 @@ class PWFDEigensolver(Eigensolver):
         dS_aii = wfs.setups.get_overlap_corrections(wfs.P_ani.layout.atomdist,
                                                     wfs.xp)
 
-        ibzwfs.orthonormalize()
+        if (not hamiltonian.band_local or
+                type(hamiltonian).update_wave_functions is not
+                Hamiltonian.update_wave_functions):
+            ibzwfs.orthonormalize()
         # ibzwfs = kpad(ibzwfs)
         hamiltonian.update_wave_functions(ibzwfs)
 
+        vt_sR = potential.vt_sR
+        if (isinstance(hamiltonian, (PWHamiltonian, SpinorPWHamiltonian)) and
+                vt_sR.desc.comm.size > 1):
+            vt_sR = vt_sR.gather(broadcast=True)
+
         apply = partial(hamiltonian.apply,
-                        potential.vt_sR,
+                        vt_sR,
                         potential.dedtaut_sR,
                         ibzwfs, density.D_asii)  # used by hybrids
 
@@ -183,9 +203,12 @@ class PWFDEigensolver(Eigensolver):
             if eig_error < temp_eig_error:
                 eig_error = temp_eig_error
 
-        wfs_error = ibzwfs.kpt_band_comm.sum_scalar(
-            float(wfs_error)) * ibzwfs.spin_degeneracy
-        eig_error = ibzwfs.kpt_band_comm.max_scalar(eig_error)
+        if ibzwfs.kpt_band_comm.size > 1:
+            wfs_error = ibzwfs.kpt_band_comm.sum_scalar(
+                float(wfs_error)) * ibzwfs.spin_degeneracy
+            eig_error = ibzwfs.kpt_band_comm.max_scalar(eig_error)
+        else:
+            wfs_error = float(wfs_error) * ibzwfs.spin_degeneracy
 
         return eig_error, wfs_error, energies
 
@@ -222,8 +245,21 @@ def calculate_residuals(psit_nX,
     """
     xp = residual_nX.xp
     if xp is np:
-        for r, e, p in zips(residual_nX.data, eig_n, psit_nX.data):
-            axpy(-e, p, r)
+        r_data = residual_nX.data
+        p_data = psit_nX.data
+        nb = len(eig_n)
+        if (nb > 0 and r_data.size > 0 and
+                r_data.flags.c_contiguous and p_data.flags.c_contiguous and
+                r_data.dtype == p_data.dtype and
+                r_data.dtype.type in which_axpy):
+            axpy_fn = which_axpy[r_data.dtype.type]
+            r2d = r_data.reshape(nb, -1)
+            p2d = p_data.reshape(nb, -1)
+            for idx in range(nb):
+                axpy_fn(p2d[idx], r2d[idx], a=-float(eig_n[idx]))
+        else:
+            for r, e, p in zips(r_data, eig_n, p_data):
+                axpy(-e, p, r)
     else:
         eig_n = xp.asarray(eig_n, dtype=as_real_dtype(residual_nX.data.dtype))
         calculate_residuals_gpu(residual_nX.data, eig_n, psit_nX.data)
@@ -231,7 +267,7 @@ def calculate_residuals(psit_nX,
     dH(P_ani, P1_ani)
     P_ani.block_diag_multiply(dS_aii, out_ani=P2_ani)
 
-    P2_ani.matrix.data *= eig_n[:, np.newaxis]
-
-    P1_ani.data -= P2_ani.data
+    if P2_ani.data.size > 0:
+        P2_ani.matrix.data *= eig_n[:, np.newaxis]
+        P1_ani.data -= P2_ani.data
     pt_aiX.add_to(residual_nX, P1_ani)

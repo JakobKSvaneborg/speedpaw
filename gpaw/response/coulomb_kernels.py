@@ -1,6 +1,7 @@
 """This module defines Coulomb and XC kernels for the response model.
 """
 import warnings
+from functools import lru_cache
 
 import numpy as np
 from ase.dft import monkhorst_pack
@@ -145,12 +146,19 @@ def calculate_2D_truncated_coulomb(qpd, q_v=None, *, pbc_c):
     return v_G.astype(complex)
 
 
-def get_integrated_kernel(qpd, N_c, truncation=None,
-                          reduced=False, tofirstbz=False, *, pbc_c, N):
+@lru_cache(maxsize=64)
+def _get_integrated_kernel_cached(q_key, cell_key, N_key, pbc_key,
+                                  truncation, reduced, tofirstbz, N):
     from scipy.special import j0, j1, k0, k1  # type: ignore
 
-    # ignore type hints for the above import
-    B_cv = 2 * np.pi * qpd.gd.icell_cv
+    q_c = np.array(q_key, dtype=float)
+    cell_cv = np.array(cell_key, dtype=float).reshape((3, 3))
+    icell_cv = np.linalg.inv(cell_cv).T
+    volume = abs(float(np.linalg.det(cell_cv)))
+    N_c = np.array(N_key, dtype=int)
+    pbc_c = np.array(pbc_key, dtype=bool)
+
+    B_cv = 2 * np.pi * icell_cv
     Nf_c = np.array([N, N, N])
     if reduced:
         # Only integrate periodic directions if truncation is used
@@ -161,16 +169,16 @@ def get_integrated_kernel(qpd, N_c, truncation=None,
     if tofirstbz:
         # We make a 1st BZ shaped integration volume, by reducing the full
         # Monkhorts-Pack grid to the 1st BZ.
-        q_qc = to1bz(q_qc, qpd.gd.cell_cv)
+        q_qc = to1bz(q_qc, cell_cv)
 
     q_qc /= N_c
-    q_qc += qpd.q_c
+    q_qc += q_c
 
     if tofirstbz:
         # Because we added the q_c q-point vector, the integration volume is
         # no longer strictly inside the 1st BZ of the full cell. Thus, we
         # reduce it again.
-        q_qc = to1bz(q_qc, qpd.gd.cell_cv)
+        q_qc = to1bz(q_qc, cell_cv)
 
     q_qv = np.dot(q_qc, B_cv)
 
@@ -186,7 +194,7 @@ def get_integrated_kernel(qpd, N_c, truncation=None,
         assert len(Np_c) == 2
 
         # Truncation length is half of cell vector in non-periodic direction
-        R = qpd.gd.cell_cv[Nn_c[0], Nn_c[0]] / 2.
+        R = cell_cv[Nn_c[0], Nn_c[0]] / 2.
 
         qp_q = ((q_qv[:, Np_c[0]])**2 + (q_qv[:, Np_c[1]]**2))**0.5
         qn_q = q_qv[:, Nn_c[0]]
@@ -197,7 +205,7 @@ def get_integrated_kernel(qpd, N_c, truncation=None,
     elif truncation == '1D':
         assert len(Np_c) == 1
         # The radius is determined from area of non-periodic part of cell
-        Acell_cv = qpd.gd.cell_cv[Nn_c, :][:, Nn_c]
+        Acell_cv = cell_cv[Nn_c, :][:, Nn_c]
         R = abs(np.linalg.det(Acell_cv) / np.pi)**0.5
 
         qnR_q = (q_qv[:, Nn_c[0]]**2 + q_qv[:, Nn_c[1]]**2)**0.5 * R
@@ -207,12 +215,24 @@ def get_integrated_kernel(qpd, N_c, truncation=None,
                 - qpR_q * j0(qnR_q) * k1(qpR_q))
     elif truncation == '0D':
         assert len(Np_c) == 0
-        R = (3 * qpd.gd.volume / (4 * np.pi))**(1. / 3.)
+        R = (3 * volume / (4 * np.pi))**(1. / 3.)
         q2_q = (q_qv**2).sum(axis=1)
         V_q = 4 * np.pi / q2_q
         V_q *= 1.0 - np.cos(q2_q**0.5 * R)
 
-    return np.sum(V_q) / len(V_q), np.sum(V_q**0.5) / len(V_q)
+    return float(np.sum(V_q) / len(V_q)), float(np.sum(V_q**0.5) / len(V_q))
+
+
+def get_integrated_kernel(qpd, N_c, truncation=None,
+                          reduced=False, tofirstbz=False, *, pbc_c, N):
+    q_key = tuple(np.round(np.asarray(qpd.q_c, dtype=float), 14))
+    cell_key = tuple(
+        np.round(np.asarray(qpd.gd.cell_cv, dtype=float).ravel(), 14))
+    N_key = tuple(int(x) for x in N_c)
+    pbc_key = tuple(bool(x) for x in pbc_c)
+    return _get_integrated_kernel_cached(
+        q_key, cell_key, N_key, pbc_key,
+        truncation, bool(reduced), bool(tofirstbz), int(N))
 
 
 def feature_removed():

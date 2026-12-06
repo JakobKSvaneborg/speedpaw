@@ -12,17 +12,19 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <cassert>
+#include <cstddef>
+#include <vector>
 
 #ifndef GPU_USE_COMPLEX
 
 #define INLINE inline
-static INLINE void* gpaw_malloc(int n)
+static INLINE void* gpaw_malloc(size_t n)
 {
     void *p = malloc(n);
     assert(p != NULL);
     return p;
 }
-#define GPAW_MALLOC(T, n) (T*)(gpaw_malloc((n) * sizeof(T)))
+#define GPAW_MALLOC(T, n) (T*)(gpaw_malloc((size_t)(n) * sizeof(T)))
 
 #define BLOCK_Y 16
 
@@ -41,7 +43,7 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
     int B = blockIdx.x * blockDim.y + threadIdx.y;
     if (B >= nB_gpu)
         return;
-    int x = blockIdx.y;
+    ptrdiff_t x = blockIdx.y;
 
     int nii, Gb, Ga, nG;
     LFVolume_gpu* v;
@@ -54,10 +56,10 @@ __global__ void Zgpu(add_kernel)(Tgpu *a_G, const Tgpu *c_M, int *G_B1,
     Ga = G_B1[B];
     Gb = G_B2[B];
     nG = Gb - Ga;
-    a_G += Ga + na_G * x;
-    c_M += nM * x;
-    Tgpu av = MAKED(0);
-    if (G < nG) {
+    a_G += (ptrdiff_t)Ga + (ptrdiff_t)na_G * x;
+    c_M += (ptrdiff_t)nM * x;
+    for (int G = threadIdx.x; G < nG; G += blockDim.x) {
+        Tgpu av = MAKED(0);
         for (int i=0; i < nii; i++) {
             Tgpu avv;
             v = volume_i[B + i * nB_gpu];
@@ -119,12 +121,12 @@ void *transp(void *matrix, int rows, int cols, size_t item_size)
     char *cursor;
     char carry[ALIGNMENT];
     size_t block_size, remaining_size;
-    int nadir, lag, orbit, ents;
+    size_t nadir, lag, orbit, ents;
 
     if (rows == 1 || cols == 1)
         return matrix;
 
-    ents = rows * cols;
+    ents = (size_t)rows * (size_t)cols;
     cursor = (char *) matrix;
     remaining_size = item_size;
     while ((block_size = ALIGNMENT < remaining_size ? ALIGNMENT
@@ -167,7 +169,7 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
     PyArrayObject* phase_kW_obj;
     int use_gpu = 1;
 
-    if (!PyArg_ParseTuple(args, "OOOOdO|iO",
+    if (!PyArg_ParseTuple(args, "OOOOdO|i",
                           &A_Wgm_obj, &M_W_obj, &G_B_obj, &W_B_obj, &dv,
                           &phase_kW_obj, &use_gpu))
         return NULL;
@@ -177,7 +179,7 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
 
     int nimax = self->nimax;
     int max_k = 0;
-    int *GB2s[self->nW];
+    std::vector<int*> GB2s(self->nW, nullptr);
 
     LFVolume_gpu* volume_W_gpu;
     volume_W_gpu = GPAW_MALLOC(LFVolume_gpu, self->nW);
@@ -223,8 +225,8 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
     int Ga = 0;
     int ni = 0;
     LFVolume_gpu **volume_i_gpu = GPAW_MALLOC(LFVolume_gpu*,
-                                              self->nB*nimax);
-    int *A_gm_i_gpu = GPAW_MALLOC(int, self->nB*nimax);
+                                              (size_t)self->nB * nimax);
+    int *A_gm_i_gpu = GPAW_MALLOC(int, (size_t)self->nB * nimax);
     int *ni_gpu = GPAW_MALLOC(int, self->nB);
     int *G_B1_gpu = GPAW_MALLOC(int, self->nB);
     int *G_B2_gpu = GPAW_MALLOC(int, self->nB);
@@ -234,8 +236,8 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
 
     if (self->bloch_boundary_conditions) {
         phase_i_gpu = GPAW_MALLOC(gpuDoubleComplex,
-                                  max_k * self->nB * nimax);
-        phase_i = GPAW_MALLOC(gpuDoubleComplex, max_k * nimax);
+                                  (size_t)max_k * self->nB * nimax);
+        phase_i = GPAW_MALLOC(gpuDoubleComplex, (size_t)max_k * nimax);
     }
 
     int nB_gpu=0;
@@ -328,13 +330,14 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
         v->nGBcum = GB_gpu;
 
         if (self->bloch_boundary_conditions) {
-            gpuDoubleComplex phase_k[max_k];
+            std::vector<gpuDoubleComplex> phase_k(max_k);
             for (int q=0; q < max_k; q++) {
                 phase_k[q].x = creal(self->phase_kW[self->nW*q+W]);
                 phase_k[q].y = cimag(self->phase_kW[self->nW*q+W]);
             }
             gpuMalloc(&(v->phase_k), sizeof(gpuDoubleComplex) * max_k);
-            gpuMemcpy(v->phase_k, phase_k, sizeof(gpuDoubleComplex) * max_k,
+            gpuMemcpy(v->phase_k, phase_k.data(),
+                      sizeof(gpuDoubleComplex) * max_k,
                       gpuMemcpyHostToDevice);
         }
     }
@@ -342,7 +345,7 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
     int WMimax = 0;
     int *WMi_gpu = GPAW_MALLOC(int, self->nW);
     // Initialize this to 0 to avoid -Wmaybe-uninitialized in the complicated loop below
-    int *volume_WMi_gpu = (int*)calloc(self->nW * self->nW, sizeof(int));
+    int *volume_WMi_gpu = (int*)calloc((size_t)self->nW * self->nW, sizeof(int));
     assert(volume_WMi_gpu);
     //int *volume_WMi_gpu = GPAW_MALLOC(int, self->nW * self->nW);
 
@@ -372,7 +375,7 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
             }
         }
     }
-    int *volume_WMi_gpu2 = GPAW_MALLOC(int, WMimax * self->nW);
+    int *volume_WMi_gpu2 = GPAW_MALLOC(int, (size_t)WMimax * self->nW);
     for (int W=0; W < self->Mcount; W++) {
         for (int W2=0; W2 < WMi_gpu[W]; W2++) {
             volume_WMi_gpu2[W * WMimax + W2]
@@ -435,6 +438,7 @@ PyObject * NewLFCObject_gpu(LFCObject *self, PyObject *args)
     free(G_B2_gpu);
     if (self->bloch_boundary_conditions) {
         free(phase_i_gpu);
+        free(phase_i);
     }
     if (PyErr_Occurred())
         return NULL;
@@ -520,7 +524,7 @@ PyObject* add_gpu(LFCObject *lfc, PyObject *args)
         if (!lfc->bloch_boundary_conditions) {
             double* a_G = (double*) a_xG_gpu;
             const double* c_M = (const double*) c_xM_gpu;
-            int blockx = lfc->max_nG;
+            int blockx = MIN(MAX(1, lfc->max_nG), 64);
             int gridx = (lfc->nB_gpu + BLOCK_Y - 1) / BLOCK_Y;
             dim3 dimBlock(blockx, BLOCK_Y);
             dim3 dimGrid(gridx, nx);
@@ -536,7 +540,7 @@ PyObject* add_gpu(LFCObject *lfc, PyObject *args)
             gpuDoubleComplex* a_G = (gpuDoubleComplex*) a_xG_gpu;
             const gpuDoubleComplex* c_M = (const gpuDoubleComplex*) c_xM_gpu;
 
-            int blockx = lfc->max_nG;
+            int blockx = MIN(MAX(1, lfc->max_nG), 64);
             int gridx = (lfc->nB_gpu + BLOCK_Y - 1) / BLOCK_Y;
             dim3 dimBlock(blockx, BLOCK_Y);
             dim3 dimGrid(gridx, nx);
