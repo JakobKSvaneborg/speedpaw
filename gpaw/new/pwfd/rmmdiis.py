@@ -83,10 +83,12 @@ class RMMDIIS(PWFDEigensolver):
         P1_ani = P_ani.layout.empty(blocksize)
         P2_ani = P_ani.layout.empty(blocksize)
 
+        linear_ht = self._is_linear_ht(Ht)
         for iteration in range(self.niter):
             wfs.subspace_diagonalize(Ht, dH,
                                      psit2_nX=residual_nX,
-                                     data_buffer=self.data_buffers[0, 0])
+                                     data_buffer=self.data_buffers[0, 0],
+                                     linear_ht=linear_ht)
             calculate_residuals(wfs.psit_nX, residual_nX, wfs.pt_aiX,
                                 wfs.P_ani, wfs.myeig_n,
                                 dH, dS_aii, work1_ani, work2_ani)

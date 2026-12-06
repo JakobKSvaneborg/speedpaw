@@ -131,7 +131,8 @@ class Davidson(PWFDEigensolver):
             Ht, dH,
             psit2_nX=psit2_nX,
             data_buffer=data_buffer,
-            scalapack_parameters=self.scalapack_parameters)
+            scalapack_parameters=self.scalapack_parameters,
+            linear_ht=self._is_linear_ht(Ht))
         if self.maintain_hp:
             Hpsit_nX.data[:] = psit2_nX.data
 
