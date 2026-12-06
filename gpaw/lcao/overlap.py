@@ -109,6 +109,12 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
             self.lmaxspline = max(oe.lmaxspline for oe in oe_jj.ravel())
         self._G_LLL = gaunt(self.lmaxgaunt)
         slices = []
+        la_list = []
+        lb_list = []
+        m1_list = []
+        m2_list = []
+        sp_off = [0]
+        cspline_flat = []
         Ma1 = 0
         for oe_j in oe_jj:
             Mb1 = 0
@@ -117,9 +123,23 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
                 Ma2 = Ma1 + oe.shape[0]
                 Mb2 = Mb1 + oe.shape[1]
                 slices.append((slice(Ma1, Ma2), slice(Mb1, Mb2), oe))
+                la_list.append(oe.la)
+                lb_list.append(oe.lb)
+                m1_list.append(Ma1)
+                m2_list.append(Mb1)
+                cspline_flat.extend(oe.cspline_l)
+                sp_off.append(len(cspline_flat))
                 Mb1 = Mb2
             Ma1 = Ma2
         self._slices = slices
+        self._batch_la = np.array(la_list, dtype=np.intc)
+        self._batch_lb = np.array(lb_list, dtype=np.intc)
+        self._batch_m1 = np.array(m1_list, dtype=np.intc)
+        self._batch_m2 = np.array(m2_list, dtype=np.intc)
+        self._batch_sp_off = np.array(sp_off, dtype=np.intc)
+        self._batch_splines = cspline_flat
+        self._nil = np.empty(0, dtype=float)
+        self._has_batch = hasattr(cgpaw, 'tci_overlap_batch')
 
     def slice(self, x_xMM):
         assert x_xMM.shape[-2:] == self.shape
@@ -131,8 +151,17 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         x_MM = self.zeros()
         G_LLL = self._G_LLL
         rlY_L = rlY_lm.toarray(self.lmaxspline)
-        for s1, s2, oe in self._slices:
-            oe.evaluate(r, rlY_L, G_LLL, x_MM[..., s1, s2])
+        if self._has_batch and len(self._batch_la) > 0:
+            nil = self._nil
+            cgpaw.tci_overlap_batch(
+                self._batch_la, self._batch_lb,
+                self._batch_m1, self._batch_m2,
+                self._batch_sp_off, self._batch_splines,
+                G_LLL, r, rlY_L, x_MM,
+                False, nil, nil, nil)
+        else:
+            for s1, s2, oe in self._slices:
+                oe.evaluate(r, rlY_L, G_LLL, x_MM[..., s1, s2])
         timer.stop('tsoe eval')
         return x_MM
 
@@ -141,9 +170,17 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         G_LLL = self._G_LLL
         rlY_L = rlY_lm.toarray(self.lmaxspline)
         drlYdR_Lc = drlYdR_lmc.toarray(self.lmaxspline)
-        for s1, s2, oe in self._slices:
-            oe.derivative(r, Rhat, rlY_L, G_LLL, drlYdR_Lc,
-                          x_cMM[..., s1, s2])
+        if self._has_batch and len(self._batch_la) > 0:
+            cgpaw.tci_overlap_batch(
+                self._batch_la, self._batch_lb,
+                self._batch_m1, self._batch_m2,
+                self._batch_sp_off, self._batch_splines,
+                G_LLL, r, rlY_L, self._nil,
+                True, Rhat, drlYdR_Lc, x_cMM)
+        else:
+            for s1, s2, oe in self._slices:
+                oe.derivative(r, Rhat, rlY_L, G_LLL, drlYdR_Lc,
+                              x_cMM[..., s1, s2])
         return x_cMM
 
 
@@ -419,14 +456,14 @@ class ManySiteOverlapCalculator:
 
 
 class AtomicDisplacement:
-    def __init__(self, factory, a1, a2, R_c, offset, phases):
+    def __init__(self, factory, a1, a2, R_c, offset, phases, r=None):
         self.factory = factory
         self.a1 = a1
         self.a2 = a2
         self.R_c = R_c
         self.offset = offset
         self.phases = phases
-        self.r = np.linalg.norm(R_c)
+        self.r = float(np.linalg.norm(R_c)) if r is None else float(r)
         self._set_spherical_harmonics(R_c)
 
     def _set_spherical_harmonics(self, R_c):
@@ -595,6 +632,7 @@ class NullPhases:
 class BlochPhases:
     def __init__(self, ibzk_qc, offset):
         self.phase_q = np.exp(-2j * pi * np.dot(ibzk_qc, offset))
+        self._phase_q1 = self.phase_q[:, None]
         self.ibzk_qc = ibzk_qc
         self.offset = offset
 
@@ -604,8 +642,12 @@ class BlochPhases:
         if nq == 1:
             dst_qxMM[0] += self.phase_q[0] * src_xMM
         elif dst_qxMM.nbytes <= 64 * 1024 * 1024:
-            dst_qxMM += self.phase_q[
-                (slice(None),) + (None,) * src_xMM.ndim] * src_xMM
+            if dst_qxMM.flags.c_contiguous and src_xMM.flags.c_contiguous:
+                dst_qxMM.reshape(nq, -1)[:] += (
+                    self._phase_q1 * src_xMM.reshape(1, -1))
+            else:
+                dst_qxMM += self.phase_q[
+                    (slice(None),) + (None,) * src_xMM.ndim] * src_xMM
         else:
             q_step = max(1, (16 * 1024 * 1024) // max(1, src_xMM.size * 16))
             sl_none = (slice(None),) + (None,) * src_xMM.ndim

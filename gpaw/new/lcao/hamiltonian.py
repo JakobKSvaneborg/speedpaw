@@ -10,7 +10,8 @@ from gpaw.lfc import BasisFunctions
 from gpaw.new.fd.pot_calc import FDPotentialCalculator
 from gpaw.new.hamiltonian import Hamiltonian
 from gpaw.new.lcao.ibzwfs import LCAOIBZWaveFunctions
-from gpaw.new.lcao.wave_functions import LCAOWaveFunctions
+from gpaw.new.lcao.wave_functions import (
+    LCAOWaveFunctions, _pack_tril, _unpack_tril)
 from gpaw.typing import Array3D
 from gpaw.utilities import unpack_hermitian
 
@@ -122,11 +123,19 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             self._V_rest_nz_cache.pop(key, None)
         return result
 
-    def calculate_matrix(self,
-                         wfs: LCAOWaveFunctions) -> Matrix:
-        if self.include_kinetic:
-            return self._calculate_matrix_with_kinetic(wfs)
-        H_MM = self._calculate_matrix_without_kinetic(wfs)
+    def _sum_and_symmetrize_H(self, wfs: LCAOWaveFunctions, H_MM: Matrix):
+        if (wfs.domain_comm.size > 1 and wfs.xp is np and
+                H_MM.dtype == np.float64 and
+                H_MM.data.shape[0] == H_MM.data.shape[1] and
+                H_MM.data.shape[0] >= 64 and
+                H_MM.data.flags.c_contiguous):
+            M = H_MM.data.shape[0]
+            ap = _pack_tril(H_MM.data)
+            wfs.domain_comm.sum(ap, 0)
+            if wfs.domain_comm.rank == 0:
+                H_MM.data[:] = _unpack_tril(M, ap)
+                H_MM.tril2full()
+            return H_MM
         wfs.domain_comm.sum(H_MM.data, 0)
         if wfs.domain_comm.rank == 0:
             if np.issubdtype(wfs.dtype, np.complexfloating):
@@ -134,6 +143,13 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             else:
                 H_MM.tril2full()
         return H_MM
+
+    def calculate_matrix(self,
+                         wfs: LCAOWaveFunctions) -> Matrix:
+        if self.include_kinetic:
+            return self._calculate_matrix_with_kinetic(wfs)
+        H_MM = self._calculate_matrix_without_kinetic(wfs)
+        return self._sum_and_symmetrize_H(wfs, H_MM)
 
     def _calculate_potential_matrix(self,
                                     wfs: LCAOWaveFunctions,
@@ -254,15 +270,7 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                                        wfs: LCAOWaveFunctions) -> Matrix:
         H_MM = self._calculate_matrix_without_kinetic(wfs)
         H_MM.data += wfs.T_MM.data
-
-        wfs.domain_comm.sum(H_MM.data, 0)
-
-        if wfs.domain_comm.rank == 0:
-            if np.issubdtype(wfs.dtype, np.complexfloating):
-                H_MM.add_hermitian_conjugate(scale=0.5)
-            else:
-                H_MM.tril2full()
-        return H_MM
+        return self._sum_and_symmetrize_H(wfs, H_MM)
 
 
 class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
@@ -349,10 +357,16 @@ class LCAOHamiltonian(Hamiltonian):
                                              *,
                                              kpt_comm=None
                                              ) -> HamiltonianMatrixCalculator:
-        V_sxMM = [self.basis.calculate_potential_matrices(vt_R.data,
-                                                          allow_sparse=True,
-                                                          kpt_comm=kpt_comm)
-                  for vt_R in potential.vt_sR]
+        if (len(potential.vt_sR) > 1 and
+                hasattr(self.basis, 'calculate_potential_matrices_multi')):
+            V_sxMM = self.basis.calculate_potential_matrices_multi(
+                [vt_R.data for vt_R in potential.vt_sR],
+                allow_sparse=True,
+                kpt_comm=kpt_comm)
+        else:
+            V_sxMM = [self.basis.calculate_potential_matrices(
+                vt_R.data, allow_sparse=True, kpt_comm=kpt_comm)
+                for vt_R in potential.vt_sR]
 
         dH_asii = potential.dH_asii
         matcalc = CollinearHamiltonianMatrixCalculator(V_sxMM, dH_asii,

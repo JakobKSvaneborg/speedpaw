@@ -1147,6 +1147,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self._gpu_lfc_built = False
         self._gpu_x_W = None
         self._gpu_x_map = None
+        self._gpu_conjphase_q: dict = {}
+        self._gpu_conjphase_bytes: int = 0
 
     @trace
     def set_positions(self, spos_ac):
@@ -1164,6 +1166,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
         self._gpu_lfc_built = False
         self._gpu_x_W = None
         self._gpu_x_map = None
+        self._gpu_conjphase_q = {}
+        self._gpu_conjphase_bytes = 0
         self._h_cv_c = None
         self._cspline_M_arr = None
 
@@ -1337,6 +1341,48 @@ class BasisFunctions(LocalizedFunctionsCollection):
                 self._gpu_x_map = self.xp.arange(n_x, dtype=np.int32)
         return self._gpu_x_W, self._gpu_x_map
 
+    def _gpu_current_stream_ptr(self) -> int:
+        cuda = getattr(self.xp, 'cuda', None)
+        if cuda is not None and hasattr(cuda, 'get_current_stream'):
+            return int(cuda.get_current_stream().ptr)
+        return 0
+
+    def _can_use_gpu_lcao_to_grid(self) -> bool:
+        """Return True if device LFCGpu supports lcao_to_grid."""
+        if self.xp is np or cupy_is_fake:
+            return False
+        lfc_sub = getattr(cgpaw, 'lfc', None)
+        lfc_cls = getattr(lfc_sub, 'LFCGpu', None)
+        if not hasattr(lfc_cls, 'lcao_to_grid'):
+            return False
+        gpu_lfc = self._get_gpu_lfc()
+        if gpu_lfc is None:
+            return False
+        if gpu_lfc == 'empty':
+            return True
+        return hasattr(gpu_lfc, 'lcao_to_grid')
+
+    def _get_gpu_conjphase(self, q: int):
+        if (self.gamma or self.dtype != complex or q < 0 or
+                self.phase_qW is None):
+            return None
+        arr = self._gpu_conjphase_q.get(q)
+        if arr is None:
+            phase_w = np.ascontiguousarray(
+                np.conj(self.phase_qW[q]), dtype=self.dtype)
+            if phase_w.size == 0:
+                return None
+            arr = self.xp.asarray(phase_w)
+            nbytes = int(arr.nbytes)
+            max_bytes = 64 * 1024 * 1024
+            if nbytes <= max_bytes:
+                if self._gpu_conjphase_bytes + nbytes > max_bytes:
+                    self._gpu_conjphase_q.clear()
+                    self._gpu_conjphase_bytes = 0
+                self._gpu_conjphase_q[q] = arr
+                self._gpu_conjphase_bytes += nbytes
+        return arr
+
     def _can_use_gpu_lfc_x(self) -> bool:
         gpu_lfc = self._get_gpu_lfc()
         if gpu_lfc is None:
@@ -1369,7 +1415,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
             kpt_comm.min(smin)
             kpt_comm.max(smax)
             compat = (bool(np.array_equal(smin, smax)) and
-                      int(len(self.G_B)) > 0 and n_x > 0)
+                      int(len(self.G_B)) >= kpt_comm.size and
+                      n_x > 0)
             self._kpt_split_compat[key] = compat
         if not compat:
             return False
@@ -1741,6 +1788,93 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
         return as_xp(Vt_xMM, self.xp)
 
+    def calculate_potential_matrices_multi(self,
+                                           vt_sG,
+                                           *,
+                                           allow_sparse: bool = False,
+                                           kpt_comm=None):
+        """Calculate displaced potential matrices for all spin/Pauli components.
+
+        When k-point splitting is active on CPU with multiple components,
+        batches all components into a single kpt_comm.sum collective.
+        """
+        ncomp = len(vt_sG)
+        if (ncomp <= 1 or
+                (self.gamma and self.dtype == float) or
+                kpt_comm is None or kpt_comm.size <= 1 or
+                (self.xp is not np and not cupy_is_fake and
+                 not isinstance(vt_sG[0], np.ndarray))):
+            return [self.calculate_potential_matrices(
+                vt_G, allow_sparse=allow_sparse, kpt_comm=kpt_comm)
+                for vt_G in vt_sG]
+
+        Mloc = self.Mstop - self.Mstart
+        n_x = len(self.sdisp_xc)
+        rest_bytes = max(0, n_x - 1) * Mloc * self.Mmax * 8
+        use_sparse = (
+            allow_sparse and
+            n_x > 1 and
+            rest_bytes > _MAX_DENSE_VXMM_BYTES and
+            hasattr(self.lfc, 'calculate_potential_matrices_sparse') and
+            hasattr(self.lfc, 'active_x_masks'))
+        x_map = getattr(self, '_x_map', None)
+
+        if use_sparse:
+            row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
+                self._get_x_sparse_layout())
+            total_elems = Mloc * self.Mmax + sum(
+                nr * nc for nr, nc in sub_shapes[1:]
+                if nr > 0 and nc > 0)
+            split = self._can_kpt_split(kpt_comm, ncomp * total_elems * 8)
+            if not split:
+                return [self.calculate_potential_matrices(
+                    vt_G, allow_sparse=allow_sparse, kpt_comm=None)
+                    for vt_G in vt_sG]
+            flat_buf = np.zeros((ncomp, total_elems), dtype=float)
+            results = []
+            for s, vt_G in enumerate(vt_sG):
+                vt_cpu = as_np(vt_G)
+                assert np.all(vt_cpu.shape == self.gd.n_c)
+                off = Mloc * self.Mmax
+                Vt_0 = flat_buf[s, :off].reshape(Mloc, self.Mmax)
+                V_sub_list: list[np.ndarray | None] = [None]
+                for nr, nc in sub_shapes[1:]:
+                    if nr > 0 and nc > 0:
+                        sz = nr * nc
+                        V_sub_list.append(
+                            flat_buf[s, off:off + sz].reshape(nr, nc))
+                        off += sz
+                    else:
+                        V_sub_list.append(None)
+                self.lfc.calculate_potential_matrices_sparse(
+                    vt_cpu, Vt_0, V_sub_list, row_map, col_map,
+                    self.x_W, self.Mstart, self.Mstop, x_map,
+                    kpt_comm.rank, kpt_comm.size)
+                results.append((Vt_0, V_sub_list))
+            kpt_comm.sum(flat_buf)
+            return [
+                SparseDisplacedPotentialMatrices(
+                    Vt_0, V_sub_list, row_slices_x, col_slices_x,
+                    self.sdisp_xc, Mloc, self.Mmax, xp=self.xp)
+                for Vt_0, V_sub_list in results]
+
+        payload_bytes = ncomp * n_x * Mloc * self.Mmax * 8
+        split = self._can_kpt_split(kpt_comm, payload_bytes)
+        if not split:
+            return [self.calculate_potential_matrices(
+                vt_G, allow_sparse=allow_sparse, kpt_comm=None)
+                for vt_G in vt_sG]
+        Vt_sxMM = np.zeros((ncomp, n_x, Mloc, self.Mmax), dtype=float)
+        for s, vt_G in enumerate(vt_sG):
+            vt_cpu = as_np(vt_G)
+            assert np.all(vt_cpu.shape == self.gd.n_c)
+            self.lfc.calculate_potential_matrices(
+                vt_cpu, Vt_sxMM[s], self.x_W,
+                self.Mstart, self.Mstop, x_map,
+                kpt_comm.rank, kpt_comm.size)
+        kpt_comm.sum(Vt_sxMM)
+        return [as_xp(Vt_sxMM[s], self.xp) for s in range(ncomp)]
+
     def calculate_potential_matrix(self, vt_G, Vt_MM, q):
         """Calculate lower part of potential matrix.
 
@@ -1814,6 +1948,32 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
         C_xM = C_xM.reshape((-1,) + C_xM.shape[-1:])
         psit_xG = psit_xG.reshape((-1,) + psit_xG.shape[-3:])
+
+        if (self.xp is not np and not cupy_is_fake and
+                not isinstance(psit_xG, np.ndarray)):
+            if C_xM.size == 0 or psit_xG.size == 0 or len(C_xM) == 0:
+                return
+            gpu_lfc = self._get_gpu_lfc()
+            if gpu_lfc == 'empty':
+                return
+            if gpu_lfc is not None and hasattr(gpu_lfc, 'lcao_to_grid'):
+                C_dev = self.xp.ascontiguousarray(
+                    as_xp(C_xM, self.xp), dtype=self.dtype)
+                psit_is_contig = bool(psit_xG.flags.c_contiguous)
+                psit_dev = (psit_xG if psit_is_contig
+                            else self.xp.ascontiguousarray(
+                                psit_xG, dtype=self.dtype))
+                conjphase_dev = self._get_gpu_conjphase(q)
+                gpu_lfc.lcao_to_grid(
+                    C_dev, psit_dev, conjphase_dev,
+                    self._gpu_current_stream_ptr())
+                if not psit_is_contig:
+                    psit_xG[:] = psit_dev
+                return
+            C_cpu = np.ascontiguousarray(as_np(C_xM), dtype=self.dtype)
+            with as_numpy(psit_xG) as psit_cpu:
+                self.lcao_to_grid(C_cpu, psit_cpu, q, block_size=block_size)
+            return
 
         k_arg = 0 if (self.gamma and self.kd is not None) else q
         if len(C_xM) == 1:
@@ -1914,6 +2074,29 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
         Results are added to DVt_vMM.
         """
+        if (self.xp is not np and not cupy_is_fake and
+                self.gamma and self.dtype == float and
+                not isinstance(vt_G, np.ndarray)):
+            Mstart = self.Mstart
+            Mstop = self.Mstop
+            if Mstop <= Mstart or vt_G.size == 0 or rhoT_MM.size == 0:
+                return np.zeros((len(self.M_a), 3))
+            gpu_lfc = self._get_gpu_lfc()
+            if gpu_lfc == 'empty':
+                return np.zeros((len(self.M_a), 3))
+            if (gpu_lfc is not None and
+                    hasattr(gpu_lfc, 'calculate_force_contribution')):
+                assert tuple(vt_G.shape) == tuple(int(x) for x in self.gd.n_c)
+                assert self.Mmax == rhoT_MM.shape[1]
+                assert Mstop - Mstart == rhoT_MM.shape[0]
+                vt_dev = self.xp.ascontiguousarray(vt_G, dtype=float)
+                rhoT_dev = self.xp.ascontiguousarray(
+                    as_xp(rhoT_MM, self.xp), dtype=float)
+                F_vM_dev = self.xp.zeros((3, Mstop - Mstart), dtype=float)
+                gpu_lfc.calculate_force_contribution(
+                    vt_dev, rhoT_dev, F_vM_dev, int(Mstart), int(Mstop),
+                    self._gpu_current_stream_ptr())
+                return self._reduce_force_F_vM(as_np(F_vM_dev), Mstart)
         vt_G = np.ascontiguousarray(as_np(vt_G))
         rhoT_MM = np.ascontiguousarray(as_np(rhoT_MM))
         assert np.all(vt_G.shape == self.gd.n_c)
@@ -1938,6 +2121,24 @@ class BasisFunctions(LocalizedFunctionsCollection):
 
     def calculate_force_contribution_cf(self, vt_G, C_occ, f_occ, q):
         """Calculate potential force contribution from (C_occ, f_occ)."""
+        if (self.xp is not np and not cupy_is_fake and
+                self.gamma and self.dtype == float and
+                not isinstance(vt_G, np.ndarray)):
+            gpu_lfc = self._get_gpu_lfc()
+            if gpu_lfc == 'empty':
+                return np.zeros((len(self.M_a), 3))
+            if (gpu_lfc is not None and
+                    hasattr(gpu_lfc, 'calculate_force_contribution')):
+                Mstart = self.Mstart
+                Mstop = self.Mstop
+                C_dev = self.xp.asarray(C_occ, dtype=float)
+                f_dev = self.xp.asarray(f_occ, dtype=float)
+                if len(f_dev) == 0 or Mstop <= Mstart:
+                    return np.zeros((len(self.M_a), 3))
+                rhoT_dev = self.xp.ascontiguousarray(
+                    (C_dev[:, Mstart:Mstop] * f_dev[:, None]).T @ C_dev,
+                    dtype=float)
+                return self.calculate_force_contribution(vt_G, rhoT_dev, q)
         vt_G = np.ascontiguousarray(as_np(vt_G))
         C_occ = np.ascontiguousarray(as_np(C_occ), dtype=self.dtype)
         f_occ = np.ascontiguousarray(as_np(f_occ), dtype=float)
@@ -1962,21 +2163,35 @@ class BasisFunctions(LocalizedFunctionsCollection):
     def calculate_force_contribution_x(self, vt_G, rho_pos_xMM, rho_neg_xMM,
                                        *, batch_offset: int = 0,
                                        batch_stride: int = 1):
-        """Calculate potential force contribution from k-summed rho_xMM."""
+        """Calculate potential force contribution from k-summed rho_xMM.
+
+        Supports both 3D single-component ``vt_G(nx, ny, nz)`` /
+        ``rho_xMM(n_x, Mloc, Mmax)`` and 4D multi-component
+        ``vt_G(ncomp, nx, ny, nz)`` / ``rho_xMM(ncomp, n_x, Mloc, Mmax)``.
+        """
         if self.gamma and self.dtype == float:
+            if rho_pos_xMM.ndim == 4:
+                assert rho_pos_xMM.shape[1] == 1
+                F_av = np.zeros((len(self.M_a), 3))
+                for c in range(rho_pos_xMM.shape[0]):
+                    F_av += self.calculate_force_contribution(
+                        vt_G[c], rho_pos_xMM[c, 0], -1)
+                return F_av
             assert rho_pos_xMM.shape[0] == 1
             return self.calculate_force_contribution(vt_G, rho_pos_xMM[0], -1)
         vt_G = np.ascontiguousarray(as_np(vt_G), dtype=float)
         rho_pos_xMM = np.ascontiguousarray(as_np(rho_pos_xMM), dtype=float)
         rho_neg_xMM = np.ascontiguousarray(as_np(rho_neg_xMM), dtype=float)
-        assert np.all(vt_G.shape == self.gd.n_c)
+        assert vt_G.ndim in (3, 4) and vt_G.ndim == rho_pos_xMM.ndim
+        assert rho_neg_xMM.shape == rho_pos_xMM.shape
+        assert np.all(vt_G.shape[-3:] == self.gd.n_c)
         cspline_M, h_cv = self._get_force_spline_and_h()
         gd = self.gd
         Mstart = self.Mstart
         Mstop = self.Mstop
         F_vM = np.zeros((3, Mstop - Mstart))
-        assert self.Mmax == rho_pos_xMM.shape[2]
-        assert Mstop - Mstart == rho_pos_xMM.shape[1]
+        assert self.Mmax == rho_pos_xMM.shape[-1]
+        assert Mstop - Mstart == rho_pos_xMM.shape[-2]
         x_map = getattr(self, '_x_map', None)
         if batch_stride != 1 or batch_offset != 0:
             self.lfc.calculate_potential_matrix_force_contribution_x(

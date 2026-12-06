@@ -58,6 +58,7 @@ PyObject* NewXCFunctionalObject(PyObject *self, PyObject *args);
 PyObject* exterior_electron_density_region(PyObject *self, PyObject *args);
 PyObject* plane_wave_grid(PyObject *self, PyObject *args);
 PyObject* tci_overlap(PyObject *self, PyObject *args);
+PyObject* tci_overlap_batch(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand_old(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args);
@@ -209,6 +210,7 @@ static PyMethodDef functions[] = {
     {"lxcXCFuncNum", lxcXCFuncNum, METH_VARARGS, 0},
 #endif
     {"tci_overlap", tci_overlap, METH_VARARGS, 0},
+    {"tci_overlap_batch", tci_overlap_batch, METH_VARARGS, 0},
     {"vdw", vdw, METH_VARARGS, 0},
     {"vdw2", vdw2, METH_VARARGS, 0},
     {"spherical_harmonics", spherical_harmonics, METH_VARARGS, 0},
