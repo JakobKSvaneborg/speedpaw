@@ -813,7 +813,7 @@ def test_w10_ppcg_single_rank_failure_no_deadlock(monkeypatch):
         xc='PBE',
         nbands=8,
         eigensolver={'name': 'ppcg', 'niter': 3, 'min_niter': 1},
-        parallel={'band': band_ranks, 'domain': domain_ranks},
+        parallel={'band': band_ranks, 'domain': domain_ranks, 'gpu': False},
         maxiter=2,
         txt=None)
 

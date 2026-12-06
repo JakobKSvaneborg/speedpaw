@@ -255,7 +255,7 @@ class ActualPairDensityCalculator:
             if myblocksize > 0 and nG > 0:
                 use_direct_fft = (
                     qpd.gd.comm.size == 1
-                    and qpd.dtype == np.complex128
+                    and np.dtype(qpd.dtype) == np.complex128
                     and getattr(qpd, 'blocksize', None) is None
                     and hasattr(qpd, '_get_batch_fftplans')
                     and hasattr(qpd, 'max_fft_batch_size'))
@@ -272,7 +272,7 @@ class ActualPairDensityCalculator:
                 Q_G_arr = np.ascontiguousarray(Q_G)
                 use_c_gather = (
                     gather_fn is not None
-                    and qpd.dtype == np.complex128
+                    and np.dtype(qpd.dtype) == np.complex128
                     and n_local_nmG.dtype == np.complex128
                     and n_local_nmG.dtype.isnative
                     and n_local_nmG.flags.aligned
@@ -573,7 +573,7 @@ class ActualPairDensityCalculator:
         if myblocksize > 0:
             use_direct_fft = (
                 qpd.gd.comm.size == 1
-                and qpd.dtype == np.complex128
+                and np.dtype(qpd.dtype) == np.complex128
                 and getattr(qpd, 'blocksize', None) is None
                 and hasattr(qpd, '_get_batch_fftplans')
                 and hasattr(qpd, 'max_fft_batch_size'))

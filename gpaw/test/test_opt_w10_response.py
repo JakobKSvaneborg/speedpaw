@@ -570,3 +570,23 @@ def test_w10_end_to_end_df_chiks_gw_mpa_bse_parity(gpw_files, mpi,
         _, eps_hay_ser = bse_hay_ser.get_dielectric_function(
             w_w=w_w, eta=0.3, filename=None)
         assert np.allclose(eps_hay_mpi, eps_hay_ser, rtol=1e-9, atol=1e-9)
+
+        # Confirm cross-request FFT batching is actually dispatched on complex
+        # SingleQPWDescriptor (where qpd.dtype is Python's complex type).
+        orig_batch = BSE._compute_density_matrices_batch
+        batch_calls = [0]
+
+        def _counting_batch(self, *args, **kwargs):
+            batch_calls[0] += 1
+            return orig_batch(self, *args, **kwargs)
+
+        BSE._compute_density_matrices_batch = _counting_batch
+        try:
+            bse_dispatch = BSE(
+                gpw, ecut=30, valence_bands=[2, 3], conduction_bands=[4, 5],
+                nbands=8, eshift=0.0, mode='BSE', integrate_gamma='sphere',
+                comm=serial_comm, txt=None)
+            _ = bse_dispatch.calculate(optical=True)
+        finally:
+            BSE._compute_density_matrices_batch = orig_batch
+        assert batch_calls[0] > 0

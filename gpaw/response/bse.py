@@ -976,7 +976,7 @@ class BSEBackend:
                 can_batch_fft = (
                     pair_calc.blockcomm.size == 1
                     and qpd_q.gd.comm.size == 1
-                    and qpd_q.dtype == np.complex128
+                    and np.dtype(qpd_q.dtype) == np.complex128
                     and getattr(qpd_q, 'blocksize', None) is None
                     and hasattr(qpd_q, '_get_batch_fftplans')
                     and hasattr(qpd_q, 'max_fft_batch_size')
@@ -1437,7 +1437,7 @@ class BSEBackend:
             ut1_conj = kpt1.ut_nR[:n1_len].conj()
             use_direct_fft = (
                 qpd.gd.comm.size == 1
-                and qpd.dtype == np.complex128
+                and np.dtype(qpd.dtype) == np.complex128
                 and getattr(qpd, 'blocksize', None) is None
                 and hasattr(qpd, '_get_batch_fftplans')
                 and hasattr(qpd, 'max_fft_batch_size'))
