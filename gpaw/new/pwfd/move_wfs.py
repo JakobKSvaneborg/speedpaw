@@ -6,7 +6,7 @@ from collections.abc import Callable
 import numpy as np
 
 from gpaw.core.arrays import XArray
-from gpaw.core.atom_arrays import AtomArrays
+from gpaw.core.atom_arrays import AtomArrays, AtomDistribution
 from gpaw.core.atom_centered_functions import UGAtomCenteredFunctions
 from gpaw.core.uniform_grid import UGDesc
 from gpaw.setup import Setups
@@ -41,11 +41,15 @@ def _estimate_fd_acf_bytes(acf) -> int:
     return total
 
 
+def _is_fd_cache_key(k) -> bool:
+    return isinstance(k, tuple) and bool(k) and k[0] in ('fd', 'fd_sub')
+
+
 def _fd_cache_total_bytes(phit_cache: dict) -> int:
     """Return total cached FD partial-wave LFC bytes across all FD entries."""
     total = 0
     for k, slots in phit_cache.items():
-        if isinstance(k, tuple) and k and k[0] == 'fd':
+        if _is_fd_cache_key(k):
             for _pos, acf in slots:
                 total += _estimate_fd_acf_bytes(acf)
     return total
@@ -63,8 +67,7 @@ def _evict_fd_cache_to_budget(phit_cache: dict,
     pinned above the budget.
     """
     if all_zero_budget or max_bytes < 0:
-        stale = [k for k in phit_cache
-                 if isinstance(k, tuple) and k and k[0] == 'fd']
+        stale = [k for k in phit_cache if _is_fd_cache_key(k)]
         for k in stale:
             del phit_cache[k]
         return
@@ -79,7 +82,7 @@ def _evict_fd_cache_to_budget(phit_cache: dict,
             break
         victim = None
         for k in phit_cache:
-            if k != keep_key and isinstance(k, tuple) and k and k[0] == 'fd':
+            if k != keep_key and _is_fd_cache_key(k):
                 victim = k
                 break
         if victim is not None:
@@ -174,25 +177,68 @@ def _move_wave_functions_fd_cached(
         kpts_for_lfc = None
         kpt_key = kpt_tuple
 
-    cache_key = (
-        'fd',
-        kpt_key,
-        cell_key,
-        tuple(int(n) for n in desc.size_c),
-        tuple(bool(p) for p in desc.pbc_c),
-        desc.dtype,
-        comm.size,
-        comm.rank,
-        tuple(int(n) for n in desc.start_c),
-        tuple(int(n) for n in desc.end_c),
-        tuple(id(s) for s in setups),
-        psit_nX.xp is np,
-        id(psit_nX.xp),
-    )
-
     old_arr = np.asarray(oldrelpos_ac, dtype=float)
     new_arr = np.asarray(newrelpos_ac, dtype=float)
-    same_pos = bool(np.array_equal(old_arr, new_arr))
+
+    # Exact pre-wrap displacement test (no tolerance: periodic image crossings
+    # alter Bloch phases even when wrapped fractional coordinates coincide).
+    # Both old_arr and new_arr are replicated across comm, so subset selection
+    # is automatically collective with zero MPI communication.
+    moved_mask = np.any(old_arr != new_arr, axis=1)
+    n_atoms = len(old_arr)
+    n_moved = int(np.count_nonzero(moved_mask))
+    if n_moved == 0:
+        return
+
+    use_subset = (0 < n_moved < n_atoms and n_moved * 4 <= n_atoms * 3)
+    if use_subset:
+        moved_atoms: tuple[int, ...] | None = tuple(
+            int(a) for a in np.flatnonzero(moved_mask))
+        work_old = np.ascontiguousarray(old_arr[moved_mask])
+        work_new = np.ascontiguousarray(new_arr[moved_mask])
+        work_setups = [setups[a] for a in moved_atoms]
+        work_atomdist = AtomDistribution(
+            np.asarray(atomdist.rank_a, dtype=int)[moved_mask],
+            atomdist.comm)
+        cache_key: tuple = (
+            'fd_sub',
+            kpt_key,
+            cell_key,
+            moved_atoms,
+            tuple(int(n) for n in desc.size_c),
+            tuple(bool(p) for p in desc.pbc_c),
+            desc.dtype,
+            comm.size,
+            comm.rank,
+            tuple(int(n) for n in desc.start_c),
+            tuple(int(n) for n in desc.end_c),
+            tuple(id(s) for s in work_setups),
+            psit_nX.xp is np,
+            id(psit_nX.xp),
+        )
+    else:
+        moved_atoms = None
+        work_old = old_arr
+        work_new = new_arr
+        work_setups = setups
+        work_atomdist = atomdist
+        cache_key = (
+            'fd',
+            kpt_key,
+            cell_key,
+            tuple(int(n) for n in desc.size_c),
+            tuple(bool(p) for p in desc.pbc_c),
+            desc.dtype,
+            comm.size,
+            comm.rank,
+            tuple(int(n) for n in desc.start_c),
+            tuple(int(n) for n in desc.end_c),
+            tuple(id(s) for s in work_setups),
+            psit_nX.xp is np,
+            id(psit_nX.xp),
+        )
+
+    same_pos = False
 
     if comm.size > 1:
         b_min = int(comm.min_scalar(float(fd_cache_max_bytes)))
@@ -211,7 +257,7 @@ def _move_wave_functions_fd_cached(
     def _create_acf(relpos, adist):
         acf = desc.atom_centered_functions(
             [setup.get_partial_waves_for_atomic_orbitals()
-             for setup in setups],
+             for setup in work_setups],
             relpos,
             atomdist=adist,
             cut=True,
@@ -230,16 +276,17 @@ def _move_wave_functions_fd_cached(
 
     slots: list[tuple[np.ndarray, object]] | None = phit_cache.get(cache_key)
     if slots is None:
-        phit_old = _create_acf(old_arr, atomdist)
+        phit_old = _create_acf(work_old, work_atomdist)
         P_anb = phit_old.empty(psit_nX.dims, comm=psit_nX.comm)
         for a, P_nb in P_anb.items():
-            P_nb[:] = -P_ani[a][..., :P_nb.shape[-1]]
+            orig_a = a if moved_atoms is None else moved_atoms[a]
+            P_nb[:] = -P_ani[orig_a][..., :P_nb.shape[-1]]
 
         # Subtract partial wave expansion at old positions:
         _add_to_acf(phit_old, psit_nX, P_anb)
 
         if np.issubdtype(desc.dtype, np.complexfloating):
-            disp_ac = (new_arr - old_arr).round()
+            disp_ac = (work_new - work_old).round()
             phase_a = np.exp(2j * np.pi * disp_ac @ desc.kpt_c)
             for a, P_nb in P_anb.items():
                 P_nb *= complex(-phase_a[a])
@@ -255,9 +302,9 @@ def _move_wave_functions_fd_cached(
             any_over = local_over
         if any_over:
             if not same_pos:
-                atomdist2 = phit_old.move(new_arr, atomdist)
+                atomdist2 = phit_old.move(work_new, work_atomdist)
                 _sync_acf_atomdist(phit_old, atomdist2)
-                if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
+                if not np.array_equal(atomdist2.rank_a, work_atomdist.rank_a):
                     P_anb = P_anb.moved(atomdist2)
             _add_to_acf(phit_old, psit_nX, P_anb)
             _evict_fd_cache_to_budget(phit_cache, None, eff_max_bytes,
@@ -267,15 +314,15 @@ def _move_wave_functions_fd_cached(
 
         if same_pos:
             phit_new = phit_old
-            new_slots = [(old_arr.copy(), phit_old)]
+            new_slots = [(work_old.copy(), phit_old)]
         else:
-            phit_new = _create_acf(new_arr, None)
+            phit_new = _create_acf(work_new, None)
             _ = phit_new.atomdist
-            new_slots = [(old_arr.copy(), phit_old),
-                         (new_arr.copy(), phit_new)]
+            new_slots = [(work_old.copy(), phit_old),
+                         (work_new.copy(), phit_new)]
 
         atomdist2 = phit_new.atomdist
-        if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
+        if not np.array_equal(atomdist2.rank_a, work_atomdist.rank_a):
             P_anb = P_anb.moved(atomdist2)
         _add_to_acf(phit_new, psit_nX, P_anb)
 
@@ -290,58 +337,59 @@ def _move_wave_functions_fd_cached(
     if isinstance(phit_cache, OrderedDict):
         phit_cache.move_to_end(cache_key)
 
-    # 1. Locate or build phit_old at oldrelpos_ac matching atomdist:
+    # 1. Locate or build phit_old at work_old matching work_atomdist:
     old_idx = None
     for idx, (pos, acf) in enumerate(slots):
-        if (np.array_equal(pos, old_arr)
-                and np.array_equal(acf.atomdist.rank_a, atomdist.rank_a)):
+        if (np.array_equal(pos, work_old)
+                and np.array_equal(acf.atomdist.rank_a, work_atomdist.rank_a)):
             old_idx = idx
             break
 
     if old_idx is not None:
         phit_old = slots[old_idx][1]
     elif len(slots) >= 2:
-        # Recycle a slot that does not already match newrelpos_ac:
+        # Recycle a slot that does not already match work_new:
         recycle_idx = 0
-        if np.array_equal(slots[0][0], new_arr):
+        if np.array_equal(slots[0][0], work_new):
             recycle_idx = 1
         recycled = slots[recycle_idx][1]
-        adist_old = recycled.move(old_arr, recycled.atomdist)
+        adist_old = recycled.move(work_old, recycled.atomdist)
         _sync_acf_atomdist(recycled, adist_old)
-        if not np.array_equal(recycled.atomdist.rank_a, atomdist.rank_a):
-            phit_old = _create_acf(old_arr, atomdist)
+        if not np.array_equal(recycled.atomdist.rank_a, work_atomdist.rank_a):
+            phit_old = _create_acf(work_old, work_atomdist)
         else:
             phit_old = recycled
-        slots[recycle_idx] = (old_arr.copy(), phit_old)
+        slots[recycle_idx] = (work_old.copy(), phit_old)
         old_idx = recycle_idx
     else:
-        phit_old = _create_acf(old_arr, atomdist)
-        slots.append((old_arr.copy(), phit_old))
+        phit_old = _create_acf(work_old, work_atomdist)
+        slots.append((work_old.copy(), phit_old))
         old_idx = len(slots) - 1
 
     P_anb = phit_old.empty(psit_nX.dims, comm=psit_nX.comm)
     for a, P_nb in P_anb.items():
-        P_nb[:] = -P_ani[a][..., :P_nb.shape[-1]]
+        orig_a = a if moved_atoms is None else moved_atoms[a]
+        P_nb[:] = -P_ani[orig_a][..., :P_nb.shape[-1]]
 
     # Subtract partial wave expansion at old positions:
     _add_to_acf(phit_old, psit_nX, P_anb)
 
     if np.issubdtype(desc.dtype, np.complexfloating):
-        disp_ac = (new_arr - old_arr).round()
+        disp_ac = (work_new - work_old).round()
         phase_a = np.exp(2j * np.pi * disp_ac @ desc.kpt_c)
         for a, P_nb in P_anb.items():
             P_nb *= complex(-phase_a[a])
     else:
         P_anb.data *= -1.0
 
-    # 2. Locate, recycle, or build phit_new at newrelpos_ac:
+    # 2. Locate, recycle, or build phit_new at work_new:
     if same_pos:
         phit_new = phit_old
         new_idx = old_idx
     else:
         new_idx = None
         for idx, (pos, _acf) in enumerate(slots):
-            if np.array_equal(pos, new_arr):
+            if np.array_equal(pos, work_new):
                 new_idx = idx
                 break
         if new_idx is not None:
@@ -349,16 +397,16 @@ def _move_wave_functions_fd_cached(
         elif len(slots) >= 2:
             recycle_idx = 1 - old_idx
             recycled = slots[recycle_idx][1]
-            atomdist2 = recycled.move(new_arr, recycled.atomdist)
+            atomdist2 = recycled.move(work_new, recycled.atomdist)
             _sync_acf_atomdist(recycled, atomdist2)
             phit_new = recycled
-            slots[recycle_idx] = (new_arr.copy(), phit_new)
+            slots[recycle_idx] = (work_new.copy(), phit_new)
             new_idx = recycle_idx
         else:
-            phit_new = _create_acf(new_arr, None)
+            phit_new = _create_acf(work_new, None)
             # Trigger lazy init so atomdist matches sphere ranks immediately:
             _ = phit_new.atomdist
-            slots.append((new_arr.copy(), phit_new))
+            slots.append((work_new.copy(), phit_new))
             new_idx = len(slots) - 1
 
         # Keep [old_slot, new_slot] ordering so new_slot is most recent:
@@ -367,7 +415,7 @@ def _move_wave_functions_fd_cached(
 
     # Add partial wave expansion at new positions (handling atom migration):
     atomdist2 = phit_new.atomdist
-    if not np.array_equal(atomdist2.rank_a, atomdist.rank_a):
+    if not np.array_equal(atomdist2.rank_a, work_atomdist.rank_a):
         P_anb = P_anb.moved(atomdist2)
     _add_to_acf(phit_new, psit_nX, P_anb)
     _evict_fd_cache_to_budget(phit_cache, cache_key, eff_max_bytes,

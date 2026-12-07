@@ -336,6 +336,9 @@ class PlaneWaveBlockDistributor:
         wa = min(world.rank * mynw, nw)
         wb = min(wa + mynw, nw)
 
+        if nw == 0 or nG == 0:
+            return np.empty((wb - wa, nG, nG), dtype=in_wGG.dtype)
+
         if self.blockcomm.size == 1:
             return in_wGG[wa:wb].copy()
 
@@ -377,7 +380,7 @@ class PlaneWaveBlockDistributor:
             return out_wGG
 
         if self.intrablockcomm.rank == 0:
-            in_wGG = in_wGG.reshape((nw, -1))
+            in_wGG = np.ascontiguousarray(in_wGG).reshape((nw, -1))
         else:
             in_wGG = np.zeros((0, 0), complex)
 

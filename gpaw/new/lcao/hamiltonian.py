@@ -125,11 +125,13 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
 
     def _sum_and_symmetrize_H(self, wfs: LCAOWaveFunctions, H_MM: Matrix):
         if (wfs.domain_comm.size > 1 and wfs.xp is np and
-                H_MM.dtype == np.float64 and
+                H_MM.dtype in (np.float64, np.complex128) and
                 H_MM.data.shape[0] == H_MM.data.shape[1] and
                 H_MM.data.shape[0] >= 64 and
                 H_MM.data.flags.c_contiguous):
             M = H_MM.data.shape[0]
+            if H_MM.dtype == np.complex128:
+                H_MM.add_hermitian_conjugate(scale=0.5)
             ap = _pack_tril(H_MM.data)
             wfs.domain_comm.sum(ap, 0)
             if wfs.domain_comm.rank == 0:
@@ -143,6 +145,34 @@ class CollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             else:
                 H_MM.tril2full()
         return H_MM
+
+    def calculate_matrix_distributed(self,
+                                     wfs: LCAOWaveFunctions,
+                                     target_dist) -> Matrix:
+        """Assemble H_MM and reduce row tiles directly to owning ranks."""
+        H_MM = self._calculate_matrix_without_kinetic(wfs)
+        if self.include_kinetic:
+            H_MM.data += wfs.T_MM.data
+        if np.issubdtype(wfs.dtype, np.complexfloating):
+            H_MM.add_hermitian_conjugate(scale=0.5)
+        else:
+            H_MM.tril2full()
+        M = H_MM.shape[0]
+        H2_MM = Matrix(M, M, dtype=H_MM.dtype, dist=target_dist, xp=wfs.xp)
+        dc = wfs.domain_comm
+        br = target_dist.br
+        data = (H_MM.data if H_MM.data.flags.c_contiguous
+                else np.ascontiguousarray(H_MM.data))
+        for q in range(dc.size):
+            r1 = min(q * br, M)
+            r2 = min(r1 + br, M)
+            if r2 <= r1:
+                continue
+            tile = data[r1:r2]
+            dc.sum(tile, q)
+            if dc.rank == q:
+                H2_MM.data[:] = tile
+        return H2_MM
 
     def calculate_matrix(self,
                          wfs: LCAOWaveFunctions) -> Matrix:
@@ -286,6 +316,36 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
 
         V_sMM[0].data += wfs.T_MM.data
 
+        _, M = V_sMM[0].shape
+        is_cplx = np.issubdtype(wfs.dtype, np.complexfloating)
+        if (wfs.domain_comm.size > 1 and wfs.band_comm.size == 1 and
+                wfs.xp is np and M >= 64 and
+                V_sMM[0].dtype in (np.float64, np.complex128) and
+                V_sMM[0].data.shape == (M, M) and
+                all(V_MM.data.flags.c_contiguous for V_MM in V_sMM)):
+            # Pack the lower triangle of all 4 Hermitian/symmetric Pauli
+            # components into a single (4, M*(M+1)//2) buffer: halves MPI
+            # reduction payload vs 4 full M x M matrices.
+            n_tri = M * (M + 1) // 2
+            ap_4 = np.empty((4, n_tri), dtype=V_sMM[0].dtype)
+            for s, V_MM in enumerate(V_sMM):
+                if is_cplx:
+                    V_MM.add_hermitian_conjugate(scale=0.5)
+                ap_4[s] = _pack_tril(V_MM.data)
+            wfs.domain_comm.sum(ap_4, 0)
+            H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
+                            dist=(wfs.band_comm,), xp=wfs.xp)
+            if wfs.domain_comm.rank == 0:
+                for s, V_MM in enumerate(V_sMM):
+                    V_MM.data[:] = _unpack_tril(M, ap_4[s])
+                    V_MM.tril2full()
+                v_MM, x_MM, y_MM, z_MM = (V_MM.data for V_MM in V_sMM)
+                H_sMsM.data[:M, :M] = v_MM + z_MM
+                H_sMsM.data[:M, M:] = x_MM - 1j * y_MM
+                H_sMsM.data[M:, :M] = x_MM + 1j * y_MM
+                H_sMsM.data[M:, M:] = v_MM - z_MM
+            return H_sMsM
+
         if wfs.domain_comm.size > 1:
             # Pack all 4 Pauli matrices into one contiguous buffer so
             # domain_comm.sum executes a single MPI reduction instead of 4.
@@ -296,7 +356,6 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                 V_4MM[s] = V_MM.data
             wfs.domain_comm.sum(V_4MM, 0)
             if wfs.domain_comm.rank == 0:
-                is_cplx = np.issubdtype(wfs.dtype, np.complexfloating)
                 for s, V_MM in enumerate(V_sMM):
                     V_MM.data[:] = V_4MM[s]
                     if is_cplx:
@@ -304,14 +363,12 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                     else:
                         V_MM.tril2full()
         else:
-            is_cplx = np.issubdtype(wfs.dtype, np.complexfloating)
             for V_MM in V_sMM:
                 if is_cplx:
                     V_MM.add_hermitian_conjugate(scale=0.5)
                 else:
                     V_MM.tril2full()
 
-        _, M = V_sMM[0].shape
         if wfs.band_comm.size == 1:
             H_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
                             dist=(wfs.band_comm,), xp=wfs.xp)
@@ -327,6 +384,12 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
                         dist=(wfs.band_comm, wfs.band_comm.size, 1),
                         xp=wfs.xp)
         if wfs.domain_comm.rank != 0:
+            return H_sMsM
+
+        if (wfs.xp is np and M > 0 and
+                V_sMM[0].dist.simple and H_sMsM.dist.simple and
+                V_sMM[0].dist.comm is wfs.band_comm):
+            self._assemble_nc_band_partner_exchange(V_sMM, H_sMsM, M)
             return H_sMsM
 
         v_MM, x_MM, y_MM, z_MM = (
@@ -345,6 +408,102 @@ class NonCollinearHamiltonianMatrixCalculator(HamiltonianMatrixCalculator):
             H_sMsM.data[b1 - r1:b2 - r1, M:] = (
                 v_MM[b1 - M:b2 - M] - z_MM[b1 - M:b2 - M])
         return H_sMsM
+
+    @staticmethod
+    def _assemble_nc_band_partner_exchange(
+            V_sMM: list[Matrix], H_sMsM: Matrix, M: int) -> None:
+        """Exchange only partner rows of the 4 Pauli matrices needed for
+        each band rank's local rows of the 2M x 2M spinor Hamiltonian."""
+        bc = H_sMsM.dist.comm
+        P = bc.size
+        bv = V_sMM[0].dist.br
+        bh = H_sMsM.dist.br
+        v1_my, v2_my = V_sMM[0].dist.my_row_range()
+        myv = v2_my - v1_my
+        dtype = V_sMM[0].dtype
+        row_elems = 4 * M
+
+        V_loc = np.empty((myv, 4, M), dtype=dtype)
+        if myv > 0:
+            for s, V_MM in enumerate(V_sMM):
+                V_loc[:, s, :] = V_MM.data
+
+        def _needed_intervals(q: int) -> list[tuple[int, int, int]]:
+            # Returns list of (src_row_beg, src_row_end, spin_block)
+            # where spin_block 0 -> rows [0, M), spin_block 1 -> rows [M, 2M)
+            qr1 = min(q * bh, 2 * M)
+            qr2 = min(qr1 + bh, 2 * M)
+            out = []
+            if qr1 < M and qr2 > 0:
+                a1 = max(qr1, 0)
+                a2 = min(qr2, M)
+                if a2 > a1:
+                    out.append((a1, a2, 0))
+            if qr2 > M:
+                b1 = max(qr1, M) - M
+                b2 = min(qr2, 2 * M) - M
+                if b2 > b1:
+                    out.append((b1, b2, 1))
+            return out
+
+        scounts = np.zeros(P, dtype=int)
+        sdispls = np.zeros(P, dtype=int)
+        send_chunks = []
+        s_off = 0
+        for q in range(P):
+            sdispls[q] = s_off
+            if myv > 0:
+                for iv1, iv2, _ in _needed_intervals(q):
+                    o1 = max(v1_my, iv1)
+                    o2 = min(v2_my, iv2)
+                    if o2 > o1:
+                        cnt = (o2 - o1) * row_elems
+                        send_chunks.append(
+                            V_loc[o1 - v1_my:o2 - v1_my].ravel())
+                        scounts[q] += cnt
+                        s_off += cnt
+        sbuf = (np.concatenate(send_chunks) if send_chunks
+                else np.empty(0, dtype=dtype))
+
+        r1_my, r2_my = H_sMsM.dist.my_row_range()
+        my_intervals = _needed_intervals(bc.rank)
+        rcounts = np.zeros(P, dtype=int)
+        rdispls = np.zeros(P, dtype=int)
+        recv_plan = []
+        r_off = 0
+        for p in range(P):
+            rdispls[p] = r_off
+            pv1 = min(p * bv, M)
+            pv2 = min(pv1 + bv, M)
+            if pv2 > pv1:
+                for iv1, iv2, blk in my_intervals:
+                    o1 = max(pv1, iv1)
+                    o2 = min(pv2, iv2)
+                    if o2 > o1:
+                        cnt = (o2 - o1) * row_elems
+                        recv_plan.append((r_off, cnt, o1, o2, blk))
+                        rcounts[p] += cnt
+                        r_off += cnt
+        rbuf = np.empty(r_off, dtype=dtype)
+
+        bc.alltoallv(sbuf, scounts, sdispls, rbuf, rcounts, rdispls)
+
+        for off, cnt, o1, o2, blk in recv_plan:
+            chunk = rbuf[off:off + cnt].reshape(o2 - o1, 4, M)
+            v_c = chunk[:, 0, :]
+            x_c = chunk[:, 1, :]
+            y_c = chunk[:, 2, :]
+            z_c = chunk[:, 3, :]
+            if blk == 0:
+                d1 = o1 - r1_my
+                d2 = o2 - r1_my
+                H_sMsM.data[d1:d2, :M] = v_c + z_c
+                H_sMsM.data[d1:d2, M:] = x_c - 1j * y_c
+            else:
+                d1 = (M + o1) - r1_my
+                d2 = (M + o2) - r1_my
+                H_sMsM.data[d1:d2, :M] = x_c + 1j * y_c
+                H_sMsM.data[d1:d2, M:] = v_c - z_c
 
 
 class LCAOHamiltonian(Hamiltonian):

@@ -239,8 +239,8 @@ class _StreamingPsiTHG:
             for h_start, h_stop, myu, myn_rn in self._segments:
                 if h_start <= h < h_stop:
                     return np.asarray(
-                        self._gs.kpt_u[myu].psit_nG[
-                            int(myn_rn[h - h_start])],
+                        as_np(self._gs.kpt_u[myu].psit_nG[
+                            int(myn_rn[h - h_start])]),
                         dtype=self.dtype)
             raise IndexError(item)
         if isinstance(item, slice):
@@ -399,6 +399,7 @@ class KohnShamKPointPairExtractor:
         # Prepare to redistribute kptdata
         self.rrequests = []
         self.srequests = []
+        self.lazy_psit = False
 
     @timer('Get Kohn-Sham pairs')
     def get_kpoint_pairs(self, k1_pc, k2_pc,
@@ -857,7 +858,8 @@ class KohnShamKPointPairExtractor:
         assert self.gs.dtype == self.gs.kpt_u[0].psit.array.dtype
         itemsize = np.dtype(self.gs.dtype).itemsize
         nG = self.gs.pd.ng_q[ik]
-        stream_wfs = (nh * nG * itemsize > _STREAM_PSIT_THRESHOLD_BYTES)
+        stream_wfs = (self.lazy_psit
+                      or (nh * nG * itemsize > _STREAM_PSIT_THRESHOLD_BYTES))
         if stream_wfs:
             psit_hG = _StreamingPsiTHG(
                 self.gs, myu_eu, myn_eurn, h_eurn, nh, nG, self.gs.dtype)

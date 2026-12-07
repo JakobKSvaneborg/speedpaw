@@ -222,6 +222,37 @@ class TCICalculator:
             T_qmm = T_expansion.zeros(shape, dtype=dtype)
             obj = O_qmm, T_qmm
 
+        use_native = (
+            np.dtype(dtype) in (np.float64, np.complex128) and
+            (P_expansion._can_native_sh if P else
+             (O_expansion._can_native_sh and T_expansion._can_native_sh)))
+
+        if use_native:
+            for R_c, offset, norm in filtered:
+                if get_phases is NullPhases:
+                    phases_q = None
+                elif q is None:
+                    key = (int(offset[0]), int(offset[1]), int(offset[2]))
+                    phases = self._bloch_phase_cache.get(key)
+                    if phases is None:
+                        phases = get_phases(ibzk_qc, offset)
+                        self._bloch_phase_cache[key] = phases
+                    phases_q = phases.phase_q
+                else:
+                    phases_q = np.ascontiguousarray(
+                        np.exp(-2j * np.pi * np.dot(ibzk_qc, offset)),
+                        dtype=np.complex128)
+
+                if P:
+                    P_expansion.accumulate_native(
+                        norm, R_c, phases_q, P_qim, derivative=derivative)
+                else:
+                    O_expansion.accumulate_native(
+                        norm, R_c, phases_q, O_qmm, derivative=derivative)
+                    T_expansion.accumulate_native(
+                        norm, R_c, phases_q, T_qmm, derivative=derivative)
+            return obj
+
         for R_c, offset, norm in filtered:
             if get_phases is NullPhases:
                 phases = self._null_phases
@@ -490,11 +521,17 @@ class ManyTCICalculator:
 
                 pair_o: dict[tuple[int, int, int], np.ndarray] = {}
                 pair_t: dict[tuple[int, int, int], np.ndarray] = {}
+                use_native_ot = (
+                    O_exp._can_native_sh and T_exp._can_native_sh)
                 for R_c, offset in active_disps:
                     r = float(np.linalg.norm(R_c))
-                    rlY_lm = LazySphericalHarmonics(R_c)
-                    O_mm = O_exp.evaluate(r, rlY_lm)
-                    T_mm = T_exp.evaluate(r, rlY_lm)
+                    if use_native_ot:
+                        O_mm = O_exp.evaluate_native(r, R_c)
+                        T_mm = T_exp.evaluate_native(r, R_c)
+                    else:
+                        rlY_lm = LazySphericalHarmonics(R_c)
+                        O_mm = O_exp.evaluate(r, rlY_lm)
+                        T_mm = T_exp.evaluate(r, rlY_lm)
                     if m1 > 0 or m2 < O_mm.shape[0]:
                         O_mm = np.ascontiguousarray(O_mm[m1:m2, :])
                         T_mm = np.ascontiguousarray(T_mm[m1:m2, :])

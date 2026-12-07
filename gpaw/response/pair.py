@@ -253,8 +253,19 @@ class ActualPairDensityCalculator:
 
         with self.context.timer('Calculate pair-densities'):
             if myblocksize > 0 and nG > 0:
-                use_direct_fft = (
+                use_pruned_fft = (
                     qpd.gd.comm.size == 1
+                    and np.dtype(qpd.dtype) == np.complex128
+                    and getattr(qpd, 'blocksize', None) is None
+                    and hasattr(qpd, '_get_pruned_fft_plan')
+                    and n_local_nmG.dtype == np.complex128
+                    and n_local_nmG.dtype.isnative
+                    and n_local_nmG.flags.aligned
+                    and qpd._get_pruned_fft_plan(
+                        Q_G, is_real=False, for_ifft=False) is not None)
+                use_direct_fft = (
+                    not use_pruned_fft
+                    and qpd.gd.comm.size == 1
                     and np.dtype(qpd.dtype) == np.complex128
                     and getattr(qpd, 'blocksize', None) is None
                     and hasattr(qpd, '_get_batch_fftplans')
@@ -268,73 +279,96 @@ class ActualPairDensityCalculator:
                     else:
                         ut1cc_nR = kpt1.ut_nR[n_idx].conj()
                 dv = float(qpd.gd.dv)
-                gather_fn = getattr(cgpaw, 'gather_fft_scaled', None)
-                Q_G_arr = np.ascontiguousarray(Q_G)
-                use_c_gather = (
-                    gather_fn is not None
-                    and np.dtype(qpd.dtype) == np.complex128
-                    and n_local_nmG.dtype == np.complex128
-                    and n_local_nmG.dtype.isnative
-                    and n_local_nmG.flags.aligned
-                    and Q_G_arr.dtype in (np.int32, np.int64)
-                    and Q_G_arr.dtype.isnative
-                    and Q_G_arr.flags.aligned)
-                if use_direct_fft:
-                    max_batch = qpd.max_fft_batch_size()
-                    if max_batch > 1:
-                        plans = qpd._get_batch_fftplans(max_batch)
-                    else:
-                        plans = qpd._get_batch_fftplans(None)
-                    if not plans.tmp_R.flags.c_contiguous:
-                        use_direct_fft = False
-                if use_direct_fft:
-                    if max_batch > 1:
-                        tmp_R = plans.tmp_R
-                        tmp_Q_2d = plans.tmp_Q.reshape(max_batch, -1)
-                    else:
-                        tmp_R = plans.tmp_R[np.newaxis]
-                        tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
-                    use_c_gather = (
-                        use_c_gather
-                        and tmp_Q_2d.dtype == np.complex128
-                        and tmp_Q_2d.dtype.isnative
-                        and tmp_Q_2d.flags.c_contiguous
-                        and tmp_Q_2d.flags.aligned
-                        and not np.shares_memory(tmp_Q_2d, n_local_nmG)
-                        and not np.shares_memory(Q_G_arr, n_local_nmG))
-                    if myblocksize <= max_batch:
-                        n_chunk = max(1, max_batch // myblocksize)
+                if use_pruned_fft:
+                    bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+                    max_pairs = max(
+                        1, min(16, (16 * 1024 * 1024) // bytes_per_pair))
+                    if myblocksize <= max_pairs:
+                        n_chunk = max(1, max_pairs // myblocksize)
+                        buf = self._get_work_buf(
+                            'fft',
+                            (min(n_chunk, Bn) * myblocksize, *qpd.gd.N_c),
+                            np.complex128)
                         for j0 in range(0, Bn, n_chunk):
                             j1 = min(j0 + n_chunk, Bn)
                             cnt = (j1 - j0) * myblocksize
-                            bview = tmp_R[:cnt].reshape(
+                            bview = buf[:cnt].reshape(
                                 j1 - j0, myblocksize, *qpd.gd.N_c)
                             np.multiply(
                                 ut1cc_nR[j0:j1, np.newaxis],
                                 kpt2.ut_nR[np.newaxis, :myblocksize],
                                 out=bview)
                             with self.context.timer('fft'):
-                                if max_batch > 1:
-                                    plans.fft(cnt)
-                                else:
-                                    plans.fft()
-                            if use_c_gather:
-                                gather_fn(
-                                    tmp_Q_2d[:cnt], Q_G_arr, dv,
-                                    n_local_nmG[j0:j1, :myblocksize])
-                            else:
-                                n_local_nmG[j0:j1, :myblocksize] = (
-                                    tmp_Q_2d[:cnt, Q_G].reshape(
-                                        j1 - j0, myblocksize, nG) * dv)
+                                if not qpd.pruned_fft_scaled(
+                                        buf[:cnt], Q_G, dv,
+                                        n_local_nmG[j0:j1, :myblocksize]):
+                                    n_local_nmG[j0:j1, :myblocksize] = (
+                                        qpd.fft_many(
+                                            buf[:cnt], 0, Q_G).reshape(
+                                                j1 - j0, myblocksize, nG) * dv)
                     else:
+                        buf = self._get_work_buf(
+                            'fft', (max_pairs, *qpd.gd.N_c), np.complex128)
                         for j in range(Bn):
                             ut1cc_R = ut1cc_nR[j]
-                            for m0 in range(0, myblocksize, max_batch):
-                                m1 = min(m0 + max_batch, myblocksize)
+                            for m0 in range(0, myblocksize, max_pairs):
+                                m1 = min(m0 + max_pairs, myblocksize)
                                 cnt = m1 - m0
                                 np.multiply(
-                                    ut1cc_R, kpt2.ut_nR[m0:m1],
-                                    out=tmp_R[:cnt])
+                                    ut1cc_R, kpt2.ut_nR[m0:m1], out=buf[:cnt])
+                                with self.context.timer('fft'):
+                                    if not qpd.pruned_fft_scaled(
+                                            buf[:cnt], Q_G, dv,
+                                            n_local_nmG[j, m0:m1]):
+                                        n_local_nmG[j, m0:m1] = (
+                                            qpd.fft_many(
+                                                buf[:cnt], 0, Q_G) * dv)
+                else:
+                    gather_fn = getattr(cgpaw, 'gather_fft_scaled', None)
+                    Q_G_arr = np.ascontiguousarray(Q_G)
+                    use_c_gather = (
+                        gather_fn is not None
+                        and np.dtype(qpd.dtype) == np.complex128
+                        and n_local_nmG.dtype == np.complex128
+                        and n_local_nmG.dtype.isnative
+                        and n_local_nmG.flags.aligned
+                        and Q_G_arr.dtype in (np.int32, np.int64)
+                        and Q_G_arr.dtype.isnative
+                        and Q_G_arr.flags.aligned)
+                    if use_direct_fft:
+                        max_batch = qpd.max_fft_batch_size()
+                        if max_batch > 1:
+                            plans = qpd._get_batch_fftplans(max_batch)
+                        else:
+                            plans = qpd._get_batch_fftplans(None)
+                        if not plans.tmp_R.flags.c_contiguous:
+                            use_direct_fft = False
+                    if use_direct_fft:
+                        if max_batch > 1:
+                            tmp_R = plans.tmp_R
+                            tmp_Q_2d = plans.tmp_Q.reshape(max_batch, -1)
+                        else:
+                            tmp_R = plans.tmp_R[np.newaxis]
+                            tmp_Q_2d = plans.tmp_Q.ravel()[np.newaxis]
+                        use_c_gather = (
+                            use_c_gather
+                            and tmp_Q_2d.dtype == np.complex128
+                            and tmp_Q_2d.dtype.isnative
+                            and tmp_Q_2d.flags.c_contiguous
+                            and tmp_Q_2d.flags.aligned
+                            and not np.shares_memory(tmp_Q_2d, n_local_nmG)
+                            and not np.shares_memory(Q_G_arr, n_local_nmG))
+                        if myblocksize <= max_batch:
+                            n_chunk = max(1, max_batch // myblocksize)
+                            for j0 in range(0, Bn, n_chunk):
+                                j1 = min(j0 + n_chunk, Bn)
+                                cnt = (j1 - j0) * myblocksize
+                                bview = tmp_R[:cnt].reshape(
+                                    j1 - j0, myblocksize, *qpd.gd.N_c)
+                                np.multiply(
+                                    ut1cc_nR[j0:j1, np.newaxis],
+                                    kpt2.ut_nR[np.newaxis, :myblocksize],
+                                    out=bview)
                                 with self.context.timer('fft'):
                                     if max_batch > 1:
                                         plans.fft(cnt)
@@ -343,45 +377,69 @@ class ActualPairDensityCalculator:
                                 if use_c_gather:
                                     gather_fn(
                                         tmp_Q_2d[:cnt], Q_G_arr, dv,
-                                        n_local_nmG[j, m0:m1])
+                                        n_local_nmG[j0:j1, :myblocksize])
                                 else:
-                                    n_local_nmG[j, m0:m1] = (
-                                        tmp_Q_2d[:cnt, Q_G] * dv)
-                else:
-                    bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
-                    max_pairs = max(
-                        1, min(32, (16 * 1024 * 1024) // bytes_per_pair))
-                    if myblocksize <= max_pairs:
-                        n_chunk = max(1, max_pairs // myblocksize)
-                        buf = self._get_work_buf(
-                            'fft',
-                            (min(n_chunk, Bn) * myblocksize, *qpd.gd.N_c),
-                            complex)
-                        for j0 in range(0, Bn, n_chunk):
-                            j1 = min(j0 + n_chunk, Bn)
-                            cnt = (j1 - j0) * myblocksize
-                            bview = buf[:cnt].reshape(
-                                j1 - j0, myblocksize, *qpd.gd.N_c)
-                            np.multiply(ut1cc_nR[j0:j1, np.newaxis],
-                                        kpt2.ut_nR[np.newaxis, :myblocksize],
-                                        out=bview)
-                            with self.context.timer('fft'):
-                                n_local_nmG[j0:j1, :myblocksize] = (
-                                    qpd.fft_many(buf[:cnt], 0, Q_G).reshape(
-                                        j1 - j0, myblocksize, nG) * dv)
+                                    n_local_nmG[j0:j1, :myblocksize] = (
+                                        tmp_Q_2d[:cnt, Q_G].reshape(
+                                            j1 - j0, myblocksize, nG) * dv)
+                        else:
+                            for j in range(Bn):
+                                ut1cc_R = ut1cc_nR[j]
+                                for m0 in range(0, myblocksize, max_batch):
+                                    m1 = min(m0 + max_batch, myblocksize)
+                                    cnt = m1 - m0
+                                    np.multiply(
+                                        ut1cc_R, kpt2.ut_nR[m0:m1],
+                                        out=tmp_R[:cnt])
+                                    with self.context.timer('fft'):
+                                        if max_batch > 1:
+                                            plans.fft(cnt)
+                                        else:
+                                            plans.fft()
+                                    if use_c_gather:
+                                        gather_fn(
+                                            tmp_Q_2d[:cnt], Q_G_arr, dv,
+                                            n_local_nmG[j, m0:m1])
+                                    else:
+                                        n_local_nmG[j, m0:m1] = (
+                                            tmp_Q_2d[:cnt, Q_G] * dv)
                     else:
-                        buf = self._get_work_buf(
-                            'fft', (max_pairs, *qpd.gd.N_c), complex)
-                        for j in range(Bn):
-                            ut1cc_R = ut1cc_nR[j]
-                            for m0 in range(0, myblocksize, max_pairs):
-                                m1 = min(m0 + max_pairs, myblocksize)
-                                bview = buf[:m1 - m0]
+                        bytes_per_pair = max(1, int(np.prod(qpd.gd.N_c)) * 16)
+                        max_pairs = max(
+                            1, min(32, (16 * 1024 * 1024) // bytes_per_pair))
+                        if myblocksize <= max_pairs:
+                            n_chunk = max(1, max_pairs // myblocksize)
+                            buf = self._get_work_buf(
+                                'fft',
+                                (min(n_chunk, Bn) * myblocksize, *qpd.gd.N_c),
+                                complex)
+                            for j0 in range(0, Bn, n_chunk):
+                                j1 = min(j0 + n_chunk, Bn)
+                                cnt = (j1 - j0) * myblocksize
+                                bview = buf[:cnt].reshape(
+                                    j1 - j0, myblocksize, *qpd.gd.N_c)
                                 np.multiply(
-                                    ut1cc_R, kpt2.ut_nR[m0:m1], out=bview)
+                                    ut1cc_nR[j0:j1, np.newaxis],
+                                    kpt2.ut_nR[np.newaxis, :myblocksize],
+                                    out=bview)
                                 with self.context.timer('fft'):
-                                    n_local_nmG[j, m0:m1] = (
-                                        qpd.fft_many(bview, 0, Q_G) * dv)
+                                    n_local_nmG[j0:j1, :myblocksize] = (
+                                        qpd.fft_many(
+                                            buf[:cnt], 0, Q_G).reshape(
+                                                j1 - j0, myblocksize, nG) * dv)
+                        else:
+                            buf = self._get_work_buf(
+                                'fft', (max_pairs, *qpd.gd.N_c), complex)
+                            for j in range(Bn):
+                                ut1cc_R = ut1cc_nR[j]
+                                for m0 in range(0, myblocksize, max_pairs):
+                                    m1 = min(m0 + max_pairs, myblocksize)
+                                    bview = buf[:m1 - m0]
+                                    np.multiply(
+                                        ut1cc_R, kpt2.ut_nR[m0:m1], out=bview)
+                                    with self.context.timer('fft'):
+                                        n_local_nmG[j, m0:m1] = (
+                                            qpd.fft_many(bview, 0, Q_G) * dv)
 
             if myblocksize > 0 and nG > 0 and len(kpt1.P_ani) > 0:
                 with self.context.timer('gemm'):

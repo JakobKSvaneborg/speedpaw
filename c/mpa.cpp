@@ -4,9 +4,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#ifdef GPAW_WITH_FFTW
+#include <fftw3.h>
 #endif
 
 
@@ -1630,12 +1639,396 @@ static PyObject* evaluate_mpa_poly_8_9(PyObject* args)
     Py_RETURN_NONE;
 }
 
+static PyObject* contract_mpa_hw_mG_impl(PyObject* args)
+{
+    PyArrayObject* sigma_m_obj;
+    PyArrayObject* dsigma_m_obj;
+    PyArrayObject* deps_m_obj;
+    PyArrayObject* occ_m_obj;
+    PyArrayObject* n_mG_obj;
+    PyArrayObject* omegat_GGp_obj;
+    PyArrayObject* W_GGp_obj;
+    double eta;
+    double factor;
+    Py_ssize_t g_start;
+    Py_ssize_t g_stop;
+
+    if (!PyArg_ParseTuple(args, "OOOOOOOddnn",
+                          &sigma_m_obj, &dsigma_m_obj,
+                          &deps_m_obj, &occ_m_obj,
+                          &n_mG_obj,
+                          &omegat_GGp_obj, &W_GGp_obj,
+                          &eta, &factor, &g_start, &g_stop))
+        return NULL;
+
+    if (!PyArray_Check(sigma_m_obj) || !PyArray_Check(dsigma_m_obj) ||
+        !PyArray_Check(deps_m_obj) || !PyArray_Check(occ_m_obj) ||
+        !PyArray_Check(n_mG_obj) ||
+        !PyArray_Check(omegat_GGp_obj) || !PyArray_Check(W_GGp_obj))
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "contract_mpa_hw_mG expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(sigma_m_obj) ||
+        !PyArray_ISWRITEABLE(dsigma_m_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "sigma_m and dsigma_m must be writeable.");
+        return NULL;
+    }
+    if (PyArray_DATA(sigma_m_obj) == PyArray_DATA(dsigma_m_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "sigma_m and dsigma_m must not alias.");
+        return NULL;
+    }
+    if (PyArray_NDIM(omegat_GGp_obj) != 3 || PyArray_NDIM(W_GGp_obj) != 3 ||
+        PyArray_NDIM(n_mG_obj) != 2 ||
+        PyArray_NDIM(deps_m_obj) != 1 || PyArray_NDIM(occ_m_obj) != 1 ||
+        PyArray_NDIM(sigma_m_obj) != 1 || PyArray_NDIM(dsigma_m_obj) != 1)
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "Unexpected array dimensions in contract_mpa_hw_mG.");
+        return NULL;
+    }
+
+    const npy_intp nG1 = PyArray_DIMS(omegat_GGp_obj)[0];
+    const npy_intp nG2 = PyArray_DIMS(omegat_GGp_obj)[1];
+    const npy_intp np = PyArray_DIMS(omegat_GGp_obj)[2];
+    const npy_intp M = PyArray_DIMS(deps_m_obj)[0];
+
+    if (PyArray_DIMS(W_GGp_obj)[0] != nG1 ||
+        PyArray_DIMS(W_GGp_obj)[1] != nG2 ||
+        PyArray_DIMS(W_GGp_obj)[2] != np ||
+        PyArray_DIMS(n_mG_obj)[0] != M ||
+        PyArray_DIMS(n_mG_obj)[1] != nG2 ||
+        PyArray_DIMS(occ_m_obj)[0] != M ||
+        PyArray_DIMS(sigma_m_obj)[0] != M ||
+        PyArray_DIMS(dsigma_m_obj)[0] != M ||
+        g_start < 0 || g_stop < g_start || g_stop > nG2 ||
+        (g_stop - g_start) != nG1)
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Dimension mismatch in contract_mpa_hw_mG.");
+        return NULL;
+    }
+
+    if (PyArray_TYPE(sigma_m_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(dsigma_m_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(n_mG_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(omegat_GGp_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(W_GGp_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(deps_m_obj) != NPY_FLOAT64 ||
+        PyArray_TYPE(occ_m_obj) != NPY_FLOAT64)
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "Unexpected array dtype in contract_mpa_hw_mG.");
+        return NULL;
+    }
+
+    if (!PyArray_IS_C_CONTIGUOUS(sigma_m_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(dsigma_m_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(deps_m_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(occ_m_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(n_mG_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(omegat_GGp_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(W_GGp_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "Arrays need to be c-contiguous.");
+        return NULL;
+    }
+
+    double_complex* sigma_m = (double_complex*)PyArray_DATA(sigma_m_obj);
+    double_complex* dsigma_m = (double_complex*)PyArray_DATA(dsigma_m_obj);
+    const double* deps_m = (const double*)PyArray_DATA(deps_m_obj);
+    const double* occ_m = (const double*)PyArray_DATA(occ_m_obj);
+    const double_complex* n_mG = (const double_complex*)PyArray_DATA(n_mG_obj);
+    const double_complex* omegat_GGp = (const double_complex*)PyArray_DATA(omegat_GGp_obj);
+    const double_complex* W_GGp = (const double_complex*)PyArray_DATA(W_GGp_obj);
+
+    for (npy_intp m = 0; m < M; m++)
+    {
+        sigma_m[m] = 0.0;
+        dsigma_m[m] = 0.0;
+    }
+
+    if (M == 0 || nG1 == 0 || nG2 == 0 || np == 0)
+        Py_RETURN_NONE;
+
+    for (npy_intp m = 0; m < M; m++)
+    {
+        if (occ_m[m] < 0.0 || occ_m[m] > 1.0)
+        {
+            PyErr_SetString(PyExc_TypeError, "Occupation out of bounds.");
+            return NULL;
+        }
+    }
+
+    const double scale = 2.0 * factor;
+    constexpr npy_intp MB = 64;
+    const npy_intp denom_g = (nG2 > 0) ? nG2 : 1;
+    npy_intp m_tile_cap = (8 * 1024 * 1024) / (denom_g * 16);
+    if (m_tile_cap < MB)
+        m_tile_cap = MB;
+    if (m_tile_cap > 512)
+        m_tile_cap = 512;
+    const npy_intp M_TILE = (M < m_tile_cap) ? M : m_tile_cap;
+
+    auto occ_type = [](double f) -> unsigned char {
+        if (f > 1.0 - 1e-10)
+            return 0;
+        if (f < 1e-10)
+            return 1;
+        return 2;
+    };
+
+    const double* n_mG_d = (const double*)n_mG;
+    const double* ot_d = (const double*)omegat_GGp;
+    const double* W_d = (const double*)W_GGp;
+    double* sigma_d = (double*)sigma_m;
+    double* dsigma_d = (double*)dsigma_m;
+
+    #ifdef _OPENMP
+    const bool use_omp = (omp_get_max_threads() > 1 && nG1 * nG2 > 1);
+    #endif
+
+    std::vector<npy_intp> orig_m(M_TILE);
+    std::vector<double> packed_deps(M_TILE);
+    std::vector<double> packed_occ(M_TILE);
+    std::vector<double> packed_omf(M_TILE);
+    // Single SoA buffer shared between n_Gm and myn_gm = n_Gm[g_start:g_stop]!
+    std::vector<double> n_re_buf((size_t)nG2 * (size_t)M_TILE);
+    std::vector<double> n_im_buf((size_t)nG2 * (size_t)M_TILE);
+
+    for (npy_intp mt0 = 0; mt0 < M; mt0 += M_TILE)
+    {
+        const npy_intp mt1 = (mt0 + M_TILE <= M) ? (mt0 + M_TILE) : M;
+        const npy_intp mt_len = mt1 - mt0;
+
+        npy_intp c_counts[3] = {0, 0, 0};
+        for (npy_intp m = mt0; m < mt1; m++)
+            c_counts[occ_type(occ_m[m])]++;
+
+        npy_intp c_pos[3] = {0, c_counts[0], c_counts[0] + c_counts[1]};
+        for (npy_intp m = mt0; m < mt1; m++)
+        {
+            unsigned char ct = occ_type(occ_m[m]);
+            npy_intp dst = c_pos[ct]++;
+            orig_m[dst] = m;
+            packed_deps[dst] = deps_m[m];
+            packed_occ[dst] = occ_m[m];
+            packed_omf[dst] = 1.0 - occ_m[m];
+        }
+
+        // Cache-blocked transpose from transition-major n_mG[orig_m[t], g]
+        // directly into G-major SoA n_re_buf[g, t], n_im_buf[g, t].
+        const npy_intp* orig_ptr = orig_m.data();
+        double* n_re_data = n_re_buf.data();
+        double* n_im_data = n_im_buf.data();
+        constexpr npy_intp TB = 16;
+        constexpr npy_intp GB = 32;
+        for (npy_intp t0 = 0; t0 < mt_len; t0 += TB)
+        {
+            const npy_intp t1 = (t0 + TB <= mt_len) ? (t0 + TB) : mt_len;
+            for (npy_intp g0 = 0; g0 < nG2; g0 += GB)
+            {
+                const npy_intp g1 = (g0 + GB <= nG2) ? (g0 + GB) : nG2;
+                for (npy_intp t = t0; t < t1; t++)
+                {
+                    const double* src = n_mG_d + orig_ptr[t] * nG2 * 2 + g0 * 2;
+                    for (npy_intp g = g0; g < g1; g++)
+                    {
+                        const npy_intp dg = (g - g0) * 2;
+                        const npy_intp dst = g * mt_len + t;
+                        n_re_data[dst] = src[dg];
+                        n_im_data[dst] = src[dg + 1];
+                    }
+                }
+            }
+        }
+
+        const double* n_re_ptr = n_re_data;
+        const double* n_im_ptr = n_im_data;
+        const double* myn_re_ptr = n_re_data + (npy_intp)g_start * mt_len;
+        const double* myn_im_ptr = n_im_data + (npy_intp)g_start * mt_len;
+        const double* pdeps_base = packed_deps.data();
+        const double* pocc_base = packed_occ.data();
+        const double* pomf_base = packed_omf.data();
+
+        #pragma omp parallel if(use_omp)
+        {
+            alignas(64) double loc_sr[512];
+            alignas(64) double loc_si[512];
+            alignas(64) double loc_dsr[512];
+            alignas(64) double loc_dsi[512];
+            for (npy_intp t = 0; t < mt_len; t++)
+            {
+                loc_sr[t] = 0.0;
+                loc_si[t] = 0.0;
+                loc_dsr[t] = 0.0;
+                loc_dsi[t] = 0.0;
+            }
+
+            #pragma omp for collapse(2) schedule(static) nowait
+            for (npy_intp G1 = 0; G1 < nG1; G1++)
+            {
+                for (npy_intp G2 = 0; G2 < nG2; G2++)
+                {
+                    const npy_intp base = (G1 * nG2 + G2) * np * 2;
+                    const double* ot_p = ot_d + base;
+                    const double* W_p = W_d + base;
+
+                    const double* myn_re_row = myn_re_ptr + G1 * mt_len;
+                    const double* myn_im_row = myn_im_ptr + G1 * mt_len;
+                    const double* n_re_row = n_re_ptr + G2 * mt_len;
+                    const double* n_im_row = n_im_ptr + G2 * mt_len;
+
+                    npy_intp cls_off[3] = {0, c_counts[0], c_counts[0] + c_counts[1]};
+                    for (unsigned char ct = 0; ct < 3; ct++)
+                    {
+                        const npy_intp cnt = c_counts[ct];
+                        if (cnt == 0)
+                            continue;
+                        const npy_intp o0 = cls_off[ct];
+                        for (npy_intp k0 = 0; k0 < cnt; k0 += MB)
+                        {
+                            const npy_intp mc = (k0 + MB <= cnt) ? MB : (cnt - k0);
+                            const npy_intp pos = o0 + k0;
+                            const double* deps_ptr = pdeps_base + pos;
+
+                            alignas(64) double res_re[MB];
+                            alignas(64) double res_im[MB];
+                            alignas(64) double dres_re[MB];
+                            alignas(64) double dres_im[MB];
+
+                            for (npy_intp k = 0; k < mc; k++)
+                            {
+                                res_re[k] = 0.0;
+                                res_im[k] = 0.0;
+                                dres_re[k] = 0.0;
+                                dres_im[k] = 0.0;
+                            }
+
+                            if (ct == 0)
+                            {
+                                for (npy_intp p = 0; p < np; p++)
+                                {
+                                    double wr = W_p[2 * p];
+                                    double wi = W_p[2 * p + 1];
+                                    if (wr == 0.0 && wi == 0.0)
+                                        continue;
+                                    double otr = ot_p[2 * p];
+                                    double oti = ot_p[2 * p + 1] - eta;
+                                    mpa_accum_pole_chunk(
+                                        deps_ptr, mc, otr, -oti, oti * oti,
+                                        wr, wi, res_re, res_im, dres_re, dres_im);
+                                }
+                            }
+                            else if (ct == 1)
+                            {
+                                for (npy_intp p = 0; p < np; p++)
+                                {
+                                    double wr = W_p[2 * p];
+                                    double wi = W_p[2 * p + 1];
+                                    if (wr == 0.0 && wi == 0.0)
+                                        continue;
+                                    double otr = ot_p[2 * p];
+                                    double oti = eta - ot_p[2 * p + 1];
+                                    mpa_accum_pole_chunk(
+                                        deps_ptr, mc, -otr, -oti, oti * oti,
+                                        wr, wi, res_re, res_im, dres_re, dres_im);
+                                }
+                            }
+                            else
+                            {
+                                const double* occ_ptr = pocc_base + pos;
+                                const double* omf_ptr = pomf_base + pos;
+                                for (npy_intp p = 0; p < np; p++)
+                                {
+                                    double wr = W_p[2 * p];
+                                    double wi = W_p[2 * p + 1];
+                                    if (wr == 0.0 && wi == 0.0)
+                                        continue;
+                                    double otr = ot_p[2 * p];
+                                    double oti_m = ot_p[2 * p + 1] - eta;
+                                    double oti_p = eta - ot_p[2 * p + 1];
+                                    mpa_accum_pole_chunk_frac(
+                                        deps_ptr, occ_ptr, omf_ptr, mc,
+                                        otr, oti_m, oti_p, wr, wi,
+                                        res_re, res_im, dres_re, dres_im);
+                                }
+                            }
+
+                            const double* __restrict__ ar_p = myn_re_row + pos;
+                            const double* __restrict__ ai_p = myn_im_row + pos;
+                            const double* __restrict__ br_p = n_re_row + pos;
+                            const double* __restrict__ bi_p = n_im_row + pos;
+                            double* __restrict__ sr_p = loc_sr + pos;
+                            double* __restrict__ si_p = loc_si + pos;
+                            double* __restrict__ dsr_p = loc_dsr + pos;
+                            double* __restrict__ dsi_p = loc_dsi + pos;
+
+                            #pragma omp simd
+                            for (npy_intp k = 0; k < mc; k++)
+                            {
+                                double ar = ar_p[k];
+                                double ai = ai_p[k];
+                                double br = br_p[k];
+                                double bi = bi_p[k];
+                                double pr = ar * br + ai * bi;
+                                double pi = ai * br - ar * bi;
+                                sr_p[k] += pr * res_re[k] + pi * res_im[k];
+                                si_p[k] += pi * res_re[k] - pr * res_im[k];
+                                dsr_p[k] += pr * dres_re[k] + pi * dres_im[k];
+                                dsi_p[k] += pi * dres_re[k] - pr * dres_im[k];
+                            }
+                        }
+                    }
+                }
+            }
+
+            #ifdef _OPENMP
+            if (use_omp)
+            {
+                #pragma omp critical
+                {
+                    for (npy_intp t = 0; t < mt_len; t++)
+                    {
+                        npy_intp idx2 = 2 * orig_ptr[t];
+                        sigma_d[idx2] += loc_sr[t] * scale;
+                        sigma_d[idx2 + 1] += loc_si[t] * scale;
+                        dsigma_d[idx2] += loc_dsr[t] * scale;
+                        dsigma_d[idx2 + 1] += loc_dsi[t] * scale;
+                    }
+                }
+            }
+            else
+            #endif
+            {
+                for (npy_intp t = 0; t < mt_len; t++)
+                {
+                    npy_intp idx2 = 2 * orig_ptr[t];
+                    sigma_d[idx2] += loc_sr[t] * scale;
+                    sigma_d[idx2 + 1] += loc_si[t] * scale;
+                    dsigma_d[idx2] += loc_dsr[t] * scale;
+                    dsigma_d[idx2 + 1] += loc_dsi[t] * scale;
+                }
+            }
+        }
+    }
+
+    Py_RETURN_NONE;
+}
+
 PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args)
 {
     if (PyTuple_GET_SIZE(args) == 3)
         return aberth_roots_impl(args);
     if (PyTuple_GET_SIZE(args) == 10)
         return contract_mpa_hw_impl(args);
+    if (PyTuple_GET_SIZE(args) == 11)
+        return contract_mpa_hw_mG_impl(args);
     return evaluate_mpa_poly_8_9(args);
 }
 
@@ -1678,8 +2071,725 @@ static bool arrays_may_overlap(PyArrayObject* a, PyArrayObject* b)
 }
 
 
+#ifdef GPAW_WITH_FFTW
+namespace {
+
+struct RespFft1dKey {
+    int n;
+    int howmany;
+    int kind;  // 0=c2c_fwd_oop, 1=c2c_fwd_ip, 2=r2c_oop, 3=c2c_bwd_ip, 4=c2c_bwd_oop, 5=c2r_oop
+    bool operator==(const RespFft1dKey& o) const {
+        return n == o.n && howmany == o.howmany && kind == o.kind;
+    }
+};
+
+struct RespFft1dKeyHash {
+    size_t operator()(const RespFft1dKey& k) const {
+        size_t h = (size_t)k.n * 1315423911ULL;
+        h ^= (size_t)k.howmany * 2654435761ULL + (h << 6) + (h >> 2);
+        h ^= (size_t)k.kind * 40503ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct RespFft1dPlan {
+    fftw_plan plan;
+    std::mutex* planner_mu;
+    RespFft1dPlan(fftw_plan p, std::mutex* mu) : plan(p), planner_mu(mu) {}
+    ~RespFft1dPlan() {
+        if (plan != NULL) {
+            std::lock_guard<std::mutex> lk(*planner_mu);
+            fftw_destroy_plan(plan);
+        }
+    }
+    RespFft1dPlan(const RespFft1dPlan&) = delete;
+    RespFft1dPlan& operator=(const RespFft1dPlan&) = delete;
+};
+
+struct RespFft1dCache {
+    using PlanPtr = std::shared_ptr<RespFft1dPlan>;
+    using LruList = std::list<std::pair<RespFft1dKey, PlanPtr>>;
+
+    std::mutex cache_mu;
+    std::mutex planner_mu;
+    LruList lru;
+    std::unordered_map<RespFft1dKey, LruList::iterator, RespFft1dKeyHash> index;
+    static constexpr size_t MAX_PLANS = 512;
+
+    PlanPtr get(int n, int howmany, int kind) {
+        if (n <= 0 || howmany <= 0)
+            return nullptr;
+        RespFft1dKey key{n, howmany, kind};
+        {
+            std::lock_guard<std::mutex> lk(cache_mu);
+            auto it = index.find(key);
+            if (it != index.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                return it->second->second;
+            }
+        }
+
+        int rank_n[1] = {n};
+        fftw_plan p = NULL;
+        const int n_half = n / 2 + 1;
+        {
+            std::lock_guard<std::mutex> plk(planner_mu);
+            if (kind == 0) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d2, NULL, 1, n,
+                        FFTW_FORWARD, FFTW_ESTIMATE | FFTW_UNALIGNED);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            } else if (kind == 1) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d1, NULL, 1, n,
+                        FFTW_FORWARD, FFTW_ESTIMATE);
+                    fftw_free(d1);
+                }
+            } else if (kind == 2) {
+                double* d1 = (double*)fftw_malloc(sizeof(double) * (size_t)howmany * n);
+                fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n_half);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft_r2c(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d2, NULL, 1, n_half,
+                        FFTW_ESTIMATE | FFTW_UNALIGNED | FFTW_PRESERVE_INPUT);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            } else if (kind == 3) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d1, NULL, 1, n,
+                        FFTW_BACKWARD, FFTW_ESTIMATE);
+                    fftw_free(d1);
+                }
+            } else if (kind == 4) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d2, NULL, 1, n,
+                        FFTW_BACKWARD, FFTW_ESTIMATE | FFTW_UNALIGNED);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            } else if (kind == 5) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n_half);
+                double* d2 = (double*)fftw_malloc(sizeof(double) * (size_t)howmany * n);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft_c2r(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n_half,
+                        d2, NULL, 1, n,
+                        FFTW_ESTIMATE | FFTW_UNALIGNED);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            }
+        }
+        if (p == NULL)
+            return nullptr;
+
+        PlanPtr handle = std::make_shared<RespFft1dPlan>(p, &planner_mu);
+        PlanPtr evicted;
+        PlanPtr discard;
+        {
+            std::lock_guard<std::mutex> lk(cache_mu);
+            auto it = index.find(key);
+            if (it != index.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                discard = std::move(handle);
+                handle = it->second->second;
+            } else {
+                if (lru.size() >= MAX_PLANS) {
+                    auto last = std::prev(lru.end());
+                    evicted = std::move(last->second);
+                    index.erase(last->first);
+                    lru.erase(last);
+                }
+                lru.emplace_front(key, handle);
+                index.emplace(key, lru.begin());
+            }
+        }
+        // Any evicted or duplicate plan is destroyed here outside cache_mu
+        // only when no caller holds a reference to it.
+        return handle;
+    }
+};
+
+static RespFft1dCache& resp_fft1d_cache() {
+    static RespFft1dCache* inst = new RespFft1dCache();
+    return *inst;
+}
+
+template <typename T>
+struct FftwAlignedBuf {
+    T* ptr = NULL;
+    explicit FftwAlignedBuf(size_t count) {
+        if (count > 0)
+            ptr = (T*)fftw_malloc(sizeof(T) * count);
+    }
+    ~FftwAlignedBuf() {
+        if (ptr)
+            fftw_free(ptr);
+    }
+    FftwAlignedBuf(const FftwAlignedBuf&) = delete;
+    FftwAlignedBuf& operator=(const FftwAlignedBuf&) = delete;
+};
+
+}  // namespace
+
+static PyObject* fftw_resp_pruned_fft_impl(PyObject* args)
+{
+    PyArrayObject* f_obj;
+    PyArrayObject* active_kz_obj;
+    PyArrayObject* ky_off_obj;
+    PyArrayObject* ky_val_obj;
+    PyArrayObject* out_flat_obj;
+    double scale;
+    PyArrayObject* out_obj;
+    int is_real;
+
+    if (!PyArg_ParseTuple(args, "OOOOOdOi",
+                          &f_obj, &active_kz_obj, &ky_off_obj, &ky_val_obj,
+                          &out_flat_obj, &scale, &out_obj, &is_real))
+        return NULL;
+
+    if (!PyArray_Check(f_obj) || !PyArray_Check(active_kz_obj) ||
+        !PyArray_Check(ky_off_obj) || !PyArray_Check(ky_val_obj) ||
+        !PyArray_Check(out_flat_obj) || !PyArray_Check(out_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "pruned_fft expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "out must be writeable.");
+        return NULL;
+    }
+    if (!PyArray_ISALIGNED(f_obj) || !PyArray_ISALIGNED(out_obj) ||
+        !PyArray_ISNOTSWAPPED(f_obj) || !PyArray_ISNOTSWAPPED(out_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(f_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(active_kz_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(ky_off_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(ky_val_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(out_flat_obj))
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "Invalid contiguity/alignment in pruned_fft.");
+        return NULL;
+    }
+
+    const int expected_f_type = is_real ? NPY_FLOAT64 : NPY_COMPLEX128;
+    if (PyArray_TYPE(f_obj) != expected_f_type ||
+        PyArray_TYPE(out_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(active_kz_obj) != NPY_INT32 ||
+        PyArray_TYPE(ky_off_obj) != NPY_INT32 ||
+        PyArray_TYPE(ky_val_obj) != NPY_INT32 ||
+        PyArray_TYPE(out_flat_obj) != NPY_INT32)
+    {
+        PyErr_SetString(PyExc_TypeError, "Unexpected dtypes in pruned_fft.");
+        return NULL;
+    }
+
+    if (PyArray_NDIM(f_obj) != 4 ||
+        PyArray_NDIM(active_kz_obj) != 1 ||
+        PyArray_NDIM(ky_off_obj) != 1 ||
+        PyArray_NDIM(ky_val_obj) != 1 ||
+        PyArray_NDIM(out_flat_obj) != 1)
+    {
+        PyErr_SetString(PyExc_ValueError, "Unexpected ndim in pruned_fft.");
+        return NULL;
+    }
+    const int out_ndim = PyArray_NDIM(out_obj);
+    if (out_ndim != 2 && out_ndim != 3)
+    {
+        PyErr_SetString(PyExc_ValueError, "out must be 2D or 3D in pruned_fft.");
+        return NULL;
+    }
+
+    const npy_intp B = PyArray_DIM(f_obj, 0);
+    const int N0 = (int)PyArray_DIM(f_obj, 1);
+    const int N1 = (int)PyArray_DIM(f_obj, 2);
+    const int N2 = (int)PyArray_DIM(f_obj, 3);
+    const int N2_Q = is_real ? (N2 / 2 + 1) : N2;
+    const int Mz = (int)PyArray_DIM(active_kz_obj, 0);
+    const int Myz = (int)PyArray_DIM(ky_val_obj, 0);
+    const npy_intp nG = PyArray_DIM(out_flat_obj, 0);
+
+    const npy_intp n0 = PyArray_DIM(out_obj, 0);
+    const npy_intp n1 = (out_ndim == 3) ? PyArray_DIM(out_obj, 1) : 1;
+    if (n0 * n1 != B || PyArray_DIM(out_obj, out_ndim - 1) != nG ||
+        PyArray_DIM(ky_off_obj, 0) != (npy_intp)(Mz + 1))
+    {
+        PyErr_SetString(PyExc_ValueError, "Dimension mismatch in pruned_fft.");
+        return NULL;
+    }
+    if (arrays_may_overlap(f_obj, out_obj) ||
+        arrays_may_overlap(out_flat_obj, out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "out must not overlap inputs in pruned_fft.");
+        return NULL;
+    }
+    if (B == 0 || nG == 0)
+        Py_RETURN_TRUE;
+    if (N0 <= 0 || N1 <= 0 || N2 <= 0 || Mz <= 0 || Myz <= 0)
+        Py_RETURN_FALSE;
+
+    const npy_int32* active_kz = (const npy_int32*)PyArray_DATA(active_kz_obj);
+    const npy_int32* ky_off = (const npy_int32*)PyArray_DATA(ky_off_obj);
+    const npy_int32* ky_val = (const npy_int32*)PyArray_DATA(ky_val_obj);
+    const npy_int32* out_flat = (const npy_int32*)PyArray_DATA(out_flat_obj);
+
+    if (ky_off[0] != 0 || ky_off[Mz] != Myz)
+    {
+        PyErr_SetString(PyExc_ValueError, "Invalid ky_offsets in pruned_fft.");
+        return NULL;
+    }
+    for (int iz = 0; iz < Mz; iz++)
+    {
+        if (active_kz[iz] < 0 || active_kz[iz] >= N2_Q ||
+            ky_off[iz + 1] < ky_off[iz])
+        {
+            PyErr_SetString(PyExc_IndexError, "active_kz or ky_offsets invalid.");
+            return NULL;
+        }
+    }
+    for (int p = 0; p < Myz; p++)
+    {
+        if (ky_val[p] < 0 || ky_val[p] >= N1)
+        {
+            PyErr_SetString(PyExc_IndexError, "ky_vals out of bounds.");
+            return NULL;
+        }
+    }
+    const npy_intp max_flat = (npy_intp)Myz * N0;
+    for (npy_intp g = 0; g < nG; g++)
+    {
+        if (out_flat[g] < 0 || out_flat[g] >= max_flat)
+        {
+            PyErr_SetString(PyExc_IndexError, "out_flat out of bounds.");
+            return NULL;
+        }
+    }
+
+    auto& cache = resp_fft1d_cache();
+    auto plan_z_h = cache.get(N2, N1, is_real ? 2 : 0);
+    auto plan_y_h = cache.get(N1, Mz, 1);
+    auto plan_x_h = cache.get(N0, Myz, 1);
+    if (!plan_z_h || !plan_y_h || !plan_x_h)
+        Py_RETURN_FALSE;
+    fftw_plan plan_z = plan_z_h->plan;
+    fftw_plan plan_y = plan_y_h->plan;
+    fftw_plan plan_x = plan_x_h->plan;
+
+    const char* f_base = (const char*)PyArray_DATA(f_obj);
+    const size_t f_item = is_real ? sizeof(double) : sizeof(double_complex);
+    const size_t slab_bytes = (size_t)N1 * (size_t)N2 * f_item;
+    const size_t grid_bytes = (size_t)N0 * slab_bytes;
+
+    char* out_base = (char*)PyArray_DATA(out_obj);
+    const npy_intp s0 = PyArray_STRIDES(out_obj)[0];
+    const npy_intp s1 = (out_ndim == 3) ? PyArray_STRIDES(out_obj)[1] : 0;
+    const npy_intp sg = PyArray_STRIDES(out_obj)[out_ndim - 1];
+    const bool unit_g = (sg == (npy_intp)sizeof(double_complex));
+
+    #ifdef _OPENMP
+    const size_t scratch_per_thr =
+        ((size_t)N1 * N2_Q + (size_t)Mz * N1 + (size_t)Myz * N0) * sizeof(double_complex);
+    int nthreads = omp_get_max_threads();
+    if ((npy_intp)nthreads > B)
+        nthreads = (int)B;
+    if (scratch_per_thr > 0) {
+        size_t max_t = (64ULL * 1024ULL * 1024ULL) / scratch_per_thr;
+        if (max_t < (size_t)nthreads)
+            nthreads = (int)max_t;
+    }
+    if (nthreads < 1) nthreads = 1;
+    const bool use_omp = (nthreads > 1 && B > 1);
+    #endif
+
+    bool alloc_ok = true;
+    #pragma omp parallel if(use_omp) num_threads(nthreads) reduction(&&:alloc_ok)
+    {
+        FftwAlignedBuf<double_complex> z_out((size_t)N1 * N2_Q);
+        FftwAlignedBuf<double_complex> buf_y((size_t)Mz * N1);
+        FftwAlignedBuf<double_complex> buf_x((size_t)Myz * N0);
+        if (!z_out.ptr || !buf_y.ptr || !buf_x.ptr) {
+            alloc_ok = false;
+        } else {
+            double_complex* zo = z_out.ptr;
+            double_complex* by = buf_y.ptr;
+            double_complex* bx = buf_x.ptr;
+
+            #pragma omp for schedule(static)
+            for (npy_intp b = 0; b < B; b++)
+            {
+                const char* f_grid = f_base + (size_t)b * grid_bytes;
+                for (int x = 0; x < N0; x++)
+                {
+                    const char* f_slab = f_grid + (size_t)x * slab_bytes;
+                    if (is_real) {
+                        fftw_execute_dft_r2c(
+                            plan_z,
+                            const_cast<double*>((const double*)f_slab),
+                            (fftw_complex*)zo);
+                    } else {
+                        fftw_execute_dft(
+                            plan_z,
+                            const_cast<fftw_complex*>((const fftw_complex*)f_slab),
+                            (fftw_complex*)zo);
+                    }
+                    // Gather active kz columns from z_out[y, kz] -> buf_y[iz, y]
+                    for (int iz = 0; iz < Mz; iz++)
+                    {
+                        const int kz = active_kz[iz];
+                        double_complex* __restrict__ dst = by + (npy_intp)iz * N1;
+                        for (int y = 0; y < N1; y++)
+                            dst[y] = zo[(npy_intp)y * N2_Q + kz];
+                    }
+                    // In-place 1D FFT along y for Mz active kz slabs
+                    fftw_execute_dft(plan_y, (fftw_complex*)by, (fftw_complex*)by);
+                    // Scatter active (ky, kz) entries into buf_x[p, x]
+                    for (int iz = 0; iz < Mz; iz++)
+                    {
+                        const double_complex* __restrict__ src = by + (npy_intp)iz * N1;
+                        const int p0 = ky_off[iz];
+                        const int p1 = ky_off[iz + 1];
+                        for (int p = p0; p < p1; p++)
+                            bx[(npy_intp)p * N0 + x] = src[ky_val[p]];
+                    }
+                }
+                // In-place 1D FFT along x for Myz active pencils
+                fftw_execute_dft(plan_x, (fftw_complex*)bx, (fftw_complex*)bx);
+
+                // Fused scaled gather directly into out_bG
+                const npy_intp i = (out_ndim == 3) ? (b / n1) : b;
+                const npy_intp j = (out_ndim == 3) ? (b % n1) : 0;
+                char* out_row = out_base + i * s0 + j * s1;
+                if (unit_g) {
+                    double_complex* __restrict__ dst = (double_complex*)out_row;
+                    for (npy_intp g = 0; g < nG; g++)
+                        dst[g] = bx[out_flat[g]] * scale;
+                } else {
+                    for (npy_intp g = 0; g < nG; g++)
+                        *(double_complex*)(out_row + g * sg) = bx[out_flat[g]] * scale;
+                }
+            }
+        }
+    }
+    if (!alloc_ok)
+    {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    Py_RETURN_TRUE;
+}
+
+
+static PyObject* fftw_resp_pruned_ifft_impl(PyObject* args)
+{
+    PyArrayObject* c_obj;
+    PyArrayObject* active_kz_obj;
+    PyArrayObject* ky_off_obj;
+    PyArrayObject* ky_val_obj;
+    PyArrayObject* in_flat_obj;
+    PyArrayObject* mirror_src_obj;
+    PyArrayObject* mirror_dst_obj;
+    double scale;
+    PyArrayObject* out_obj;
+    int is_real;
+
+    if (!PyArg_ParseTuple(args, "OOOOOOOdOi",
+                          &c_obj, &active_kz_obj, &ky_off_obj, &ky_val_obj,
+                          &in_flat_obj, &mirror_src_obj, &mirror_dst_obj,
+                          &scale, &out_obj, &is_real))
+        return NULL;
+
+    if (!PyArray_Check(c_obj) || !PyArray_Check(active_kz_obj) ||
+        !PyArray_Check(ky_off_obj) || !PyArray_Check(ky_val_obj) ||
+        !PyArray_Check(in_flat_obj) || !PyArray_Check(mirror_src_obj) ||
+        !PyArray_Check(mirror_dst_obj) || !PyArray_Check(out_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "pruned_ifft expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "out must be writeable.");
+        return NULL;
+    }
+    if (!PyArray_ISALIGNED(c_obj) || !PyArray_ISALIGNED(out_obj) ||
+        !PyArray_ISNOTSWAPPED(c_obj) || !PyArray_ISNOTSWAPPED(out_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(c_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(out_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(active_kz_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(ky_off_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(ky_val_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(in_flat_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(mirror_src_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(mirror_dst_obj))
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "Invalid contiguity/alignment in pruned_ifft.");
+        return NULL;
+    }
+
+    const int expected_out_type = is_real ? NPY_FLOAT64 : NPY_COMPLEX128;
+    if (PyArray_TYPE(c_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(out_obj) != expected_out_type ||
+        PyArray_TYPE(active_kz_obj) != NPY_INT32 ||
+        PyArray_TYPE(ky_off_obj) != NPY_INT32 ||
+        PyArray_TYPE(ky_val_obj) != NPY_INT32 ||
+        PyArray_TYPE(in_flat_obj) != NPY_INT32 ||
+        PyArray_TYPE(mirror_src_obj) != NPY_INT32 ||
+        PyArray_TYPE(mirror_dst_obj) != NPY_INT32)
+    {
+        PyErr_SetString(PyExc_TypeError, "Unexpected dtypes in pruned_ifft.");
+        return NULL;
+    }
+    if (PyArray_NDIM(c_obj) != 2 || PyArray_NDIM(out_obj) != 4 ||
+        PyArray_NDIM(active_kz_obj) != 1 || PyArray_NDIM(ky_off_obj) != 1 ||
+        PyArray_NDIM(ky_val_obj) != 1 || PyArray_NDIM(in_flat_obj) != 1 ||
+        PyArray_NDIM(mirror_src_obj) != 1 || PyArray_NDIM(mirror_dst_obj) != 1)
+    {
+        PyErr_SetString(PyExc_ValueError, "Unexpected ndim in pruned_ifft.");
+        return NULL;
+    }
+
+    const npy_intp B = PyArray_DIM(c_obj, 0);
+    const npy_intp nG = PyArray_DIM(c_obj, 1);
+    const int N0 = (int)PyArray_DIM(out_obj, 1);
+    const int N1 = (int)PyArray_DIM(out_obj, 2);
+    const int N2 = (int)PyArray_DIM(out_obj, 3);
+    const int N2_Q = is_real ? (N2 / 2 + 1) : N2;
+    const int Mz = (int)PyArray_DIM(active_kz_obj, 0);
+    const int Myz = (int)PyArray_DIM(ky_val_obj, 0);
+    const npy_intp n_mirror = PyArray_DIM(mirror_src_obj, 0);
+
+    if (PyArray_DIM(out_obj, 0) != B ||
+        PyArray_DIM(in_flat_obj, 0) != nG ||
+        PyArray_DIM(ky_off_obj, 0) != (npy_intp)(Mz + 1) ||
+        PyArray_DIM(mirror_dst_obj, 0) != n_mirror)
+    {
+        PyErr_SetString(PyExc_ValueError, "Dimension mismatch in pruned_ifft.");
+        return NULL;
+    }
+    if (arrays_may_overlap(c_obj, out_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "out must not overlap c in pruned_ifft.");
+        return NULL;
+    }
+    if (B == 0)
+        Py_RETURN_TRUE;
+    if (N0 <= 0 || N1 <= 0 || N2 <= 0)
+        Py_RETURN_FALSE;
+    if (nG == 0 || Mz == 0 || Myz == 0)
+    {
+        const size_t out_bytes =
+            (size_t)B * (size_t)N0 * (size_t)N1 * (size_t)N2 *
+            (is_real ? sizeof(double) : sizeof(double_complex));
+        std::memset(PyArray_DATA(out_obj), 0, out_bytes);
+        Py_RETURN_TRUE;
+    }
+
+    const npy_int32* active_kz = (const npy_int32*)PyArray_DATA(active_kz_obj);
+    const npy_int32* ky_off = (const npy_int32*)PyArray_DATA(ky_off_obj);
+    const npy_int32* ky_val = (const npy_int32*)PyArray_DATA(ky_val_obj);
+    const npy_int32* in_flat = (const npy_int32*)PyArray_DATA(in_flat_obj);
+    const npy_int32* mirror_src = (const npy_int32*)PyArray_DATA(mirror_src_obj);
+    const npy_int32* mirror_dst = (const npy_int32*)PyArray_DATA(mirror_dst_obj);
+
+    if (ky_off[0] != 0 || ky_off[Mz] != Myz)
+    {
+        PyErr_SetString(PyExc_ValueError, "Invalid ky_offsets in pruned_ifft.");
+        return NULL;
+    }
+    for (int iz = 0; iz < Mz; iz++)
+    {
+        if (active_kz[iz] < 0 || active_kz[iz] >= N2_Q ||
+            ky_off[iz + 1] < ky_off[iz])
+        {
+            PyErr_SetString(PyExc_IndexError, "active_kz or ky_offsets invalid.");
+            return NULL;
+        }
+    }
+    for (int p = 0; p < Myz; p++)
+    {
+        if (ky_val[p] < 0 || ky_val[p] >= N1)
+        {
+            PyErr_SetString(PyExc_IndexError, "ky_vals out of bounds.");
+            return NULL;
+        }
+    }
+    const npy_intp max_flat = (npy_intp)Myz * N0;
+    for (npy_intp g = 0; g < nG; g++)
+    {
+        if (in_flat[g] < -1 || in_flat[g] >= max_flat)
+        {
+            PyErr_SetString(PyExc_IndexError, "in_flat out of bounds.");
+            return NULL;
+        }
+    }
+    for (npy_intp m = 0; m < n_mirror; m++)
+    {
+        if (mirror_src[m] < 0 || mirror_src[m] >= max_flat ||
+            mirror_dst[m] < 0 || mirror_dst[m] >= max_flat)
+        {
+            PyErr_SetString(PyExc_IndexError, "mirror index out of bounds.");
+            return NULL;
+        }
+    }
+
+    auto& cache = resp_fft1d_cache();
+    auto plan_x_h = cache.get(N0, Myz, 3);
+    auto plan_y_h = cache.get(N1, Mz, 3);
+    auto plan_z_h = cache.get(N2, N1, is_real ? 5 : 4);
+    if (!plan_x_h || !plan_y_h || !plan_z_h)
+        Py_RETURN_FALSE;
+    fftw_plan plan_x = plan_x_h->plan;
+    fftw_plan plan_y = plan_y_h->plan;
+    fftw_plan plan_z = plan_z_h->plan;
+
+    const double_complex* c_base = (const double_complex*)PyArray_DATA(c_obj);
+    char* out_base = (char*)PyArray_DATA(out_obj);
+    const size_t out_item = is_real ? sizeof(double) : sizeof(double_complex);
+    const size_t slab_bytes = (size_t)N1 * (size_t)N2 * out_item;
+    const size_t grid_bytes = (size_t)N0 * slab_bytes;
+
+    #ifdef _OPENMP
+    const size_t scratch_per_thr =
+        ((size_t)N1 * N2_Q + (size_t)Mz * N1 + (size_t)Myz * N0) * sizeof(double_complex);
+    int nthreads = omp_get_max_threads();
+    if ((npy_intp)nthreads > B)
+        nthreads = (int)B;
+    if (scratch_per_thr > 0) {
+        size_t max_t = (64ULL * 1024ULL * 1024ULL) / scratch_per_thr;
+        if (max_t < (size_t)nthreads)
+            nthreads = (int)max_t;
+    }
+    if (nthreads < 1) nthreads = 1;
+    const bool use_omp = (nthreads > 1 && B > 1);
+    #endif
+
+    bool alloc_ok = true;
+    #pragma omp parallel if(use_omp) num_threads(nthreads) reduction(&&:alloc_ok)
+    {
+        FftwAlignedBuf<double_complex> buf_x((size_t)Myz * N0);
+        FftwAlignedBuf<double_complex> buf_y((size_t)Mz * N1);
+        FftwAlignedBuf<double_complex> z_in((size_t)N1 * N2_Q);
+        if (!buf_x.ptr || !buf_y.ptr || !z_in.ptr) {
+            alloc_ok = false;
+        } else {
+            double_complex* bx = buf_x.ptr;
+            double_complex* by = buf_y.ptr;
+            double_complex* zi = z_in.ptr;
+            const size_t bx_bytes = (size_t)Myz * (size_t)N0 * sizeof(double_complex);
+            const size_t by_bytes = (size_t)Mz * (size_t)N1 * sizeof(double_complex);
+            const size_t zi_bytes = (size_t)N1 * (size_t)N2_Q * sizeof(double_complex);
+
+            #pragma omp for schedule(static)
+            for (npy_intp b = 0; b < B; b++)
+            {
+                const double_complex* c_row = c_base + b * nG;
+                std::memset(static_cast<void*>(bx), 0, bx_bytes);
+                for (npy_intp g = 0; g < nG; g++)
+                {
+                    const npy_int32 pos = in_flat[g];
+                    if (pos >= 0)
+                        bx[pos] = c_row[g] * scale;
+                }
+                for (npy_intp m = 0; m < n_mirror; m++)
+                    bx[mirror_dst[m]] = std::conj(bx[mirror_src[m]]);
+
+                // Stage 1: in-place 1D backward FFT along x for Myz active pencils
+                fftw_execute_dft(plan_x, (fftw_complex*)bx, (fftw_complex*)bx);
+
+                char* out_grid = out_base + (size_t)b * grid_bytes;
+                for (int x = 0; x < N0; x++)
+                {
+                    // Gather active (ky, kz) for this x into buf_y[iz, ky]
+                    std::memset(static_cast<void*>(by), 0, by_bytes);
+                    for (int iz = 0; iz < Mz; iz++)
+                    {
+                        double_complex* __restrict__ dst = by + (npy_intp)iz * N1;
+                        const int p0 = ky_off[iz];
+                        const int p1 = ky_off[iz + 1];
+                        for (int p = p0; p < p1; p++)
+                            dst[ky_val[p]] = bx[(npy_intp)p * N0 + x];
+                    }
+                    // Stage 2: in-place 1D backward FFT along y for Mz active kz slabs
+                    fftw_execute_dft(plan_y, (fftw_complex*)by, (fftw_complex*)by);
+
+                    // Scatter active kz columns into z_in[y, kz]
+                    std::memset(static_cast<void*>(zi), 0, zi_bytes);
+                    for (int iz = 0; iz < Mz; iz++)
+                    {
+                        const int kz = active_kz[iz];
+                        const double_complex* __restrict__ src = by + (npy_intp)iz * N1;
+                        for (int y = 0; y < N1; y++)
+                            zi[(npy_intp)y * N2_Q + kz] = src[y];
+                    }
+                    // Stage 3: 1D backward FFT along z directly into out_R[b, x, :, :]
+                    char* out_slab = out_grid + (size_t)x * slab_bytes;
+                    if (is_real) {
+                        fftw_execute_dft_c2r(
+                            plan_z, (fftw_complex*)zi, (double*)out_slab);
+                    } else {
+                        fftw_execute_dft(
+                            plan_z, (fftw_complex*)zi, (fftw_complex*)out_slab);
+                    }
+                }
+            }
+        }
+    }
+    if (!alloc_ok)
+    {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    Py_RETURN_TRUE;
+}
+#endif  // GPAW_WITH_FFTW
+
+
 PyObject* gather_fft_scaled(PyObject *self, PyObject *args)
 {
+    const Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+    if (nargs == 8)
+    {
+#ifdef GPAW_WITH_FFTW
+        return fftw_resp_pruned_fft_impl(args);
+#else
+        Py_RETURN_FALSE;
+#endif
+    }
+    if (nargs == 10)
+    {
+#ifdef GPAW_WITH_FFTW
+        return fftw_resp_pruned_ifft_impl(args);
+#else
+        Py_RETURN_FALSE;
+#endif
+    }
+
     PyArrayObject* src_obj;
     PyArrayObject* idx_obj;
     double scale;
@@ -1930,8 +3040,263 @@ PyObject* map_pseudo_waves_gather(PyObject *self, PyObject *args)
 }
 
 
+static PyObject* symmetrize_wxvG_batch_impl(PyObject* args)
+{
+    PyArrayObject* A_obj;
+    PyArrayObject* G_obj;
+    PyArrayObject* sign_obj;
+    PyArrayObject* M_obj;
+
+    if (!PyArg_ParseTuple(args, "OOOO", &A_obj, &G_obj, &sign_obj, &M_obj))
+        return NULL;
+
+    if (!PyArray_Check(A_obj) || !PyArray_Check(G_obj) ||
+        !PyArray_Check(sign_obj) || !PyArray_Check(M_obj))
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "symmetrize_wxvG_batch expects NumPy arrays.");
+        return NULL;
+    }
+    if (!PyArray_ISWRITEABLE(A_obj))
+    {
+        PyErr_SetString(PyExc_ValueError, "A_wxvG must be writeable.");
+        return NULL;
+    }
+    if (!PyArray_ISALIGNED(A_obj) || !PyArray_ISALIGNED(G_obj) ||
+        !PyArray_ISALIGNED(sign_obj) || !PyArray_ISALIGNED(M_obj) ||
+        !PyArray_ISNOTSWAPPED(A_obj) || !PyArray_ISNOTSWAPPED(G_obj) ||
+        !PyArray_ISNOTSWAPPED(sign_obj) || !PyArray_ISNOTSWAPPED(M_obj))
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Arrays must be aligned and native-endian in symmetrize_wxvG_batch.");
+        return NULL;
+    }
+    if (!PyArray_IS_C_CONTIGUOUS(A_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(G_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(sign_obj) ||
+        !PyArray_IS_C_CONTIGUOUS(M_obj))
+    {
+        PyErr_SetString(PyExc_TypeError, "Arrays must be C-contiguous.");
+        return NULL;
+    }
+    if (PyArray_NDIM(A_obj) != 4 || PyArray_NDIM(G_obj) != 2 ||
+        PyArray_NDIM(sign_obj) != 1 || PyArray_NDIM(M_obj) != 3)
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Expected A_wxvG(4D), G_sG(2D), sign_s(1D), M_svv(3D).");
+        return NULL;
+    }
+    if (PyArray_TYPE(A_obj) != NPY_COMPLEX128 ||
+        PyArray_TYPE(G_obj) != NPY_INT32 ||
+        PyArray_TYPE(sign_obj) != NPY_INT32 ||
+        PyArray_TYPE(M_obj) != NPY_FLOAT64)
+    {
+        PyErr_SetString(PyExc_TypeError,
+                        "Unexpected dtypes in symmetrize_wxvG_batch.");
+        return NULL;
+    }
+
+    const npy_intp nw = PyArray_DIM(A_obj, 0);
+    const npy_intp nx = PyArray_DIM(A_obj, 1);
+    const npy_intp nv = PyArray_DIM(A_obj, 2);
+    const npy_intp nG = PyArray_DIM(A_obj, 3);
+    const npy_intp nsym = PyArray_DIM(G_obj, 0);
+    if (nx != 2 || nv != 3 ||
+        PyArray_DIM(G_obj, 1) != nG ||
+        PyArray_DIM(sign_obj, 0) != nsym ||
+        PyArray_DIM(M_obj, 0) != nsym ||
+        PyArray_DIM(M_obj, 1) != 3 ||
+        PyArray_DIM(M_obj, 2) != 3)
+    {
+        PyErr_SetString(PyExc_ValueError,
+                        "Dimension mismatch in symmetrize_wxvG_batch.");
+        return NULL;
+    }
+    if (nw == 0 || nG == 0 || nsym == 0)
+        Py_RETURN_NONE;
+
+    const npy_int32* G_sG = (const npy_int32*)PyArray_DATA(G_obj);
+    const npy_int32* sign_s = (const npy_int32*)PyArray_DATA(sign_obj);
+    const double* M_svv = (const double*)PyArray_DATA(M_obj);
+
+    std::vector<double> M_eff((size_t)nsym * 9);
+    for (npy_intp s = 0; s < nsym; s++)
+    {
+        const npy_int32 sgn = sign_s[s];
+        if (sgn != 1 && sgn != -1)
+        {
+            PyErr_SetString(PyExc_ValueError,
+                            "sign_s elements must be +1 or -1.");
+            return NULL;
+        }
+        const npy_int32* G_G = G_sG + s * nG;
+        for (npy_intp g = 0; g < nG; g++)
+        {
+            if (G_G[g] < 0 || G_G[g] >= nG)
+            {
+                PyErr_SetString(PyExc_IndexError, "G_sG index out of bounds.");
+                return NULL;
+            }
+        }
+        const double sd = (double)sgn;
+        for (int k = 0; k < 9; k++)
+            M_eff[(size_t)s * 9 + k] = sd * M_svv[(size_t)s * 9 + k];
+    }
+
+    double* A_d = (double*)PyArray_DATA(A_obj);
+    const double* Meff_ptr = M_eff.data();
+    const double inv_nsym = 1.0 / (double)nsym;
+    const npy_intp w_stride = 6 * nG * 2;
+    constexpr npy_intp GB = 256;
+
+    #ifdef _OPENMP
+    constexpr size_t MAX_SCRATCH_BYTES = 128ULL * 1024ULL * 1024ULL;
+    const size_t thr_bytes = ((size_t)nG + (size_t)GB) * 12ULL * sizeof(double);
+    int nthreads = omp_get_max_threads();
+    if ((npy_intp)nthreads > nw)
+        nthreads = (int)nw;
+    if (thr_bytes > 0)
+    {
+        const size_t max_t = MAX_SCRATCH_BYTES / thr_bytes;
+        if (max_t < (size_t)nthreads)
+            nthreads = (int)max_t;
+    }
+    if (nthreads < 1)
+        nthreads = 1;
+    const bool use_omp = (nthreads > 1 && nw > 1);
+    #endif
+
+    #pragma omp parallel if(use_omp) num_threads(nthreads)
+    {
+        std::vector<double> in_buf((size_t)nG * 12);
+        alignas(64) double out_tile[GB * 12];
+        double* in_p = in_buf.data();
+
+        #pragma omp for schedule(static)
+        for (npy_intp w = 0; w < nw; w++)
+        {
+            double* Aw = A_d + w * w_stride;
+            const double* s00 = Aw + 0 * nG * 2;
+            const double* s01 = Aw + 1 * nG * 2;
+            const double* s02 = Aw + 2 * nG * 2;
+            const double* s10 = Aw + 3 * nG * 2;
+            const double* s11 = Aw + 4 * nG * 2;
+            const double* s12 = Aw + 5 * nG * 2;
+
+            // Pack (6, nG) -> (nG, 6) so each symmetry gather touches 96 contiguous bytes.
+            for (npy_intp g = 0; g < nG; g++)
+            {
+                double* d = in_p + g * 12;
+                const npy_intp g2 = g * 2;
+                d[0] = s00[g2];     d[1] = s00[g2 + 1];
+                d[2] = s01[g2];     d[3] = s01[g2 + 1];
+                d[4] = s02[g2];     d[5] = s02[g2 + 1];
+                d[6] = s10[g2];     d[7] = s10[g2 + 1];
+                d[8] = s11[g2];     d[9] = s11[g2 + 1];
+                d[10] = s12[g2];    d[11] = s12[g2 + 1];
+            }
+
+            double* d00 = Aw + 0 * nG * 2;
+            double* d01 = Aw + 1 * nG * 2;
+            double* d02 = Aw + 2 * nG * 2;
+            double* d10 = Aw + 3 * nG * 2;
+            double* d11 = Aw + 4 * nG * 2;
+            double* d12 = Aw + 5 * nG * 2;
+
+            for (npy_intp g0 = 0; g0 < nG; g0 += GB)
+            {
+                const npy_intp gc = (g0 + GB <= nG) ? GB : (nG - g0);
+                std::memset(out_tile, 0, (size_t)gc * 12 * sizeof(double));
+
+                for (npy_intp s = 0; s < nsym; s++)
+                {
+                    const double* M = Meff_ptr + s * 9;
+                    const double m00 = M[0], m01 = M[1], m02 = M[2];
+                    const double m10 = M[3], m11 = M[4], m12 = M[5];
+                    const double m20 = M[6], m21 = M[7], m22 = M[8];
+                    const npy_int32* G_G = G_sG + s * nG + g0;
+
+                    if (sign_s[s] == 1)
+                    {
+                        for (npy_intp k = 0; k < gc; k++)
+                        {
+                            const double* src = in_p + (npy_intp)G_G[k] * 12;
+                            double* dst = out_tile + k * 12;
+                            const double a0r = src[0], a0i = src[1];
+                            const double a1r = src[2], a1i = src[3];
+                            const double a2r = src[4], a2i = src[5];
+                            dst[0] += m00 * a0r + m10 * a1r + m20 * a2r;
+                            dst[1] += m00 * a0i + m10 * a1i + m20 * a2i;
+                            dst[2] += m01 * a0r + m11 * a1r + m21 * a2r;
+                            dst[3] += m01 * a0i + m11 * a1i + m21 * a2i;
+                            dst[4] += m02 * a0r + m12 * a1r + m22 * a2r;
+                            dst[5] += m02 * a0i + m12 * a1i + m22 * a2i;
+
+                            const double b0r = src[6], b0i = src[7];
+                            const double b1r = src[8], b1i = src[9];
+                            const double b2r = src[10], b2i = src[11];
+                            dst[6] += m00 * b0r + m10 * b1r + m20 * b2r;
+                            dst[7] += m00 * b0i + m10 * b1i + m20 * b2i;
+                            dst[8] += m01 * b0r + m11 * b1r + m21 * b2r;
+                            dst[9] += m01 * b0i + m11 * b1i + m21 * b2i;
+                            dst[10] += m02 * b0r + m12 * b1r + m22 * b2r;
+                            dst[11] += m02 * b0i + m12 * b1i + m22 * b2i;
+                        }
+                    }
+                    else
+                    {
+                        for (npy_intp k = 0; k < gc; k++)
+                        {
+                            const double* src = in_p + (npy_intp)G_G[k] * 12;
+                            double* dst = out_tile + k * 12;
+                            // sign == -1 swaps wing x=0 <-> x=1
+                            const double b0r = src[6], b0i = src[7];
+                            const double b1r = src[8], b1i = src[9];
+                            const double b2r = src[10], b2i = src[11];
+                            dst[0] += m00 * b0r + m10 * b1r + m20 * b2r;
+                            dst[1] += m00 * b0i + m10 * b1i + m20 * b2i;
+                            dst[2] += m01 * b0r + m11 * b1r + m21 * b2r;
+                            dst[3] += m01 * b0i + m11 * b1i + m21 * b2i;
+                            dst[4] += m02 * b0r + m12 * b1r + m22 * b2r;
+                            dst[5] += m02 * b0i + m12 * b1i + m22 * b2i;
+
+                            const double a0r = src[0], a0i = src[1];
+                            const double a1r = src[2], a1i = src[3];
+                            const double a2r = src[4], a2i = src[5];
+                            dst[6] += m00 * a0r + m10 * a1r + m20 * a2r;
+                            dst[7] += m00 * a0i + m10 * a1i + m20 * a2i;
+                            dst[8] += m01 * a0r + m11 * a1r + m21 * a2r;
+                            dst[9] += m01 * a0i + m11 * a1i + m21 * a2i;
+                            dst[10] += m02 * a0r + m12 * a1r + m22 * a2r;
+                            dst[11] += m02 * a0i + m12 * a1i + m22 * a2i;
+                        }
+                    }
+                }
+
+                for (npy_intp k = 0; k < gc; k++)
+                {
+                    const double* src = out_tile + k * 12;
+                    const npy_intp g2 = (g0 + k) * 2;
+                    d00[g2] = src[0] * inv_nsym;      d00[g2 + 1] = src[1] * inv_nsym;
+                    d01[g2] = src[2] * inv_nsym;      d01[g2 + 1] = src[3] * inv_nsym;
+                    d02[g2] = src[4] * inv_nsym;      d02[g2 + 1] = src[5] * inv_nsym;
+                    d10[g2] = src[6] * inv_nsym;      d10[g2 + 1] = src[7] * inv_nsym;
+                    d11[g2] = src[8] * inv_nsym;      d11[g2 + 1] = src[9] * inv_nsym;
+                    d12[g2] = src[10] * inv_nsym;     d12[g2 + 1] = src[11] * inv_nsym;
+                }
+            }
+        }
+    }
+
+    Py_RETURN_NONE;
+}
+
+
 PyObject* symmetrize_wGG_batch(PyObject *self, PyObject *args)
 {
+    if (PyTuple_GET_SIZE(args) == 4)
+        return symmetrize_wxvG_batch_impl(args);
+
     PyArrayObject* A_obj;
     PyArrayObject* G_obj;
     PyArrayObject* sign_obj;
