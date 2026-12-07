@@ -4,6 +4,7 @@
 #include "bmgs.h"
 #include "gpu.h"
 #include <cstddef>
+#include <cstdint>
 #include <stdlib.h>
 #include <pthread.h>
 #include <mpi.h>
@@ -337,7 +338,6 @@ static void _operator_apply_gpu(OperatorObject *self,
 {
     boundary_conditions* bc = self->bc;
     const int *size1 = bc->size1;
-    const int *size2 = bc->size2;
     ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
 
     MPI_Request recvreq_slot[OPERATOR_NSLOTS][3][2];
@@ -359,22 +359,22 @@ static void _operator_apply_gpu(OperatorObject *self,
 
     int gpu_overlap = bmgs_fd_boundary_test(&self->stencil_gpu, boundary,
                                             bc->ndouble);
-    size_t nsendrecvs = 0;
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 2; j++) {
-            nsendrecvs += (size_t)MAX(bc->nsend[i][j], bc->nrecv[i][j])
-                        * blocks * sizeof(double);
-        }
-    }
-    gpu_overlap &= (nsendrecvs > GPU_OVERLAP_SIZE);
+    const size_t global_send_bytes =
+        (size_t)bc->global_maxsend * (size_t)blocks * sizeof(double);
+    gpu_overlap &= (global_send_bytes > GPU_OVERLAP_SIZE);
 
     const int ntiles = (nin + blocks - 1) / blocks;
-    const size_t tile_bytes =
-        sizeof(double) * (size_t)bc->ndouble * size2[0] * size2[1] * size2[2]
-        * (size_t)blocks;
+    const size_t global_tile_bytes =
+        sizeof(double) * (size_t)bc->global_max_ng2 * (size_t)blocks;
+    const size_t span_bytes = (size_t)nin * (size_t)ng * sizeof(double);
+    const uintptr_t in_addr = (uintptr_t)in;
+    const uintptr_t out_addr = (uintptr_t)out;
+    const bool disjoint_io =
+        (in_addr <= out_addr) ? (out_addr - in_addr >= span_bytes)
+                              : (in_addr - out_addr >= span_bytes);
     const bool use_pipeline =
-        gpu_overlap && (ntiles >= 2) && (in != out) &&
-        (2 * tile_bytes <= OPERATOR_PIPELINE_MAX_BYTES);
+        gpu_overlap && (ntiles >= 2) && disjoint_io &&
+        (2 * global_tile_bytes <= OPERATOR_PIPELINE_MAX_BYTES);
 
     operator_alloc_buffers(self, blocks, use_pipeline ? OPERATOR_NSLOTS : 1);
     if (operator_has_last && operator_last_stream != caller_stream)

@@ -666,3 +666,41 @@ def test_fd_move_subset_displaced_atoms_mpi(move_mode):
         assert len(cache) == 0
     elif move_mode == 'all_four':
         assert any(k[0] == 'fd' for k in cache)
+
+    # Exercise cell_key invalidation & parity under cell strain when subset
+    # cache is populated (e.g., variable-cell relaxation / EOS step).
+    if move_mode == 'one_of_four':
+        old_keys = set(cache.keys())
+        wfs0 = wfs_list[0]
+        psit_data, P_ani = saved[0]
+        desc0 = wfs0.psit_nX.desc
+        strained_desc = UGDesc(
+            cell=desc0.cell_cv * 1.03,
+            size=desc0.size_c,
+            pbc=desc0.pbc_c,
+            dtype=desc0.dtype,
+            kpt=desc0.kpt_c,
+            comm=desc0.comm,
+        )
+        psit_strain_ref = strained_desc.empty(
+            wfs0.psit_nX.dims, comm=wfs0.psit_nX.comm)
+        psit_strain_ref.data[:] = psit_data
+        move_wave_functions(
+            old_relpos, new_relpos, P_ani, psit_strain_ref, wfs0.setups,
+            phit_cache=None,
+        )
+
+        psit_strain_opt = strained_desc.empty(
+            wfs0.psit_nX.dims, comm=wfs0.psit_nX.comm)
+        psit_strain_opt.data[:] = psit_data
+        move_wave_functions(
+            old_relpos, new_relpos, P_ani, psit_strain_opt, wfs0.setups,
+            phit_cache=cache,
+            kpts_kc=kpts_kc,
+        )
+        assert np.max(np.abs(
+            psit_strain_opt.data - psit_strain_ref.data
+        )) < 1e-12
+        # Stale cell_key entries must be evicted and replaced by new cell_key
+        assert old_keys.isdisjoint(cache.keys())
+        assert any(k[0] == 'fd_sub' for k in cache)
