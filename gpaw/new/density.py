@@ -44,14 +44,16 @@ def build_comp_charge_plan(D_layout: AtomArraysLayout,
         if L2 > L1:
             delta0_np[L1] = d0
 
+    is_cpupy = (xp is np or getattr(xp, '__name__', '').endswith('cpupy'))
     groups = []
     for entries in grouped.values():
         a0 = entries[0][0]
         delta_iiL = delta_aiiL[a0]
         ni2 = int(delta_iiL.shape[0] * delta_iiL.shape[1])
         nL = int(delta_iiL.shape[2])
+        delta_src = as_np(delta_iiL) if is_cpupy else delta_iiL
         delta_2d = xp.ascontiguousarray(
-            xp.asarray(delta_iiL, dtype=float).reshape((ni2, nL)))
+            xp.asarray(delta_src, dtype=float).reshape((ni2, nL)))
         n_a = len(entries)
         if n_a == 1:
             _, I1, I2, L1, L2 = entries[0]
@@ -83,8 +85,10 @@ def build_comp_charge_plan(D_layout: AtomArraysLayout,
 
     delta_L0_flat = xp.zeros(D_layout.mysize, dtype=float)
     for a, I1, I2 in D_layout.myindices:
+        d0_arr = delta_aiiL[a][:, :, 0]
+        d0_src = as_np(d0_arr) if is_cpupy else d0_arr
         delta_L0_flat[I1:I2] = xp.asarray(
-            delta_aiiL[a][:, :, 0], dtype=float).reshape((-1,))
+            d0_src, dtype=float).reshape((-1,))
 
     delta0_vec = xp.asarray(delta0_np)
     return ccc_layout, groups, delta0_vec, delta_L0_flat, delta0_local_sum

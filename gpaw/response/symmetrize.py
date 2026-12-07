@@ -68,6 +68,9 @@ class WingSymmetryOperators(HeadSymmetryOperators):
     def __init__(self, symmetries, qpd):
         super().__init__(symmetries, qpd.gd)
         self.G_sG = initialize_G_maps(symmetries, qpd)
+        self._G_sG_src = self.G_sG
+        self._sign_s_src = self.sign_s
+        self._M_svv_src = self.M_svv
         self._G_sG_i32 = np.ascontiguousarray(self.G_sG, dtype=np.int32)
         self._sign_s_i32 = np.ascontiguousarray(self.sign_s, dtype=np.int32)
         self._M_svv_f64 = np.ascontiguousarray(self.M_svv, dtype=np.float64)
@@ -88,19 +91,28 @@ class WingSymmetryOperators(HeadSymmetryOperators):
                 and A_wxvG.flags.aligned
                 and A_wxvG.flags.writeable):
             G_sG_i32 = getattr(self, '_G_sG_i32', None)
-            if G_sG_i32 is None:
+            if (G_sG_i32 is None or
+                    getattr(self, '_G_sG_src', None) is not self.G_sG):
+                self._G_sG_src = self.G_sG
                 G_sG_i32 = np.ascontiguousarray(self.G_sG, dtype=np.int32)
                 self._G_sG_i32 = G_sG_i32
             sign_s_i32 = getattr(self, '_sign_s_i32', None)
-            if sign_s_i32 is None:
+            if (sign_s_i32 is None or
+                    getattr(self, '_sign_s_src', None) is not self.sign_s):
+                self._sign_s_src = self.sign_s
                 sign_s_i32 = np.ascontiguousarray(self.sign_s, dtype=np.int32)
                 self._sign_s_i32 = sign_s_i32
             M_svv_f64 = getattr(self, '_M_svv_f64', None)
-            if M_svv_f64 is None:
+            if (M_svv_f64 is None or
+                    getattr(self, '_M_svv_src', None) is not self.M_svv):
+                self._M_svv_src = self.M_svv
                 M_svv_f64 = np.ascontiguousarray(self.M_svv, dtype=np.float64)
                 self._M_svv_f64 = M_svv_f64
-            batch_fn(A_wxvG, G_sG_i32, sign_s_i32, M_svv_f64)
-            return
+            if (G_sG_i32.shape == (self.nsym, nG)
+                    and sign_s_i32.shape == (self.nsym,)
+                    and M_svv_f64.shape == (self.nsym, 3, 3)):
+                batch_fn(A_wxvG, G_sG_i32, sign_s_i32, M_svv_f64)
+                return
         # Transpose once to (nG, nw, 2, 3) so G-gathering copies contiguous
         # (nw * 6) rows and the 3x3 M_vv contraction runs as a single zgemm.
         A_Gwxv = np.ascontiguousarray(np.moveaxis(A_wxvG, 3, 0))

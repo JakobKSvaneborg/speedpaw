@@ -475,9 +475,10 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                 domain_comm.sum(S.data, 0)
 
             # Fast direct Cholesky (potrf) + in-place triangular solve (TRSM)
-            # for band-local C-contiguous matrices: avoids computing L^{-1}
-            # (solve against identity) and temporary copy buffers.
-            if (psit_nX.comm.size == 1 and S.data.flags.c_contiguous):
+            # for band-local CPU C-contiguous matrices: avoids computing
+            # L^{-1} (solve against identity) and temporary copy buffers.
+            if (self.xp is np and psit_nX.comm.size == 1 and
+                    S.data.flags.c_contiguous):
                 psit_mat = psit_nX.matrix.data
                 P_mat = P_ani.matrix.data
                 layouts_ok = (
@@ -486,34 +487,21 @@ class PWFDWaveFunctions(WaveFunctions, XP):
                     (P_ani.data.size == 0 or
                      (P_mat.dtype == S.data.dtype and
                       P_mat.flags.c_contiguous)))
-                if layouts_ok and self.xp is cp:
-                    gpu_trsm = _get_gpu_trsm(S.data.dtype)
-                    if gpu_trsm is not None:
-                        root_cholesky(S, domain_comm)
-                        if domain_comm.size > 1:
-                            domain_comm.broadcast(S.data, 0)
-                        if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
-                            _gpu_trsm_left(gpu_trsm, S.data, psit_mat)
-                        if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
-                            _gpu_trsm_left(gpu_trsm, S.data, P_mat)
-                        self.orthonormalized = True
-                        return
-                elif layouts_ok and self.xp is np:
-                    cpu_trsm = _CPU_TRSM_MAP.get(np.dtype(S.data.dtype))
-                    if cpu_trsm is not None:
-                        root_cholesky(S, domain_comm)
-                        if domain_comm.size > 1:
-                            domain_comm.broadcast(S.data, 0)
-                        if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
-                            cpu_trsm(1.0, S.data.T, psit_mat.T,
-                                     side=1, lower=0, trans_a=0, diag=0,
-                                     overwrite_b=1)
-                        if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
-                            cpu_trsm(1.0, S.data.T, P_mat.T,
-                                     side=1, lower=0, trans_a=0, diag=0,
-                                     overwrite_b=1)
-                        self.orthonormalized = True
-                        return
+                cpu_trsm = _CPU_TRSM_MAP.get(np.dtype(S.data.dtype))
+                if layouts_ok and cpu_trsm is not None:
+                    root_cholesky(S, domain_comm)
+                    if domain_comm.size > 1:
+                        domain_comm.broadcast(S.data, 0)
+                    if psit_mat.shape[0] > 0 and psit_mat.shape[1] > 0:
+                        cpu_trsm(1.0, S.data.T, psit_mat.T,
+                                 side=1, lower=0, trans_a=0, diag=0,
+                                 overwrite_b=1)
+                    if P_mat.shape[0] > 0 and P_mat.shape[1] > 0:
+                        cpu_trsm(1.0, S.data.T, P_mat.T,
+                                 side=1, lower=0, trans_a=0, diag=0,
+                                 overwrite_b=1)
+                    self.orthonormalized = True
+                    return
 
             root_invcholesky(S, domain_comm)
             if domain_comm.size > 1:

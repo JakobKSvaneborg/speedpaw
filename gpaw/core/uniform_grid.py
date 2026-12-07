@@ -1158,7 +1158,7 @@ class UGArray(XArray[UGDesc]):
          ||a(r)| dr
          /
         """
-        if not kind == 'normal' or skip_sum:
+        if not kind == 'normal':
             raise NotImplementedError
 
         xp = self.xp
@@ -1166,7 +1166,8 @@ class UGArray(XArray[UGDesc]):
         n = len(arrays_xR)
         if n == 0:
             result = xp.zeros(self.mydims, dtype=float)
-            self.desc.comm.sum(result)
+            if not skip_sum:
+                self.desc.comm.sum(result)
             return result
         a_xR = arrays_xR.reshape((n, -1))
         if np.issubdtype(a_xR.dtype, np.complexfloating):
@@ -1183,7 +1184,8 @@ class UGArray(XArray[UGDesc]):
             else:
                 norm_x = (a_xR * a_xR).sum(axis=1)
         result = (norm_x * float(self.desc.dv)).reshape(self.mydims)
-        self.desc.comm.sum(result)
+        if not skip_sum:
+            self.desc.comm.sum(result)
         return result
 
     def integrate(self, other=None, skip_sum=False):

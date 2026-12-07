@@ -149,7 +149,7 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
   };
 
   auto check_compact = [&]() -> bool {
-    if (bc->cfd && !plan.is_axis_only)
+    if (!plan.is_axis_only)
       return false;
     if (!plan.can_split || !plan.has_fast || plan.r <= 0 || plan.r > 6)
       return false;

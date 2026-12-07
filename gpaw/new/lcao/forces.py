@@ -1139,7 +1139,9 @@ def add_force_contributions_ibz(ibzwfs,
         return
 
     # Collinear path
-    if not use_cached_tci and not is_bloch_x:
+    single_q_bytes = (6 * nao * nao + 3 * nao * nI) * itemsize
+    if (not use_cached_tci and
+            (not is_bloch_x or single_q_bytes > _MAX_SINGLE_Q_CACHE_BYTES)):
         for wfs in wfs_list:
             add_force_contributions(wfs, potential, F_av)
         return

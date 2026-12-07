@@ -18,9 +18,8 @@ from gpaw.gpu import cupy as cp
 from gpaw.gpu.diagonalization import (_NVIDIA_GPU_EIGH_MIN_M,
                                       suggest_diagonalizer)
 from gpaw.gpu.diagonalization.diagonalizer import (
-    cusolver_eigh_async, cusolver_has_native_subset,
-    cusolver_invcholesky_async, cusolver_potrf_checked_async,
-    cusolver_syevdx_checked, cusolver_sygvdx_checked)
+    cusolver_eigh_async, cusolver_invcholesky_async,
+    cusolver_potrf_checked_async)
 from gpaw.gpu.mpi import (CuPyMPI, copy_from_host_buffer,
                           copy_to_host_buffer, get_pinned_staging_buffer)
 from gpaw.mpi import MPIComm, _Communicator, serial_comm
@@ -1707,11 +1706,16 @@ class CuPyDistribution(MatrixDistribution):
                 assert opb == 'C' or opb == 'T' \
                     and np.issubdtype(a.dtype, np.floating)
                 if a is b:
-                    blas.gpu_r2k(0.5 * alpha,
-                                 a.data,
-                                 a.data,
-                                 beta,
-                                 c.data)
+                    if (not cupy_is_fake and beta == 0.0 and
+                            a.shape[0] <= 32 and a.shape[1] > 4096):
+                        cublas_mmm(alpha, a.data, opa, b.data, opb,
+                                   beta, c.data)
+                    else:
+                        blas.gpu_r2k(0.5 * alpha,
+                                     a.data,
+                                     a.data,
+                                     beta,
+                                     c.data)
                 else:
                     if beta == 1.0 and a.shape[1] == 0:
                         return
@@ -1743,13 +1747,10 @@ class CuPyDistribution(MatrixDistribution):
 
     def _eighl_gpu_async(self, H: Matrix, L: Matrix,
                          n_vecs: int | None = None):
-        """Checked GPU eighl (NVIDIA CUDA, serial).
+        """Checked asynchronous GPU eighl (NVIDIA CUDA, serial).
 
-        Returns ``(eig_vals, ok_dev)`` with zero host sync on the full
-        ``xsyevd`` path. When a small subset (``n_vecs <= 0.75 * M``) is
-        requested on large matrices, attempts checked ``syevdx`` (which
-        performs a scalar host status check on ``h_meig`` / ``ok_dev``) and
-        falls back cleanly to full ``xsyevd`` on failure.
+        Returns ``(eig_vals, ok_dev)`` with zero host sync via full
+        ``xsyevd`` (optionally slicing the lowest ``n_vecs`` columns).
         """
         assert self.comm.size == 1 and not cupy_is_fake and not is_hip
         M = H.shape[0]
@@ -1757,16 +1758,6 @@ class CuPyDistribution(MatrixDistribution):
         tmp = H.new()
         self.multiply(1.0, L, 'N', H, 'N', 0.0, tmp)
         self.multiply(1.0, tmp, 'N', L, 'C', 0.0, H, symmetric=True)
-        if (nv < M and nv > 0 and M >= _NVIDIA_GPU_EIGH_MIN_M and
-                nv * 4 <= M * 3 and cusolver_has_native_subset()):
-            res = cusolver_syevdx_checked(
-                H.data, nv, uplo='L', overwrite_a=False)
-            if res is not None:
-                eig_sub, evecs_sub, ok_dev = res
-                if bool(ok_dev):
-                    gpu_gemm('H', 'N', L.data, evecs_sub,
-                             H.data[:, :nv], 1.0, 0.0)
-                    return eig_sub, ok_dev
         eig_M, evecs, ok_dev = cusolver_eigh_async(
             H.data, 'L', overwrite_a=False)
         if nv < M:
@@ -1779,29 +1770,15 @@ class CuPyDistribution(MatrixDistribution):
 
     def _eigh_generalized_gpu_async(self, H: Matrix, S: Matrix,
                                     limit: int | None = None):
-        """Checked GPU generalized eigh (NVIDIA CUDA, serial).
+        """Checked asynchronous GPU generalized eigh (NVIDIA CUDA, serial).
 
         Overwrites ``H.data[:limit]`` with transposed eigenvectors (matching
-        ``Matrix.eigh``). Uses checked native subset ``sygvdx`` (with a scalar
-        host status check on ``h_meig`` / ``ok_dev``) when
-        ``limit <= 0.75 * M`` on large matrices, falling back cleanly to the
-        zero-sync ``invcholesky`` + ``_eighl_gpu_async`` path.
+        ``Matrix.eigh``) via the zero-sync ``invcholesky`` +
+        ``_eighl_gpu_async`` path.
         """
         assert self.comm.size == 1 and not cupy_is_fake and not is_hip
         M = self.shape[0]
         lim = limit or M
-        if (lim < M and lim > 0 and M >= _NVIDIA_GPU_EIGH_MIN_M and
-                lim * 4 <= M * 3 and cusolver_has_native_subset()):
-            res = cusolver_sygvdx_checked(
-                H.data, S.data, lim, overwrite_a=False, overwrite_b=False)
-            if res is not None:
-                eig_sub, cmin_sub, ok_dev = res
-                if bool(ok_dev):
-                    if np.issubdtype(H.dtype, np.complexfloating):
-                        H.data[:lim] = cmin_sub.conj()
-                    else:
-                        H.data[:lim] = cmin_sub
-                    return eig_sub, ok_dev
         ok_chol = S._invcholesky_gpu_async()
         H.tril2full()
         eig_M, ok_eigh = self._eighl_gpu_async(H, S, n_vecs=lim)

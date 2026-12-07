@@ -103,11 +103,12 @@ class MSR1Mixer(BaseMixer):
 
     def _local_norm2(self, arr: XArray):
         if isinstance(self.desc, UGDesc):
-            M = arr.matrix_elements(
-                arr, symmetric=True, domain_sum=False).data
-            if M.shape[0] == 1:
-                return M[0, 0]
-            return self.xp.trace(M)
+            a = arr.data.reshape(-1)
+            if a.size == 0:
+                return self.xp.asarray(0.0, dtype=float)
+            if a.flags.c_contiguous:
+                return self.xp.vdot(a, a).real * float(self.desc.dv)
+            return arr.norm2(skip_sum=True).sum()
         return arr.norm2(skip_sum=True).sum()
 
     def _linear_combine_grid(self,
@@ -262,7 +263,7 @@ class MSR1Mixer(BaseMixer):
 
         Ys_loc = y_hsX.matrix_elements(s_hsX, domain_sum=False).data
         Ss_loc = s_hsX.matrix_elements(
-            s_hsX, symmetric=True, domain_sum=False).data
+            s_hsX, symmetric=(self.xp is np), domain_sum=False).data
         uk_y_loc = self.uk_1sX.matrix_elements(
             y_hsX, domain_sum=False).data[0]
         uk_s_loc = self.uk_1sX.matrix_elements(
@@ -311,8 +312,11 @@ class MSR1Mixer(BaseMixer):
         off = 0
         Ys_hh = packed_np[off:off + n_sq].reshape(nh, nh)
         off += n_sq
-        Ss_tril = packed_np[off:off + n_sq].reshape(nh, nh)
-        Ss_hh = np.tril(Ss_tril) + np.tril(Ss_tril, -1).T
+        Ss_raw = packed_np[off:off + n_sq].reshape(nh, nh)
+        if self.xp is np:
+            Ss_hh = np.tril(Ss_raw) + np.tril(Ss_raw, -1).T
+        else:
+            Ss_hh = 0.5 * (Ss_raw + Ss_raw.T)
         off += n_sq
         A2_j = packed_np[off:off + nh]
         off += nh
