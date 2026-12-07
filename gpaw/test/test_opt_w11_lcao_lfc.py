@@ -813,6 +813,7 @@ def test_w11b_audit_hardening():
     # 5. Instance-local subcomm cache reuses subcomm without global mutation
     if world.size >= 2:
         local_cache: list = []
-        s1 = _get_subcomm(world, 2, cache=local_cache)
-        s2 = _get_subcomm(world, 2, cache=local_cache)
+        sub_n = 2 if world.size > 2 else 1
+        s1 = _get_subcomm(world, sub_n, cache=local_cache)
+        s2 = _get_subcomm(world, sub_n, cache=local_cache)
         assert s1 is s2 and len(local_cache) == 1
