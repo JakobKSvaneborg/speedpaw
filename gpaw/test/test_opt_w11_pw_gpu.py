@@ -448,7 +448,7 @@ def test_cusolver_sygvd_and_subset_drivers(monkeypatch):
 # 4. Async MPI_Ialltoallv & double-buffered fullshape_iter_by_dims
 # ---------------------------------------------------------------------------
 
-def test_async_ialltoallv_and_fullshape_iter():
+def test_async_ialltoallv_and_fullshape_iter(monkeypatch):
     P = world.size
     rank = world.rank
     rng = np.random.default_rng(1000 + rank)
@@ -556,6 +556,33 @@ def test_async_ialltoallv_and_fullshape_iter():
         seen_tiles += 1
         break
     assert seen_tiles == 1
+    # 4d) _sync_h2d_stream calls wait_event with 1 positional argument (event)
+    import gpaw.gpu.mpi as gpu_mpi_mod
+
+    seen_events = []
+
+    class _FakeStream:
+        def wait_event(self, ev):
+            seen_events.append(ev)
+
+    class _FakeCuda:
+        @staticmethod
+        def get_current_stream():
+            return _FakeStream()
+
+    class _FakeCp:
+        cuda = _FakeCuda()
+
+    req_fake = gpu_mpi_mod.CuPyAsyncAlltoallvRequest.__new__(
+        gpu_mpi_mod.CuPyAsyncAlltoallvRequest)
+    ev_sentinel = object()
+    req_fake._h2d_event = ev_sentinel
+    monkeypatch.setattr(gpu_mpi_mod, 'cupy_is_fake', False)
+    monkeypatch.setattr(gpu_mpi_mod, 'cp', _FakeCp())
+    req_fake._sync_h2d_stream()
+    assert seen_events == [ev_sentinel]
+    assert req_fake._h2d_event is None
+
     world.barrier()
 
 

@@ -144,7 +144,7 @@ class CuPyAsyncAlltoallvRequest:
     def _sync_h2d_stream(self) -> None:
         if self._h2d_event is not None:
             if not cupy_is_fake and hasattr(cp, 'cuda'):
-                cp.cuda.get_current_stream().wait_event(self._h2d_event, 0)
+                cp.cuda.get_current_stream().wait_event(self._h2d_event)
             self._h2d_event = None
 
     def wait(self) -> None:
