@@ -6,7 +6,7 @@ from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution)
 from gpaw.mixer.metric import BaseMetric
 from gpaw.mpi import MPIComm
-from gpaw.new.density import Density
+from gpaw.new.density import Density, build_comp_charge_plan
 from gpaw.setup import Setups
 from gpaw.typing import ArrayND, Self
 
@@ -161,64 +161,9 @@ class BaseMixer:
         if cached is not None and cached[0] == key:
             return cached[1]
 
-        xp = self.xp
-        ccc_layout = AtomArraysLayout(
-            [delta_iiL.shape[2] for delta_iiL in delta_aiiL],
-            atomdist=self.atom_layout.atomdist,
-            xp=xp)
-
-        # Group local atoms sharing the same PAW setup delta_iiL tensor so
-        # each group runs a single batched FP64 matrix multiplication instead
-        # of per-atom einsum calls.
-        d_ranges = {a: (I1, I2) for a, I1, I2 in D_layout.myindices}
-        grouped: dict[int, list[tuple[int, int, int, int, int]]] = {}
-        delta0_np = np.zeros(ccc_layout.mysize, dtype=float)
-        for a, L1, L2 in ccc_layout.myindices:
-            I1, I2 = d_ranges[a]
-            grouped.setdefault(id(delta_aiiL[a]), []).append(
-                (a, I1, I2, L1, L2))
-            if L2 > L1:
-                delta0_np[L1] = float(delta0_a[a])
-
-        groups = []
-        for entries in grouped.values():
-            a0 = entries[0][0]
-            delta_iiL = delta_aiiL[a0]
-            ni2 = int(delta_iiL.shape[0] * delta_iiL.shape[1])
-            nL = int(delta_iiL.shape[2])
-            delta_2d = xp.ascontiguousarray(
-                xp.asarray(delta_iiL, dtype=float).reshape((ni2, nL)))
-            n_a = len(entries)
-            if n_a == 1:
-                _, I1, I2, L1, L2 = entries[0]
-                groups.append(('contig', I1, I2, L1, L2, 1, ni2, nL, delta_2d))
-            else:
-                # Check if entries form a single contiguous span in both arrays
-                is_contig = all(
-                    entries[k][1] == entries[k - 1][2] and
-                    entries[k][3] == entries[k - 1][4]
-                    for k in range(1, n_a))
-                if is_contig:
-                    I1 = entries[0][1]
-                    I2 = entries[-1][2]
-                    L1 = entries[0][3]
-                    L2 = entries[-1][4]
-                    groups.append(
-                        ('contig', I1, I2, L1, L2, n_a, ni2, nL, delta_2d))
-                else:
-                    d_idx = np.concatenate(
-                        [np.arange(I1, I2, dtype=np.intp)
-                         for _, I1, I2, _, _ in entries])
-                    l_idx = np.concatenate(
-                        [np.arange(L1, L2, dtype=np.intp)
-                         for _, _, _, L1, L2 in entries])
-                    groups.append((
-                        'indexed',
-                        xp.asarray(d_idx),
-                        xp.asarray(l_idx),
-                        0, 0, n_a, ni2, nL, delta_2d))
-
-        delta0_vec = xp.asarray(delta0_np)
+        ccc_layout, groups, delta0_vec, _, _ = build_comp_charge_plan(
+            D_layout, self.atom_layout.atomdist,
+            delta_aiiL, delta0_a, self.xp)
         plan = (ccc_layout, groups, delta0_vec)
         self._comp_charge_plan = (key, plan)
         return plan

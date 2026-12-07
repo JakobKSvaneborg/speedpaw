@@ -20,6 +20,76 @@ from gpaw.typing import Array3D, Vector
 from gpaw.utilities import unpack_density, unpack_hermitian
 
 
+def build_comp_charge_plan(D_layout: AtomArraysLayout,
+                           atomdist: AtomDistribution,
+                           delta_aiiL: list[Array3D],
+                           delta0_a: list[float],
+                           xp):
+    """Build setup-grouped GEMM contraction plan and monopole vector."""
+    ccc_layout = AtomArraysLayout(
+        [delta_iiL.shape[2] for delta_iiL in delta_aiiL],
+        atomdist=atomdist,
+        xp=xp)
+
+    d_ranges = {a: (I1, I2) for a, I1, I2 in D_layout.myindices}
+    grouped: dict[int, list[tuple[int, int, int, int, int]]] = {}
+    delta0_np = np.zeros(ccc_layout.mysize, dtype=float)
+    delta0_local_sum = 0.0
+    for a, L1, L2 in ccc_layout.myindices:
+        I1, I2 = d_ranges[a]
+        grouped.setdefault(id(delta_aiiL[a]), []).append(
+            (a, I1, I2, L1, L2))
+        d0 = float(delta0_a[a])
+        delta0_local_sum += d0
+        if L2 > L1:
+            delta0_np[L1] = d0
+
+    groups = []
+    for entries in grouped.values():
+        a0 = entries[0][0]
+        delta_iiL = delta_aiiL[a0]
+        ni2 = int(delta_iiL.shape[0] * delta_iiL.shape[1])
+        nL = int(delta_iiL.shape[2])
+        delta_2d = xp.ascontiguousarray(
+            xp.asarray(delta_iiL, dtype=float).reshape((ni2, nL)))
+        n_a = len(entries)
+        if n_a == 1:
+            _, I1, I2, L1, L2 = entries[0]
+            groups.append(('contig', I1, I2, L1, L2, 1, ni2, nL, delta_2d))
+        else:
+            is_contig = all(
+                entries[k][1] == entries[k - 1][2] and
+                entries[k][3] == entries[k - 1][4]
+                for k in range(1, n_a))
+            if is_contig:
+                I1 = entries[0][1]
+                I2 = entries[-1][2]
+                L1 = entries[0][3]
+                L2 = entries[-1][4]
+                groups.append(
+                    ('contig', I1, I2, L1, L2, n_a, ni2, nL, delta_2d))
+            else:
+                d_idx = np.concatenate(
+                    [np.arange(I1, I2, dtype=np.intp)
+                     for _, I1, I2, _, _ in entries])
+                l_idx = np.concatenate(
+                    [np.arange(L1, L2, dtype=np.intp)
+                     for _, _, _, L1, L2 in entries])
+                groups.append((
+                    'indexed',
+                    xp.asarray(d_idx),
+                    xp.asarray(l_idx),
+                    0, 0, n_a, ni2, nL, delta_2d))
+
+    delta_L0_flat = xp.zeros(D_layout.mysize, dtype=float)
+    for a, I1, I2 in D_layout.myindices:
+        delta_L0_flat[I1:I2] = xp.asarray(
+            delta_aiiL[a][:, :, 0], dtype=float).reshape((-1,))
+
+    delta0_vec = xp.asarray(delta0_np)
+    return ccc_layout, groups, delta0_vec, delta_L0_flat, delta0_local_sum
+
+
 class Density:
     @classmethod
     def from_data_and_setups(cls,
@@ -129,6 +199,7 @@ class Density:
         self._tauct_R = None
 
         self.symplan = None
+        self._comp_charge_plan = None
 
     def __repr__(self):
         return f'Density({self.nt_sR}, {self.D_asii}, charge={self.charge})'
@@ -192,35 +263,90 @@ class Density:
             self.nct_aX,
             self.tauct_aX)
 
+    def _get_comp_charge_plan(self):
+        D_layout = self.D_asii.layout
+        xp = D_layout.xp
+        key = (
+            id(D_layout),
+            id(self.atomdist),
+            xp,
+            len(self.delta0_a),
+            tuple(id(d) for d in self.delta_aiiL),
+        )
+        cached = self._comp_charge_plan
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        plan = build_comp_charge_plan(
+            D_layout, self.atomdist, self.delta_aiiL, self.delta0_a, xp)
+        self._comp_charge_plan = (key, plan)
+        return plan
+
     @trace
     def calculate_compensation_charge_coefficients(self) -> AtomArrays:
-        xp = self.D_asii.layout.xp
-        ccc_aL = AtomArraysLayout(
-            [delta_iiL.shape[2] for delta_iiL in self.delta_aiiL],
-            atomdist=self.atomdist,
-            xp=xp).empty()
+        ccc_layout, groups, delta0_vec, _, _ = self._get_comp_charge_plan()
+        ccc_aL = ccc_layout.empty()
+        if not groups:
+            return ccc_aL
 
-        for a, D_sii in self.D_asii.items():
-            Q_L = xp.einsum('sij, ijL -> L',
-                            D_sii[:self.ndensities].real, self.delta_aiiL[a])
-            Q_L[0] += self.delta0_a[a]
-            ccc_aL[a] = Q_L
-
+        xp = ccc_layout.xp
+        D_data = self.D_asii.data[:self.ndensities]
+        if np.issubdtype(D_data.dtype, np.complexfloating):
+            D_r = D_data.real
+            D_real = xp.ascontiguousarray(
+                D_r if D_r.dtype == float else D_r.astype(float))
+        else:
+            D_real = D_data
+        D_sum = (D_real[0] if self.ndensities == 1
+                 else (D_real[0] + D_real[1]))
+        Q_data = ccc_aL.data
+        for mode, a1, a2, L1, L2, n_a, ni2, nL, delta_2d in groups:
+            if mode == 'contig':
+                D_blk = xp.ascontiguousarray(
+                    D_sum[a1:a2]).reshape((n_a, ni2))
+                Q_data[L1:L2] = (D_blk @ delta_2d).reshape((-1,))
+            else:
+                D_blk = xp.ascontiguousarray(
+                    D_sum[a1]).reshape((n_a, ni2))
+                Q_data[a2] = (D_blk @ delta_2d).reshape((-1,))
+        if Q_data.size > 0:
+            Q_data += delta0_vec
         return ccc_aL
 
-    def normalize(self, background_charge: float) -> None:
-        comp_charge = 0.0
+    def calculate_compensation_charge_monopole_local(self):
+        """Calculate local (unreduced) monopole compensation charge."""
+        _, _, _, delta_L0_flat, delta0_local_sum = self._get_comp_charge_plan()
         xp = self.D_asii.layout.xp
-        for a, D_sii in self.D_asii.items():
-            comp_charge += xp.einsum('sij, ij ->',
-                                     D_sii[:self.ndensities].real,
-                                     self.delta_aiiL[a][:, :, 0])
-            comp_charge += self.delta0_a[a]
-        # comp_charge could be cupy.ndarray:
-        comp_charge = float(comp_charge) * sqrt(4 * pi)
-        comp_charge = self.comm.sum_scalar(comp_charge)
+        if delta_L0_flat.size == 0:
+            return xp.asarray(delta0_local_sum * sqrt(4 * pi), dtype=float)
+        D_data = self.D_asii.data[:self.ndensities]
+        if np.issubdtype(D_data.dtype, np.complexfloating):
+            D_r = D_data.real
+            D_real = xp.ascontiguousarray(
+                D_r if D_r.dtype == float else D_r.astype(float))
+        else:
+            D_real = D_data
+        D_sum = (D_real[0] if self.ndensities == 1
+                 else (D_real[0] + D_real[1]))
+        local_q0 = (D_sum @ delta_L0_flat) + delta0_local_sum
+        return local_q0 * sqrt(4 * pi)
+
+    def normalize(self, background_charge: float) -> None:
+        local_comp = self.calculate_compensation_charge_monopole_local()
+        local_pseudo = self.nt_sR[:self.ndensities].integrate(
+            skip_sum=True).sum()
+        xp = self.nt_sR.xp
+        if xp is not np and self.D_asii.layout.xp is xp:
+            pair = as_np(xp.stack((local_pseudo, local_comp)))
+            buf = np.array([float(pair[0]), float(pair[1])], dtype=float)
+        else:
+            buf = np.array(
+                [float(as_np(local_pseudo)), float(as_np(local_comp))],
+                dtype=float)
+        if self.comm.size > 1:
+            self.comm.sum(buf)
+        pseudo_charge = float(buf[0])
+        comp_charge = float(buf[1])
         charge = comp_charge + self.charge - background_charge
-        pseudo_charge = self.nt_sR[:self.ndensities].integrate().sum()
         if pseudo_charge != 0.0:
             x = -charge / pseudo_charge
             self.nt_sR.data *= x
@@ -281,6 +407,7 @@ class Density:
         self._tauct_R = None
         self.nt_sR.data[:self.ndensities] += self.nct_R.data
         self.D_asii = self.D_asii.moved(atomdist)
+        self._comp_charge_plan = None
 
     @trace
     def redist(self,

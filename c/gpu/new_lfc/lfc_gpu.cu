@@ -91,17 +91,39 @@ void LFCGpu::add_to_density(gpaw::PyDeviceArray &nt_sG, const gpaw::PyDeviceArra
 void LFCGpu::calculate_potential_matrix(const gpaw::PyDeviceArray& vt_G, gpaw::PyDeviceArray& out_V_MN,
                                         int64_t mu_start, int64_t mu_end) const
 {
-    if (!vt_G.c_contiguous || vt_G.ndim() != 3)
+    if (!vt_G.c_contiguous || (vt_G.ndim() != 3 && vt_G.ndim() != 4))
     {
-        throw std::invalid_argument("vt_G must be 3D and C-contiguous");
+        throw std::invalid_argument("vt_G must be 3D or 4D and C-contiguous");
     }
-    if (!out_V_MN.c_contiguous || out_V_MN.ndim() != 2)
+    const int exp_v_ndim = (vt_G.ndim() == 4) ? 3 : 2;
+    if (!out_V_MN.c_contiguous || out_V_MN.ndim() != exp_v_ndim)
     {
-        throw std::invalid_argument("out_V_MN must be 2D and C-contiguous");
+        throw std::invalid_argument("out_V_MN must be 2D (3D for multi-field) and C-contiguous");
+    }
+    if (vt_G.ndim() == 4 && vt_G.shape[0] != out_V_MN.shape[0])
+    {
+        throw std::invalid_argument("Shape mismatch: 4D vt_G and 3D out_V_MN ncomp must match");
     }
     if (!vt_G.dtype.is(out_V_MN.dtype))
     {
         throw std::invalid_argument("dtype mismatch: vt_G and out_V_MN must have same dtype");
+    }
+    const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
+    const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
+    const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
+    const int sd_off = (vt_G.ndim() == 4) ? 1 : 0;
+    if (vt_G.shape[sd_off] != nx || vt_G.shape[sd_off + 1] != ny || vt_G.shape[sd_off + 2] != nz)
+    {
+        throw std::invalid_argument("vt_G grid shape does not match LFCGpu grid");
+    }
+    if (mu_start < 0 || mu_end < mu_start)
+    {
+        throw std::invalid_argument("Invalid mu_start / mu_end range");
+    }
+    const int64_t mu_loc = mu_end - mu_start;
+    if (out_V_MN.shape[sd_off] < mu_loc || (mu_loc > 0 && out_V_MN.shape[sd_off + 1] < phi_data.max_mu))
+    {
+        throw std::invalid_argument("out_V_MN orbital dimensions too small");
     }
 
     const py::dtype dtype = vt_G.dtype;
@@ -124,13 +146,17 @@ void LFCGpu::calculate_potential_matrices(
     int64_t mu_start,
     int64_t mu_end) const
 {
-    if (!vt_G.c_contiguous || vt_G.ndim() != 3)
+    if (!vt_G.c_contiguous || (vt_G.ndim() != 3 && vt_G.ndim() != 4))
     {
-        throw std::invalid_argument("vt_G must be 3D and C-contiguous");
+        throw std::invalid_argument("vt_G must be 3D or 4D and C-contiguous");
     }
-    if (!out_V_xMN.c_contiguous || out_V_xMN.ndim() != 3)
+    if (!out_V_xMN.c_contiguous || out_V_xMN.ndim() != vt_G.ndim())
     {
-        throw std::invalid_argument("out_V_xMN must be 3D and C-contiguous");
+        throw std::invalid_argument("out_V_xMN must be C-contiguous with matching ndim (3D or 4D)");
+    }
+    if (vt_G.ndim() == 4 && vt_G.shape[0] != out_V_xMN.shape[0])
+    {
+        throw std::invalid_argument("Shape mismatch: 4D vt_G and out_V_xMN ncomp must match");
     }
     if (!x_i.c_contiguous || x_i.ndim() != 1 || x_i.shape[0] < phi_data.num_phi)
     {
@@ -147,7 +173,8 @@ void LFCGpu::calculate_potential_matrices(
     const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
     const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
     const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
-    if (vt_G.shape[0] != nx || vt_G.shape[1] != ny || vt_G.shape[2] != nz)
+    const int sd_off = (vt_G.ndim() == 4) ? 1 : 0;
+    if (vt_G.shape[sd_off] != nx || vt_G.shape[sd_off + 1] != ny || vt_G.shape[sd_off + 2] != nz)
     {
         throw std::invalid_argument("vt_G grid shape does not match LFCGpu grid");
     }
@@ -156,11 +183,11 @@ void LFCGpu::calculate_potential_matrices(
         throw std::invalid_argument("Invalid mu_start / mu_end range");
     }
     const int64_t mu_loc = mu_end - mu_start;
-    if (out_V_xMN.shape[1] < mu_loc)
+    if (out_V_xMN.shape[sd_off + 1] < mu_loc)
     {
         throw std::invalid_argument("out_V_xMN orbital row dimension is smaller than mu_end - mu_start");
     }
-    if (mu_loc > 0 && out_V_xMN.shape[2] < phi_data.max_mu)
+    if (mu_loc > 0 && out_V_xMN.shape[sd_off + 2] < phi_data.max_mu)
     {
         throw std::invalid_argument("out_V_xMN orbital column dimension is smaller than max_mu");
     }
@@ -328,6 +355,109 @@ void LFCGpu::calculate_force_contribution(
     case py::dtype::num_of<double>():
         lfc_gpu_impl::launch_calculate_force_contribution<double>(
             *this, vt_G, rhoT_MM, out_F_vM, mu_start, mu_end, stream);
+        break;
+    default:
+        throw std::runtime_error("Unsupported dtype");
+    }
+}
+
+void LFCGpu::calculate_force_contribution_x(
+    const gpaw::PyDeviceArray& vt_cG,
+    const gpaw::PyDeviceArray& rho_pos_cxMM,
+    const gpaw::PyDeviceArray& rho_neg_cxMM,
+    gpaw::PyDeviceArray& out_F_vM,
+    const gpaw::PyDeviceArray& x_i,
+    const gpaw::PyDeviceArray& x_map,
+    int64_t mu_start,
+    int64_t mu_end,
+    std::uintptr_t stream) const
+{
+    if (!vt_cG.c_contiguous || (vt_cG.ndim() != 3 && vt_cG.ndim() != 4))
+    {
+        throw std::invalid_argument("vt_cG must be 3D or 4D and C-contiguous");
+    }
+    if (!rho_pos_cxMM.c_contiguous || !rho_neg_cxMM.c_contiguous ||
+        rho_pos_cxMM.ndim() != vt_cG.ndim() || rho_neg_cxMM.ndim() != vt_cG.ndim())
+    {
+        throw std::invalid_argument("rho_pos_cxMM and rho_neg_cxMM must be C-contiguous with matching ndim");
+    }
+    if (!out_F_vM.c_contiguous || out_F_vM.ndim() != 2 || out_F_vM.shape[0] != 3)
+    {
+        throw std::invalid_argument("out_F_vM must be 2D (3, Mloc) and C-contiguous");
+    }
+    if (!x_i.c_contiguous || x_i.ndim() != 1 || x_i.shape[0] < phi_data.num_phi)
+    {
+        throw std::invalid_argument("x_i must be 1D C-contiguous int32 with length >= num_phi");
+    }
+    if (!x_map.c_contiguous || x_map.ndim() != 1)
+    {
+        throw std::invalid_argument("x_map must be 1D C-contiguous int32");
+    }
+    if (!vt_cG.dtype.is(rho_pos_cxMM.dtype) || !vt_cG.dtype.is(rho_neg_cxMM.dtype) ||
+        !vt_cG.dtype.is(out_F_vM.dtype))
+    {
+        throw std::invalid_argument("dtype mismatch in calculate_force_contribution_x");
+    }
+    const int sd_off = (vt_cG.ndim() == 4) ? 1 : 0;
+    if (vt_cG.ndim() == 4 &&
+        (vt_cG.shape[0] != rho_pos_cxMM.shape[0] || vt_cG.shape[0] != rho_neg_cxMM.shape[0]))
+    {
+        throw std::invalid_argument("ncomp mismatch in calculate_force_contribution_x");
+    }
+    const int64_t nx = static_cast<int64_t>(grid.end_c.x - grid.start_c.x);
+    const int64_t ny = static_cast<int64_t>(grid.end_c.y - grid.start_c.y);
+    const int64_t nz = static_cast<int64_t>(grid.end_c.z - grid.start_c.z);
+    if (vt_cG.shape[sd_off] != nx || vt_cG.shape[sd_off + 1] != ny || vt_cG.shape[sd_off + 2] != nz)
+    {
+        throw std::invalid_argument("vt_cG grid shape does not match LFCGpu grid");
+    }
+    if (mu_start < 0 || mu_end < mu_start)
+    {
+        throw std::invalid_argument("Invalid mu_start / mu_end range");
+    }
+    const int64_t mu_loc = mu_end - mu_start;
+    if (rho_pos_cxMM.shape[sd_off] != rho_neg_cxMM.shape[sd_off] ||
+        rho_pos_cxMM.shape[sd_off + 1] != rho_neg_cxMM.shape[sd_off + 1] ||
+        rho_pos_cxMM.shape[sd_off + 2] != rho_neg_cxMM.shape[sd_off + 2] ||
+        rho_pos_cxMM.shape[sd_off + 1] < mu_loc ||
+        out_F_vM.shape[1] < mu_loc ||
+        (mu_loc > 0 && rho_pos_cxMM.shape[sd_off + 2] < phi_data.max_mu))
+    {
+        throw std::invalid_argument("Invalid rho / out_F_vM dimensions in calculate_force_contribution_x");
+    }
+    if (spline_pool->get_device_deriv_splines() == nullptr)
+    {
+        throw std::runtime_error("Device derivative splines are not initialized");
+    }
+    const int64_t threads_per_block =
+        static_cast<int64_t>(block_data.block_shape.x) *
+        static_cast<int64_t>(block_data.block_shape.y) *
+        static_cast<int64_t>(block_data.block_shape.z);
+#ifdef GPAW_CUDA
+    constexpr int64_t warp_sz = 32;
+#else
+    constexpr int64_t warp_sz = 64;
+#endif
+    if (threads_per_block <= 0 ||
+        (threads_per_block % warp_sz) != 0 ||
+        (threads_per_block / warp_sz) > kernel_utils::MAX_WARPS_PER_BLOCK)
+    {
+        throw std::invalid_argument(
+            "LFCGpu block_shape must be a non-empty multiple of warpSize for force reduction");
+    }
+
+    const py::dtype dtype = vt_cG.dtype;
+    switch (dtype.normalized_num())
+    {
+    case py::dtype::num_of<float>():
+        lfc_gpu_impl::launch_calculate_force_contribution_x<float>(
+            *this, vt_cG, rho_pos_cxMM, rho_neg_cxMM, out_F_vM,
+            x_i, x_map, mu_start, mu_end, stream);
+        break;
+    case py::dtype::num_of<double>():
+        lfc_gpu_impl::launch_calculate_force_contribution_x<double>(
+            *this, vt_cG, rho_pos_cxMM, rho_neg_cxMM, out_F_vM,
+            x_i, x_map, mu_start, mu_end, stream);
         break;
     default:
         throw std::runtime_error("Unsupported dtype");

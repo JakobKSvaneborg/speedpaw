@@ -167,6 +167,22 @@ public:
                                       int64_t mu_end,
                                       std::uintptr_t stream = 0) const;
 
+    /* Displaced Bloch local-potential force contribution on device
+    *  (3D single-component or 4D multi-component):
+    *  vt_cG: 3D (nx, ny, nz) or 4D (ncomp, nx, ny, nz),
+    *  rho_pos_cxMM, rho_neg_cxMM: 3D (n_x, Mloc, Mmax) or 4D (ncomp, n_x, Mloc, Mmax),
+    *  out_F_vM: 2D (3, Mloc) accumulated in-place.
+    */
+    void calculate_force_contribution_x(const gpaw::PyDeviceArray& vt_cG,
+                                        const gpaw::PyDeviceArray& rho_pos_cxMM,
+                                        const gpaw::PyDeviceArray& rho_neg_cxMM,
+                                        gpaw::PyDeviceArray& out_F_vM,
+                                        const gpaw::PyDeviceArray& x_i,
+                                        const gpaw::PyDeviceArray& x_map,
+                                        int64_t mu_start,
+                                        int64_t mu_end,
+                                        std::uintptr_t stream = 0) const;
+
     /* LCAO-to-grid deployment on device (real or complex):
     *  C_nM: 2D (nbands, Mmax), psit_nG: 4D (nbands, nx, ny, nz) accumulated in-place,
     *  conjphase_i: optional 1D complex (num_phi,) device array (nullptr if none).

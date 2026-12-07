@@ -140,11 +140,47 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         self._batch_splines = cspline_flat
         self._nil = np.empty(0, dtype=float)
         self._has_batch = hasattr(cgpaw, 'tci_overlap_batch')
+        self._can_native_sh = (
+            self._has_batch and
+            self.lmaxspline <= 13 and
+            len(self._batch_la) > 0)
 
     def slice(self, x_xMM):
         assert x_xMM.shape[-2:] == self.shape
         for s1, s2, oe in self._slices:
             yield x_xMM[..., s1, s2], oe
+
+    def evaluate_native(self, r: float, R_c: np.ndarray) -> np.ndarray:
+        x_MM = self.zeros()
+        R_c_arr = (R_c if (isinstance(R_c, np.ndarray) and
+                           R_c.dtype == np.float64 and
+                           R_c.flags.c_contiguous)
+                   else np.ascontiguousarray(R_c, dtype=np.float64))
+        cgpaw.tci_overlap_batch(
+            self._batch_la, self._batch_lb,
+            self._batch_m1, self._batch_m2,
+            self._batch_sp_off, self._batch_splines,
+            self._G_LLL, float(r), None, x_MM,
+            False, None, None, None, R_c_arr)
+        return x_MM
+
+    def accumulate_native(self,
+                          r: float,
+                          R_c: np.ndarray,
+                          phases_q: np.ndarray | None,
+                          dst_q: np.ndarray,
+                          derivative: bool = False) -> None:
+        R_c_arr = (R_c if (isinstance(R_c, np.ndarray) and
+                           R_c.dtype == np.float64 and
+                           R_c.flags.c_contiguous)
+                   else np.ascontiguousarray(R_c, dtype=np.float64))
+        cgpaw.tci_overlap_batch(
+            self._batch_la, self._batch_lb,
+            self._batch_m1, self._batch_m2,
+            self._batch_sp_off, self._batch_splines,
+            self._G_LLL, float(r), None, None,
+            bool(derivative), None, None, None,
+            R_c_arr, phases_q, dst_q)
 
     def evaluate(self, r, rlY_lm):
         timer.start('tsoe eval')

@@ -70,7 +70,7 @@ static void launch_calculate_potential_matrix_phi_pairs(
     int64_t mu_start,
     int64_t mu_end)
 {
-    if (lfc.phi_pair_data.num_pairs == 0)
+    if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start)
     {
         return;
     }
@@ -80,7 +80,6 @@ static void launch_calculate_potential_matrix_phi_pairs(
     inputs.V_MN = static_cast<T*>(out_V_MN.data_ptr);
     inputs.mu_start = mu_start;
     inputs.mu_end = mu_end;
-    inputs.ncols = out_V_MN.shape[1];
 
     const dim3 threads(lfc.block_data.block_shape.x,
                         lfc.block_data.block_shape.y,
@@ -88,11 +87,34 @@ static void launch_calculate_potential_matrix_phi_pairs(
     // FIXME narrowing int64_t -> uint conversion. Same happens in other kernel launches
     const dim3 blocks(static_cast<unsigned int>(lfc.phi_pair_data.num_pairs));
 
-    gpaw::launch_kernel(calculate_potential_matrix_phi_pairs_kernel<T>, blocks, threads,
-        0, nullptr,
-        inputs,
-        lfc.spline_pool->get_device_splines(),
-        lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+    if (vt_G.ndim() == 3)
+    {
+        inputs.ncols = out_V_MN.shape[1];
+        inputs.ncomp = 1;
+        inputs.vt_cstride = vt_G.shape[0] * vt_G.shape[1] * vt_G.shape[2];
+        inputs.V_cstride = out_V_MN.shape[0] * out_V_MN.shape[1];
+        gpaw::launch_kernel(calculate_potential_matrix_phi_pairs_kernel<T>, blocks, threads,
+            0, nullptr,
+            inputs,
+            lfc.spline_pool->get_device_splines(),
+            lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+    }
+    else
+    {
+        inputs.ncols = out_V_MN.shape[2];
+        inputs.ncomp = static_cast<int32_t>(vt_G.shape[0]);
+        if (inputs.ncomp <= 0)
+        {
+            return;
+        }
+        inputs.vt_cstride = vt_G.shape[1] * vt_G.shape[2] * vt_G.shape[3];
+        inputs.V_cstride = out_V_MN.shape[1] * out_V_MN.shape[2];
+        gpaw::launch_kernel(calculate_potential_matrix_phi_pairs_multi_kernel<T>, blocks, threads,
+            0, nullptr,
+            inputs,
+            lfc.spline_pool->get_device_splines(),
+            lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+    }
 }
 
 template<typename T>
@@ -131,8 +153,7 @@ static void launch_calculate_potential_matrices_phi_pairs(
     int64_t mu_start,
     int64_t mu_end)
 {
-    if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start ||
-        out_V_xMN.shape[0] <= 0)
+    if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start)
     {
         return;
     }
@@ -143,22 +164,50 @@ static void launch_calculate_potential_matrices_phi_pairs(
     inputs.x_i = x_i.data<const int32_t>();
     inputs.n_x_map = (x_map.ndim() == 1) ? x_map.shape[0] : 0;
     inputs.x_map = (inputs.n_x_map > 0) ? x_map.data<const int32_t>() : nullptr;
-    inputs.n_x_out = out_V_xMN.shape[0];
     inputs.mu_start = mu_start;
     inputs.mu_end = mu_end;
-    inputs.ncols = out_V_xMN.shape[2];
-    inputs.xstride = out_V_xMN.shape[1] * out_V_xMN.shape[2];
 
     const dim3 threads(lfc.block_data.block_shape.x,
                        lfc.block_data.block_shape.y,
                        lfc.block_data.block_shape.z);
     const dim3 blocks(static_cast<unsigned int>(lfc.phi_pair_data.num_pairs));
 
-    gpaw::launch_kernel(calculate_potential_matrices_phi_pairs_kernel<T>, blocks, threads,
-        0, nullptr,
-        inputs,
-        lfc.spline_pool->get_device_splines(),
-        lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+    if (vt_G.ndim() == 3)
+    {
+        inputs.ncomp = 1;
+        inputs.n_x_out = out_V_xMN.shape[0];
+        inputs.ncols = out_V_xMN.shape[2];
+        inputs.xstride = out_V_xMN.shape[1] * out_V_xMN.shape[2];
+        inputs.vt_cstride = vt_G.shape[0] * vt_G.shape[1] * vt_G.shape[2];
+        inputs.V_cstride = inputs.n_x_out * inputs.xstride;
+        if (inputs.n_x_out <= 0)
+        {
+            return;
+        }
+        gpaw::launch_kernel(calculate_potential_matrices_phi_pairs_kernel<T>, blocks, threads,
+            0, nullptr,
+            inputs,
+            lfc.spline_pool->get_device_splines(),
+            lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+    }
+    else
+    {
+        inputs.ncomp = static_cast<int32_t>(vt_G.shape[0]);
+        inputs.n_x_out = out_V_xMN.shape[1];
+        inputs.ncols = out_V_xMN.shape[3];
+        inputs.xstride = out_V_xMN.shape[2] * out_V_xMN.shape[3];
+        inputs.vt_cstride = vt_G.shape[1] * vt_G.shape[2] * vt_G.shape[3];
+        inputs.V_cstride = inputs.n_x_out * inputs.xstride;
+        if (inputs.ncomp <= 0 || inputs.n_x_out <= 0)
+        {
+            return;
+        }
+        gpaw::launch_kernel(calculate_potential_matrices_phi_pairs_multi_kernel<T>, blocks, threads,
+            0, nullptr,
+            inputs,
+            lfc.spline_pool->get_device_splines(),
+            lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
+    }
 }
 
 template<typename T>
@@ -250,6 +299,72 @@ static void launch_calculate_force_contribution(
     gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
     gpaw::launch_kernel(calculate_force_contribution_kernel<T>, blocks, threads, 0, gpu_stream,
+        inputs,
+        lfc.spline_pool->get_device_splines(),
+        lfc.spline_pool->get_device_deriv_splines(),
+        lfc.grid, lfc.phi_data, lfc.block_data);
+}
+
+template<typename T>
+static void launch_calculate_force_contribution_x(
+    const LFCGpu& lfc,
+    const gpaw::PyDeviceArray& vt_cG,
+    const gpaw::PyDeviceArray& rho_pos_cxMM,
+    const gpaw::PyDeviceArray& rho_neg_cxMM,
+    gpaw::PyDeviceArray& out_F_vM,
+    const gpaw::PyDeviceArray& x_i,
+    const gpaw::PyDeviceArray& x_map,
+    int64_t mu_start,
+    int64_t mu_end,
+    std::uintptr_t stream)
+{
+    if (lfc.block_data.num_blocks == 0 || mu_end <= mu_start)
+    {
+        return;
+    }
+
+    CalculateForceXArrays<T> inputs;
+    inputs.vt_cG = static_cast<const T*>(vt_cG.data_ptr);
+    inputs.rho_pos_cxMM = static_cast<const T*>(rho_pos_cxMM.data_ptr);
+    inputs.rho_neg_cxMM = static_cast<const T*>(rho_neg_cxMM.data_ptr);
+    inputs.F_vM = static_cast<T*>(out_F_vM.data_ptr);
+    inputs.x_i = x_i.data<const int32_t>();
+    inputs.n_x_map = (x_map.ndim() == 1) ? x_map.shape[0] : 0;
+    inputs.x_map = (inputs.n_x_map > 0) ? x_map.data<const int32_t>() : nullptr;
+    inputs.mu_start = mu_start;
+    inputs.mu_end = mu_end;
+    inputs.f_stride = out_F_vM.shape[1];
+
+    if (vt_cG.ndim() == 3)
+    {
+        inputs.ncomp = 1;
+        inputs.n_x_out = rho_pos_cxMM.shape[0];
+        inputs.ncols = rho_pos_cxMM.shape[2];
+        inputs.xstride = rho_pos_cxMM.shape[1] * rho_pos_cxMM.shape[2];
+        inputs.rho_cstride = inputs.n_x_out * inputs.xstride;
+        inputs.vt_cstride = vt_cG.shape[0] * vt_cG.shape[1] * vt_cG.shape[2];
+    }
+    else
+    {
+        inputs.ncomp = static_cast<int32_t>(vt_cG.shape[0]);
+        inputs.n_x_out = rho_pos_cxMM.shape[1];
+        inputs.ncols = rho_pos_cxMM.shape[3];
+        inputs.xstride = rho_pos_cxMM.shape[2] * rho_pos_cxMM.shape[3];
+        inputs.rho_cstride = inputs.n_x_out * inputs.xstride;
+        inputs.vt_cstride = vt_cG.shape[1] * vt_cG.shape[2] * vt_cG.shape[3];
+    }
+    if (inputs.ncomp <= 0 || inputs.n_x_out <= 0)
+    {
+        return;
+    }
+
+    const dim3 threads(lfc.block_data.block_shape.x,
+                       lfc.block_data.block_shape.y,
+                       lfc.block_data.block_shape.z);
+    const dim3 blocks(static_cast<unsigned int>(lfc.block_data.num_blocks));
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
+
+    gpaw::launch_kernel(calculate_force_contribution_x_kernel<T>, blocks, threads, 0, gpu_stream,
         inputs,
         lfc.spline_pool->get_device_splines(),
         lfc.spline_pool->get_device_deriv_splines(),
