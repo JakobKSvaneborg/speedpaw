@@ -415,7 +415,8 @@ def test_w11b_comp_charge_and_monopole_normalize():
                     as_np(Q_L), Q_ref, atol=1e-13, rtol=1e-13)
 
             # Verify monopole-only helper matches sqrt(4*pi) * sum(Q_aL[:, 0])
-            mono_loc = dens.calculate_compensation_charge_monopole_local()
+            mono_loc = float(as_np(
+                dens.calculate_compensation_charge_monopole_local()))
             mono_sum = np.array([mono_loc], dtype=np.float64)
             adist.comm.sum(mono_sum)
             ref_loc = sum(
