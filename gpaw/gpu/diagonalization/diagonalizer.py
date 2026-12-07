@@ -211,6 +211,11 @@ def _get_cusolver_modules():
     return _cusolver_mods
 
 
+def _set_cusolver_stream(cusolver_mod, handle) -> None:
+    if hasattr(cusolver_mod, 'setStream') and hasattr(cp, 'cuda'):
+        cusolver_mod.setStream(handle, cp.cuda.get_current_stream().ptr)
+
+
 def _get_cpx_linalg():
     global _cpx_linalg_mod
     if _cpx_linalg_mod is None:
@@ -488,6 +493,7 @@ def _get_cusolver_native():
         w_dev = cp.empty(3, dtype=np.float64)
         info_dev = cp.empty(1, dtype=np.int32)
         handle = cp_device.get_cusolver_handle()
+        _set_cusolver_stream(cusolver_mod, handle)
         fn, fn_b = sygvd_map['D']
         lwork = ctypes.c_int(0)
         st = fn_b(handle, _CUSOLVER_EIG_TYPE_1, _CUSOLVER_EIG_MODE_VECTOR,
@@ -677,6 +683,7 @@ def cusolver_sygvd_async(H_mat, S_mat, *,
 
     w = cp.empty(n, dtype=rdt)
     handle = cp_device.get_cusolver_handle()
+    _set_cusolver_stream(mods[2], handle)
     stream_key, cache = _get_cusolver_stream_cache()
     dev_info = cache['dev_info']
 
@@ -772,6 +779,7 @@ def cusolver_sygvdx_checked(H_mat, S_mat, n_vecs: int, *,
 
     w = cp.empty(n, dtype=rdt)
     handle = cp_device.get_cusolver_handle()
+    _set_cusolver_stream(mods[2], handle)
     stream_key, cache = _get_cusolver_stream_cache()
     dev_info = cache['dev_info']
 
@@ -839,6 +847,7 @@ def cusolver_syevdx_checked(mat, n_vecs: int, uplo: str = 'L',
     v = cp.array(mat, dtype=dt, order='F', copy=not overwrite_a)
     w = cp.empty(m, dtype=rdt)
     handle = cp_device.get_cusolver_handle()
+    _set_cusolver_stream(mods[2], handle)
     stream_key, cache = _get_cusolver_stream_cache()
     dev_info = cache['dev_info']
     uplo_code = (cublas.CUBLAS_FILL_MODE_LOWER if uplo_u == 'L'

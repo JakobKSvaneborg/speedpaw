@@ -542,10 +542,12 @@ class Matrix(XP):
             if np.issubdtype(self.dtype, np.complexfloating):
                 d = self.data.reshape(-1)[::M + 1]
                 d[:] = d.real
-            sla.cholesky(self.data,
-                         lower=True,
-                         overwrite_a=True,
-                         check_finite=debug)
+            L = sla.cholesky(self.data,
+                             lower=True,
+                             overwrite_a=True,
+                             check_finite=debug)
+            if L is not self.data:
+                self.data[:] = L
             return
 
         # GPU (CuPy / cpupy)

@@ -122,12 +122,16 @@ class CuPyAsyncAlltoallvRequest:
         self._recv_target = recv_target
         self._lease_idx = lease_idx
         self._recv_slot = recv_slot
+        self._h2d_event = None
         self.status = 1
 
     def _finish_recv(self) -> None:
         if self._recv_target is not None and self._recv_host is not None:
             _copy_from_host_async(
                 self._recv_target, self._recv_host, self._recv_slot)
+            if (self._recv_slot is not None and
+                    self._recv_slot._h2d_event is not None):
+                self._h2d_event = self._recv_slot._h2d_event
         self._recv_target = None
         self._recv_host = None
         self._send_host = None
@@ -137,18 +141,25 @@ class CuPyAsyncAlltoallvRequest:
         self._recv_slot = None
         self.status = 0
 
+    def _sync_h2d_stream(self) -> None:
+        if self._h2d_event is not None:
+            if not cupy_is_fake and hasattr(cp, 'cuda'):
+                cp.cuda.get_current_stream().wait_event(self._h2d_event, 0)
+            self._h2d_event = None
+
     def wait(self) -> None:
-        if self.status == 0:
-            return
-        try:
-            if self._raw_req is not None:
-                self._comm.wait(self._raw_req)
-                self._raw_req = None
-        finally:
-            self._finish_recv()
+        if self.status != 0:
+            try:
+                if self._raw_req is not None:
+                    self._comm.wait(self._raw_req)
+                    self._raw_req = None
+            finally:
+                self._finish_recv()
+        self._sync_h2d_stream()
 
     def test(self) -> bool:
         if self.status == 0:
+            self._sync_h2d_stream()
             return True
         if self._raw_req is None:
             self._finish_recv()

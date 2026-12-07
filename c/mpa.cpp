@@ -2432,16 +2432,19 @@ static PyObject* fftw_resp_pruned_fft_impl(PyObject* args)
         FftwAlignedBuf<double_complex> z_out((size_t)N1 * N2_Q);
         FftwAlignedBuf<double_complex> buf_y((size_t)Mz * N1);
         FftwAlignedBuf<double_complex> buf_x((size_t)Myz * N0);
-        if (!z_out.ptr || !buf_y.ptr || !buf_x.ptr) {
+        const bool thread_ok = (z_out.ptr && buf_y.ptr && buf_x.ptr);
+        if (!thread_ok) {
             alloc_ok = false;
-        } else {
-            double_complex* zo = z_out.ptr;
-            double_complex* by = buf_y.ptr;
-            double_complex* bx = buf_x.ptr;
+        }
+        double_complex* zo = z_out.ptr;
+        double_complex* by = buf_y.ptr;
+        double_complex* bx = buf_x.ptr;
 
-            #pragma omp for schedule(static)
-            for (npy_intp b = 0; b < B; b++)
-            {
+        #pragma omp for schedule(static)
+        for (npy_intp b = 0; b < B; b++)
+        {
+            if (!thread_ok)
+                continue;
                 const char* f_grid = f_base + (size_t)b * grid_bytes;
                 for (int x = 0; x < N0; x++)
                 {
@@ -2493,7 +2496,6 @@ static PyObject* fftw_resp_pruned_fft_impl(PyObject* args)
                         *(double_complex*)(out_row + g * sg) = bx[out_flat[g]] * scale;
                 }
             }
-        }
     }
     if (!alloc_ok)
     {
@@ -2695,19 +2697,22 @@ static PyObject* fftw_resp_pruned_ifft_impl(PyObject* args)
         FftwAlignedBuf<double_complex> buf_x((size_t)Myz * N0);
         FftwAlignedBuf<double_complex> buf_y((size_t)Mz * N1);
         FftwAlignedBuf<double_complex> z_in((size_t)N1 * N2_Q);
-        if (!buf_x.ptr || !buf_y.ptr || !z_in.ptr) {
+        const bool thread_ok = (buf_x.ptr && buf_y.ptr && z_in.ptr);
+        if (!thread_ok) {
             alloc_ok = false;
-        } else {
-            double_complex* bx = buf_x.ptr;
-            double_complex* by = buf_y.ptr;
-            double_complex* zi = z_in.ptr;
-            const size_t bx_bytes = (size_t)Myz * (size_t)N0 * sizeof(double_complex);
-            const size_t by_bytes = (size_t)Mz * (size_t)N1 * sizeof(double_complex);
-            const size_t zi_bytes = (size_t)N1 * (size_t)N2_Q * sizeof(double_complex);
+        }
+        double_complex* bx = buf_x.ptr;
+        double_complex* by = buf_y.ptr;
+        double_complex* zi = z_in.ptr;
+        const size_t bx_bytes = (size_t)Myz * (size_t)N0 * sizeof(double_complex);
+        const size_t by_bytes = (size_t)Mz * (size_t)N1 * sizeof(double_complex);
+        const size_t zi_bytes = (size_t)N1 * (size_t)N2_Q * sizeof(double_complex);
 
-            #pragma omp for schedule(static)
-            for (npy_intp b = 0; b < B; b++)
-            {
+        #pragma omp for schedule(static)
+        for (npy_intp b = 0; b < B; b++)
+        {
+            if (!thread_ok)
+                continue;
                 const double_complex* c_row = c_base + b * nG;
                 std::memset(static_cast<void*>(bx), 0, bx_bytes);
                 for (npy_intp g = 0; g < nG; g++)
@@ -2758,7 +2763,6 @@ static PyObject* fftw_resp_pruned_ifft_impl(PyObject* args)
                     }
                 }
             }
-        }
     }
     if (!alloc_ok)
     {

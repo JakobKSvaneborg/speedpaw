@@ -303,6 +303,8 @@ class XArray(Generic[DomainType], XP):
             max_tile_bytes <= async_byte_cap and
             buffer_data.nbytes <= 64 * 1024 * 1024 and
             out_disjoint_ok)
+        if n_tiles >= 2 and comm.size > 1 and hasattr(comm, 'min_scalar'):
+            use_async_overlap = bool(comm.min_scalar(int(use_async_overlap)))
 
         if use_async_overlap:
             alt_raw = _get_staging('_a2a_alt_yield_buf', buffer_data.size)
