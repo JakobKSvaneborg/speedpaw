@@ -26,6 +26,9 @@
 #include <cstddef>
 
 PyObject* evaluate_mpa_poly(PyObject *self, PyObject *args);
+PyObject* gather_fft_scaled(PyObject *self, PyObject *args);
+PyObject* map_pseudo_waves_gather(PyObject *self, PyObject *args);
+PyObject* symmetrize_wGG_batch(PyObject *self, PyObject *args);
 PyObject* pawexxvv(PyObject* self, PyObject* args);
 PyObject* symmetrize(PyObject *self, PyObject *args);
 PyObject* symmetrize_ft(PyObject *self, PyObject *args);
@@ -58,9 +61,14 @@ PyObject* NewXCFunctionalObject(PyObject *self, PyObject *args);
 PyObject* exterior_electron_density_region(PyObject *self, PyObject *args);
 PyObject* plane_wave_grid(PyObject *self, PyObject *args);
 PyObject* tci_overlap(PyObject *self, PyObject *args);
+PyObject* tci_overlap_batch(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand(PyObject *self, PyObject *args);
 PyObject *pwlfc_expand_old(PyObject *self, PyObject *args);
+PyObject *pwlfc_expand_sep(PyObject *self, PyObject *args);
+PyObject *pwlfc_add_sep_1(PyObject *self, PyObject *args);
+PyObject *pwlfc_integrate_sep_1(PyObject *self, PyObject *args);
 PyObject *pw_insert(PyObject *self, PyObject *args);
+PyObject *pw_insert_deriv(PyObject *self, PyObject *args);
 PyObject *pw_precond(PyObject *self, PyObject *args);
 PyObject *fd_precond(PyObject *self, PyObject *args);
 PyObject* vdw(PyObject *self, PyObject *args);
@@ -120,6 +128,11 @@ PyObject* pyelpa_deallocate(PyObject *self, PyObject *args);
 PyObject * FFTWPlan(PyObject *self, PyObject *args);
 PyObject * FFTWExecute(PyObject *self, PyObject *args);
 PyObject * FFTWDestroy(PyObject *self, PyObject *args);
+PyObject * FFTWExportWisdom(PyObject *self, PyObject *args);
+PyObject * FFTWImportWisdom(PyObject *self, PyObject *args);
+PyObject * FFTWPrunedPWPlan(PyObject *self, PyObject *args);
+PyObject * FFTWPrunedPWApply(PyObject *self, PyObject *args);
+PyObject * FFTWPrunedPWDestroy(PyObject *self, PyObject *args);
 #endif
 
 // Threading
@@ -164,6 +177,9 @@ PyObject* calculate_forces_H2O(PyObject *self, PyObject *args);
 static PyMethodDef functions[] = {
     {"pawexxvv", pawexxvv, METH_VARARGS, 0},
     {"evaluate_mpa_poly", evaluate_mpa_poly, METH_VARARGS, 0},
+    {"gather_fft_scaled", gather_fft_scaled, METH_VARARGS, 0},
+    {"map_pseudo_waves_gather", map_pseudo_waves_gather, METH_VARARGS, 0},
+    {"symmetrize_wGG_batch", symmetrize_wGG_batch, METH_VARARGS, 0},
     {"symmetrize", symmetrize, METH_VARARGS, 0},
     {"symmetrize_ft", symmetrize_ft, METH_VARARGS, 0},
     {"symmetrize_wavefunction", symmetrize_wavefunction, METH_VARARGS, 0},
@@ -187,7 +203,11 @@ static PyMethodDef functions[] = {
     {"plane_wave_grid", plane_wave_grid, METH_VARARGS, 0},
     {"pwlfc_expand", pwlfc_expand, METH_VARARGS, 0},
     {"pwlfc_expand_old", pwlfc_expand_old, METH_VARARGS, 0},
+    {"pwlfc_expand_sep", pwlfc_expand_sep, METH_VARARGS, 0},
+    {"pwlfc_add_sep_1", pwlfc_add_sep_1, METH_VARARGS, 0},
+    {"pwlfc_integrate_sep_1", pwlfc_integrate_sep_1, METH_VARARGS, 0},
     {"pw_insert", pw_insert, METH_VARARGS, 0},
+    {"pw_insert_deriv", pw_insert_deriv, METH_VARARGS, 0},
     {"pw_precond", pw_precond, METH_VARARGS, 0},
     {"fd_precond", fd_precond, METH_VARARGS, 0},
     {"pack", pack, METH_VARARGS, 0},
@@ -203,6 +223,7 @@ static PyMethodDef functions[] = {
     {"lxcXCFuncNum", lxcXCFuncNum, METH_VARARGS, 0},
 #endif
     {"tci_overlap", tci_overlap, METH_VARARGS, 0},
+    {"tci_overlap_batch", tci_overlap_batch, METH_VARARGS, 0},
     {"vdw", vdw, METH_VARARGS, 0},
     {"vdw2", vdw2, METH_VARARGS, 0},
     {"spherical_harmonics", spherical_harmonics, METH_VARARGS, 0},
@@ -264,6 +285,11 @@ static PyMethodDef functions[] = {
     {"FFTWPlan", FFTWPlan, METH_VARARGS, 0},
     {"FFTWExecute", FFTWExecute, METH_VARARGS, 0},
     {"FFTWDestroy", FFTWDestroy, METH_VARARGS, 0},
+    {"FFTWExportWisdom", FFTWExportWisdom, METH_VARARGS, 0},
+    {"FFTWImportWisdom", FFTWImportWisdom, METH_VARARGS, 0},
+    {"FFTWPrunedPWPlan", FFTWPrunedPWPlan, METH_VARARGS, 0},
+    {"FFTWPrunedPWApply", FFTWPrunedPWApply, METH_VARARGS, 0},
+    {"FFTWPrunedPWDestroy", FFTWPrunedPWDestroy, METH_VARARGS, 0},
 #endif
 #ifdef GPAW_WITH_LIBVDWXC
     {"libvdwxc_create", libvdwxc_create, METH_VARARGS, 0},
@@ -289,6 +315,7 @@ static PyMethodDef functions[] = {
     {"multi_scal_gpu", multi_scal_gpu, METH_VARARGS, 0},
     {"mmm_gpu", mmm_gpu, METH_VARARGS, 0},
     {"gemm_gpu", gemm_gpu, METH_VARARGS, 0},
+    {"trmm_gpu", trmm_gpu, METH_VARARGS, 0},
     {"gemv_gpu", gemv_gpu, METH_VARARGS, 0},
     {"axpy_gpu", axpy_gpu, METH_VARARGS, 0},
     {"multi_axpy_gpu", multi_axpy_gpu, METH_VARARGS, 0},

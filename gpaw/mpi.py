@@ -1287,7 +1287,7 @@ class Parallelization:
         scores = ((self.navail // ncpuvalues) *
                   ncpuvalues**kptprioritypower)**(1.0 - wastevalues)
         arg = np.argmax(scores)
-        ncpus = ncpuvalues[arg]
+        ncpus = int(ncpuvalues[arg])
         return ncpus
 
     def find_kpt_parallelizations(self):

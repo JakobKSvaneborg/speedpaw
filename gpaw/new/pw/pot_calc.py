@@ -1,9 +1,14 @@
 import numpy as np
 
 from gpaw.core import PWDesc
+from gpaw.core.uniform_grid import _pw_to_ug_distributed
+from gpaw.fftw import ESTIMATE
+from gpaw.gpu import as_np
 from gpaw.mpi import broadcast_float
 from gpaw.new import spinsum, trace, zips
 from gpaw.new.pot_calc import PotentialCalculator
+from gpaw.new.pw.paw_poisson import SlowPAWPoissonSolver
+from gpaw.new.pw.poisson import PWPoissonSolver
 from gpaw.new.pw.stress import calculate_stress
 from gpaw.setup import Setups
 
@@ -47,7 +52,7 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
             pw, relpos_ac, atomdist, xp)
 
         self.fftplan = grid.fft_plans(xp=xp)
-        self.fftplan2 = fine_grid.fft_plans(xp=xp)
+        self.fftplan2 = fine_grid.fft_plans(flags=ESTIMATE, xp=xp)
 
         self.grid = grid
         self.fine_grid = fine_grid
@@ -60,6 +65,7 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
         self._nt_g = None
         self._vt_g = None
         self._dedtaut_g = None
+        self._energy_pair_dev = None
 
     def interpolate(self, a_R, a_r=None):
         return a_R.interpolate(plan1=self.fftplan, plan2=self.fftplan2,
@@ -89,6 +95,17 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
 
         return nt_sr, nt0_g
 
+    def _interpolate_density_distributed(self, nt_sR):
+        nt_sr = self.fine_grid.empty(nt_sR.dims, xp=self.xp)
+        pw = self.vbar_g.desc
+        nt_g = pw.zeros(xp=self.xp)
+        ndensities = nt_sR.dims[0] % 3
+        for spin, (nt_R, nt_r) in enumerate(zips(nt_sR, nt_sr)):
+            nt_R.interpolate(
+                plan1=None, plan2=None, grid=self.fine_grid, out=nt_r,
+                pw_out=nt_g if spin < ndensities else None)
+        return nt_sr, nt_g
+
     def _interpolate_and_calculate_xc(self, xc, density):
         nt_sr, nt0_g = self._interpolate_density(density.nt_sR)
 
@@ -107,16 +124,93 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
 
     @trace
     def calculate_pseudo_potential(self, density, vHt_h=None):
+        pw = self.vbar_g.desc
+        defer_gpu = (
+            self.xp is not np and
+            isinstance(self.poisson_solver, SlowPAWPoissonSolver) and
+            type(self.poisson_solver.poisson_solver) is PWPoissonSolver)
+        use_direct_dist = (
+            pw.comm.size > 1 and
+            not self.extensions and
+            isinstance(self.poisson_solver, SlowPAWPoissonSolver) and
+            type(self.poisson_solver.poisson_solver) is PWPoissonSolver and
+            self.poisson_solver.poisson_solver.charge == 0.0 and
+            density.nt_sR.desc.comm.size == pw.comm.size and
+            not density.nt_sR.desc.zerobc_c.any() and
+            not density.nt_sR.desc.kpt_c.any())
+
+        if use_direct_dist:
+            nt_sr, nt_g = self._interpolate_density_distributed(density.nt_sR)
+            if density.taut_sR is not None:
+                taut_sr = self.interpolate(density.taut_sR)
+            else:
+                taut_sr = None
+            e_xc, vxct_sr, dedtaut_sr = self.xc.calculate(nt_sr, taut_sr)
+
+            e_zero_dev = None
+            if defer_gpu:
+                e_zero_dev = self.vbar_g._integrate_array(nt_g)
+            else:
+                e_zero = float(self.vbar_g.integrate(nt_g))
+
+            vt_g = self.vbar_g.copy()
+            Q_aL = density.calculate_compensation_charge_coefficients()
+
+            if defer_gpu:
+                e_coulomb_dev, vHt_h, V_aL = (
+                    self.poisson_solver._solve_distributed(
+                        nt_g, Q_aL, vt_g, vHt_h, defer_energy=True))
+            else:
+                e_coulomb, vHt_h, V_aL = (
+                    self.poisson_solver._solve_distributed(
+                        nt_g, Q_aL, vt_g, vHt_h, defer_energy=False))
+
+            vt_sR = density.nt_sR.new()
+            _pw_to_ug_distributed(vt_g, vt_sR[0])
+            if density.ndensities == 2:
+                vt_sR.data[1] = vt_sR.data[0]
+            vt_sR.data[density.ndensities:] = 0.0
+
+            vtmp_R = vt_sR.desc.empty(xp=self.xp)
+            for spin, (vt_R, vxct_r) in enumerate(zips(vt_sR, vxct_sr)):
+                self.restrict(vxct_r, vtmp_R)
+                vt_R.data += vtmp_R.data
+
+            self._reset()
+
+            if defer_gpu:
+                if self._energy_pair_dev is None:
+                    self._energy_pair_dev = self.xp.empty(2, dtype=np.float64)
+                self._energy_pair_dev[0] = e_zero_dev
+                self._energy_pair_dev[1] = e_coulomb_dev
+                energies_host = as_np(self._energy_pair_dev)
+                e_zero = float(energies_host[0])
+                e_coulomb = float(energies_host[1])
+
+            e_stress = e_coulomb + e_zero
+            return ({'coulomb': e_coulomb,
+                     'zero': e_zero,
+                     'xc': e_xc},
+                    vt_sR,
+                    dedtaut_sr,
+                    vHt_h,
+                    V_aL,
+                    e_stress)
+
         nt_sr, nt0_g, taut_sr, e_xc, vxct_sr, dedtaut_sr = (
             self._interpolate_and_calculate_xc(self.xc, density))
 
-        pw = self.vbar_g.desc
+        e_zero_dev = None
         if pw.comm.rank == 0:
             nt0_g.data *= 1 / np.prod(density.nt_sR.desc.size_c)
-            e_zero = self.vbar0_g.integrate(nt0_g)
-        else:
+            if defer_gpu:
+                e_zero_dev = self.vbar0_g._integrate_array(nt0_g)
+            else:
+                e_zero = self.vbar0_g.integrate(nt0_g)
+        elif not defer_gpu:
             e_zero = 0.0
-        e_zero = broadcast_float(float(e_zero), pw.comm)
+        if not defer_gpu:
+            e_zero = broadcast_float(float(e_zero), pw.comm)
 
         if pw.comm.rank == 0:
             vt0_g = self.vbar0_g.copy()
@@ -128,8 +222,12 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
 
         Q_aL = density.calculate_compensation_charge_coefficients()
 
-        e_coulomb, vHt_h, V_aL = self.poisson_solver.solve(
-            nt0_g, Q_aL, vt0_g, vHt_h)
+        if defer_gpu:
+            e_coulomb_dev, vHt_h, V_aL = self.poisson_solver._solve(
+                nt0_g, Q_aL, vt0_g, vHt_h, defer_energy=True)
+        else:
+            e_coulomb, vHt_h, V_aL = self.poisson_solver.solve(
+                nt0_g, Q_aL, vt0_g, vHt_h)
 
         if pw.comm.rank == 0:
             vt0_R = vt0_g.ifft(
@@ -151,6 +249,18 @@ class PlaneWavePotentialCalculator(PotentialCalculator):
             vt_R.data += vtmp_R.data
 
         self._reset()
+
+        if defer_gpu:
+            if self._energy_pair_dev is None:
+                self._energy_pair_dev = self.xp.empty(2, dtype=np.float64)
+            self._energy_pair_dev[0] = (
+                e_zero_dev if e_zero_dev is not None else 0.0)
+            self._energy_pair_dev[1] = e_coulomb_dev
+            energies_host = as_np(self._energy_pair_dev)
+            e_zero = float(energies_host[0])
+            if pw.comm.size > 1:
+                e_zero = broadcast_float(e_zero, pw.comm)
+            e_coulomb = float(energies_host[1])
 
         e_stress = e_coulomb + e_zero
 

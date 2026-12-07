@@ -86,6 +86,27 @@ std::unique_ptr<LFCGpu> LFCBuilderGpu::build(LFCBuilder&& cpu_builder, std::shar
         lfc->phi_data.position_iv = gpu::Tmalloc<GpuVec3<double>>(num_phi);
         lfc->phi_data.first_mu_i = gpu::Tmalloc<int64_t>(num_phi);
         lfc->phi_data.spline_idx_i = gpu::Tmalloc<int64_t>(num_phi);
+        lfc->phi_data.rcut_sq_i = gpu::Tmalloc<double>(num_phi);
+
+        int64_t max_mu = 0;
+        std::vector<double> rcut_sq_h(num_phi);
+        for (int64_t i = 0; i < num_phi; ++i)
+        {
+            if (phi_data.l_i[i] > 4)
+            {
+                throw std::invalid_argument(
+                    "LFCGpu only supports angular momentum l <= 4");
+            }
+            const double rc = lfc->spline_pool->get_cutoff(phi_data.spline_index_i[i]);
+            rcut_sq_h[i] = rc * rc;
+            const int64_t mu_end_i =
+                phi_data.first_mu_i[i] + 2 * static_cast<int64_t>(phi_data.l_i[i]) + 1;
+            if (mu_end_i > max_mu)
+            {
+                max_mu = mu_end_i;
+            }
+        }
+        lfc->phi_data.max_mu = max_mu;
 
         gpu::Tmemcpy(lfc->phi_data.l_i, phi_data.l_i.data(), num_phi, gpuMemcpyHostToDevice);
         gpu::Tmemcpy(lfc->phi_data.first_mu_i, phi_data.first_mu_i.data(), num_phi, gpuMemcpyHostToDevice);
@@ -98,12 +119,13 @@ std::unique_ptr<LFCGpu> LFCBuilderGpu::build(LFCBuilder&& cpu_builder, std::shar
             num_phi, gpuMemcpyHostToDevice);
 
         gpu::Tmemcpy(lfc->phi_data.spline_idx_i, phi_data.spline_index_i.data(), num_phi, gpuMemcpyHostToDevice);
+        gpu::Tmemcpy(lfc->phi_data.rcut_sq_i, rcut_sq_h.data(), num_phi, gpuMemcpyHostToDevice);
     }
 
     // ##### Phi pairs #####
     // Construct dedicated data structs for kernels that work better when one thread block operates on a fixed pair of phi_i.
     // Due to symmetry we can restrict to (block, phi_r, phi_s) triples where first_mu_r >= first_mu_s,
-    // ie. kernels will cover the upper triangle of V_MN, rho_MM and similar arrays.
+    // ie. kernels will cover the lower triangle of V_MN, rho_MM and similar arrays.
     {
         std::vector<int64_t> pair_block, pair_r, pair_s;
         for (int64_t b = 0; b < num_blocks; ++b)
@@ -115,6 +137,8 @@ std::unique_ptr<LFCGpu> LFCBuilderGpu::build(LFCBuilder&& cpu_builder, std::shar
             {
                 const int64_t phi_r = cpu_blocks.all_blocks_phi_idx_j[j_r];
                 const int64_t first_mu_r = phi_data.first_mu_i[phi_r];
+                const double rcut_r = lfc->spline_pool->get_cutoff(phi_data.spline_index_i[phi_r]);
+                const Position& pos_r = phi_data.position_iv[phi_r];
 
                 for (int64_t j_s = j_begin; j_s < j_end; ++j_s)
                 {
@@ -124,6 +148,16 @@ std::unique_ptr<LFCGpu> LFCBuilderGpu::build(LFCBuilder&& cpu_builder, std::shar
                     {
                         // mu_ranges are non-overlapping so these phi can't overlap.
                         // (periodic copies of a phi would have first_mu_r == first_mu_s here which gets included)
+                        continue;
+                    }
+                    const double rcut_s = lfc->spline_pool->get_cutoff(phi_data.spline_index_i[phi_s]);
+                    const Position& pos_s = phi_data.position_iv[phi_s];
+                    const double dx = pos_r[0] - pos_s[0];
+                    const double dy = pos_r[1] - pos_s[1];
+                    const double dz = pos_r[2] - pos_s[2];
+                    const double rsum = rcut_r + rcut_s;
+                    if (dx * dx + dy * dy + dz * dz >= rsum * rsum)
+                    {
                         continue;
                     }
 

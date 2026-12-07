@@ -18,6 +18,25 @@ typedef int* MPI_Comm;
 #endif
 
 
+#include <stddef.h>
+#include <complex>
+
+#ifndef float_complex
+using float_complex = std::complex<float>;
+#endif
+
+typedef struct
+{
+  double* sendbuf;
+  size_t sendbuf_cap;
+  double* recvbuf;
+  size_t recvbuf_cap;
+  double* buf;
+  size_t buf_cap;
+  double* buf2;
+  size_t buf2_cap;
+} bc_thread_bufs;
+
 typedef struct
 {
   int size1[3];
@@ -28,16 +47,20 @@ typedef struct
   int recvsize[3][2][3];
   int sendproc[3][2];
   int recvproc[3][2];
-  int nsend[3][2];
-  int nrecv[3][2];
-  int maxsend;
-  int maxrecv;
+  ptrdiff_t nsend[3][2];
+  ptrdiff_t nrecv[3][2];
+  ptrdiff_t maxsend;
+  ptrdiff_t maxrecv;
+  ptrdiff_t global_maxsend;
+  ptrdiff_t global_max_ng2;
   int padding[3];
   bool sjoin[3];
   bool rjoin[3];
   int ndouble;
   bool cfd;
   MPI_Comm comm;
+  bc_thread_bufs* thread_bufs;
+  int nthread_bufs;
 #ifdef GPAW_GPU
   bool gpu_sjoin[3];
   bool gpu_rjoin[3];
@@ -53,6 +76,13 @@ boundary_conditions* bc_init(const long size1[3],
            const long npadding[3][2],
            const long neighbors[3][2],
            MPI_Comm comm, bool real, bool cfd);
+void bc_free(boundary_conditions* bc);
+int bc_safe_threads(const boundary_conditions* bc, int nthreads);
+/* Note: bc_get_buffers returns thread-local scratch buffers and is non-reentrant. */
+void bc_get_buffers(boundary_conditions* bc, int thread_id,
+                    size_t nsend, size_t nrecv, size_t nbuf, size_t nbuf2,
+                    double** sendbuf, double** recvbuf,
+                    double** buf, double** buf2);
 void bc_unpack1(const boundary_conditions* bc,
     const double* input, double* output, int i,
     MPI_Request recvreq[2],
@@ -64,6 +94,19 @@ void bc_unpack2(const boundary_conditions* bc,
     MPI_Request recvreq[2],
     MPI_Request sendreq[2],
     double* rbuf, int nin);
+int bc_compute_chunksize(const boundary_conditions* bc, int nin, bool real,
+                         size_t buf_mult, size_t max_bytes_per_thread);
+void bc_unpack1_f(const boundary_conditions* bc,
+                  const float* input, float* output, int i,
+                  MPI_Request recvreq[2],
+                  MPI_Request sendreq[2],
+                  float* rbuf, float* sbuf,
+                  const float_complex phases[2], int thd, int nin);
+void bc_unpack2_f(const boundary_conditions* bc,
+                  float* a2, int i,
+                  MPI_Request recvreq[2],
+                  MPI_Request sendreq[2],
+                  float* rbuf, int nin);
 
 #ifdef GPAW_GPU
 #include "gpu/gpu-runtime.h"

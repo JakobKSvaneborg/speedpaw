@@ -123,7 +123,7 @@ class PotentialCalculator:
         xc = self.xc
         if xc.exx_fraction != 0.0:
             from gpaw.new.xc import create_functional
-            self.xc = create_functional('PBE', xc.grid)
+            self.xc = create_functional('PBE', xc.grid, xp=xc.xp)
         potential, energies, V_al = self.calculate(
             density, ibzwfs, vHt_x)
         if xc.exx_fraction != 0.0:
@@ -144,21 +144,47 @@ class PotentialCalculator:
             energies['external'] += ext.update_potential(vt_sR, density)
 
         e_kinetic = 0.0
-        for spin, (vt_R, nt_R) in enumerate(zips(vt_sR, density.nt_sR)):
-            e_kinetic -= vt_R.integrate(nt_R)
-            if spin < density.ndensities:
-                e_kinetic += vt_R.integrate(density.nct_R)
-
-        if dedtaut_sr is not None:
-            dedtaut_sR = self.restrict(dedtaut_sr)
-            for dedtaut_R, taut_R in zips(dedtaut_sR,
-                                          density.taut_sR):
-                e_kinetic -= dedtaut_R.integrate(taut_R)
-                e_kinetic += dedtaut_R.integrate(density.tauct_R)
+        batch_ekin = isinstance(vt_sR, UGArray) and vt_sR.desc.comm.size > 1
+        if batch_ekin:
+            for spin, (vt_R, nt_R) in enumerate(zips(vt_sR, density.nt_sR)):
+                e_kinetic -= float(as_np(vt_R.integrate(nt_R, skip_sum=True)))
+                if spin < density.ndensities:
+                    e_kinetic += float(
+                        as_np(vt_R.integrate(density.nct_R, skip_sum=True)))
+            if dedtaut_sr is not None:
+                dedtaut_sR = self.restrict(dedtaut_sr)
+                for dedtaut_R, taut_R in zips(dedtaut_sR, density.taut_sR):
+                    e_kinetic -= float(
+                        as_np(dedtaut_R.integrate(taut_R, skip_sum=True)))
+                    e_kinetic += float(
+                        as_np(dedtaut_R.integrate(
+                            density.tauct_R, skip_sum=True)))
+            else:
+                dedtaut_sR = None
+            if vt_sR.desc.comm is density.comm:
+                ekin_extra = e_kinetic
+                energies['kinetic_correction'] = 0.0
+            else:
+                ekin_extra = 0.0
+                energies['kinetic_correction'] = (
+                    vt_sR.desc.comm.sum_scalar(e_kinetic))
         else:
-            dedtaut_sR = None
+            for spin, (vt_R, nt_R) in enumerate(zips(vt_sR, density.nt_sR)):
+                e_kinetic -= vt_R.integrate(nt_R)
+                if spin < density.ndensities:
+                    e_kinetic += vt_R.integrate(density.nct_R)
 
-        energies['kinetic_correction'] = e_kinetic
+            if dedtaut_sr is not None:
+                dedtaut_sR = self.restrict(dedtaut_sr)
+                for dedtaut_R, taut_R in zips(dedtaut_sR,
+                                              density.taut_sR):
+                    e_kinetic -= dedtaut_R.integrate(taut_R)
+                    e_kinetic += dedtaut_R.integrate(density.tauct_R)
+            else:
+                dedtaut_sR = None
+
+            ekin_extra = 0.0
+            energies['kinetic_correction'] = e_kinetic
 
         dH_asii, corrections = calculate_non_local_potential(
             self.setups,
@@ -166,7 +192,8 @@ class PotentialCalculator:
             self.xc,
             V_aL,
             self.soc,
-            self.extensions)
+            self.extensions,
+            e_kinetic_extra=ekin_extra)
 
         for ext in self.extensions:
             dct = ext.get_energy_contributions()
@@ -195,14 +222,42 @@ def calculate_non_local_potential(setups,
                                   xc,
                                   V_aL,
                                   soc: str,
-                                  extensions
+                                  extensions,
+                                  e_kinetic_extra: float = 0.0
                                   ) -> tuple[AtomArrays,
                                              dict[str, float]]:
     dtype = float if density.ncomponents < 4 else complex
     energy_corrections: DefaultDict[str, float] = defaultdict(float)
+    if e_kinetic_extra != 0.0:
+        energy_corrections['kinetic_correction'] += e_kinetic_extra
 
     D_asii = density.D_asii
-    xc_corr = xc.calculate_paw_corrections(setups, density.D_asii, V_aL)
+    names = ['kinetic_correction', 'coulomb', 'zero', 'xc', 'external',
+             'spinorbit']
+
+    # Device-resident batched PAW assembly + single host energy transfer
+    # when no Hubbard U, SOC, or extensions modify dH_sii per atom.
+    if (not extensions and soc == 'none' and density.ncomponents in {1, 2}
+            and all(setup.hubbard_u is None for setup in setups)
+            and hasattr(xc, 'calculate_paw_corrections_device')):
+        dH_asii = D_asii.layout.new(dtype=dtype).empty(density.ncomponents)
+        e_local = xc.calculate_paw_corrections_device(
+            setups, D_asii, V_aL, dH_asii, comm=density.comm)
+        if e_local is not None:
+            energies = np.array([e_local[0] + e_kinetic_extra,
+                                 e_local[1],
+                                 e_local[2],
+                                 e_local[3],
+                                 0.0,
+                                 0.0], dtype=float)
+            density.comm.sum(energies)
+            return dH_asii, dict(zips(names, energies))
+
+    if isinstance(xc, Functional):
+        xc_corr = xc.calculate_paw_corrections(
+            setups, density.D_asii, V_aL, comm=density.comm)
+    else:
+        xc_corr = xc.calculate_paw_corrections(setups, density.D_asii, V_aL)
 
     if xc_corr is None:
         D_asii = D_asii.to_xp(np)
@@ -220,8 +275,6 @@ def calculate_non_local_potential(setups,
             energy_corrections[key] += e
 
     # Sum over domain:
-    names = ['kinetic_correction', 'coulomb', 'zero', 'xc', 'external',
-             'spinorbit']
     energies = np.array([energy_corrections[name] for name in names])
     density.comm.sum(energies)
 
@@ -259,7 +312,7 @@ def calculate_non_local_potential1(setup: Setup,
 
         if soc != 'none':
             dHsoc_sii = soc_terms(setup, xc.xc, D_sp, zora=(soc == 'zora'))
-            e_soc = (D_sii[1:4] * dHsoc_sii).sum().real
+            e_soc = float((as_np(D_sii[1:4]) * dHsoc_sii).sum().real)
             dH_sp[1:4] = pack_hermitian(dHsoc_sii)
 
         e_xc = xc.calculate_paw_correction(
@@ -283,9 +336,18 @@ def calculate_non_local_potential1(setup: Setup,
         else:
             dH_sii += cp.asarray(dHU_sii)
 
-    for extension in extensions:
-        e_xc += extension.update_non_local_hamiltonian(
-            as_np(D_sii), setup, atom_index, as_np(dH_sii))
+    if extensions:
+        D_cpu = as_np(D_sii)
+        if isinstance(dH_sii, np.ndarray):
+            for extension in extensions:
+                e_xc += extension.update_non_local_hamiltonian(
+                    D_cpu, setup, atom_index, dH_sii)
+        else:
+            dH_cpu = as_np(dH_sii).copy()
+            for extension in extensions:
+                e_xc += extension.update_non_local_hamiltonian(
+                    D_cpu, setup, atom_index, dH_cpu)
+            dH_sii[:] = cp.asarray(dH_cpu)
 
     e_kinetic -= as_np((D_sii * dH_sii).sum().real)
 

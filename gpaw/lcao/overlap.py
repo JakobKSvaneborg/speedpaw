@@ -52,7 +52,7 @@ from ase.units import Bohr
 import gpaw.cgpaw as cgpaw
 from gpaw.ffbt import FourierBesselTransformer, ffbt
 from gpaw.sphere.gaunt import gaunt
-from gpaw.sphere.spherical_harmonics import Yl, nablarlYL
+from gpaw.sphere.spherical_harmonics import YL, Yl, nablarlYL
 from gpaw.spline import Spline
 from gpaw.utilities.timing import nulltimer
 from gpaw.utilities.tools import tri2full
@@ -107,38 +107,116 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         else:
             self.lmaxgaunt = max(oe.lmaxgaunt for oe in oe_jj.ravel())
             self.lmaxspline = max(oe.lmaxspline for oe in oe_jj.ravel())
+        self._G_LLL = gaunt(self.lmaxgaunt)
+        slices = []
+        la_list = []
+        lb_list = []
+        m1_list = []
+        m2_list = []
+        sp_off = [0]
+        cspline_flat = []
+        Ma1 = 0
+        for oe_j in oe_jj:
+            Mb1 = 0
+            Ma2 = Ma1
+            for oe in oe_j:
+                Ma2 = Ma1 + oe.shape[0]
+                Mb2 = Mb1 + oe.shape[1]
+                slices.append((slice(Ma1, Ma2), slice(Mb1, Mb2), oe))
+                la_list.append(oe.la)
+                lb_list.append(oe.lb)
+                m1_list.append(Ma1)
+                m2_list.append(Mb1)
+                cspline_flat.extend(oe.cspline_l)
+                sp_off.append(len(cspline_flat))
+                Mb1 = Mb2
+            Ma1 = Ma2
+        self._slices = slices
+        self._batch_la = np.array(la_list, dtype=np.intc)
+        self._batch_lb = np.array(lb_list, dtype=np.intc)
+        self._batch_m1 = np.array(m1_list, dtype=np.intc)
+        self._batch_m2 = np.array(m2_list, dtype=np.intc)
+        self._batch_sp_off = np.array(sp_off, dtype=np.intc)
+        self._batch_splines = cspline_flat
+        self._nil = np.empty(0, dtype=float)
+        self._has_batch = hasattr(cgpaw, 'tci_overlap_batch')
+        self._can_native_sh = (
+            self._has_batch and
+            self.lmaxspline <= 12 and
+            len(self._batch_la) > 0)
 
     def slice(self, x_xMM):
         assert x_xMM.shape[-2:] == self.shape
-        Ma1 = 0
-        for j1, oe_j in enumerate(self.oe_jj):
-            Mb1 = 0
-            Ma2 = Ma1
-            for j2, oe in enumerate(oe_j):
-                Ma2 = Ma1 + oe.shape[0]
-                Mb2 = Mb1 + oe.shape[1]
-                yield x_xMM[..., Ma1:Ma2, Mb1:Mb2], oe
-                Mb1 = Mb2
-            Ma1 = Ma2
+        for s1, s2, oe in self._slices:
+            yield x_xMM[..., s1, s2], oe
+
+    def evaluate_native(self, r: float, R_c: np.ndarray) -> np.ndarray:
+        x_MM = self.zeros()
+        R_c_arr = (R_c if (isinstance(R_c, np.ndarray) and
+                           R_c.dtype == np.float64 and
+                           R_c.flags.c_contiguous)
+                   else np.ascontiguousarray(R_c, dtype=np.float64))
+        cgpaw.tci_overlap_batch(
+            self._batch_la, self._batch_lb,
+            self._batch_m1, self._batch_m2,
+            self._batch_sp_off, self._batch_splines,
+            self._G_LLL, float(r), None, x_MM,
+            False, None, None, None, R_c_arr)
+        return x_MM
+
+    def accumulate_native(self,
+                          r: float,
+                          R_c: np.ndarray,
+                          phases_q: np.ndarray | None,
+                          dst_q: np.ndarray,
+                          derivative: bool = False) -> None:
+        R_c_arr = (R_c if (isinstance(R_c, np.ndarray) and
+                           R_c.dtype == np.float64 and
+                           R_c.flags.c_contiguous)
+                   else np.ascontiguousarray(R_c, dtype=np.float64))
+        cgpaw.tci_overlap_batch(
+            self._batch_la, self._batch_lb,
+            self._batch_m1, self._batch_m2,
+            self._batch_sp_off, self._batch_splines,
+            self._G_LLL, float(r), None, None,
+            bool(derivative), None, None, None,
+            R_c_arr, phases_q, dst_q)
 
     def evaluate(self, r, rlY_lm):
         timer.start('tsoe eval')
         x_MM = self.zeros()
-        G_LLL = gaunt(self.lmaxgaunt)
+        G_LLL = self._G_LLL
         rlY_L = rlY_lm.toarray(self.lmaxspline)
-        for x_mm, oe in self.slice(x_MM):
-            oe.evaluate(r, rlY_L, G_LLL, x_mm)
+        if self._has_batch and len(self._batch_la) > 0:
+            nil = self._nil
+            cgpaw.tci_overlap_batch(
+                self._batch_la, self._batch_lb,
+                self._batch_m1, self._batch_m2,
+                self._batch_sp_off, self._batch_splines,
+                G_LLL, r, rlY_L, x_MM,
+                False, nil, nil, nil)
+        else:
+            for s1, s2, oe in self._slices:
+                oe.evaluate(r, rlY_L, G_LLL, x_MM[..., s1, s2])
         timer.stop('tsoe eval')
         return x_MM
 
     def derivative(self, r, Rhat, rlY_lm, drlYdR_lmc):
         x_cMM = self.zeros((3,))
-        G_LLL = gaunt(self.lmaxgaunt)
+        G_LLL = self._G_LLL
         rlY_L = rlY_lm.toarray(self.lmaxspline)
         drlYdR_Lc = drlYdR_lmc.toarray(self.lmaxspline)
-        # print(drlYdR_lmc.shape)
-        for x_cmm, oe in self.slice(x_cMM):
-            oe.derivative(r, Rhat, rlY_L, G_LLL, drlYdR_Lc, x_cmm)
+        if self._has_batch and len(self._batch_la) > 0:
+            cgpaw.tci_overlap_batch(
+                self._batch_la, self._batch_lb,
+                self._batch_m1, self._batch_m2,
+                self._batch_sp_off, self._batch_splines,
+                G_LLL, r, rlY_L, self._nil,
+                True, Rhat, drlYdR_Lc, x_cMM)
+        else:
+            for s1, s2, oe in self._slices:
+                oe.derivative(r, Rhat, rlY_L, G_LLL, drlYdR_Lc,
+                              x_cMM[..., s1, s2])
         return x_cMM
 
 
@@ -414,14 +492,14 @@ class ManySiteOverlapCalculator:
 
 
 class AtomicDisplacement:
-    def __init__(self, factory, a1, a2, R_c, offset, phases):
+    def __init__(self, factory, a1, a2, R_c, offset, phases, r=None):
         self.factory = factory
         self.a1 = a1
         self.a2 = a2
         self.R_c = R_c
         self.offset = offset
         self.phases = phases
-        self.r = np.linalg.norm(R_c)
+        self.r = float(np.linalg.norm(R_c)) if r is None else float(r)
         self._set_spherical_harmonics(R_c)
 
     def _set_spherical_harmonics(self, R_c):
@@ -488,12 +566,73 @@ class LazySphericalHarmonics:
         return self.Y_lm1
 
 
+_DERIV_TERMS_CACHE: dict = {}
+_DERIV_L1_CONST = None
+
+
+def _get_deriv_terms(l: int):
+    terms_by_m = _DERIV_TERMS_CACHE.get(l)
+    if terms_by_m is not None:
+        return terms_by_m
+    L0 = l**2
+    terms_by_m = []
+    for m in range(2 * l + 1):
+        dx = []
+        dy = []
+        dz = []
+        for N, (px, py, pz) in YL[L0 + m]:
+            if px:
+                dx.append((N * px, px - 1, py, pz))
+            if py:
+                dy.append((N * py, px, py - 1, pz))
+            if pz:
+                dz.append((N * pz, px, py, pz - 1))
+        terms_by_m.append((tuple(dx), tuple(dy), tuple(dz)))
+    terms_by_m = tuple(terms_by_m)
+    _DERIV_TERMS_CACHE[l] = terms_by_m
+    return terms_by_m
+
+
 class LazySphericalHarmonicsDerivative(LazySphericalHarmonics):
     def evaluate(self, l):
+        global _DERIV_L1_CONST
+        if l == 0:
+            return np.zeros((1, 3))
+        if l == 1:
+            if _DERIV_L1_CONST is None:
+                arr = np.empty((3, 3))
+                for m in range(3):
+                    arr[m, :] = nablarlYL(1 + m, self.R_c)
+                _DERIV_L1_CONST = arr
+            return _DERIV_L1_CONST.copy()
+        if l**2 + 2 * l >= len(YL):
+            drlYdR_mc = np.empty((2 * l + 1, 3))
+            L0 = l**2
+            for m in range(2 * l + 1):
+                drlYdR_mc[m, :] = nablarlYL(L0 + m, self.R_c)
+            return drlYdR_mc
+        x, y, z = float(self.R_c[0]), float(self.R_c[1]), float(self.R_c[2])
+        xp = [1.0] * l
+        yp = [1.0] * l
+        zp = [1.0] * l
+        for p in range(1, l):
+            xp[p] = xp[p - 1] * x
+            yp[p] = yp[p - 1] * y
+            zp[p] = zp[p - 1] * z
         drlYdR_mc = np.empty((2 * l + 1, 3))
-        L0 = l**2
-        for m in range(2 * l + 1):
-            drlYdR_mc[m, :] = nablarlYL(L0 + m, self.R_c)
+        for m, (dx, dy, dz) in enumerate(_get_deriv_terms(l)):
+            vx = 0.0
+            for c, px, py, pz in dx:
+                vx += c * xp[px] * yp[py] * zp[pz]
+            vy = 0.0
+            for c, px, py, pz in dy:
+                vy += c * xp[px] * yp[py] * zp[pz]
+            vz = 0.0
+            for c, px, py, pz in dz:
+                vz += c * xp[px] * yp[py] * zp[pz]
+            drlYdR_mc[m, 0] = vx
+            drlYdR_mc[m, 1] = vy
+            drlYdR_mc[m, 2] = vz
         return drlYdR_mc
 
 
@@ -529,13 +668,28 @@ class NullPhases:
 class BlochPhases:
     def __init__(self, ibzk_qc, offset):
         self.phase_q = np.exp(-2j * pi * np.dot(ibzk_qc, offset))
+        self._phase_q1 = self.phase_q[:, None]
         self.ibzk_qc = ibzk_qc
         self.offset = offset
 
     def apply(self, src_xMM, dst_qxMM):
         assert dst_qxMM.dtype == complex, dst_qxMM.dtype
-        for phase, dst_xMM in zip(self.phase_q, dst_qxMM):
-            dst_xMM[:] += phase * src_xMM
+        nq = len(self.phase_q)
+        if nq == 1:
+            dst_qxMM[0] += self.phase_q[0] * src_xMM
+        elif dst_qxMM.nbytes <= 64 * 1024 * 1024:
+            if dst_qxMM.flags.c_contiguous and src_xMM.flags.c_contiguous:
+                dst_qxMM.reshape(nq, -1)[:] += (
+                    self._phase_q1 * src_xMM.reshape(1, -1))
+            else:
+                dst_qxMM += self.phase_q[
+                    (slice(None),) + (None,) * src_xMM.ndim] * src_xMM
+        else:
+            q_step = max(1, (16 * 1024 * 1024) // max(1, src_xMM.size * 16))
+            sl_none = (slice(None),) + (None,) * src_xMM.ndim
+            for q0 in range(0, nq, q_step):
+                q1 = min(q0 + q_step, nq)
+                dst_qxMM[q0:q1] += self.phase_q[q0:q1][sl_none] * src_xMM
 
     def inverse(self):
         return BlochPhases(-self.ibzk_qc, self.offset)

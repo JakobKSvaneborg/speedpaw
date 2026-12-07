@@ -10,7 +10,7 @@
                                        REDUCE_LFC_MAX_BLOCKS2)) * 16)
 
 static void *lfc_reduce_buffer = NULL;
-static int lfc_reduce_buffer_size = 0;
+static size_t lfc_reduce_buffer_size = 0;
 
 void lfc_reduce_init_buffers_gpu()
 {
@@ -174,19 +174,20 @@ void Zgpu(lfc_reducemap)(LFCObject *lfc, const Tgpu *a_G, int nG,
 {
     int blocks, threads;
 
-    if (lfc_reduce_buffer_size < nM * REDUCE_LFC_BUFFER_SIZE) {
+    if (lfc_reduce_buffer_size < (size_t)nM * REDUCE_LFC_BUFFER_SIZE) {
         lfc_reduce_dealloc_gpu();
-        gpuMalloc(&lfc_reduce_buffer, nM * REDUCE_LFC_BUFFER_SIZE);
-        lfc_reduce_buffer_size = nM * REDUCE_LFC_BUFFER_SIZE;
+        gpuMalloc(&lfc_reduce_buffer, (size_t)nM * REDUCE_LFC_BUFFER_SIZE);
+        lfc_reduce_buffer_size = (size_t)nM * REDUCE_LFC_BUFFER_SIZE;
     }
     lfc_reduceNumBlocksAndThreads(lfc->max_len_A_gm, &blocks, &threads);
 
-    int min_wsize = blocks * nM;
-    int work_buffer_size = (lfc_reduce_buffer_size / sizeof(Tgpu)) / 2;
+    size_t min_wsize = (size_t)blocks * nM;
+    size_t work_buffer_size = (lfc_reduce_buffer_size / sizeof(Tgpu)) / 2;
 
     assert(min_wsize < work_buffer_size);
 
-    int mynvec = MAX(MIN(work_buffer_size / min_wsize, nvec), 1);
+    size_t mynvec_sz = work_buffer_size / min_wsize;
+    int mynvec = (int)MAX(MIN(mynvec_sz, (size_t)nvec), (size_t)1);
 
     mynvec = MIN(mynvec, (REDUCE_LFC_MAX_YBLOCKS) / nM);
 
@@ -212,90 +213,100 @@ void Zgpu(lfc_reducemap)(LFCObject *lfc, const Tgpu *a_G, int nG,
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map512),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case 256:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map256),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case 128:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map128),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case 64:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map64),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case 32:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map32),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case 16:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map16),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case  8:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map8),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case  4:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map4),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case  2:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map2),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG,lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             case  1:
                 gpuLaunchKernel(
                         Zgpu(integrate_mul_kernel_map1),
                         dimGrid, dimBlock, smemSize, 0,
-                        a_G + i * nG, nG, lfc->volume_W_gpu,
+                        a_G + (ptrdiff_t)i * nG, nG, lfc->volume_W_gpu,
                         lfc->volume_WMi_gpu, lfc->WMi_gpu, lfc->WMimax, q,
-                        (Tgpu*) work_buffer1, block_out, result_gpu + i * nM,
+                        (Tgpu*) work_buffer1, block_out,
+                        result_gpu + (ptrdiff_t)i * nM,
                         lfc->Mcount, nM, innvec);
                 break;
             default:
@@ -325,80 +336,80 @@ void Zgpu(lfc_reducemap)(LFCObject *lfc, const Tgpu *a_G, int nG,
                             Zgpu(reduce_kernel512),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case 256:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel256),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case 128:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel128),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case 64:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel64),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case 32:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel32),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case 16:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel16),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case  8:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel8),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case  4:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel4),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case  2:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel2),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 case  1:
                     gpuLaunchKernel(
                             Zgpu(reduce_kernel1),
                             dimGrid, dimBlock, smemSize, 0,
                             (Tgpu*) work1, NULL, (Tgpu*) work2,
-                            result_gpu + i * nM, s, block_in, block_out,
-                            cunvec * nM);
+                            result_gpu + (ptrdiff_t)i * nM, s, block_in,
+                            block_out, cunvec * nM);
                     break;
                 default:
                     assert(0);

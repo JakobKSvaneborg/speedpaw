@@ -11,6 +11,7 @@
 #include <mpi.h>
 #include "mympi.h"
 
+#include <stdint.h>
 #include <structmember.h>
 #ifdef __bgp__
 #include <mpix.h>
@@ -32,11 +33,57 @@
   #include "gpu/gpu_interface.h"
 #endif
 
+#include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstring>
 #include <cstdlib>
 #include <cassert>
 #include <cstdio>
+#include <mutex>
+#include <unordered_map>
+
+static const size_t GPAW_MPI_MAX_CHUNK = (size_t)1 << 30; // 1 GiB (< INT_MAX)
+
+static std::unordered_map<MPIObject*, MPI_Comm> g_coll_comms;
+static std::mutex g_coll_comm_mutex;
+
+static MPI_Comm get_coll_comm(MPIObject* self)
+{
+    std::lock_guard<std::mutex> lock(g_coll_comm_mutex);
+    auto it = g_coll_comms.find(self);
+    if (it != g_coll_comms.end())
+        return it->second;
+    MPI_Comm dup_comm = MPI_COMM_NULL;
+    if (MPI_Comm_dup(self->comm, &dup_comm) == MPI_SUCCESS) {
+        g_coll_comms[self] = dup_comm;
+        return dup_comm;
+    }
+    return self->comm;
+}
+
+static inline size_t gpaw_mpi_nbytes(PyObject* a)
+{
+    return (size_t)Array_NBYTES(a);
+}
+
+static void gpaw_local_copy(PyObject* dst_obj, char* dst,
+                            PyObject* src_obj, const char* src, size_t nbytes)
+{
+    if (nbytes == 0 || dst == src)
+        return;
+#if defined(GPAW_GPU) && defined(GPAW_GPU_AWARE_MPI)
+    if (!PyArray_Check(dst_obj) || !PyArray_Check(src_obj)) {
+        gpaw_gpu_memcpy(dst, src, nbytes,
+                        !PyArray_Check(dst_obj), !PyArray_Check(src_obj));
+        return;
+    }
+#else
+    (void)dst_obj;
+    (void)src_obj;
+#endif
+    memmove(dst, src, nbytes);
+}
 
 static void synchronize_if_gpu(PyObject* a)
 {
@@ -68,6 +115,8 @@ static void synchronize_if_gpu(PyObject* a)
 typedef struct {
   PyObject_HEAD
   MPI_Request rq;
+  MPI_Request *rqs;
+  int nrqs;
   PyObject *buffer;
   int status;
 } GPAW_MPI_Request;
@@ -80,12 +129,27 @@ static PyObject *mpi_request_wait(GPAW_MPI_Request *self, PyObject *noargs)
       // Calling wait multiple times is allowed but meaningless (as in the MPI standard)
       Py_RETURN_NONE;
     }
-  int ret = MPI_Wait(&(self->rq), MPI_STATUS_IGNORE);
+  int ret;
+  if (self->nrqs > 1)
+    {
+      ret = MPI_Waitall(self->nrqs, self->rqs, MPI_STATUSES_IGNORE);
+    }
+  else
+    {
+      ret = MPI_Wait(&(self->rq), MPI_STATUS_IGNORE);
+    }
   if (ret != MPI_SUCCESS)
     {
       PyErr_SetString(PyExc_RuntimeError, "MPI_Wait error occurred.");
       return NULL;
     }
+  if (self->rqs != NULL)
+    {
+      free(self->rqs);
+      self->rqs = NULL;
+    }
+  self->rq = MPI_REQUEST_NULL;
+  self->nrqs = 1;
   Py_DECREF(self->buffer);
   self->status = 0;
 
@@ -99,8 +163,16 @@ static PyObject *mpi_request_test(GPAW_MPI_Request *self, PyObject *noargs)
     {
       Py_RETURN_TRUE;  // Already completed
     }
-  int flag;
-  int ret = MPI_Test(&(self->rq), &flag, MPI_STATUS_IGNORE); // Can this change the Python string?
+  int flag = 0;
+  int ret;
+  if (self->nrqs > 1)
+    {
+      ret = MPI_Testall(self->nrqs, self->rqs, &flag, MPI_STATUSES_IGNORE);
+    }
+  else
+    {
+      ret = MPI_Test(&(self->rq), &flag, MPI_STATUS_IGNORE); // Can this change the Python string?
+    }
   if (ret != MPI_SUCCESS)
     {
       PyErr_SetString(PyExc_RuntimeError, "MPI_Test error occurred.");
@@ -108,6 +180,13 @@ static PyObject *mpi_request_test(GPAW_MPI_Request *self, PyObject *noargs)
     }
   if (flag)
     {
+      if (self->rqs != NULL)
+        {
+          free(self->rqs);
+          self->rqs = NULL;
+        }
+      self->rq = MPI_REQUEST_NULL;
+      self->nrqs = 1;
       Py_DECREF(self->buffer);
       self->status = 0;
       Py_RETURN_TRUE;
@@ -123,7 +202,12 @@ static void mpi_request_dealloc(GPAW_MPI_Request *self)
   if (self->status)
     {
       PyObject *none = mpi_request_wait(self, NULL);
-      Py_DECREF(none);
+      Py_XDECREF(none);
+    }
+  if (self->rqs != NULL)
+    {
+      free(self->rqs);
+      self->rqs = NULL;
     }
   PyObject_Del(self);
 }
@@ -191,7 +275,9 @@ static GPAW_MPI_Request *NewMPIRequest(void)
 
   self = PyObject_NEW(GPAW_MPI_Request, &GPAW_MPI_Request_type);
   if (self == NULL) return NULL;
-  memset(&(self->rq), 0, sizeof(MPI_Request));
+  self->rq = MPI_REQUEST_NULL;
+  self->rqs = NULL;
+  self->nrqs = 1;
   self->buffer = NULL;
   self->status = 1;  // Active
 
@@ -277,8 +363,23 @@ static void mpi_ensure_initialized(void)
 
 static void mpi_dealloc(MPIObject *obj)
 {
-    if (obj->comm != MPI_COMM_WORLD)
-	MPI_Comm_free(&(obj->comm));
+    MPI_Comm coll_comm = MPI_COMM_NULL;
+    {
+        std::lock_guard<std::mutex> lock(g_coll_comm_mutex);
+        auto it = g_coll_comms.find(obj);
+        if (it != g_coll_comms.end()) {
+            coll_comm = it->second;
+            g_coll_comms.erase(it);
+        }
+    }
+    int finalized = 0;
+    MPI_Finalized(&finalized);
+    if (!finalized) {
+        if (coll_comm != MPI_COMM_NULL)
+            MPI_Comm_free(&coll_comm);
+        if (obj->comm != MPI_COMM_WORLD && obj->comm != MPI_COMM_NULL)
+            MPI_Comm_free(&(obj->comm));
+    }
     Py_XDECREF(obj->parent);
     free(obj->members);
     PyObject_DEL(obj);
@@ -311,16 +412,52 @@ static PyObject * mpi_sendreceive(MPIObject *self, PyObject *args,
     CHK_OTHER_PROC(dest);
     CHK_ARRAY(b);
     CHK_OTHER_PROC(src);
-    int nsend = Array_ITEMSIZE(a);
-    for (int d = 0; d < Array_NDIM(a); d++)
-	nsend *= Array_DIM(a,d);
-    int nrecv = Array_ITEMSIZE(b);
-    for (int d = 0; d < Array_NDIM(b); d++)
-	nrecv *= Array_DIM(b,d);
+    size_t nsend = gpaw_mpi_nbytes(a);
+    size_t nrecv = gpaw_mpi_nbytes(b);
     synchronize_if_gpu(a);
-    int ret = MPI_Sendrecv(Array_BYTES(a), nsend, MPI_BYTE, dest, sendtag,
-			   Array_BYTES(b), nrecv, MPI_BYTE, src, recvtag,
-			   self->comm, MPI_STATUS_IGNORE);
+    synchronize_if_gpu(b);
+    int ret = MPI_SUCCESS;
+    if (nsend <= (size_t)INT_MAX && nrecv <= (size_t)INT_MAX) {
+        ret = MPI_Sendrecv(Array_BYTES(a), (int)nsend, MPI_BYTE, dest, sendtag,
+                           Array_BYTES(b), (int)nrecv, MPI_BYTE, src, recvtag,
+                           self->comm, MPI_STATUS_IGNORE);
+    } else {
+        int n_s = (nsend <= (size_t)INT_MAX)
+            ? 1 : (int)((nsend + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK);
+        int n_r = (nrecv <= (size_t)INT_MAX)
+            ? 1 : (int)((nrecv + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK);
+        MPI_Request *rqs = GPAW_MALLOC(MPI_Request, n_s + n_r);
+        int idx = 0;
+        char *rbuf = Array_BYTES(b);
+        if (nrecv <= (size_t)INT_MAX) {
+            ret = MPI_Irecv(rbuf, (int)nrecv, MPI_BYTE, src, recvtag, self->comm, &rqs[idx++]);
+        } else {
+            for (size_t off = 0; off < nrecv && ret == MPI_SUCCESS; off += GPAW_MPI_MAX_CHUNK) {
+                int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, nrecv - off);
+                ret = MPI_Irecv(rbuf + off, chunk, MPI_BYTE, src, recvtag, self->comm, &rqs[idx++]);
+            }
+        }
+        char *sbuf = Array_BYTES(a);
+        if (nsend <= (size_t)INT_MAX && ret == MPI_SUCCESS) {
+            ret = MPI_Isend(sbuf, (int)nsend, MPI_BYTE, dest, sendtag, self->comm, &rqs[idx++]);
+        } else {
+            for (size_t off = 0; off < nsend && ret == MPI_SUCCESS; off += GPAW_MPI_MAX_CHUNK) {
+                int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, nsend - off);
+                ret = MPI_Isend(sbuf + off, chunk, MPI_BYTE, dest, sendtag, self->comm, &rqs[idx++]);
+            }
+        }
+        if (ret == MPI_SUCCESS) {
+            ret = MPI_Waitall(idx, rqs, MPI_STATUSES_IGNORE);
+        } else {
+            for (int k = 0; k < idx; k++) {
+                if (rqs[k] != MPI_REQUEST_NULL) {
+                    MPI_Cancel(&rqs[k]);
+                    MPI_Wait(&rqs[k], MPI_STATUS_IGNORE);
+                }
+            }
+        }
+        free(rqs);
+    }
     if (ret != MPI_SUCCESS) {
 	PyErr_SetString(PyExc_RuntimeError, "MPI_Sendrecv error occurred.");
 	return NULL;
@@ -347,14 +484,28 @@ static PyObject * mpi_receive(MPIObject *self, PyObject *args, PyObject *kwargs)
 
   CHK_ARRAY(a);
   CHK_OTHER_PROC(src);
-  int n = Array_ITEMSIZE(a);
-  for (int d = 0; d < Array_NDIM(a); d++)
-    n *= Array_DIM(a, d);
+  size_t n = gpaw_mpi_nbytes(a);
+  char *buf = Array_BYTES(a);
   if (block)
     {
       synchronize_if_gpu(a);
-      int ret = MPI_Recv(Array_BYTES(a), n, MPI_BYTE, src, tag, self->comm,
-			 MPI_STATUS_IGNORE);
+      int ret = MPI_SUCCESS;
+      if (n <= (size_t)INT_MAX)
+        {
+          ret = MPI_Recv(buf, (int)n, MPI_BYTE, src, tag, self->comm,
+                         MPI_STATUS_IGNORE);
+        }
+      else
+        {
+          for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+            {
+              int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+              ret = MPI_Recv(buf + off, chunk, MPI_BYTE, src, tag, self->comm,
+                             MPI_STATUS_IGNORE);
+              if (ret != MPI_SUCCESS)
+                break;
+            }
+        }
       if (ret != MPI_SUCCESS)
 	{
 	  PyErr_SetString(PyExc_RuntimeError, "MPI_Recv error occurred.");
@@ -369,10 +520,42 @@ static PyObject * mpi_receive(MPIObject *self, PyObject *args, PyObject *kwargs)
       req->buffer = (PyObject*)a;
       Py_INCREF(req->buffer);
       synchronize_if_gpu(a);
-      int ret = MPI_Irecv(Array_BYTES(a), n, MPI_BYTE, src, tag, self->comm,
-			  &(req->rq));
+      int ret = MPI_SUCCESS;
+      if (n <= (size_t)INT_MAX)
+        {
+          ret = MPI_Irecv(buf, (int)n, MPI_BYTE, src, tag, self->comm,
+                          &(req->rq));
+        }
+      else
+        {
+          int nrqs = (int)((n + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK);
+          req->rqs = GPAW_MALLOC(MPI_Request, nrqs);
+          req->nrqs = nrqs;
+          int idx = 0;
+          for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+            {
+              int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+              ret = MPI_Irecv(buf + off, chunk, MPI_BYTE, src, tag, self->comm,
+                              &(req->rqs[idx]));
+              if (ret != MPI_SUCCESS)
+                break;
+              idx++;
+            }
+          if (ret != MPI_SUCCESS)
+            {
+              for (int k = 0; k < idx; k++) {
+                if (req->rqs[k] != MPI_REQUEST_NULL) {
+                  MPI_Cancel(&(req->rqs[k]));
+                  MPI_Wait(&(req->rqs[k]), MPI_STATUS_IGNORE);
+                }
+              }
+            }
+        }
       if (ret != MPI_SUCCESS)
 	{
+          Py_CLEAR(req->buffer);
+          req->status = 0;
+          Py_DECREF(req);
 	  PyErr_SetString(PyExc_RuntimeError, "MPI_Irecv error occurred.");
 	  return NULL;
 	}
@@ -397,13 +580,26 @@ static PyObject * mpi_send(MPIObject *self, PyObject *args, PyObject *kwargs)
 
   CHK_ARRAY(a);
   CHK_OTHER_PROC(dest);
-  int n = Array_ITEMSIZE(a);
-  for (int d = 0; d < Array_NDIM(a); d++)
-    n *= Array_DIM(a,d);
+  size_t n = gpaw_mpi_nbytes(a);
+  char *buf = Array_BYTES(a);
   if (block)
     {
       synchronize_if_gpu(a);
-      int ret = MPI_Send(Array_BYTES(a), n, MPI_BYTE, dest, tag, self->comm);
+      int ret = MPI_SUCCESS;
+      if (n <= (size_t)INT_MAX)
+        {
+          ret = MPI_Send(buf, (int)n, MPI_BYTE, dest, tag, self->comm);
+        }
+      else
+        {
+          for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+            {
+              int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+              ret = MPI_Send(buf + off, chunk, MPI_BYTE, dest, tag, self->comm);
+              if (ret != MPI_SUCCESS)
+                break;
+            }
+        }
       if (ret != MPI_SUCCESS)
 	{
 	  PyErr_SetString(PyExc_RuntimeError, "MPI_Send error occurred.");
@@ -414,13 +610,46 @@ static PyObject * mpi_send(MPIObject *self, PyObject *args, PyObject *kwargs)
   else
     {
       GPAW_MPI_Request *req = NewMPIRequest();
+      if (req == NULL) return NULL;
       req->buffer = (PyObject*)a;
       Py_INCREF(a);
       synchronize_if_gpu(a);
-      int ret = MPI_Isend(Array_BYTES(a), n, MPI_BYTE, dest, tag, self->comm,
-			  &(req->rq));
+      int ret = MPI_SUCCESS;
+      if (n <= (size_t)INT_MAX)
+        {
+          ret = MPI_Isend(buf, (int)n, MPI_BYTE, dest, tag, self->comm,
+                          &(req->rq));
+        }
+      else
+        {
+          int nrqs = (int)((n + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK);
+          req->rqs = GPAW_MALLOC(MPI_Request, nrqs);
+          req->nrqs = nrqs;
+          int idx = 0;
+          for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+            {
+              int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+              ret = MPI_Isend(buf + off, chunk, MPI_BYTE, dest, tag, self->comm,
+                              &(req->rqs[idx]));
+              if (ret != MPI_SUCCESS)
+                break;
+              idx++;
+            }
+          if (ret != MPI_SUCCESS)
+            {
+              for (int k = 0; k < idx; k++) {
+                if (req->rqs[k] != MPI_REQUEST_NULL) {
+                  MPI_Cancel(&(req->rqs[k]));
+                  MPI_Wait(&(req->rqs[k]), MPI_STATUS_IGNORE);
+                }
+              }
+            }
+        }
       if (ret != MPI_SUCCESS)
 	{
+          Py_CLEAR(req->buffer);
+          req->status = 0;
+          Py_DECREF(req);
 	  PyErr_SetString(PyExc_RuntimeError, "MPI_Isend error occurred.");
 	  return NULL;
 	}
@@ -445,11 +674,29 @@ static PyObject * mpi_ssend(MPIObject *self, PyObject *args, PyObject *kwargs)
 
   CHK_ARRAY_RO(a);
   CHK_OTHER_PROC(dest);
-  int n = Array_ITEMSIZE(a);
-  for (int d = 0; d < Array_NDIM(a); d++)
-    n *= Array_DIM(a,d);
+  size_t n = gpaw_mpi_nbytes(a);
+  char *buf = Array_BYTES(a);
   synchronize_if_gpu(a);
-  MPI_Ssend(Array_BYTES(a), n, MPI_BYTE, dest, tag, self->comm);
+  int ret = MPI_SUCCESS;
+  if (n <= (size_t)INT_MAX)
+    {
+      ret = MPI_Ssend(buf, (int)n, MPI_BYTE, dest, tag, self->comm);
+    }
+  else
+    {
+      for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+        {
+          int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+          ret = MPI_Ssend(buf + off, chunk, MPI_BYTE, dest, tag, self->comm);
+          if (ret != MPI_SUCCESS)
+            break;
+        }
+    }
+  if (ret != MPI_SUCCESS)
+    {
+      PyErr_SetString(PyExc_RuntimeError, "MPI_Ssend error occurred.");
+      return NULL;
+    }
   Py_RETURN_NONE;
 }
 
@@ -488,7 +735,8 @@ static PyObject * mpi_test(MPIObject *self, PyObject *args)
 
 static PyObject * mpi_testall(MPIObject *self, PyObject *requests)
 {
-  int n;   // Number of requests
+  int n;   // Number of request objects
+  int total_rqs = 0;
   MPI_Request *rqs = NULL;
   int flag = 0;
   if (!PySequence_Check(requests))
@@ -497,10 +745,8 @@ static PyObject * mpi_testall(MPIObject *self, PyObject *requests)
       return NULL;
     }
   // Extract the request objects
-  n = PySequence_Size(requests);
+  n = (int)PySequence_Size(requests);
   assert(n >= 0);  // This cannot fail.
-  rqs = GPAW_MALLOC(MPI_Request, n);
-  assert(rqs != NULL);
   for (int i = 0; i < n; i++)
     {
       PyObject *o = PySequence_GetItem(requests, i);
@@ -509,18 +755,44 @@ static PyObject * mpi_testall(MPIObject *self, PyObject *requests)
       if (Py_TYPE(o) != &GPAW_MPI_Request_type)
 	{
 	  Py_DECREF(o);
-	  free(rqs);
 	  PyErr_SetString(PyExc_TypeError, "mpi.testall: argument must be a sequence of MPI requests");
 	  return NULL;
 	}
       GPAW_MPI_Request *s = (GPAW_MPI_Request *)o;
-      rqs[i] = s->rq;
+      total_rqs += s->status ? s->nrqs : 1;
+      Py_DECREF(o);
+    }
+  if (total_rqs == 0)
+    {
+      return Py_BuildValue("i", 1);
+    }
+  rqs = GPAW_MALLOC(MPI_Request, total_rqs);
+  assert(rqs != NULL);
+  int idx = 0;
+  for (int i = 0; i < n; i++)
+    {
+      PyObject *o = PySequence_GetItem(requests, i);
+      GPAW_MPI_Request *s = (GPAW_MPI_Request *)o;
+      if (!s->status)
+        {
+          rqs[idx++] = MPI_REQUEST_NULL;
+        }
+      else if (s->nrqs > 1)
+        {
+          for (int k = 0; k < s->nrqs; k++)
+            rqs[idx++] = s->rqs[k];
+        }
+      else
+        {
+          rqs[idx++] = s->rq;
+        }
       Py_DECREF(o);
     }
   // Do the actual test.
-  int ret = MPI_Testall(n, rqs, &flag, MPI_STATUSES_IGNORE);
+  int ret = MPI_Testall(total_rqs, rqs, &flag, MPI_STATUSES_IGNORE);
   if (ret != MPI_SUCCESS)
     {
+      free(rqs);
       // We do not dare to release the buffers now!
       PyErr_SetString(PyExc_RuntimeError, "MPI_Testall error occurred.");
       return NULL;
@@ -539,6 +811,13 @@ static PyObject * mpi_testall(MPIObject *self, PyObject *requests)
 	  assert(o->buffer != NULL);
 	  Py_DECREF(o->buffer);
 	}
+        if (o->rqs != NULL)
+        {
+          free(o->rqs);
+          o->rqs = NULL;
+        }
+        o->rq = MPI_REQUEST_NULL;
+        o->nrqs = 1;
 	o->status = 0;
 	Py_DECREF(o);
       }
@@ -558,7 +837,8 @@ static PyObject * mpi_wait(MPIObject *self, PyObject *args)
 
 static PyObject * mpi_waitall(MPIObject *self, PyObject *requests)
 {
-  int n;   // Number of requests
+  int n;   // Number of request objects
+  int total_rqs = 0;
   MPI_Request *rqs = NULL;
   if (!PySequence_Check(requests))
     {
@@ -566,9 +846,8 @@ static PyObject * mpi_waitall(MPIObject *self, PyObject *requests)
       return NULL;
     }
   // Extract the request objects
-  n = PySequence_Size(requests);
+  n = (int)PySequence_Size(requests);
   assert(n >= 0);  // This cannot fail.
-  rqs = GPAW_MALLOC(MPI_Request, n);
   for (int i = 0; i < n; i++)
     {
       PyObject *o = PySequence_GetItem(requests, i);
@@ -577,17 +856,42 @@ static PyObject * mpi_waitall(MPIObject *self, PyObject *requests)
       if (Py_TYPE(o) != &GPAW_MPI_Request_type)
 	{
 	  Py_DECREF(o);
-	  free(rqs);
 	  PyErr_SetString(PyExc_TypeError, "mpi.waitall: argument must be a sequence of MPI requests");
 	  return NULL;
 	}
       GPAW_MPI_Request *s = (GPAW_MPI_Request *)o;
-      rqs[i] = s->rq;
+      total_rqs += s->status ? s->nrqs : 1;
       Py_DECREF(o);
     }
-  int ret = MPI_Waitall(n, rqs, MPI_STATUSES_IGNORE);
+  if (total_rqs == 0)
+    {
+      Py_RETURN_NONE;
+    }
+  rqs = GPAW_MALLOC(MPI_Request, total_rqs);
+  int idx = 0;
+  for (int i = 0; i < n; i++)
+    {
+      PyObject *o = PySequence_GetItem(requests, i);
+      GPAW_MPI_Request *s = (GPAW_MPI_Request *)o;
+      if (!s->status)
+        {
+          rqs[idx++] = MPI_REQUEST_NULL;
+        }
+      else if (s->nrqs > 1)
+        {
+          for (int k = 0; k < s->nrqs; k++)
+            rqs[idx++] = s->rqs[k];
+        }
+      else
+        {
+          rqs[idx++] = s->rq;
+        }
+      Py_DECREF(o);
+    }
+  int ret = MPI_Waitall(total_rqs, rqs, MPI_STATUSES_IGNORE);
   if (ret != MPI_SUCCESS)
     {
+      free(rqs);
       // We do not dare to release the buffers now!
       PyErr_SetString(PyExc_RuntimeError, "MPI_Waitall error occurred.");
       return NULL;
@@ -601,6 +905,13 @@ static PyObject * mpi_waitall(MPIObject *self, PyObject *requests)
        assert(o->buffer != NULL);
        Py_DECREF(o->buffer);
      }
+     if (o->rqs != NULL)
+     {
+       free(o->rqs);
+       o->rqs = NULL;
+     }
+     o->rq = MPI_REQUEST_NULL;
+     o->nrqs = 1;
      o->status = 0;
      Py_DECREF(o);
    }
@@ -723,16 +1034,15 @@ static PyObject * mpi_reduce(MPIObject *self, PyObject *args, PyObject *kwargs,
     }
   else   // It should be an array
     {
-      int n;
-      int elemsize;
       MPI_Datatype datatype;
       PyObject* aobj = obj;
       CHK_ARRAY(aobj);
       datatype = get_mpi_datatype(aobj);
       if (datatype == 0)
 	return NULL;
-      n = Array_SIZE(aobj);
-      elemsize = Array_ITEMSIZE(aobj);
+      size_t elemsize = (size_t)Array_ITEMSIZE(aobj);
+      size_t total_bytes = gpaw_mpi_nbytes(aobj);
+      size_t n = elemsize > 0 ? total_bytes / elemsize : 0;
       if (Array_ISCOMPLEX(aobj))
 	{
 	  if (allowcomplex)
@@ -747,24 +1057,46 @@ static PyObject * mpi_reduce(MPIObject *self, PyObject *args, PyObject *kwargs,
 	      return NULL;
 	    }
 	}
+      if (n == 0)
+        Py_RETURN_NONE;
+      char *ptr = Array_BYTES(aobj);
+      size_t max_elems = (elemsize > 0)
+        ? std::max((size_t)1, GPAW_MPI_MAX_CHUNK / elemsize)
+        : (size_t)INT_MAX;
       if (root == -1)
 	{
           synchronize_if_gpu(aobj);
 #ifdef GPAW_MPI_INPLACE
-	  MPI_Allreduce(MPI_IN_PLACE, Array_BYTES(aobj), n, datatype,
-			operation, self->comm);
+          if (n <= (size_t)INT_MAX)
+            {
+	      MPI_Allreduce(MPI_IN_PLACE, ptr, (int)n, datatype,
+			    operation, self->comm);
+            }
+          else
+            {
+              for (size_t off = 0; off < n; off += max_elems)
+                {
+                  int chunk = (int)std::min(max_elems, n - off);
+                  MPI_Allreduce(MPI_IN_PLACE, ptr + off * elemsize, chunk,
+                                datatype, operation, self->comm);
+                }
+            }
 #else
-          if (!PyArray_Check(a))
+          if (!PyArray_Check(aobj))
           {
               PyErr_SetString(PyExc_RuntimeError,
                               "With define GPAW_MPI_INPLACE not set, only NumPy arrays may be MPI allreduced.");
               return NULL;
           }
-	  char* b = GPAW_MALLOC(char, n * elemsize);
-          MPI_Allreduce(Array_BYTES(aobj), b, n, datatype, operation,
-                        self->comm);
-          assert(Array_NBYTES(aobj) == n * elemsize);
-          memcpy(Array_BYTES(aobj), b, n * elemsize);
+          size_t buf_elems = std::min(n, max_elems);
+	  char* b = GPAW_MALLOC(char, buf_elems * elemsize);
+          for (size_t off = 0; off < n; off += max_elems)
+            {
+              int chunk = (int)std::min(max_elems, n - off);
+              MPI_Allreduce(ptr + off * elemsize, b, chunk, datatype,
+                            operation, self->comm);
+              memcpy(ptr + off * elemsize, b, (size_t)chunk * elemsize);
+            }
           free(b);
 #endif
 	}
@@ -777,28 +1109,56 @@ static PyObject * mpi_reduce(MPIObject *self, PyObject *args, PyObject *kwargs,
 	    {
               synchronize_if_gpu(aobj);
 #ifdef GPAW_MPI_INPLACE
-	      MPI_Reduce(MPI_IN_PLACE, Array_BYTES(aobj), n,
-			 datatype, operation, root, self->comm);
+              if (n <= (size_t)INT_MAX)
+                {
+	          MPI_Reduce(MPI_IN_PLACE, ptr, (int)n,
+			     datatype, operation, root, self->comm);
+                }
+              else
+                {
+                  for (size_t off = 0; off < n; off += max_elems)
+                    {
+                      int chunk = (int)std::min(max_elems, n - off);
+                      MPI_Reduce(MPI_IN_PLACE, ptr + off * elemsize, chunk,
+                                 datatype, operation, root, self->comm);
+                    }
+                }
 #else
-      	      if (!PyArray_Check(a))
+      	      if (!PyArray_Check(aobj))
               {
                   PyErr_SetString(PyExc_RuntimeError,
                                   "With define GPAW_MPI_INPLACE not set, only NumPy arrays may be MPI allreduced.");
                   return NULL;
               }
-              b = GPAW_MALLOC(char, n * elemsize);
-	      MPI_Reduce(Array_BYTES(aobj), b, n, datatype,
-			 operation, root, self->comm);
-	      assert(Array_NBYTES(aobj) == n * elemsize);
-	      memcpy(Array_BYTES(aobj), b, n * elemsize);
+              size_t buf_elems = std::min(n, max_elems);
+              b = GPAW_MALLOC(char, buf_elems * elemsize);
+              for (size_t off = 0; off < n; off += max_elems)
+                {
+                  int chunk = (int)std::min(max_elems, n - off);
+                  MPI_Reduce(ptr + off * elemsize, b, chunk, datatype,
+                             operation, root, self->comm);
+                  memcpy(ptr + off * elemsize, b, (size_t)chunk * elemsize);
+                }
 	      free(b);
 #endif
 	    }
 	  else
 	    {
               synchronize_if_gpu(aobj);
-	      MPI_Reduce(Array_BYTES(aobj), b, n, datatype,
-			 operation, root, self->comm);
+              if (n <= (size_t)INT_MAX)
+                {
+	          MPI_Reduce(ptr, b, (int)n, datatype,
+			     operation, root, self->comm);
+                }
+              else
+                {
+                  for (size_t off = 0; off < n; off += max_elems)
+                    {
+                      int chunk = (int)std::min(max_elems, n - off);
+                      MPI_Reduce(ptr + off * elemsize, b, chunk, datatype,
+                                 operation, root, self->comm);
+                    }
+                }
 	    }
 	}
       Py_RETURN_NONE;
@@ -920,13 +1280,40 @@ static PyObject * mpi_scatter(MPIObject *self, PyObject *args)
     CHK_ARRAY(sendobj);
     CHK_ARRAYS(recvobj, sendobj, self->size); // size(send) = size(recv)*Ncpu
     source = Array_BYTES(sendobj);
+    synchronize_if_gpu(sendobj);
   }
-  int n = Array_ITEMSIZE(recvobj);
-  for (int d = 0; d < Array_NDIM(recvobj); d++)
-    n *= Array_DIM(recvobj,d);
+  size_t n = gpaw_mpi_nbytes(recvobj);
+  char *recvbuf = Array_BYTES(recvobj);
   synchronize_if_gpu(recvobj);
-  MPI_Scatter(source, n, MPI_BYTE, Array_BYTES(recvobj),
-	      n, MPI_BYTE, root, self->comm);
+  if (n <= (size_t)INT_MAX && n * (size_t)self->size <= (size_t)INT_MAX) {
+    MPI_Scatter(source, (int)n, MPI_BYTE, recvbuf,
+                (int)n, MPI_BYTE, root, self->comm);
+  } else {
+    MPI_Comm coll_comm = get_coll_comm(self);
+    if (self->rank == root) {
+      gpaw_local_copy(recvobj, recvbuf, sendobj, source + (size_t)root * n, n);
+      size_t nchunks = (n + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK;
+      if (nchunks > 0 && self->size > 1) {
+        MPI_Request *rqs = GPAW_MALLOC(MPI_Request, (size_t)(self->size - 1) * nchunks);
+        int idx = 0;
+        for (int r = 0; r < self->size; r++) {
+          if (r == root) continue;
+          char *sptr = source + (size_t)r * n;
+          for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK) {
+            int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+            MPI_Isend(sptr + off, chunk, MPI_BYTE, r, 7701, coll_comm, &rqs[idx++]);
+          }
+        }
+        MPI_Waitall(idx, rqs, MPI_STATUSES_IGNORE);
+        free(rqs);
+      }
+    } else {
+      for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK) {
+        int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+        MPI_Recv(recvbuf + off, chunk, MPI_BYTE, root, 7701, coll_comm, MPI_STATUS_IGNORE);
+      }
+    }
+  }
   Py_RETURN_NONE;
 }
 
@@ -941,13 +1328,25 @@ static PyObject * mpi_allgather(MPIObject *self, PyObject *args)
   CHK_ARRAY(a);
   CHK_ARRAY(b);
   CHK_ARRAYS(a, b, self->size);
-  int n = Array_ITEMSIZE(a);
-  for (int d = 0; d < Array_NDIM(a); d++)
-    n *= Array_DIM(a,d);
+  size_t n = gpaw_mpi_nbytes(a);
+  char *abuf = Array_BYTES(a);
+  char *bbuf = Array_BYTES(b);
   // What about endianness????
   synchronize_if_gpu(a);
-  MPI_Allgather(Array_BYTES(a), n, MPI_BYTE, Array_BYTES(b), n,
-		MPI_BYTE, self->comm);
+  synchronize_if_gpu(b);
+  if (n <= (size_t)INT_MAX && n * (size_t)self->size <= (size_t)INT_MAX) {
+    MPI_Allgather(abuf, (int)n, MPI_BYTE, bbuf, (int)n,
+                  MPI_BYTE, self->comm);
+  } else {
+    gpaw_local_copy(b, bbuf + (size_t)self->rank * n, a, abuf, n);
+    for (int r = 0; r < self->size; r++) {
+      char *ptr = bbuf + (size_t)r * n;
+      for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK) {
+        int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+        MPI_Bcast(ptr + off, chunk, MPI_BYTE, r, self->comm);
+      }
+    }
+  }
   Py_RETURN_NONE;
 }
 
@@ -972,14 +1371,53 @@ static PyObject * mpi_gather(MPIObject *self, PyObject *args)
 		      "mpi_gather: b array should not be given on non-root processors.");
       return NULL;
     }
-  int n = Array_ITEMSIZE(a);
-  for (int d = 0; d < Array_NDIM(a); d++)
-    n *= Array_DIM(a,d);
+  size_t n = gpaw_mpi_nbytes(a);
+  char *abuf = Array_BYTES(a);
   synchronize_if_gpu(a);
-  if (root != self->rank)
-    MPI_Gather(Array_BYTES(a), n, MPI_BYTE, 0, n, MPI_BYTE, root, self->comm);
+  if (self->rank == root)
+    synchronize_if_gpu(b);
+  if (n <= (size_t)INT_MAX && n * (size_t)self->size <= (size_t)INT_MAX)
+    {
+      if (root != self->rank)
+        MPI_Gather(abuf, (int)n, MPI_BYTE, 0, (int)n, MPI_BYTE, root, self->comm);
+      else
+        MPI_Gather(abuf, (int)n, MPI_BYTE, Array_BYTES(b), (int)n, MPI_BYTE, root, self->comm);
+    }
   else
-    MPI_Gather(Array_BYTES(a), n, MPI_BYTE, Array_BYTES(b), n, MPI_BYTE, root, self->comm);
+    {
+      MPI_Comm coll_comm = get_coll_comm(self);
+      if (self->rank == root)
+        {
+          char *bbuf = Array_BYTES(b);
+          gpaw_local_copy(b, bbuf + (size_t)root * n, a, abuf, n);
+          size_t nchunks = (n + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK;
+          if (nchunks > 0 && self->size > 1)
+            {
+              MPI_Request *rqs = GPAW_MALLOC(MPI_Request, (size_t)(self->size - 1) * nchunks);
+              int idx = 0;
+              for (int r = 0; r < self->size; r++)
+                {
+                  if (r == root) continue;
+                  char *rptr = bbuf + (size_t)r * n;
+                  for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+                    {
+                      int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+                      MPI_Irecv(rptr + off, chunk, MPI_BYTE, r, 7702, coll_comm, &rqs[idx++]);
+                    }
+                }
+              MPI_Waitall(idx, rqs, MPI_STATUSES_IGNORE);
+              free(rqs);
+            }
+        }
+      else
+        {
+          for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+            {
+              int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+              MPI_Send(abuf + off, chunk, MPI_BYTE, root, 7702, coll_comm);
+            }
+        }
+    }
   Py_RETURN_NONE;
 }
 
@@ -998,11 +1436,21 @@ static PyObject * mpi_broadcast(MPIObject *self, PyObject *args)
       CHK_ARRAY(buf);
 
   CHK_PROC(root);
-  int n = Array_ITEMSIZE(buf);
-  for (int d = 0; d < Array_NDIM(buf); d++)
-    n *= Array_DIM(buf,d);
+  size_t n = gpaw_mpi_nbytes(buf);
+  char *ptr = Array_BYTES(buf);
   synchronize_if_gpu(buf);
-  MPI_Bcast(Array_BYTES(buf), n, MPI_BYTE, root, self->comm);
+  if (n <= (size_t)INT_MAX)
+    {
+      MPI_Bcast(ptr, (int)n, MPI_BYTE, root, self->comm);
+    }
+  else
+    {
+      for (size_t off = 0; off < n; off += GPAW_MPI_MAX_CHUNK)
+        {
+          int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, n - off);
+          MPI_Bcast(ptr + off, chunk, MPI_BYTE, root, self->comm);
+        }
+    }
   Py_RETURN_NONE;
 }
 
@@ -1078,6 +1526,56 @@ static PyObject *mpi_translate_ranks(MPIObject *self, PyObject *args)
   return (PyObject*)other_ranks_anytype;
 }
 
+static inline long long read_cnt_elem(PyObject* arr, int i)
+{
+  switch (Array_TYPE(arr)) {
+    case NPY_BYTE:
+      return (long long)((const npy_byte*)Array_DATA(arr))[i];
+    case NPY_UBYTE:
+      return (long long)((const npy_ubyte*)Array_DATA(arr))[i];
+    case NPY_SHORT:
+      return (long long)((const npy_short*)Array_DATA(arr))[i];
+    case NPY_USHORT:
+      return (long long)((const npy_ushort*)Array_DATA(arr))[i];
+    case NPY_INT:
+      return (long long)((const npy_int*)Array_DATA(arr))[i];
+    case NPY_UINT:
+      return (long long)((const npy_uint*)Array_DATA(arr))[i];
+    case NPY_LONG:
+      return (long long)((const npy_long*)Array_DATA(arr))[i];
+    case NPY_ULONG: {
+      npy_ulong v = ((const npy_ulong*)Array_DATA(arr))[i];
+      return (v > (npy_ulong)LLONG_MAX) ? -1LL : (long long)v;
+    }
+    case NPY_LONGLONG:
+      return (long long)((const npy_longlong*)Array_DATA(arr))[i];
+    case NPY_ULONGLONG: {
+      npy_ulonglong v = ((const npy_ulonglong*)Array_DATA(arr))[i];
+      return (v > (npy_ulonglong)LLONG_MAX) ? -1LL : (long long)v;
+    }
+    default:
+      return -1LL;
+  }
+}
+
+static bool chk_alltoallv_idx_array(PyObject* obj, int min_len, const char* name)
+{
+  if (!PyArray_Check(obj)) {
+    PyErr_Format(PyExc_TypeError, "alltoallv: %s must be a host NumPy array.", name);
+    return false;
+  }
+  PyArrayObject* arr = (PyArrayObject*)obj;
+  if (!PyArray_ISCARRAY_RO(arr) || !PyArray_ISINTEGER(arr)) {
+    PyErr_Format(PyExc_TypeError, "alltoallv: %s must be a contiguous integer array.", name);
+    return false;
+  }
+  if (PyArray_SIZE(arr) < (npy_intp)min_len) {
+    PyErr_Format(PyExc_ValueError, "alltoallv: %s length < communicator size.", name);
+    return false;
+  }
+  return true;
+}
+
 static PyObject * mpi_alltoallv(MPIObject *self, PyObject *args)
 {
   PyObject* send_obj;
@@ -1086,49 +1584,459 @@ static PyObject * mpi_alltoallv(MPIObject *self, PyObject *args)
   PyObject* recv_obj;
   PyObject* recv_cnts;
   PyObject* recv_displs;
+  int fast_32bit = 0;
 
-  if (!PyArg_ParseTuple(args, "OOOOOO:alltoallv", &send_obj, &send_cnts,
-						  &send_displs, &recv_obj,
-						  &recv_cnts, &recv_displs))
+  if (!PyArg_ParseTuple(args, "OOOOOO|i:alltoallv", &send_obj, &send_cnts,
+                        &send_displs, &recv_obj,
+                        &recv_cnts, &recv_displs, &fast_32bit))
     return NULL;
   CHK_ARRAY(send_obj);
-  CHK_ARRAY(send_cnts);
-  CHK_ARRAY(send_displs);
   CHK_ARRAY(recv_obj);
-  CHK_ARRAY(recv_cnts);
-  CHK_ARRAY(recv_displs);
+  if (!chk_alltoallv_idx_array(send_cnts, self->size, "send_cnts") ||
+      !chk_alltoallv_idx_array(send_displs, self->size, "send_displs") ||
+      !chk_alltoallv_idx_array(recv_cnts, self->size, "recv_cnts") ||
+      !chk_alltoallv_idx_array(recv_displs, self->size, "recv_displs"))
+    return NULL;
 
-  int *s_cnts = GPAW_MALLOC(int, self->size);
-  int *s_displs = GPAW_MALLOC(int, self->size);
-  int *r_cnts = GPAW_MALLOC(int, self->size);
-  int *r_displs = GPAW_MALLOC(int, self->size);
-
-  /* Create count and displacement arrays in units of bytes */
-  int elem_size = Array_ITEMSIZE(send_obj);
-
-  long* tmp1 = (long*)Array_DATA(send_cnts);
-  long* tmp2 = (long*)Array_DATA(send_displs);
-  long* tmp3 = (long*)Array_DATA(recv_cnts);
-  long* tmp4 = (long*)Array_DATA(recv_displs);
-  for (int i=0; i < self->size; i++) {
-      s_cnts[i] = tmp1[i] * elem_size;
-      s_displs[i] = tmp2[i] * elem_size;
-      r_cnts[i] = tmp3[i] * elem_size;
-      r_displs[i] = tmp4[i] * elem_size;
+  size_t elem_size = (size_t)Array_ITEMSIZE(send_obj);
+  if (elem_size != (size_t)Array_ITEMSIZE(recv_obj) || elem_size == 0) {
+    PyErr_SetString(PyExc_ValueError, "alltoallv: mismatched send/recv item sizes.");
+    return NULL;
   }
+  size_t send_nbytes = gpaw_mpi_nbytes(send_obj);
+  size_t recv_nbytes = gpaw_mpi_nbytes(recv_obj);
+
+  int local_mode = 0; // 0: MPI_BYTE, 1: unused (reserved), 2: 64-bit chunked P2P
+  if (send_nbytes > (size_t)INT_MAX || recv_nbytes > (size_t)INT_MAX)
+    local_mode = 2;
+
+  bool has_send = false;
+  bool has_recv = false;
+
+  for (int i = 0; i < self->size; i++) {
+    long long sc = read_cnt_elem(send_cnts, i);
+    long long sd = read_cnt_elem(send_displs, i);
+    long long rc = read_cnt_elem(recv_cnts, i);
+    long long rd = read_cnt_elem(recv_displs, i);
+    if (sc < 0 || sd < 0 || rc < 0 || rd < 0) {
+      PyErr_SetString(PyExc_ValueError, "alltoallv: negative count or displacement.");
+      return NULL;
+    }
+    if ((size_t)sc > SIZE_MAX / elem_size || (size_t)sd > SIZE_MAX / elem_size ||
+        (size_t)rc > SIZE_MAX / elem_size || (size_t)rd > SIZE_MAX / elem_size) {
+      PyErr_SetString(PyExc_OverflowError, "alltoallv: byte offset overflow.");
+      return NULL;
+    }
+    size_t sb = (size_t)sc * elem_size;
+    size_t sd_b = (sc > 0) ? ((size_t)sd * elem_size) : 0;
+    size_t rb = (size_t)rc * elem_size;
+    size_t rd_b = (rc > 0) ? ((size_t)rd * elem_size) : 0;
+    if ((sc > 0 && (sd_b > send_nbytes || sb > send_nbytes - sd_b)) ||
+        (rc > 0 && (rd_b > recv_nbytes || rb > recv_nbytes - rd_b))) {
+      PyErr_SetString(PyExc_ValueError, "alltoallv: slice exceeds buffer bounds.");
+      return NULL;
+    }
+    if (sc > 0) {
+      has_send = true;
+      if (sc > (long long)INT_MAX || sd > (long long)INT_MAX ||
+          sd + sc > (long long)INT_MAX ||
+          sb > (size_t)INT_MAX || sd_b > (size_t)INT_MAX ||
+          sd_b + sb > (size_t)INT_MAX) {
+        local_mode = 2;
+      }
+    }
+    if (rc > 0) {
+      has_recv = true;
+      if (rc > (long long)INT_MAX || rd > (long long)INT_MAX ||
+          rd + rc > (long long)INT_MAX ||
+          rb > (size_t)INT_MAX || rd_b > (size_t)INT_MAX ||
+          rd_b + rb > (size_t)INT_MAX) {
+        local_mode = 2;
+      }
+    }
+  }
+
+  if (self->size == 1) {
+    size_t sb0 = (size_t)read_cnt_elem(send_cnts, 0) * elem_size;
+    size_t rb0 = (size_t)read_cnt_elem(recv_cnts, 0) * elem_size;
+    if (sb0 != rb0) {
+      PyErr_SetString(PyExc_ValueError, "alltoallv: mismatched send/recv counts for size-1 comm.");
+      return NULL;
+    }
+    if (sb0 > 0) {
+      synchronize_if_gpu(send_obj);
+      synchronize_if_gpu(recv_obj);
+      size_t sd_b = (size_t)read_cnt_elem(send_displs, 0) * elem_size;
+      size_t rd_b = (size_t)read_cnt_elem(recv_displs, 0) * elem_size;
+      gpaw_local_copy(recv_obj, Array_BYTES(recv_obj) + rd_b,
+                      send_obj, Array_BYTES(send_obj) + sd_b,
+                      sb0);
+    }
+    Py_RETURN_NONE;
+  }
+
+  // Collective contract: when fast_32bit=1 is requested, all ranks in
+  // self->comm must agree that local counts and offsets fit in 32-bit INT_MAX.
+  int global_mode = local_mode;
+  if (fast_32bit) {
+    if (local_mode != 0) {
+      PyErr_SetString(PyExc_ValueError,
+                      "alltoallv: fast_32bit requested but counts/bytes exceed 32-bit INT_MAX.");
+      return NULL;
+    }
+    global_mode = 0;
+  } else {
+    MPI_Allreduce(&local_mode, &global_mode, 1, MPI_INT, MPI_MAX, self->comm);
+  }
+
   synchronize_if_gpu(send_obj);
+  synchronize_if_gpu(recv_obj);
 
-  MPI_Alltoallv(Array_BYTES(send_obj),
-		s_cnts, s_displs,
-		MPI_BYTE, Array_BYTES(recv_obj), r_cnts,
-		r_displs, MPI_BYTE, self->comm);
+  char dummy_s = 0;
+  char dummy_r = 0;
+  char *sbuf = has_send ? Array_BYTES(send_obj) : &dummy_s;
+  char *rbuf = has_recv ? Array_BYTES(recv_obj) : &dummy_r;
 
-  free(s_cnts);
-  free(s_displs);
-  free(r_cnts);
-  free(r_displs);
+  // Guard against aliased/overlapping send and receive buffers in the same
+  // memory space (UB in MPI_Alltoallv). Compare integer addresses to avoid
+  // relational pointer UB on unrelated allocations.
+  char *tmp_sbuf = NULL;
+  if (has_send && has_recv &&
+      PyArray_Check(send_obj) == PyArray_Check(recv_obj)) {
+    uintptr_t s_beg = (uintptr_t)sbuf;
+    uintptr_t s_end = s_beg + send_nbytes;
+    uintptr_t r_beg = (uintptr_t)rbuf;
+    uintptr_t r_end = r_beg + recv_nbytes;
+    if (s_beg < r_end && r_beg < s_end) {
+      if (!PyArray_Check(send_obj) || !PyArray_Check(recv_obj)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "alltoallv: overlapping send and recv device buffers are not supported.");
+        return NULL;
+      }
+      tmp_sbuf = (char*)malloc(send_nbytes);
+      if (tmp_sbuf == NULL) {
+        return PyErr_NoMemory();
+      }
+      memcpy(tmp_sbuf, sbuf, send_nbytes);
+      sbuf = tmp_sbuf;
+    }
+  }
+
+  int mpi_ret = MPI_SUCCESS;
+  if (global_mode < 2) {
+    static const int STACK_MAX = 256;
+    int s_cnts_stack[STACK_MAX];
+    int s_displs_stack[STACK_MAX];
+    int r_cnts_stack[STACK_MAX];
+    int r_displs_stack[STACK_MAX];
+
+    int *s_cnts = (self->size <= STACK_MAX) ? s_cnts_stack : GPAW_MALLOC(int, self->size);
+    int *s_displs = (self->size <= STACK_MAX) ? s_displs_stack : GPAW_MALLOC(int, self->size);
+    int *r_cnts = (self->size <= STACK_MAX) ? r_cnts_stack : GPAW_MALLOC(int, self->size);
+    int *r_displs = (self->size <= STACK_MAX) ? r_displs_stack : GPAW_MALLOC(int, self->size);
+
+    size_t scale = (global_mode == 0) ? elem_size : 1;
+    for (int i = 0; i < self->size; i++) {
+      long long sc = read_cnt_elem(send_cnts, i);
+      long long rc = read_cnt_elem(recv_cnts, i);
+      s_cnts[i] = (int)(sc * (long long)scale);
+      s_displs[i] = (sc > 0) ? (int)(read_cnt_elem(send_displs, i) * (long long)scale) : 0;
+      r_cnts[i] = (int)(rc * (long long)scale);
+      r_displs[i] = (rc > 0) ? (int)(read_cnt_elem(recv_displs, i) * (long long)scale) : 0;
+    }
+
+    if (global_mode == 0) {
+      mpi_ret = MPI_Alltoallv(sbuf, s_cnts, s_displs, MPI_BYTE,
+                              rbuf, r_cnts, r_displs, MPI_BYTE,
+                              self->comm);
+    } else {
+      MPI_Datatype elem_type;
+      MPI_Type_contiguous((int)elem_size, MPI_BYTE, &elem_type);
+      MPI_Type_commit(&elem_type);
+      mpi_ret = MPI_Alltoallv(sbuf, s_cnts, s_displs, elem_type,
+                              rbuf, r_cnts, r_displs, elem_type,
+                              self->comm);
+      MPI_Type_free(&elem_type);
+    }
+
+    if (self->size > STACK_MAX) {
+      free(s_cnts);
+      free(s_displs);
+      free(r_cnts);
+      free(r_displs);
+    }
+  } else {
+    MPI_Comm coll_comm = get_coll_comm(self);
+    size_t total_rqs = 0;
+    for (int i = 0; i < self->size; i++) {
+      if (i == self->rank) continue;
+      size_t sb = (size_t)read_cnt_elem(send_cnts, i) * elem_size;
+      size_t rb = (size_t)read_cnt_elem(recv_cnts, i) * elem_size;
+      if (sb > 0) total_rqs += (sb + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK;
+      if (rb > 0) total_rqs += (rb + GPAW_MPI_MAX_CHUNK - 1) / GPAW_MPI_MAX_CHUNK;
+    }
+    size_t self_bytes = (size_t)read_cnt_elem(send_cnts, self->rank) * elem_size;
+    if (self_bytes > 0) {
+      size_t sd_b = (size_t)read_cnt_elem(send_displs, self->rank) * elem_size;
+      size_t rd_b = (size_t)read_cnt_elem(recv_displs, self->rank) * elem_size;
+      gpaw_local_copy(recv_obj, rbuf + rd_b, send_obj, sbuf + sd_b, self_bytes);
+    }
+    if (total_rqs > 0) {
+      MPI_Request *rqs = GPAW_MALLOC(MPI_Request, total_rqs);
+      int idx = 0;
+      for (int i = 0; i < self->size; i++) {
+        if (i == self->rank) continue;
+        size_t rb = (size_t)read_cnt_elem(recv_cnts, i) * elem_size;
+        size_t rd_b = (rb > 0) ? ((size_t)read_cnt_elem(recv_displs, i) * elem_size) : 0;
+        for (size_t off = 0; off < rb; off += GPAW_MPI_MAX_CHUNK) {
+          int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, rb - off);
+          MPI_Irecv(rbuf + rd_b + off, chunk, MPI_BYTE, i, 7703, coll_comm, &rqs[idx++]);
+        }
+      }
+      for (int i = 0; i < self->size; i++) {
+        if (i == self->rank) continue;
+        size_t sb = (size_t)read_cnt_elem(send_cnts, i) * elem_size;
+        size_t sd_b = (sb > 0) ? ((size_t)read_cnt_elem(send_displs, i) * elem_size) : 0;
+        for (size_t off = 0; off < sb; off += GPAW_MPI_MAX_CHUNK) {
+          int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, sb - off);
+          MPI_Isend(sbuf + sd_b + off, chunk, MPI_BYTE, i, 7703, coll_comm, &rqs[idx++]);
+        }
+      }
+      mpi_ret = MPI_Waitall(idx, rqs, MPI_STATUSES_IGNORE);
+      free(rqs);
+    }
+  }
+
+  if (tmp_sbuf != NULL) {
+    free(tmp_sbuf);
+  }
+  if (mpi_ret != MPI_SUCCESS) {
+    PyErr_Format(PyExc_RuntimeError, "alltoallv: MPI call failed with code %d.", mpi_ret);
+    return NULL;
+  }
 
   Py_RETURN_NONE;
+}
+
+static PyObject * mpi_ialltoallv(MPIObject *self, PyObject *args)
+{
+  PyObject* send_obj;
+  PyObject* send_cnts;
+  PyObject* send_displs;
+  PyObject* recv_obj;
+  PyObject* recv_cnts;
+  PyObject* recv_displs;
+  int fast_32bit = 0;
+
+  if (!PyArg_ParseTuple(args, "OOOOOO|i:ialltoallv", &send_obj, &send_cnts,
+                        &send_displs, &recv_obj,
+                        &recv_cnts, &recv_displs, &fast_32bit))
+    return NULL;
+  CHK_ARRAY(send_obj);
+  CHK_ARRAY(recv_obj);
+  if (!chk_alltoallv_idx_array(send_cnts, self->size, "send_cnts") ||
+      !chk_alltoallv_idx_array(send_displs, self->size, "send_displs") ||
+      !chk_alltoallv_idx_array(recv_cnts, self->size, "recv_cnts") ||
+      !chk_alltoallv_idx_array(recv_displs, self->size, "recv_displs"))
+    return NULL;
+
+  size_t elem_size = (size_t)Array_ITEMSIZE(send_obj);
+  if (elem_size != (size_t)Array_ITEMSIZE(recv_obj) || elem_size == 0) {
+    PyErr_SetString(PyExc_ValueError, "ialltoallv: mismatched send/recv item sizes.");
+    return NULL;
+  }
+  size_t send_nbytes = gpaw_mpi_nbytes(send_obj);
+  size_t recv_nbytes = gpaw_mpi_nbytes(recv_obj);
+
+  int local_mode = 0;
+  if (send_nbytes > (size_t)INT_MAX || recv_nbytes > (size_t)INT_MAX)
+    local_mode = 2;
+
+  bool has_send = false;
+  bool has_recv = false;
+
+  for (int i = 0; i < self->size; i++) {
+    long long sc = read_cnt_elem(send_cnts, i);
+    long long sd = read_cnt_elem(send_displs, i);
+    long long rc = read_cnt_elem(recv_cnts, i);
+    long long rd = read_cnt_elem(recv_displs, i);
+    if (sc < 0 || sd < 0 || rc < 0 || rd < 0) {
+      PyErr_SetString(PyExc_ValueError, "ialltoallv: negative count or displacement.");
+      return NULL;
+    }
+    if ((size_t)sc > SIZE_MAX / elem_size || (size_t)sd > SIZE_MAX / elem_size ||
+        (size_t)rc > SIZE_MAX / elem_size || (size_t)rd > SIZE_MAX / elem_size) {
+      PyErr_SetString(PyExc_OverflowError, "ialltoallv: byte offset overflow.");
+      return NULL;
+    }
+    size_t sb = (size_t)sc * elem_size;
+    size_t sd_b = (sc > 0) ? ((size_t)sd * elem_size) : 0;
+    size_t rb = (size_t)rc * elem_size;
+    size_t rd_b = (rc > 0) ? ((size_t)rd * elem_size) : 0;
+    if ((sc > 0 && (sd_b > send_nbytes || sb > send_nbytes - sd_b)) ||
+        (rc > 0 && (rd_b > recv_nbytes || rb > recv_nbytes - rd_b))) {
+      PyErr_SetString(PyExc_ValueError, "ialltoallv: slice exceeds buffer bounds.");
+      return NULL;
+    }
+    if (sc > 0) {
+      has_send = true;
+      if (sc > (long long)INT_MAX || sd > (long long)INT_MAX ||
+          sd + sc > (long long)INT_MAX ||
+          sb > (size_t)INT_MAX || sd_b > (size_t)INT_MAX ||
+          sd_b + sb > (size_t)INT_MAX) {
+        local_mode = 2;
+      }
+    }
+    if (rc > 0) {
+      has_recv = true;
+      if (rc > (long long)INT_MAX || rd > (long long)INT_MAX ||
+          rd + rc > (long long)INT_MAX ||
+          rb > (size_t)INT_MAX || rd_b > (size_t)INT_MAX ||
+          rd_b + rb > (size_t)INT_MAX) {
+        local_mode = 2;
+      }
+    }
+  }
+
+  auto make_done_request = []() -> PyObject* {
+    GPAW_MPI_Request* req = PyObject_NEW(GPAW_MPI_Request, &GPAW_MPI_Request_type);
+    if (req == NULL)
+      return NULL;
+    req->rq = MPI_REQUEST_NULL;
+    req->rqs = NULL;
+    req->nrqs = 1;
+    req->buffer = NULL;
+    req->status = 0;
+    return (PyObject*)req;
+  };
+
+  if (self->size == 1) {
+    PyObject* done = mpi_alltoallv(self, args);
+    if (done == NULL)
+      return NULL;
+    Py_DECREF(done);
+    return make_done_request();
+  }
+
+  int global_mode = local_mode;
+  if (fast_32bit) {
+    if (local_mode != 0) {
+      PyErr_SetString(PyExc_ValueError,
+                      "ialltoallv: fast_32bit requested but counts/bytes exceed 32-bit INT_MAX.");
+      return NULL;
+    }
+    global_mode = 0;
+  } else {
+    MPI_Allreduce(&local_mode, &global_mode, 1, MPI_INT, MPI_MAX, self->comm);
+  }
+
+  if (global_mode != 0) {
+    PyObject* done = mpi_alltoallv(self, args);
+    if (done == NULL)
+      return NULL;
+    Py_DECREF(done);
+    return make_done_request();
+  }
+
+  synchronize_if_gpu(send_obj);
+  synchronize_if_gpu(recv_obj);
+
+  // Guard rank-locally against aliased/overlapping send and receive buffers
+  // WITHOUT diverging from collective MPI_Ialltoallv across ranks.
+  PyObject* send_keep = send_obj;
+  bool send_keep_owned = false;
+  if (has_send && has_recv &&
+      PyArray_Check(send_obj) == PyArray_Check(recv_obj)) {
+    uintptr_t s_beg = (uintptr_t)Array_BYTES(send_obj);
+    uintptr_t s_end = s_beg + send_nbytes;
+    uintptr_t r_beg = (uintptr_t)Array_BYTES(recv_obj);
+    uintptr_t r_end = r_beg + recv_nbytes;
+    if (s_beg < r_end && r_beg < s_end) {
+      if (!PyArray_Check(send_obj) || !PyArray_Check(recv_obj)) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "ialltoallv: overlapping send and recv device buffers are not supported.");
+        return NULL;
+      }
+      send_keep = PyArray_NewCopy((PyArrayObject*)send_obj, NPY_CORDER);
+      if (send_keep == NULL) {
+        return NULL;
+      }
+      send_keep_owned = true;
+    }
+  }
+
+  npy_intp meta_len = (npy_intp)(4 * self->size + 4);
+  PyArrayObject* meta_arr = (PyArrayObject*)PyArray_SimpleNew(1, &meta_len, NPY_INT);
+  if (meta_arr == NULL) {
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
+    return NULL;
+  }
+  int* meta = (int*)PyArray_DATA(meta_arr);
+  int* s_cnts = meta;
+  int* s_displs = meta + self->size;
+  int* r_cnts = meta + 2 * self->size;
+  int* r_displs = meta + 3 * self->size;
+  char* dummy_s = (char*)(meta + 4 * self->size);
+  char* dummy_r = (char*)(meta + 4 * self->size + 2);
+  meta[4 * self->size] = 0;
+  meta[4 * self->size + 1] = 0;
+  meta[4 * self->size + 2] = 0;
+  meta[4 * self->size + 3] = 0;
+
+  for (int i = 0; i < self->size; i++) {
+    long long sc = read_cnt_elem(send_cnts, i);
+    long long rc = read_cnt_elem(recv_cnts, i);
+    s_cnts[i] = (int)(sc * (long long)elem_size);
+    s_displs[i] = (sc > 0) ? (int)(read_cnt_elem(send_displs, i) * (long long)elem_size) : 0;
+    r_cnts[i] = (int)(rc * (long long)elem_size);
+    r_displs[i] = (rc > 0) ? (int)(read_cnt_elem(recv_displs, i) * (long long)elem_size) : 0;
+  }
+
+  char* sbuf = has_send ? Array_BYTES(send_keep) : dummy_s;
+  char* rbuf = has_recv ? Array_BYTES(recv_obj) : dummy_r;
+
+  GPAW_MPI_Request* req = PyObject_NEW(GPAW_MPI_Request, &GPAW_MPI_Request_type);
+  if (req == NULL) {
+    Py_DECREF(meta_arr);
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
+    return NULL;
+  }
+  PyObject* keep_alive = PyTuple_New(3);
+  if (keep_alive == NULL) {
+    Py_DECREF(meta_arr);
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
+    PyObject_Del(req);
+    return NULL;
+  }
+  if (!send_keep_owned)
+    Py_INCREF(send_keep);
+  Py_INCREF(recv_obj);
+  PyTuple_SET_ITEM(keep_alive, 0, send_keep);
+  PyTuple_SET_ITEM(keep_alive, 1, recv_obj);
+  PyTuple_SET_ITEM(keep_alive, 2, (PyObject*)meta_arr);
+
+  req->rq = MPI_REQUEST_NULL;
+  req->rqs = NULL;
+  req->nrqs = 1;
+  req->buffer = keep_alive;
+  req->status = 0;
+
+  int mpi_ret = MPI_Ialltoallv(sbuf, s_cnts, s_displs, MPI_BYTE,
+                               rbuf, r_cnts, r_displs, MPI_BYTE,
+                               self->comm, &(req->rq));
+  if (mpi_ret != MPI_SUCCESS) {
+    Py_DECREF(keep_alive);
+    req->buffer = NULL;
+    PyObject_Del(req);
+    PyErr_Format(PyExc_RuntimeError, "ialltoallv: MPI_Ialltoallv failed with code %d.", mpi_ret);
+    return NULL;
+  }
+  req->status = 1;
+  return (PyObject*)req;
 }
 
 static PyObject * get_members(MPIObject *self, PyObject *args)
@@ -1212,6 +2120,8 @@ static PyMethodDef mpi_methods[] = {
      "all_gather(src, target) gathers data from all tasks on all tasks."},
     {"alltoallv",       (PyCFunction)mpi_alltoallv,    METH_VARARGS,
      "alltoallv(sbuf, scnt, sdispl, rbuf, ...) send data from all tasks to all tasks."},
+    {"ialltoallv",      (PyCFunction)mpi_ialltoallv,   METH_VARARGS,
+     "ialltoallv(sbuf, scnt, sdispl, rbuf, ...) non-blocking alltoallv returning an MPI_Request."},
     {"broadcast",        (PyCFunction)mpi_broadcast,    METH_VARARGS,
      "broadcast(buffer, root) Broadcast data in-place from root task."},
     {"compare",          (PyCFunction)mpi_compare,      METH_VARARGS,
@@ -1416,22 +2326,59 @@ PyObject* globally_broadcast_bytes(PyObject *self, PyObject *args)
         return NULL;
     }
 
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized) {
+        if (!PyBytes_Check(pybytes)) {
+            PyErr_SetString(PyExc_TypeError, "globally_broadcast_bytes requires a bytes object on rank 0.");
+            return NULL;
+        }
+        return PyBytes_FromStringAndSize(
+            PyBytes_AS_STRING(pybytes), PyBytes_GET_SIZE(pybytes));
+    }
+
     MPI_Comm comm = MPI_COMM_WORLD;
     int rank;
     MPI_Comm_rank(comm, &rank);
 
-    long size;
+    long size = -1;
     if(rank == 0) {
-        size = PyBytes_Size(pybytes);  // Py_ssize_t --> long
+        if (PyBytes_Check(pybytes)) {
+            Py_ssize_t psz = PyBytes_GET_SIZE(pybytes);
+            if (psz >= 0 && psz <= LONG_MAX)
+                size = (long)psz;
+        }
     }
     MPI_Bcast(&size, 1, MPI_LONG, 0, comm);
-
-    char *dst = (char *)malloc(size);
-    if(rank == 0) {
-        char *src = PyBytes_AsString(pybytes);  // Read-only
-        memcpy(dst, src, size);
+    if (size < 0) {
+        PyErr_SetString(PyExc_TypeError, "globally_broadcast_bytes requires a bytes object on rank 0.");
+        return NULL;
     }
-    MPI_Bcast(dst, size, MPI_BYTE, 0, comm);
+    if (size == 0) {
+        return PyBytes_FromStringAndSize("", 0);
+    }
+
+    char *dst = (char *)malloc((size_t)size);
+    int alloc_ok = (dst != NULL) ? 1 : 0;
+    int all_ok = 0;
+    MPI_Allreduce(&alloc_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!all_ok) {
+        free(dst);
+        return PyErr_NoMemory();
+    }
+    if(rank == 0) {
+        const char *src = PyBytes_AsString(pybytes);
+        memcpy(dst, src, (size_t)size);
+    }
+    size_t usize = (size_t)size;
+    if (usize <= (size_t)INT_MAX) {
+        MPI_Bcast(dst, (int)usize, MPI_BYTE, 0, comm);
+    } else {
+        for (size_t off = 0; off < usize; off += GPAW_MPI_MAX_CHUNK) {
+            int chunk = (int)std::min(GPAW_MPI_MAX_CHUNK, usize - off);
+            MPI_Bcast(dst + off, chunk, MPI_BYTE, 0, comm);
+        }
+    }
 
     PyObject *value = PyBytes_FromStringAndSize(dst, size);
     free(dst);

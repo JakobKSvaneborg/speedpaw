@@ -25,6 +25,8 @@ typedef struct
 #endif
 } OperatorObject;
 
+extern PyTypeObject OperatorType;
+
 #ifdef GPAW_GPU
 void operator_init_gpu(OperatorObject *self);
 void operator_dealloc_gpu(int force);

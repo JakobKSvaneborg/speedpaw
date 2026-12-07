@@ -1,12 +1,278 @@
 from __future__ import annotations
 
 from functools import cached_property
+import numbers
 
 import numpy as np
 
+from gpaw.gpu import as_np
 from gpaw.old.projections import Projections, serial_comm
 from gpaw.response import ResponseContext, ResponseGroundStateAdapter, timer
 from gpaw.response.pw_parallelization import Blocks1D
+
+_STREAM_PSIT_THRESHOLD_BYTES = 64 * 1024**2
+
+
+class _StreamingPsiTHG:
+    """Lazy 2D view over IrreducibleKPoint.psit_hG for serial GS extraction.
+
+    Streams only requested band slices from ``gs.kpt_u[myu].psit_nG`` on
+    demand (using contiguous slice reads where possible) instead of Eagerly
+    allocating and reading all ``(nh, nG)`` plane-wave coefficients upfront.
+    """
+
+    def __init__(self, gs: ResponseGroundStateAdapter,
+                 myu_eu, myn_eurn, h_eurn, nh: int, nG: int, dtype):
+        self._gs = gs
+        self._nh = int(nh)
+        self._nG = int(nG)
+        self.shape = (self._nh, self._nG)
+        self.ndim = 2
+        self.size = self._nh * self._nG
+        self.dtype = np.dtype(dtype)
+        self._segments = []
+        for myu, myn_rn, h_rn in zip(myu_eu, myn_eurn, h_eurn):
+            if len(h_rn) > 0:
+                self._segments.append(
+                    (int(h_rn[0]), int(h_rn[-1]) + 1, int(myu),
+                     np.asarray(myn_rn, dtype=int)))
+
+    def __len__(self) -> int:
+        return self._nh
+
+    def _read_rows(self, h_idx: np.ndarray) -> np.ndarray:
+        out = np.empty((len(h_idx), self._nG), dtype=self.dtype)
+        if len(h_idx) == 0 or self._nG == 0:
+            return out
+        for h_start, h_stop, myu, myn_rn in self._segments:
+            pos = np.flatnonzero((h_idx >= h_start) & (h_idx < h_stop))
+            if len(pos) == 0:
+                continue
+            psit_nG = self._gs.kpt_u[myu].psit_nG
+            myn = myn_rn[h_idx[pos] - h_start]
+            if len(myn) == 1:
+                out[pos[0]] = as_np(psit_nG[int(myn[0])])
+                continue
+            order = (None if np.all(np.diff(myn) >= 0)
+                     else np.argsort(myn, kind='mergesort'))
+            myn_sorted = myn if order is None else myn[order]
+            pos_sorted = pos if order is None else pos[order]
+            breaks = np.flatnonzero(np.diff(myn_sorted) != 1) + 1
+            starts = np.concatenate(([0], breaks))
+            stops = np.concatenate((breaks, [len(myn_sorted)]))
+            for r0, r1 in zip(starts, stops):
+                b0 = int(myn_sorted[r0])
+                b1 = int(myn_sorted[r1 - 1]) + 1
+                if r1 - r0 == b1 - b0:
+                    out[pos_sorted[r0:r1]] = as_np(psit_nG[b0:b1])
+                else:
+                    # Deduplicated / repeated band indices within a run
+                    block = as_np(psit_nG[b0:b1])
+                    out[pos_sorted[r0:r1]] = block[myn_sorted[r0:r1] - b0]
+        return out
+
+    def _parse_axis_index(self, idx, axis_len: int):
+        """Parse an array/bool/list selector for a single axis."""
+        if isinstance(idx, (bool, np.bool_)):
+            return 'bool0d', bool(idx)
+        if isinstance(idx, (list, tuple)) and len(idx) == 0:
+            arr = np.empty(0, dtype=int)
+        else:
+            arr = np.asarray(idx)
+        if arr.dtype == bool:
+            if arr.ndim == 0:
+                return 'bool0d', bool(arr)
+            if arr.ndim == 1:
+                if len(arr) != axis_len:
+                    raise IndexError(
+                        'boolean index did not match indexed array along '
+                        f'axis 0; size of axis is {axis_len} but size of '
+                        f'corresponding boolean axis is {arr.shape}')
+                return 'fancy', (np.flatnonzero(arr), None, True)
+            return 'bool_nd', arr
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise IndexError(
+                'arrays used as indices must be of integer (or boolean) type')
+        if arr.ndim == 0:
+            return 'scalar', int(arr)
+        orig_shape = arr.shape
+        flat = arr.astype(int, copy=False).ravel()
+        flat = np.where(flat < 0, flat + axis_len, flat)
+        if np.any((flat < 0) | (flat >= axis_len)):
+            raise IndexError(
+                f'index out of bounds for axis with size {axis_len}')
+        return 'fancy', (flat, orig_shape, False)
+
+    def __getitem__(self, item):
+        if isinstance(item, tuple):
+            if len(item) == 0:
+                return np.asarray(self)
+            for x in item:
+                if x is None or x is Ellipsis or isinstance(x, slice):
+                    continue
+                if isinstance(x, (bool, np.bool_)):
+                    return np.asarray(self)[item]
+                arr = np.asarray(x)
+                if arr.dtype == bool and arr.ndim != 1:
+                    return np.asarray(self)[item]
+            # Expand Ellipsis at most once
+            n_ell = sum(1 for x in item if x is Ellipsis)
+            if n_ell > 1:
+                raise IndexError(
+                    "an index can only have a single ellipsis ('...')")
+            n_axes = sum(
+                1 for x in item if x is not None and x is not Ellipsis)
+            if n_axes > 2:
+                raise IndexError(
+                    'too many indices for array: array is 2-dimensional, '
+                    f'but {n_axes} were indexed')
+            expanded = []
+            for x in item:
+                if x is Ellipsis:
+                    expanded.extend([slice(None)] * (2 - n_axes))
+                else:
+                    expanded.append(x)
+            while sum(1 for x in expanded if x is not None) < 2:
+                expanded.append(slice(None))
+
+            axis_pos = [i for i, x in enumerate(expanded) if x is not None]
+            row_item = expanded[axis_pos[0]]
+            col_item = expanded[axis_pos[1]]
+
+            has_none = len(expanded) > 2
+            row_is_scalar = (
+                isinstance(row_item, numbers.Integral)
+                and not isinstance(row_item, (bool, np.bool_)))
+            if row_is_scalar or isinstance(row_item, slice):
+                rows = self[row_item]
+                if not has_none:
+                    if row_is_scalar:
+                        return rows[col_item]
+                    return rows[(slice(None), col_item)]
+                if row_is_scalar:
+                    sub_idx = tuple(
+                        x for i, x in enumerate(expanded) if i != axis_pos[0])
+                else:
+                    sub_idx = tuple(
+                        slice(None) if i == axis_pos[0] else x
+                        for i, x in enumerate(expanded))
+                return rows[sub_idx]
+
+            kind_r, parsed_r = self._parse_axis_index(row_item, self._nh)
+            if kind_r == 'scalar':
+                rows = self[parsed_r]
+                if not has_none:
+                    return rows[col_item]
+                sub_idx = tuple(
+                    x for i, x in enumerate(expanded) if i != axis_pos[0])
+                return rows[sub_idx]
+            if kind_r in ('bool0d', 'bool_nd'):
+                return np.asarray(self)[tuple(expanded)]
+
+            flat_r, r_shape, r_was_bool = parsed_r
+            col_is_simple = (
+                isinstance(col_item, slice)
+                or (isinstance(col_item, numbers.Integral)
+                    and not isinstance(col_item, (bool, np.bool_))))
+            if col_is_simple:
+                rows_2d = self._read_rows(flat_r)
+                if r_shape is not None:
+                    rows = rows_2d.reshape((*r_shape, self._nG))
+                else:
+                    rows = rows_2d
+                if not has_none and r_shape is None:
+                    return rows[(slice(None), col_item)]
+                if not has_none:
+                    return rows[(..., col_item)]
+                if r_shape is not None and len(r_shape) > 1:
+                    # Preserve multi-dim fancy row dims in expanded tuple
+                    sub_list = []
+                    for i, x in enumerate(expanded):
+                        if i == axis_pos[0]:
+                            sub_list.extend([slice(None)] * len(r_shape))
+                        else:
+                            sub_list.append(x)
+                    return rows[tuple(sub_list)]
+                sub_idx = tuple(
+                    slice(None) if i == axis_pos[0] else x
+                    for i, x in enumerate(expanded))
+                return rows[sub_idx]
+
+            # Both row and col are array/bool selectors
+            kind_c, parsed_c = self._parse_axis_index(col_item, self._nG)
+            if kind_c == 'scalar':
+                rows_2d = self._read_rows(flat_r)
+                rows = (rows_2d if r_shape is None
+                        else rows_2d.reshape((*r_shape, self._nG)))
+                if not has_none:
+                    return rows[..., parsed_c]
+                return np.asarray(self)[tuple(expanded)]
+            if kind_c in ('bool0d', 'bool_nd'):
+                return np.asarray(self)[tuple(expanded)]
+            if has_none:
+                return np.asarray(self)[tuple(expanded)]
+            flat_c, c_shape, _ = parsed_c
+            rows_2d = self._read_rows(flat_r)
+            r_eff_shape = (len(flat_r),) if r_shape is None else r_shape
+            c_eff_shape = (len(flat_c),) if c_shape is None else c_shape
+            r_grid = np.arange(len(flat_r)).reshape(r_eff_shape)
+            c_grid = flat_c.reshape(c_eff_shape)
+            r_bcast, c_bcast = np.broadcast_arrays(r_grid, c_grid)
+            return rows_2d[r_bcast, c_bcast]
+
+        if item is Ellipsis:
+            return np.asarray(self)
+        if item is None:
+            return np.asarray(self)[None]
+        if isinstance(item, (bool, np.bool_)):
+            if not item:
+                return np.empty((0, self._nh, self._nG), dtype=self.dtype)
+            return np.asarray(self)[None]
+        if isinstance(item, numbers.Integral):
+            h = int(item)
+            if h < 0:
+                h += self._nh
+            if h < 0 or h >= self._nh:
+                raise IndexError(
+                    f'index {item} out of bounds for axis 0 with size '
+                    f'{self._nh}')
+            for h_start, h_stop, myu, myn_rn in self._segments:
+                if h_start <= h < h_stop:
+                    return np.asarray(
+                        as_np(self._gs.kpt_u[myu].psit_nG[
+                            int(myn_rn[h - h_start])]),
+                        dtype=self.dtype)
+            raise IndexError(item)
+        if isinstance(item, slice):
+            start, stop, step = item.indices(self._nh)
+            h_idx = np.arange(start, stop, step, dtype=int)
+            return self._read_rows(h_idx)
+
+        kind, parsed = self._parse_axis_index(item, self._nh)
+        if kind == 'bool0d':
+            if not parsed:
+                return np.empty((0, self._nh, self._nG), dtype=self.dtype)
+            return np.asarray(self)[None]
+        if kind == 'bool_nd':
+            if parsed.shape != self.shape:
+                raise IndexError(
+                    'boolean index did not match indexed array along '
+                    f'axis 0; size of axis is {self._nh} but size of '
+                    f'corresponding boolean axis is {parsed.shape}')
+            return np.asarray(self)[parsed]
+        if kind == 'scalar':
+            return self[parsed]
+        flat_idx, orig_shape, _ = parsed
+        rows = self._read_rows(flat_idx)
+        if orig_shape is not None:
+            return rows.reshape((*orig_shape, self._nG))
+        return rows
+
+    def __array__(self, dtype=None, copy=None):
+        arr = self._read_rows(np.arange(self._nh, dtype=int))
+        if dtype is not None:
+            return np.asarray(arr, dtype=dtype)
+        return arr
 
 
 class IrreducibleKPoint:
@@ -133,6 +399,7 @@ class KohnShamKPointPairExtractor:
         # Prepare to redistribute kptdata
         self.rrequests = []
         self.srequests = []
+        self.lazy_psit = False
 
     @timer('Get Kohn-Sham pairs')
     def get_kpoint_pairs(self, k1_pc, k2_pc,
@@ -239,6 +506,7 @@ class KohnShamKPointPairExtractor:
         with self.context.timer('Waiting to complete mpi.send'):
             while self.srequests:
                 self.context.comm.wait(self.srequests.pop(0))
+        del eps_r2rh, f_r2rh, P_r2rhI, psit_r2rhG
 
         return data
 
@@ -318,9 +586,7 @@ class KohnShamKPointPairExtractor:
                             thisr2_et = r2_et == r2
                             # What ns are the process sending?
                             n_reh = np.unique(n_et[thisr2_et])
-                            eh_reh = []
-                            for n in n_reh:
-                                eh_reh.append(np.where(n_eh == n)[0][0])
+                            eh_reh = np.searchsorted(n_eh, n_reh).tolist()
                             # How to send it
                             eh_r2reh[r2] = eh_reh
                             nreh = len(eh_reh)
@@ -348,16 +614,19 @@ class KohnShamKPointPairExtractor:
                             thisr1_rt = r1_rt == r1
                             # What ns are the process getting?
                             n_reh = np.unique(n_rt[thisr1_rt])
-                            # Where to put them
-                            for n in n_reh:
-                                h = h_rn[np.where(n_rn == n)[0][0]]
-                                h_r1rh[r1].append(h)
+                            h_idx = h_rn[np.searchsorted(n_rn, n_reh)]
+                            h_r1rh[r1].extend(h_idx.tolist())
 
-                                # h to t mapping
-                                thisn_myt = n_myt == n
-                                thish_myt = np.logical_and(thisn_myt,
-                                                           thiss_myt)
-                                h_myt[thish_myt] = h
+                        # Vectorized h to t mapping for this spin
+                        if np.any(thiss_myt):
+                            n_sub = n_myt[thiss_myt]
+                            pos = np.searchsorted(n_rn, n_sub)
+                            valid = (pos < nrn) & (
+                                n_rn[np.minimum(pos, max(0, nrn - 1))]
+                                == n_sub)
+                            if np.any(valid):
+                                sub_idx = np.flatnonzero(thiss_myt)[valid]
+                                h_myt[sub_idx] = h_rn[pos[valid]]
 
         return (*mykpt, myu_eu, myn_eueh, ik_r2, nrh_r2,
                 eh_eur2reh, rh_eur2reh, h_r1rh, h_myt)
@@ -457,7 +726,14 @@ class KohnShamKPointPairExtractor:
 
         # Get projections
         assert kpt.projections.atom_partition.comm.size == 1
-        P_ehI = kpt.projections.array[myn_eh]
+        if (isinstance(myn_eh, (list, tuple, np.ndarray))
+                and len(myn_eh) > 0
+                and myn_eh[-1] - myn_eh[0] + 1 == len(myn_eh)
+                and (len(myn_eh) == 1 or np.all(np.diff(myn_eh) == 1))):
+            P_ehI = as_np(
+                kpt.projections.array[int(myn_eh[0]):int(myn_eh[-1]) + 1])
+        else:
+            P_ehI = as_np(kpt.projections.array[myn_eh])
 
         return eps_eh, f_eh, P_ehI
 
@@ -471,7 +747,7 @@ class KohnShamKPointPairExtractor:
         for eh_reh, rh_reh, psit_rhG in zip(eh_r2reh, rh_r2reh, psit_r2rhG):
             if eh_reh:
                 for eh, rh in zip(eh_reh, rh_reh):
-                    psit_rhG[rh] = kpt.psit_nG[myn_eh[eh]]
+                    psit_rhG[rh] = as_np(kpt.psit_nG[myn_eh[eh]])
 
     @timer('Distributing kptdata')
     def distribute_extracted_data(self, eps_r1rh, f_r1rh, P_r1rhI, psit_r1rhG,
@@ -579,19 +855,46 @@ class KohnShamKPointPairExtractor:
         eps_h = np.empty(nh)
         f_h = np.empty(nh)
         Ph = self.new_projections(nh)
-        psit_hG = self.new_wfs(nh, self.gs.pd.ng_q[ik])
+        assert self.gs.dtype == self.gs.kpt_u[0].psit.array.dtype
+        itemsize = np.dtype(self.gs.dtype).itemsize
+        nG = self.gs.pd.ng_q[ik]
+        stream_wfs = (self.lazy_psit
+                      or (nh * nG * itemsize > _STREAM_PSIT_THRESHOLD_BYTES))
+        if stream_wfs:
+            psit_hG = _StreamingPsiTHG(
+                self.gs, myu_eu, myn_eurn, h_eurn, nh, nG, self.gs.dtype)
+        else:
+            psit_hG = self.new_wfs(nh, nG)
 
         # Extract data from the ground state
         for myu, myn_rn, h_rn in zip(myu_eu, myn_eurn, h_eurn):
             kpt = self.gs.kpt_u[myu]
+            contiguous = (len(myn_rn) > 0
+                          and myn_rn[-1] - myn_rn[0] + 1 == len(myn_rn)
+                          and (len(myn_rn) == 1
+                               or np.all(np.diff(myn_rn) == 1)))
+            band_slice = (slice(int(myn_rn[0]), int(myn_rn[-1]) + 1)
+                          if contiguous else None)
             with self.context.timer('Extracting eps, f and P_I from wfs'):
                 eps_h[h_rn] = kpt.eps_n[myn_rn]
                 f_h[h_rn] = kpt.f_n[myn_rn] / kpt.weight
-                Ph.array[h_rn] = kpt.projections.array[myn_rn]
-
-            with self.context.timer('Extracting wave function from wfs'):
-                for myn, h in zip(myn_rn, h_rn):
-                    psit_hG[h] = kpt.psit_nG[myn]
+                if band_slice is not None:
+                    Ph.array[h_rn] = as_np(kpt.projections.array[band_slice])
+                else:
+                    Ph.array[h_rn] = as_np(kpt.projections.array[myn_rn])
+            if not stream_wfs and len(myn_rn) > 0:
+                with self.context.timer('Extracting wave function from wfs'):
+                    psit_nG = kpt.psit_nG
+                    if band_slice is not None:
+                        psit_hG[h_rn] = as_np(psit_nG[band_slice])
+                    else:
+                        breaks = np.flatnonzero(np.diff(myn_rn) != 1) + 1
+                        starts = np.concatenate(([0], breaks))
+                        stops = np.concatenate((breaks, [len(myn_rn)]))
+                        for r0, r1 in zip(starts, stops):
+                            b0 = int(myn_rn[r0])
+                            b1 = int(myn_rn[r1 - 1]) + 1
+                            psit_hG[h_rn[r0:r1]] = as_np(psit_nG[b0:b1])
 
         return K, ik, eps_h, f_h, Ph, psit_hG, h_myt
 
@@ -617,14 +920,12 @@ class KohnShamKPointPairExtractor:
             # Find unique composite h = (n, u) indeces
             n_rn = np.unique(n_ct)
             nrn = len(n_rn)
-            h_eurn.append(np.arange(nrn) + nh)
+            h_rn = np.arange(nrn) + nh
+            h_eurn.append(h_rn)
             nh += nrn
 
-            # Find mapping between h and the transition index
-            for n, h in zip(n_rn, h_eurn[-1]):
-                thisn_myt = n_myt == n
-                thish_myt = np.logical_and(thisn_myt, thiss_myt)
-                h_myt[thish_myt] = h
+            # Vectorized mapping between h and the transition index
+            h_myt[thiss_myt] = h_rn[np.searchsorted(n_rn, n_ct)]
 
             # Find out where data is
             u = ik * self.gs.nspins + s

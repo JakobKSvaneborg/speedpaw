@@ -39,4 +39,8 @@ static inline void* gpaw_malloc(size_t n)
 #define DOUBLEP(a) ((double*)PyArray_DATA(a))
 #define COMPLEXP(a) ((double_complex*)PyArray_DATA(a))
 
+#ifdef Py_PYTHON_H
+bool bind_paw_xc_extras(PyObject* m);
+#endif
+
 #endif //H_EXTENSIONS

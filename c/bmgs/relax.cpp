@@ -19,9 +19,6 @@ void bmgs_relax(const int relax_method, const bmgsstencil* s,
        a contains the temporary array holding also the boundary values. */
     for (int i0 = 0; i0 < s->n[0]; i0++) {
       for (int i1 = 0; i1 < s->n[1]; i1++) {
-#ifdef _OPENMP
-#pragma omp simd
-#endif
         for (int i2 = 0; i2 < s->n[2]; i2++) {
           int i = i2 + i1 * s->n[2] + i0 * s->n[1] * s->n[2];
           int j = i2

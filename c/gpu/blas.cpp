@@ -122,6 +122,78 @@ PyObject* mmm_gpu(PyObject *self, PyObject *args)
 }
 
 
+PyObject* trmm_gpu(PyObject *self, PyObject *args)
+{
+    int m, n, lda, ldb, ldc, bytes;
+    int side_c = 'R', uplo_c = 'U', transa_c = 'N', diag_c = 'N';
+    void *a_gpu, *b_gpu, *c_gpu;
+    PyObject *stream_obj = Py_None;
+
+    if (!PyArg_ParseTuple(args, "iinininiCCCCi|O",
+                          &m, &n, &a_gpu, &lda, &b_gpu, &ldb,
+                          &c_gpu, &ldc, &side_c, &uplo_c,
+                          &transa_c, &diag_c, &bytes, &stream_obj))
+        return NULL;
+
+    if (m <= 0 || n <= 0)
+        Py_RETURN_NONE;
+
+    gpublasSideMode_t side = (side_c == 'L' || side_c == 'l')
+        ? GPUBLAS_SIDE_LEFT : GPUBLAS_SIDE_RIGHT;
+    gpublasFillMode_t uplo = (uplo_c == 'L' || uplo_c == 'l')
+        ? GPUBLAS_FILL_MODE_LOWER : GPUBLAS_FILL_MODE_UPPER;
+    gpublasOperation_t transa = gpublas_operation(transa_c);
+    gpublasDiagType_t diag = (diag_c == 'U' || diag_c == 'u')
+        ? GPUBLAS_DIAG_UNIT : GPUBLAS_DIAG_NON_UNIT;
+
+    gpuStream_t stream = 0;
+    bool has_stream = (stream_obj != NULL && stream_obj != Py_None);
+    if (has_stream) {
+        stream = (gpuStream_t) PyLong_AsVoidPtr(stream_obj);
+        if (PyErr_Occurred())
+            return NULL;
+    }
+
+    gpuStream_t orig_stream = 0;
+    if (has_stream) {
+        gpublasSafeCall(gpublasGetStream(_gpaw_gpublas_handle, &orig_stream));
+        if (orig_stream != stream)
+            gpublasSafeCall(gpublasSetStream(_gpaw_gpublas_handle, stream));
+    }
+
+    gpublasPointerMode_t orig_mode = GPUBLAS_POINTER_MODE_HOST;
+    gpublasSafeCall(gpublasGetPointerMode(_gpaw_gpublas_handle, &orig_mode));
+    if (orig_mode != GPUBLAS_POINTER_MODE_HOST)
+        gpublasSafeCall(
+            gpublasSetPointerMode(_gpaw_gpublas_handle,
+                                  GPUBLAS_POINTER_MODE_HOST));
+
+    if (bytes == NPY_SIZEOF_DOUBLE) {
+        double alpha = 1.0;
+        gpublasSafeCall(gpublasDtrmm(
+            _gpaw_gpublas_handle, side, uplo, transa, diag, m, n, &alpha,
+            (const double*) a_gpu, lda, (const double*) b_gpu, ldb,
+            (double*) c_gpu, ldc));
+    } else {
+        gpublasDoubleComplex alpha = {1.0, 0.0};
+        gpublasSafeCall(gpublasZtrmm(
+            _gpaw_gpublas_handle, side, uplo, transa, diag, m, n, &alpha,
+            (const gpublasDoubleComplex*) a_gpu, lda,
+            (const gpublasDoubleComplex*) b_gpu, ldb,
+            (gpublasDoubleComplex*) c_gpu, ldc));
+    }
+
+    if (orig_mode != GPUBLAS_POINTER_MODE_HOST)
+        gpublasSafeCall(gpublasSetPointerMode(_gpaw_gpublas_handle, orig_mode));
+    if (has_stream && orig_stream != stream)
+        gpublasSafeCall(gpublasSetStream(_gpaw_gpublas_handle, orig_stream));
+
+    if (PyErr_Occurred())
+        return NULL;
+    Py_RETURN_NONE;
+}
+
+
 static void _gemm_gpu(gpublasOperation_t transa_c,
                       int m, int n, int k,
                       Py_complex alpha, void *a_gpu, int lda,

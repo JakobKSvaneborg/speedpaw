@@ -164,22 +164,25 @@ def add_gradient_correction(grad_v, gradn_svg, sigma_xg, dedsigma_xg, v_sg):
     sigma_xg after calling this function.
     """
     if not isinstance(gradn_svg, np.ndarray):
-        tmp_r = np.empty(gradn_svg.shape[2:5])
-        grad_v = [GPUGrad(grad, tmp_r) for grad in grad_v]
+        grad_xp = getattr(getattr(grad_v[0], '__self__', None), 'xp', np)
+        if grad_xp is np:
+            tmp_r = np.empty(gradn_svg.shape[2:5])
+            grad_v = [GPUGrad(grad, tmp_r) for grad in grad_v]
     nspins = len(v_sg)
     # vv_g is a calculation buffer.  Its contents will be corrupted.
     vv_g = sigma_xg[0]
     for v in range(3):
-        for s in range(nspins):
-            grad_v[v](dedsigma_xg[2 * s] * gradn_svg[s, v], vv_g)
+        if nspins == 1:
+            grad_v[v](dedsigma_xg[0] * gradn_svg[0, v], vv_g)
             vv_g *= 2.0
-            v_sg[s] -= vv_g
-            # axpy(-2.0, vv_g, v_sg[s])
-            if nspins == 2:
-                grad_v[v](dedsigma_xg[1] * gradn_svg[s, v], vv_g)
-                v_sg[1 - s] -= vv_g
-                # axpy(-1.0, vv_g, v_sg[1 - s])
-                # TODO: can the number of gradient evaluations be reduced?
+            v_sg[0] -= vv_g
+        else:
+            grad_v[v](2.0 * dedsigma_xg[0] * gradn_svg[0, v] +
+                      dedsigma_xg[1] * gradn_svg[1, v], vv_g)
+            v_sg[0] -= vv_g
+            grad_v[v](2.0 * dedsigma_xg[2] * gradn_svg[1, v] +
+                      dedsigma_xg[1] * gradn_svg[0, v], vv_g)
+            v_sg[1] -= vv_g
 
 
 class GPUGrad:
@@ -202,7 +205,6 @@ def gga_vars(gd, grad_v, n_sg):
 
 
 def get_gradient_ops(gd, nn, xp):
-    xp = np  # xp=cp currently broken:
     return [Gradient(gd, v, n=nn, xp=xp).apply for v in range(3)]
 
 

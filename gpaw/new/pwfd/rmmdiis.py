@@ -4,11 +4,72 @@ from functools import partial
 
 import numpy as np
 
+from gpaw.core.plane_waves import PWArray
 from gpaw.gpu import as_np
-from gpaw.new import zips as zip
 from gpaw.new.fd.hamiltonian import FDHamiltonian
 from gpaw.new.pwfd.eigensolver import PWFDEigensolver, calculate_residuals
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
+from gpaw.utilities import as_real_dtype
+
+
+def _batch_real_inner_products(pairs, xp):
+    """Compute Re(<A_b | B_b>) for a list of (A_nX, B_nX) pairs in one
+    fused FP64 domain-communicator reduction (zero GPU scalar syncs)."""
+    n_pairs = len(pairs)
+    first = pairs[0][0]
+    B = first.data.shape[0]
+    domain_comm = first.desc.comm
+    res = xp.empty((n_pairs, B), dtype=np.float64)
+    if B == 0:
+        if domain_comm.size > 1:
+            domain_comm.sum(res)
+        return res
+
+    is_pw = isinstance(first, PWArray)
+    is_pw_real = is_pw and (first.desc.dtype == first.real_dtype)
+    dv = float(first.dv)
+
+    for idx, (A_nX, B_nX) in enumerate(pairs):
+        a = A_nX.data.reshape((B, -1))
+        b = B_nX.data.reshape((B, -1))
+        ncols = a.shape[1]
+        if ncols == 0:
+            res[idx] = 0.0
+            continue
+        if np.issubdtype(a.dtype, np.complexfloating):
+            rdt = as_real_dtype(a.dtype)
+            if a.flags.c_contiguous and b.flags.c_contiguous:
+                a_r = a.view(rdt)
+                b_r = b.view(rdt)
+                if rdt == np.float64:
+                    dot = xp.einsum('ng,ng->n', a_r, b_r)
+                else:
+                    dot = xp.einsum('ng,ng->n',
+                                    a_r.astype(np.float64),
+                                    b_r.astype(np.float64))
+            else:
+                dot = (a.real.astype(np.float64) *
+                       b.real.astype(np.float64) +
+                       a.imag.astype(np.float64) *
+                       b.imag.astype(np.float64)).sum(axis=1)
+        else:
+            if a.dtype == np.float64 and b.dtype == np.float64:
+                dot = xp.einsum('ng,ng->n', a, b)
+            else:
+                dot = xp.einsum('ng,ng->n',
+                                a.astype(np.float64),
+                                b.astype(np.float64))
+
+        if is_pw_real:
+            dot = dot * 2.0
+            if domain_comm.rank == 0:
+                dot -= (a[:, 0].real.astype(np.float64) *
+                        b[:, 0].real.astype(np.float64))
+        res[idx] = dot * dv
+
+    if domain_comm.size > 1:
+        domain_comm.sum(res)
+    return res
 
 
 class RMMDIIS(PWFDEigensolver):
@@ -83,10 +144,12 @@ class RMMDIIS(PWFDEigensolver):
         P1_ani = P_ani.layout.empty(blocksize)
         P2_ani = P_ani.layout.empty(blocksize)
 
+        linear_ht = self._is_linear_ht(Ht)
         for iteration in range(self.niter):
             wfs.subspace_diagonalize(Ht, dH,
                                      psit2_nX=residual_nX,
-                                     data_buffer=self.data_buffers[0, 0])
+                                     data_buffer=self.data_buffers[0, 0],
+                                     linear_ht=linear_ht)
             calculate_residuals(wfs.psit_nX, residual_nX, wfs.pt_aiX,
                                 wfs.P_ani, wfs.myeig_n,
                                 dH, dS_aii, work1_ani, work2_ani)
@@ -149,9 +212,10 @@ class RMMDIIS(PWFDEigensolver):
         pt_aiX.integrate(PR_nX, out=P_ani)  # XXX: This is expensive
         calculate_residuals(PR_nX, dR_nX, pt_aiX, P_ani, eig_n,
                             dH, dS_aii, P1_ani, P2_ani)
-        a_n = psit_nX.xp.asarray(
-            [-d_X.integrate(r_X).real for d_X, r_X in zip(dR_nX, R_nX)])
-        b_n = dR_nX.norm2()
+        dots_2n = _batch_real_inner_products(
+            [(dR_nX, R_nX), (dR_nX, dR_nX)], xp)
+        a_n = -dots_2n[0]
+        b_n = dots_2n[1]
         shape = (len(a_n),) + (1,) * (psit_nX.data.ndim - 1)
         lambda_n = (a_n / b_n).reshape(shape)
 
@@ -175,10 +239,14 @@ class RMMDIIS(PWFDEigensolver):
             b_nm = -xp.ones((blocksize, self.diis_steps + 2),
                             dtype=float)
 
-            for m1, R1_nX in enumerate(R_mnX):
-                for m2, R2_nX in enumerate(R_mnX):
-                    for b in range(blocksize):
-                        A_nmm[b, m1, m2] = R1_nX[b].integrate(R2_nX[b]).real
+            g0 = _batch_real_inner_products(
+                [(R_mnX[0], R_mnX[0]),
+                 (R_mnX[0], R_mnX[1]),
+                 (R_mnX[1], R_mnX[1])], xp)
+            A_nmm[:, 0, 0] = g0[0]
+            A_nmm[:, 0, 1] = g0[1]
+            A_nmm[:, 1, 0] = g0[1]
+            A_nmm[:, 1, 1] = g0[2]
 
             for i in range(1, self.diis_steps + 1):
                 # We are already on step 2
@@ -195,12 +263,12 @@ class RMMDIIS(PWFDEigensolver):
                 if i > 1:
                     # Avoid DIIS on the first step, since the matrix
                     # is singular.
+                    gi = _batch_real_inner_products(
+                        [(R_mnX[m], R_mnX[i]) for m in range(i + 1)], xp)
                     for m in range(i + 1):
-                        for b in range(blocksize):
-                            A_nmm[b, m, i] = \
-                                R_mnX[m][b].integrate(R_mnX[i][b]).real
-                            if m != i:
-                                A_nmm[b, i, m] = A_nmm[b, m, i]
+                        A_nmm[:, m, i] = gi[m]
+                        if m != i:
+                            A_nmm[:, i, m] = gi[m]
 
                     A_nmm[:, i + 1, i + 1] = 0
                     b_nm[:, :i + 1] = 0

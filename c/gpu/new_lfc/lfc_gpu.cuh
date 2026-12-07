@@ -86,11 +86,13 @@ struct BlockDataGpu
 
 struct PhiDataGpu
 {
-    GpuVec3<double>* GPAW_RESTRICT position_iv;
-    uint8_t* GPAW_RESTRICT l_i;
-    int64_t* GPAW_RESTRICT first_mu_i;
-    int64_t* GPAW_RESTRICT spline_idx_i;
-    int64_t num_phi;
+    GpuVec3<double>* GPAW_RESTRICT position_iv = nullptr;
+    uint8_t* GPAW_RESTRICT l_i = nullptr;
+    int64_t* GPAW_RESTRICT first_mu_i = nullptr;
+    int64_t* GPAW_RESTRICT spline_idx_i = nullptr;
+    double* GPAW_RESTRICT rcut_sq_i = nullptr;
+    int64_t num_phi = 0;
+    int64_t max_mu = 0;
 };
 
 struct GridInfoGpu
@@ -129,7 +131,69 @@ public:
     *  mu_start, mu_end: row distribution range — only rows [mu_start, mu_end) are written
     */
     void calculate_potential_matrix(const gpaw::PyDeviceArray& vt_G, gpaw::PyDeviceArray& out_V_MN,
-                                    int64_t mu_start, int64_t mu_end) const;
+                                    int64_t mu_start, int64_t mu_end,
+                                    std::uintptr_t stream = 0) const;
+
+    /* Displaced Bloch potential matrices on device:
+    *  vt_G: 3D real potential, out_V_xMN: 3D (n_x, Mloc, Mmax),
+    *  x_i: 1D int32 displacement index per phi, x_map: 1D int32 (empty => identity).
+    */
+    void calculate_potential_matrices(const gpaw::PyDeviceArray& vt_G,
+                                      gpaw::PyDeviceArray& out_V_xMN,
+                                      const gpaw::PyDeviceArray& x_i,
+                                      const gpaw::PyDeviceArray& x_map,
+                                      int64_t mu_start,
+                                      int64_t mu_end,
+                                      std::uintptr_t stream = 0) const;
+
+    /* Displaced Bloch density construction on device (3D single or 4D multi-component):
+    *  nt_cG: 3D (nx, ny, nz) or 4D (ncomp, nx, ny, nz),
+    *  rho_cxMM: 3D (n_x, Mloc, Mmax) or 4D (ncomp, n_x, Mloc, Mmax),
+    *  x_i: 1D int32 displacement index per phi, x_map: 1D int32 (empty => identity).
+    */
+    void construct_density_x(gpaw::PyDeviceArray& nt_cG,
+                             const gpaw::PyDeviceArray& rho_cxMM,
+                             const gpaw::PyDeviceArray& x_i,
+                             const gpaw::PyDeviceArray& x_map,
+                             int64_t mu_start,
+                             int64_t mu_end,
+                             std::uintptr_t stream = 0) const;
+
+    /* Real-Gamma local-potential force contribution on device:
+    *  vt_G: 3D real potential, rhoT_MM: 2D (Mloc, Mmax),
+    *  out_F_vM: 2D (3, Mloc) accumulated in-place.
+    */
+    void calculate_force_contribution(const gpaw::PyDeviceArray& vt_G,
+                                      const gpaw::PyDeviceArray& rhoT_MM,
+                                      gpaw::PyDeviceArray& out_F_vM,
+                                      int64_t mu_start,
+                                      int64_t mu_end,
+                                      std::uintptr_t stream = 0) const;
+
+    /* Displaced Bloch local-potential force contribution on device
+    *  (3D single-component or 4D multi-component):
+    *  vt_cG: 3D (nx, ny, nz) or 4D (ncomp, nx, ny, nz),
+    *  rho_pos_cxMM, rho_neg_cxMM: 3D (n_x, Mloc, Mmax) or 4D (ncomp, n_x, Mloc, Mmax),
+    *  out_F_vM: 2D (3, Mloc) accumulated in-place.
+    */
+    void calculate_force_contribution_x(const gpaw::PyDeviceArray& vt_cG,
+                                        const gpaw::PyDeviceArray& rho_pos_cxMM,
+                                        const gpaw::PyDeviceArray& rho_neg_cxMM,
+                                        gpaw::PyDeviceArray& out_F_vM,
+                                        const gpaw::PyDeviceArray& x_i,
+                                        const gpaw::PyDeviceArray& x_map,
+                                        int64_t mu_start,
+                                        int64_t mu_end,
+                                        std::uintptr_t stream = 0) const;
+
+    /* LCAO-to-grid deployment on device (real or complex):
+    *  C_nM: 2D (nbands, Mmax), psit_nG: 4D (nbands, nx, ny, nz) accumulated in-place,
+    *  conjphase_i: optional 1D complex (num_phi,) device array (nullptr if none).
+    */
+    void lcao_to_grid(const gpaw::PyDeviceArray& C_nM,
+                      gpaw::PyDeviceArray& psit_nG,
+                      const gpaw::PyDeviceArray* conjphase_i = nullptr,
+                      std::uintptr_t stream = 0) const;
 
 
     // FIXME the _impl function need access to these but ideally these would be kept private.

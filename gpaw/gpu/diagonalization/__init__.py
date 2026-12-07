@@ -15,28 +15,36 @@ if TYPE_CHECKING:
     from gpaw.core.matrix import Matrix
 
 
+_NVIDIA_GPU_EIGH_MIN_M = 128
+_CPUPY_DIAGONALIZER = CPUPYDiagonalizer()
+_CUPY_DIAGONALIZER: CuPyDiagonalizer | None = None
+_MAGMA_DIAGONALIZER: MagmaDiagonalizer | None = None
+
+
 def suggest_diagonalizer(matrix: Matrix) -> tuple[GPUDiagonalizer,
                                                   DiagonalizerOptions]:
     """Attempts to choose a good GPU diagonalizer backend and options for the
     given matrix.
     """
+    global _CUPY_DIAGONALIZER, _MAGMA_DIAGONALIZER
 
     matrix_size = matrix.shape[0]
     options = DiagonalizerOptions()
 
     if cupy_is_fake:
-        return CPUPYDiagonalizer(), options
+        return _CPUPY_DIAGONALIZER, options
 
     if not is_hip:
-        # NVIDIA GPU. CuPy calls cuSolver which is typically very fast
-        if matrix_size < 128:
-            return CPUPYDiagonalizer(), options
-        else:
-            return CuPyDiagonalizer(), options
+        # NVIDIA GPU. CuPy calls cuSolver which avoids D2H/H2D round-trips
+        if matrix_size < _NVIDIA_GPU_EIGH_MIN_M:
+            return _CPUPY_DIAGONALIZER, options
+        if _CUPY_DIAGONALIZER is None:
+            _CUPY_DIAGONALIZER = CuPyDiagonalizer()
+        return _CUPY_DIAGONALIZER, options
 
     # AMD GPU. Prefer CPU for small matrices, MAGMA for larger ones
     if matrix_size < 400:
-        return CPUPYDiagonalizer(), options
+        return _CPUPY_DIAGONALIZER, options
 
     if magma.is_available():
         if device_count > 1:
@@ -54,8 +62,10 @@ def suggest_diagonalizer(matrix: Matrix) -> tuple[GPUDiagonalizer,
             else:
                 options.gpus_per_process = 1
 
-        return MagmaDiagonalizer(), options
+        if _MAGMA_DIAGONALIZER is None:
+            _MAGMA_DIAGONALIZER = MagmaDiagonalizer()
+        return _MAGMA_DIAGONALIZER, options
 
     else:
         # No MAGMA on AMD, just use the CPU
-        return CPUPYDiagonalizer(), options
+        return _CPUPY_DIAGONALIZER, options

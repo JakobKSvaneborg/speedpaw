@@ -49,21 +49,25 @@ class MPI4PYWrapper:
             return None
 
     def max_scalar(self, a, root=-1):
-        return self.sum_scalar(a, root=-1, _op=self._MPI.MAX)
+        return self.sum_scalar(a, root=root, _op=self._MPI.MAX)
 
     def min_scalar(self, a, root=-1):
-        return self.sum_scalar(a, root=-1, _op=self._MPI.MIN)
+        return self.sum_scalar(a, root=root, _op=self._MPI.MIN)
 
     def sum_scalar(self, a, root=-1, _op=None):
+        assert isinstance(a, (int, float, complex))
+        if self.size == 1:
+            return a
         if _op is None:
             _op = self._MPI.SUM
-        assert isinstance(a, (int, float, complex))
         if root == -1:
             return self.comm.allreduce(a, op=_op)
         else:
             return self.comm.reduce(a, root=root, op=_op)
 
     def sum(self, a, root=-1, _op=None):
+        if self.size == 1:
+            return
         if _op is None:
             _op = self._MPI.SUM
 
@@ -77,20 +81,72 @@ class MPI4PYWrapper:
                 self.comm.Reduce(a, None, root=root, op=_op)
 
     def max(self, a, root=-1):
-        self.sum(a, root=-1, _op=self._MPI.MAX)
+        self.sum(a, root=root, _op=self._MPI.MAX)
 
     def min(self, a, root=-1):
-        self.min(a, root=-1, _op=self._MPI.MIN)
+        self.sum(a, root=root, _op=self._MPI.MIN)
 
     def product(self, a, root=-1):
-        self.sum(a, root=-1, _op=self._MPI.PROD)
+        self.sum(a, root=root, _op=self._MPI.PROD)
 
     def scatter(self, a, b, root):
         maybe_sync(a)
         self.comm.Scatter(a, b, root)
 
     def alltoallv(self, sbuffer, scounts, sdispls, rbuffer, rcounts, rdispls):
+        if self.size == 1:
+            sc = int(scounts[0])
+            rc = int(rcounts[0])
+            if sc < 0 or sc != rc:
+                raise ValueError(
+                    f'alltoallv: mismatched counts {sc} != {rc}')
+            if sc == 0:
+                return
+            if (not sbuffer.flags.c_contiguous or
+                    not rbuffer.flags.c_contiguous):
+                raise ValueError(
+                    'alltoallv: send and recv buffers must be C-contiguous')
+            sd = int(sdispls[0])
+            rd = int(rdispls[0])
+            if (sd < 0 or rd < 0 or
+                    sd + sc > sbuffer.size or rd + rc > rbuffer.size):
+                raise ValueError(
+                    'alltoallv: offset/count out of buffer bounds')
+            src = sbuffer.ravel()[sd:sd + sc]
+            dst = rbuffer.ravel()[rd:rd + rc]
+            if (isinstance(src, np.ndarray) and
+                    isinstance(dst, np.ndarray) and
+                    np.shares_memory(src, dst)):
+                if (src.dtype == dst.dtype and
+                        src.ctypes.data == dst.ctypes.data):
+                    return
+                dst[...] = src.copy()
+            elif sbuffer is rbuffer:
+                if sd != rd:
+                    dst[...] = src.copy()
+            else:
+                dst[...] = src
+            return
         maybe_sync(sbuffer)
+        if (isinstance(sbuffer, np.ndarray) and
+                isinstance(rbuffer, np.ndarray) and
+                sbuffer.nbytes > 0 and rbuffer.nbytes > 0):
+            s_beg = sbuffer.ctypes.data
+            s_end = s_beg + sbuffer.nbytes
+            r_beg = rbuffer.ctypes.data
+            r_end = r_beg + rbuffer.nbytes
+            if s_beg < r_end and r_beg < s_end:
+                sbuffer = sbuffer.copy()
+        elif sbuffer is rbuffer:
+            sbuffer = sbuffer.copy()
+        sc_arr = np.asarray(scounts)
+        sd_arr = np.asarray(sdispls)
+        if np.any((sc_arr == 0) & (sd_arr != 0)):
+            sdispls = np.where(sc_arr > 0, sd_arr, 0)
+        rc_arr = np.asarray(rcounts)
+        rd_arr = np.asarray(rdispls)
+        if np.any((rc_arr == 0) & (rd_arr != 0)):
+            rdispls = np.where(rc_arr > 0, rd_arr, 0)
         self.comm.Alltoallv((sbuffer, (scounts, sdispls), sbuffer.dtype.char),
                             (rbuffer, (rcounts, rdispls), rbuffer.dtype.char))
 
@@ -103,6 +159,8 @@ class MPI4PYWrapper:
         self.comm.Gather(a, b, root)
 
     def broadcast(self, a, root):
+        if self.size == 1:
+            return
         maybe_sync(a)
         self.comm.Bcast(a, root)
 

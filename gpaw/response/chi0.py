@@ -118,7 +118,8 @@ class Chi0Calculator:
                     *,
                     n1: int = 0, n2: int | None = None,
                     m1: int, m2: int,
-                    spins: list
+                    spins: list,
+                    keep_wGG: bool = False
                     ) -> Chi0Data:
         """In-place calculation of chi0 (with optical extension).
 
@@ -132,6 +133,11 @@ class Chi0Calculator:
             Upper band cutoff for band summation
         spins : list
             List of spin indices to include in the calculation
+        keep_wGG : bool
+            If True and ``chi0.body`` is block-distributed with symmetry
+            operations, retain the symmetrized ``wGG`` array directly on
+            ``chi0.body._pre_sym_wGG`` instead of redistributing back to
+            ``WgG``. Only valid on the final update of ``chi0``.
 
         Returns
         -------
@@ -139,7 +145,8 @@ class Chi0Calculator:
         """
         if n2 is None:
             n2 = self.gs.nocc2
-        self.chi0_body_calc.update_chi0_body(chi0.body, n1, n2, m1, m2, spins)
+        self.chi0_body_calc.update_chi0_body(
+            chi0.body, n1, n2, m1, m2, spins, keep_wGG=keep_wGG)
         if chi0.optical_limit:
             assert chi0.optical_extension is not None
             # Update the head and wings
@@ -211,7 +218,8 @@ class Chi0BodyCalculator(Chi0ComponentPWCalculator):
                          chi0_body: Chi0BodyData,
                          n1: int, n2: int,
                          m1: int, m2: int,
-                         spins: list | range):
+                         spins: list | range,
+                         keep_wGG: bool = False):
         """In-place calculation of the body.
 
         Parameters
@@ -224,6 +232,7 @@ class Chi0BodyCalculator(Chi0ComponentPWCalculator):
             List of spin indices to include in the calculation
         """
         qpd = chi0_body.qpd
+        chi0_body._pre_sym_wGG = None
 
         # Reset PAW correction in case momentum has change
         pairden_paw_corr = self.gs.pair_density_paw_corrections
@@ -265,12 +274,21 @@ class Chi0BodyCalculator(Chi0ComponentPWCalculator):
             chi0_body.data_WgG[:] += out_WgG
         chi0_body.data_WgG[:] *= prefactor
 
-        tmp_chi0_wGG = chi0_body.copy_array_with_distribution('wGG')
-        with self.context.timer('symmetrize_wGG'):
-            operators = BodySymmetryOperators(symmetries, chi0_body.qpd)
-            operators.symmetrize_wGG(tmp_chi0_wGG)
-        chi0_body.data_WgG[:] = chi0_body.blockdist.distribute_as(
-            tmp_chi0_wGG, chi0_body.nw, 'WgG')
+        if len(symmetries) > 1 or symmetries.sign_s[0] != 1:
+            with self.context.timer('symmetrize_wGG'):
+                operators = BodySymmetryOperators(symmetries, chi0_body.qpd)
+                if chi0_body.blockdist.blockcomm.size == 1:
+                    operators.symmetrize_wGG(chi0_body.data_WgG)
+                else:
+                    tmp_chi0_wGG = (
+                        chi0_body.copy_array_with_distribution('wGG'))
+                    operators.symmetrize_wGG(tmp_chi0_wGG)
+                    if keep_wGG:
+                        chi0_body._pre_sym_wGG = tmp_chi0_wGG
+                    else:
+                        chi0_body.data_WgG[:] = (
+                            chi0_body.blockdist.distribute_as(
+                                tmp_chi0_wGG, chi0_body.nw, 'WgG'))
 
     def construct_hermitian_task(self):
         return Hermitian(self.integrator.blockcomm, eshift=self.eshift)
@@ -456,9 +474,10 @@ class Chi0OpticalExtensionCalculator(Chi0ComponentPWCalculator):
         # Fill in the head
         chi0_opt_ext.head_Wvv[:] += tmp_chi0_WxvP[:, 0, :3, :3]
         # Symmetrize
-        operators = WingSymmetryOperators(symmetries, qpd)
-        operators.symmetrize_wxvG(chi0_opt_ext.wings_WxvG)
-        operators.symmetrize_wvv(chi0_opt_ext.head_Wvv)
+        if len(symmetries) > 1 or symmetries.sign_s[0] != 1:
+            operators = WingSymmetryOperators(symmetries, qpd)
+            operators.symmetrize_wxvG(chi0_opt_ext.wings_WxvG)
+            operators.symmetrize_wvv(chi0_opt_ext.head_Wvv)
 
     def construct_hermitian_task(self):
         return HermitianOpticalLimit(eshift=self.eshift)

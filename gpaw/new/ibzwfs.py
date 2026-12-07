@@ -10,10 +10,12 @@ from ase.io.ulm import Writer
 from ase.units import Bohr, Ha
 
 from gpaw.core import UGArray
+from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
+                                   AtomDistribution)
 from gpaw.gpu import as_np
 # from gpaw.gpu.mpi import CuPyMPI
-from gpaw.mpi import MPIComm, serial_comm
-from gpaw.new import zips
+from gpaw.mpi import MPIComm, receive, send, serial_comm
+from gpaw.new import prod, zips
 from gpaw.new.brillouin import IBZ
 from gpaw.new.potential import Potential
 from gpaw.new.pwfd.wave_functions import PWFDWaveFunctions
@@ -26,6 +28,8 @@ if TYPE_CHECKING:
     from gpaw.new.density import Density
 
 WFT = TypeVar('WFT', bound=WaveFunctions)
+
+_GPW_IO_BAND_CHUNK = 32
 
 
 class IBZWaveFunctions(Generic[WFT]):
@@ -293,24 +297,62 @@ class IBZWaveFunctions(Generic[WFT]):
                                        spin=0,
                                        grid_spacing=0.05,
                                        skip_paw_correction=False):
-        wfs = self.get_wfs_on_master(kpt=kpt, spin=spin, n1=band, n2=band + 1)
-        if wfs is None:
-            return None
-
-        if isinstance(wfs, PWFDWaveFunctions):
+        if isinstance(self._wfs_u[0], PWFDWaveFunctions):
+            wfs = self.get_wfs_on_master(
+                kpt=kpt, spin=spin, n1=band, n2=band + 1)
+            if wfs is None:
+                return None
             psit_X = wfs.psit_nX[0].to_pbc_grid()
+            P_ai = None if skip_paw_correction else wfs.P_ani[:, 0]
+            setups = wfs.setups
+            relpos_ac = wfs.relpos_ac
         else:
-            # LCAO mode
-            # we only have one band in wfs by construction
-            psit_X = wfs.to_uniform_grid(0, 1)[0].to_pbc_grid()
+            krank = self.rank_ks[kpt][spin]
+            psit_X = None
+            P_ai = None
+            wfs0 = self._wfs_u[0]
+            setups = wfs0.setups
+            relpos_ac = wfs0.relpos_ac
+            if krank == self.kpt_comm.rank:
+                wfs = self._get_wfs(kpt, spin)
+                psit_bR = wfs.to_uniform_grid(band, band + 1)
+                psit_ser = psit_bR.to_xp(np).gather()
+                P_ani_ser = None
+                if not skip_paw_correction:
+                    wfs1 = wfs.collect_bands(band, band + 1)
+                    if wfs1 is not None:
+                        P_ani_ser = wfs1.P_ani.to_xp(np).gather()
+                if wfs.domain_band_comm.rank == 0:
+                    P_data = (None if P_ani_ser is None
+                              else as_np(P_ani_ser.data))
+                    if krank > 0:
+                        send((psit_ser, P_data), 0, self.kpt_comm)
+                        return None
+                    psit_X = psit_ser[0].to_pbc_grid()
+                    if P_ani_ser is not None:
+                        P_ai = P_ani_ser[:, 0]
+            elif self.comm.rank == 0:
+                psit_ser, P_data = receive(krank, self.kpt_comm)
+                psit_X = psit_ser[0].to_pbc_grid()
+                if P_data is not None:
+                    layout = AtomArraysLayout(
+                        [s.ni for s in setups],
+                        atomdist=AtomDistribution.from_number_of_atoms(
+                            len(setups), serial_comm),
+                        dtype=self.dtype)
+                    P_ani_ser = layout.empty(P_data.shape[:-1])
+                    P_ani_ser.data[:] = P_data
+                    P_ai = P_ani_ser[:, 0]
+            if psit_X is None:
+                return None
 
         grid = psit_X.desc.uniform_grid_with_grid_spacing(grid_spacing)
         psi_r = psit_X.interpolate(grid=grid)
 
         if not skip_paw_correction:
-            dphi_aj = wfs.setups.partial_wave_corrections()
-            dphi_air = grid.atom_centered_functions(dphi_aj, wfs.relpos_ac)
-            dphi_air.add_to(psi_r, wfs.P_ani[:, 0])
+            dphi_aj = setups.partial_wave_corrections()
+            dphi_air = grid.atom_centered_functions(dphi_aj, relpos_ac)
+            dphi_air.add_to(psi_r, P_ai)
 
         return psi_r
 
@@ -448,34 +490,92 @@ class IBZWaveFunctions(Generic[WFT]):
             proj_shape = (self.nbands, 2, nproj)
 
         if flags.include_projections:
-            proj_dtype = flags.storage_dtype(self.dtype)
-            writer.add_array('projections', spin_k_shape + proj_shape,
-                             proj_dtype)
-            for spin in range(self.nspins):
-                for k, rank in enumerate(self.rank_ks[:, spin]):
-                    if rank == self.kpt_comm.rank:
-                        wfs = self._get_wfs(k, spin)
-                        P_ani = wfs.P_ani.to_cpu().gather()  # gather atoms
-                        if P_ani is not None:
-                            P_nI = P_ani.matrix.gather()  # gather bands
-                            if P_nI is not None:
-                                if rank == 0:
-                                    writer.fill(P_nI.data.reshape(
-                                        proj_shape).astype(proj_dtype))
-                                else:
-                                    self.kpt_comm.send(P_nI.data, 0)
-                    elif self.comm.rank == 0:
-                        data = np.empty(proj_shape, self.dtype)
-                        self.kpt_comm.receive(data, rank)
-                        writer.fill(data.astype(proj_dtype))
+            self._write_projections(writer, spin_k_shape, proj_shape, flags)
 
         if flags.include_wfs and self.has_wave_functions():
             self._write_wave_functions(writer, spin_k_shape, flags)
 
+    def _write_projections(self, writer, spin_k_shape, proj_shape, flags):
+        proj_dtype = flags.storage_dtype(self.dtype)
+        writer.add_array('projections', spin_k_shape + proj_shape, proj_dtype)
+        if self.nbands == 0:
+            return
+
+        proj_tail = proj_shape[1:]
+        bytes_per_band = max(
+            1, prod(proj_tail) * np.dtype(self.dtype).itemsize)
+        B_io = min(
+            self.nbands,
+            max(1, min(_GPW_IO_BAND_CHUNK,
+                       (32 * 1024**2) // bytes_per_band)))
+        recv_buf = (np.empty((B_io,) + proj_tail, dtype=self.dtype)
+                    if self.comm.rank == 0 and self.kpt_comm.size > 1
+                    else None)
+
+        for spin in range(self.nspins):
+            for k, rank in enumerate(self.rank_ks[:, spin]):
+                for n1 in range(0, self.nbands, B_io):
+                    n2 = min(n1 + B_io, self.nbands)
+                    n_chunk = n2 - n1
+                    if rank == self.kpt_comm.rank:
+                        wfs = self._get_wfs(k, spin)
+                        P_ani = wfs.P_ani
+                        band_comm = P_ani.comm
+                        b1, b2 = P_ani.my_slice()
+                        loc_1 = max(0, min(b2 - b1, n1 - b1))
+                        loc_2 = max(loc_1, min(b2 - b1, n2 - b1))
+                        loc_cnt = loc_2 - loc_1
+
+                        sub_cpu = np.ascontiguousarray(
+                            as_np(P_ani.data[loc_1:loc_2]))
+                        sub_aa = AtomArrays(
+                            P_ani.layout.new(xp=np),
+                            dims=(loc_cnt,) + P_ani.dims[1:],
+                            data=sub_cpu)
+                        gathered_aa = sub_aa.gather()
+                        if gathered_aa is not None:
+                            local_P = gathered_aa.data.reshape(
+                                (loc_cnt,) + proj_tail)
+                            if band_comm.size == 1:
+                                chunk_P = local_P
+                            elif band_comm.rank == 0:
+                                mynbands = (
+                                    (self.nbands + band_comm.size - 1) //
+                                    band_comm.size)
+                                chunk_P = np.empty(
+                                    (n_chunk,) + proj_tail, dtype=self.dtype)
+                                for r in range(band_comm.size):
+                                    rb1 = min(r * mynbands, self.nbands)
+                                    rb2 = min((r + 1) * mynbands, self.nbands)
+                                    ov1 = max(n1, rb1)
+                                    ov2 = min(n2, rb2)
+                                    if ov2 > ov1:
+                                        if r == 0:
+                                            chunk_P[ov1 - n1:ov2 - n1] = (
+                                                local_P)
+                                        else:
+                                            band_comm.receive(
+                                                chunk_P[ov1 - n1:ov2 - n1], r)
+                            else:
+                                if loc_cnt > 0:
+                                    band_comm.send(
+                                        np.ascontiguousarray(local_P), 0)
+                                chunk_P = None
+
+                            if chunk_P is not None:
+                                if rank == 0:
+                                    writer.fill(chunk_P.astype(proj_dtype))
+                                else:
+                                    self.kpt_comm.send(
+                                        np.ascontiguousarray(chunk_P), 0)
+                    elif self.comm.rank == 0:
+                        assert recv_buf is not None
+                        buf = recv_buf[:n_chunk]
+                        self.kpt_comm.receive(buf, rank)
+                        writer.fill(buf.astype(proj_dtype))
+
     def _write_wave_functions(self, writer, spin_k_shape, flags):
         self.make_sure_wfs_are_read_from_gpw_file()
-        # We collect all bands to master.  This may have to be changed
-        # to only one band at a time XXX
         xshape = self.get_max_shape(global_shape=True)
         shape = spin_k_shape + (self.nbands,) + xshape
         dtype = (as_complex_dtype(self.dtype) if self.mode == 'pw'
@@ -484,31 +584,50 @@ class IBZWaveFunctions(Generic[WFT]):
         c = 1.0 if self.mode == 'lcao' else Bohr**-1.5
 
         writer.add_array('coefficients', shape, dtype=dtype_write)
-        buf_nX = np.empty((self.nbands,) + xshape, dtype=dtype)
+        if self.nbands == 0:
+            return
+
+        bytes_per_band = max(1, prod(xshape) * np.dtype(dtype).itemsize)
+        B_io = min(
+            self.nbands,
+            max(1, min(_GPW_IO_BAND_CHUNK,
+                       (64 * 1024**2) // bytes_per_band)))
+        buf_nX: np.ndarray | None = None
 
         for spin in range(self.nspins):
             for k, rank in enumerate(self.rank_ks[:, spin]):
-                if rank == self.kpt_comm.rank:
-                    wfs = self._get_wfs(k, spin)
-                    coef_nX = wfs.gather_wave_function_coefficients()
-                    if wfs.domain_band_comm.rank == 0:
-                        coef_nX = as_np(coef_nX)
-                        if self.mode == 'pw':
-                            x = coef_nX.shape[-1]
-                            if x < xshape[-1]:
-                                # For PW-mode, we may need to zero-pad the
-                                # plane-wave coefficient up to the maximum
-                                # for all k-points:
-                                buf_nX[..., :x] = coef_nX
-                                buf_nX[..., x:] = 0.0
-                                coef_nX = buf_nX
-                        if rank == 0:
-                            writer.fill(flags.to_storage_dtype(coef_nX * c))
-                        else:
-                            self.kpt_comm.send(coef_nX, 0)
-                elif self.comm.rank == 0:
-                    self.kpt_comm.receive(buf_nX, rank)
-                    writer.fill(flags.to_storage_dtype(buf_nX * c))
+                for n1 in range(0, self.nbands, B_io):
+                    n2 = min(n1 + B_io, self.nbands)
+                    n_chunk = n2 - n1
+                    if rank == self.kpt_comm.rank:
+                        wfs = self._get_wfs(k, spin)
+                        coef_nX = wfs.gather_wave_function_coefficients(
+                            n1, n2)
+                        if wfs.domain_band_comm.rank == 0:
+                            coef_nX = as_np(coef_nX)
+                            if self.mode == 'pw':
+                                x = coef_nX.shape[-1]
+                                if x < xshape[-1]:
+                                    if buf_nX is None:
+                                        buf_nX = np.empty(
+                                            (B_io,) + xshape, dtype=dtype)
+                                    # Zero-pad PW coefficients to max k-pt size
+                                    pad_buf = buf_nX[:n_chunk]
+                                    pad_buf[..., :x] = coef_nX
+                                    pad_buf[..., x:] = 0.0
+                                    coef_nX = pad_buf
+                            if rank == 0:
+                                writer.fill(
+                                    flags.to_storage_dtype(coef_nX * c))
+                            else:
+                                self.kpt_comm.send(
+                                    np.ascontiguousarray(coef_nX), 0)
+                    elif self.comm.rank == 0:
+                        if buf_nX is None:
+                            buf_nX = np.empty((B_io,) + xshape, dtype=dtype)
+                        recv_chunk = buf_nX[:n_chunk]
+                        self.kpt_comm.receive(recv_chunk, rank)
+                        writer.fill(flags.to_storage_dtype(recv_chunk * c))
 
     def write_summary(self, log):
         fl = self.fermi_levels * Ha
@@ -656,7 +775,7 @@ class IBZWaveFunctions(Generic[WFT]):
         # return the highest occupied band
         nocc_s = [0 for _ in range(self.nspins)]
         for wfs in self:
-            mask = wfs.occ_n > tolerance
+            mask = np.abs(wfs.occ_n) > tolerance
             highest_occupied = np.flatnonzero(mask)[-1] if np.any(mask) else -1
             nocc_s[wfs.spin] = int(max(nocc_s[wfs.spin], highest_occupied + 1))
 

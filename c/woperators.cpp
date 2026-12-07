@@ -39,7 +39,7 @@ typedef struct
 
 static void WOperator_dealloc(WOperatorObject *self)
 {
-  free(self->bc);
+  bc_free(self->bc);
   for (int i = 0; i < self->nweights; i++)
     {
       free(self->stencils[i].coefs);
@@ -63,17 +63,19 @@ static PyObject * WOperator_relax(WOperatorObject *self,
                         &nrelax, &w))
     return NULL;
 
-  const boundary_conditions* bc = self->bc;
+  boundary_conditions* bc = self->bc;
 
   double* fun = DOUBLEP(func);
   const double* src = DOUBLEP(source);
   const double_complex* ph;
 
   const int* size2 = bc->size2;
-  double* buf = (double*) GPAW_MALLOC(double, size2[0] * size2[1] * size2[2] *
-                                      bc->ndouble);
-  double* sendbuf = (double*) GPAW_MALLOC(double, bc->maxsend);
-  double* recvbuf = (double*) GPAW_MALLOC(double, bc->maxrecv);
+  size_t ng2 = (size_t)size2[0] * size2[1] * size2[2] * bc->ndouble;
+  double* buf = NULL;
+  double* sendbuf = NULL;
+  double* recvbuf = NULL;
+  bc_get_buffers(bc, 0, (size_t)bc->maxsend, (size_t)bc->maxrecv, ng2, 0,
+                 &sendbuf, &recvbuf, &buf, NULL);
   const double** weights = (const double**) GPAW_MALLOC(double*, self->nweights);
 
   ph = 0;
@@ -93,9 +95,6 @@ static PyObject * WOperator_relax(WOperatorObject *self,
       bmgs_wrelax(relax_method, self->nweights, self->stencils, weights, buf, fun, src, w);
     }
   free(weights);
-  free(recvbuf);
-  free(sendbuf);
-  free(buf);
   Py_RETURN_NONE;
 }
 
@@ -120,7 +119,7 @@ void wapply_worker(WOperatorObject *self, int chunksize, int start,
 
   double* sendbuf = (double*) GPAW_MALLOC(double, bc->maxsend * chunksize);
   double* recvbuf = (double*) GPAW_MALLOC(double, bc->maxrecv * chunksize);
-  double* buf = (double*) GPAW_MALLOC(double, ng2 * chunksize);
+  double* buf = (double*) calloc((size_t)ng2 * chunksize, sizeof(double));
   const double** weights = (const double**) GPAW_MALLOC(double*, self->nweights);
 
   for (int n = start; n < end; n += chunksize)

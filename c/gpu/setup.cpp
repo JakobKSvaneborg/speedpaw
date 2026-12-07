@@ -33,9 +33,9 @@ PyObject* gpaw_gpu_delete(PyObject *self, PyObject *args)
 
     reduce_dealloc_gpu();
     lfc_reduce_dealloc_gpu();
-    bc_dealloc_gpu(1);
-    transformer_dealloc_gpu(1);
     operator_dealloc_gpu(1);
+    transformer_dealloc_gpu(1);
+    bc_dealloc_gpu(1);
 
     if (PyErr_Occurred())
         return NULL;

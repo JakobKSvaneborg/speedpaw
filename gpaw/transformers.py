@@ -79,7 +79,7 @@ class _Transformer:
                                              gdin.neighbor_cd,
                                              dtype == float, comm,
                                              self.interpolate,
-                                             xp is not np)
+                                             xp is not np and not cupy_is_fake)
 
     def apply(self, input, output=None, phases=None):
         if output is None:

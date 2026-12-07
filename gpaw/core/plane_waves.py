@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import cached_property
 from math import pi
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from ase.units import Ha
 
+import gpaw.cgpaw as cgpaw
 import gpaw.fftw as fftw
 from gpaw import debug
 from gpaw.core.arrays import XArray
@@ -15,10 +17,11 @@ from gpaw.core.domain import Domain
 from gpaw.core.matrix import Matrix
 from gpaw.core.pwacf import PWAtomCenteredFunctions
 from gpaw.fftw import get_efficient_fft_size
-from gpaw.gpu import cupy as cp
+from gpaw.gpu import cupy as cp, cupy_is_fake
 from gpaw.mpi import MPIComm, serial_comm
 from gpaw.new import prod, zips
-from gpaw.new.c import (add_to_density, add_to_density_gpu, pw_insert,
+from gpaw.new.c import (add_to_density, add_to_density_gpu,
+                        pw_amend_insert_realwf_gpu, pw_insert,
                         pw_insert_gpu, pw_norm_gpu, pw_norm_kinetic_gpu)
 from gpaw.old.pw.descriptor import pad
 from gpaw.typing import (Array1D, Array2D, Array3D, ArrayLike1D, ArrayLike2D,
@@ -27,6 +30,33 @@ from gpaw.utilities import as_complex_dtype, as_real_dtype
 
 if TYPE_CHECKING:
     from gpaw.core import UGArray, UGDesc
+
+
+_PW_RECIP_CACHE_MAXSIZE = 16
+_PW_RECIP_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_pw_recip_cache: OrderedDict[tuple, tuple[np.ndarray, np.ndarray, dict]] = (
+    OrderedDict())
+_pw_recip_cache_bytes = 0
+_GPU_PW_INSERT_DERIV_KERNEL = None
+
+
+def _get_gpu_pw_insert_deriv_kernel():
+    global _GPU_PW_INSERT_DERIV_KERNEL
+    if _GPU_PW_INSERT_DERIV_KERNEL is None:
+        _GPU_PW_INSERT_DERIV_KERNEL = cp.ElementwiseKernel(
+            'raw T coef, raw T iG, raw int32 Q_G, int64 ny, int64 nG, '
+            'int64 nQ',
+            'raw T out',
+            '''
+            long long g = i % nG;
+            long long rem = i / nG;
+            long long b = rem % ny;
+            long long v = rem / ny;
+            long long q = Q_G[g];
+            out[(v * ny + b) * nQ + q] = coef[b * nG + g] * iG[v * nG + g];
+            ''',
+            'gpaw_pw_insert_deriv')
+    return _GPU_PW_INSERT_DERIV_KERNEL
 
 
 class PWDesc(Domain['PWArray']):
@@ -40,7 +70,8 @@ class PWDesc(Domain['PWArray']):
                  kpt: Vector | None = None,  # in units of reciprocal cell
                  comm: MPIComm = serial_comm,
                  dtype=None,
-                 _lazy=False):
+                 _lazy=False,
+                 _shared: tuple | None = None):
         """Description of plane-wave basis.
 
         parameters
@@ -59,6 +90,7 @@ class PWDesc(Domain['PWArray']):
         dtype:
             Data-type (float or complex).
         """
+        global _pw_recip_cache_bytes
         if ecut is None:
             assert gcut is not None
             ecut = 0.5 * gcut**2
@@ -69,12 +101,48 @@ class PWDesc(Domain['PWArray']):
         self.ecut = ecut
         super().__init__(cell, (True, True, True), kpt, comm, dtype)
 
-        G_plus_k_Gv, ekin_G, self.indices_cG = find_reciprocal_vectors(
-            ecut, self.cell_cv, self.kpt_c, self.dtype)
+        cache_key = (
+            float(ecut),
+            tuple(float(x) for x in self.cell_cv.ravel()),
+            tuple(float(k) for k in self.kpt_c),
+            self.dtype)
+
+        G_plus_k_all = None
+        shared_indices_cache = None
+        if _shared is not None:
+            self.indices_cG, ekin_G_all, G_plus_k_all, shared_indices_cache = (
+                _shared)
+        else:
+            entry = _pw_recip_cache.get(cache_key)
+            if entry is not None:
+                _pw_recip_cache.move_to_end(cache_key)
+                self.indices_cG, ekin_G_all, shared_indices_cache = entry
+            else:
+                G_plus_k_all, ekin_G_all, self.indices_cG = (
+                    find_reciprocal_vectors(
+                        ecut, self.cell_cv, self.kpt_c, self.dtype))
+                self.indices_cG.flags.writeable = False
+                ekin_G_all.flags.writeable = False
+                shared_indices_cache = {}
+                nbytes = int(self.indices_cG.nbytes + ekin_G_all.nbytes)
+                if nbytes <= _PW_RECIP_CACHE_MAX_BYTES:
+                    while (_pw_recip_cache and
+                           (len(_pw_recip_cache) >= _PW_RECIP_CACHE_MAXSIZE or
+                            _pw_recip_cache_bytes + nbytes >
+                            _PW_RECIP_CACHE_MAX_BYTES)):
+                        _, (idx_old, ek_old, _) = _pw_recip_cache.popitem(
+                            last=False)
+                        _pw_recip_cache_bytes = max(
+                            0,
+                            _pw_recip_cache_bytes -
+                            int(idx_old.nbytes + ek_old.nbytes))
+                    _pw_recip_cache[cache_key] = (
+                        self.indices_cG, ekin_G_all, shared_indices_cache)
+                    _pw_recip_cache_bytes += nbytes
 
         # Find distribution:
         S = comm.size
-        ng = len(ekin_G)
+        ng = self.indices_cG.shape[1]
         self.maxmysize = (ng + S - 1) // S
         ng1 = min(comm.rank * self.maxmysize, ng)
         ng2 = min(ng1 + self.maxmysize, ng)
@@ -87,10 +155,17 @@ class PWDesc(Domain['PWArray']):
             self._G_plus_k_Gv = None
         else:
             # Distribute things:
-            self._ekin_G = ekin_G[ng1:ng2].copy()
+            if G_plus_k_all is not None:
+                self._G_plus_k_Gv = G_plus_k_all[ng1:ng2].copy()
+            else:
+                B_cv = 2.0 * pi * self.icell
+                self._G_plus_k_Gv = (
+                    self.indices_cG[:, ng1:ng2].T + self.kpt_c) @ B_cv
+            if ekin_G_all is not None:
+                self._ekin_G = ekin_G_all[ng1:ng2].copy()
+            else:
+                self._ekin_G = 0.5 * (self._G_plus_k_Gv**2).sum(axis=1)
             self._ekin_G.flags.writeable = False
-            # self.myindices_cG = self.indices_cG[:, ng1:ng2]
-            self._G_plus_k_Gv = G_plus_k_Gv[ng1:ng2].copy()
 
         self.shape = (ng,)
         self.myshape = (ng2 - ng1,)
@@ -98,7 +173,9 @@ class PWDesc(Domain['PWArray']):
         # Convert from np.float64 to float to avoid fake cupy problem ...
         # XXX Fix cpupy!!!
         self.dv = float(abs(np.linalg.det(self.cell_cv)))
+        self._shared_indices_cache = shared_indices_cache
         self._indices_cache: dict[tuple[int, ...], Array1D] = {}
+        self._ekin_xp_cache: dict[tuple, Array1D] = {}
 
     def __repr__(self) -> str:
         m = self.myshape[0]
@@ -139,6 +216,19 @@ class PWDesc(Domain['PWArray']):
     @cached_property
     def _cupy_G_plus_k_Gv(self):
         return cp.asarray(self.G_plus_k_Gv)
+
+    def ekin_G_xp(self, xp, dtype=None, scale: float = 1.0):
+        target_dtype = (np.dtype(self.ekin_G.dtype) if dtype is None
+                        else np.dtype(dtype))
+        if xp is np and scale == 1.0 and target_dtype == self.ekin_G.dtype:
+            return self.ekin_G
+        key = (xp is np, target_dtype, float(scale))
+        arr = self._ekin_xp_cache.get(key)
+        if arr is None:
+            src = self.ekin_G if scale == 1.0 else (self.ekin_G * scale)
+            arr = xp.asarray(src, dtype=target_dtype)
+            self._ekin_xp_cache[key] = arr
+        return arr
 
     def kinetic_energies(self) -> Array1D:
         """Kinetic energy of plane waves.
@@ -182,30 +272,57 @@ class PWDesc(Domain['PWArray']):
         comm = self.comm if comm == 'inherit' else comm or serial_comm
         if ecut is None and gcut is None:
             ecut = self.ecut
-        return PWDesc(gcut=gcut,
-                      ecut=ecut,
+        elif gcut is not None:
+            assert ecut is None
+            ecut = 0.5 * gcut**2
+        kpt_val = self.kpt_c if kpt is None else kpt
+        dtype_val = dtype or self.dtype
+        shared = None
+        if (ecut == self.ecut and
+                np.array_equal(np.asarray(kpt_val, float), self.kpt_c) and
+                np.dtype(dtype_val) == self.dtype):
+            full = self.comm.size == 1
+            shared = (
+                self.indices_cG,
+                self._ekin_G if full else None,
+                self._G_plus_k_Gv if full else None,
+                self._shared_indices_cache)
+        return PWDesc(ecut=ecut,
                       cell=self.cell_cv,
-                      kpt=self.kpt_c if kpt is None else kpt,
-                      dtype=dtype or self.dtype,
+                      kpt=kpt_val,
+                      dtype=dtype_val,
                       comm=comm or serial_comm,
-                      _lazy=_lazy)
+                      _lazy=_lazy,
+                      _shared=shared)
 
     def indices(self, shape: tuple[int, ...],
                 gpu: bool = False) -> Array1D:
         """Return indices into FFT-grid."""
-        Q_G = self._indices_cache.get((*shape, gpu))
+        key = (*shape, gpu)
+        Q_G = self._indices_cache.get(key)
         if Q_G is None:
-            # We should do this here instead of everywhere calling this: !!!!
-            # if self.dtype == float:
-            #     shape = (shape[0], shape[1], shape[2] // 2 + 1)
-            Q_G = np.ravel_multi_index(self.indices_cG, shape,  # type: ignore
-                                       mode='wrap').astype(np.int32)
-            if (np.diff(Q_G) < 0).any():
-                a, b, c = shape
-                raise ValueError(f'{a}x{b}x{c} grid too small!')
+            cpu_key = (*shape, False)
+            Q_cpu = self._indices_cache.get(cpu_key)
+            if Q_cpu is None and self._shared_indices_cache is not None:
+                Q_cpu = self._shared_indices_cache.get(cpu_key)
+            if Q_cpu is None:
+                # We should do this here instead of everywhere calling this:
+                # if self.dtype == float:
+                #     shape = (shape[0], shape[1], shape[2] // 2 + 1)
+                Q_cpu = np.ravel_multi_index(
+                    self.indices_cG, shape, mode='wrap').astype(np.int32)
+                if (np.diff(Q_cpu) < 0).any():
+                    a, b, c = shape
+                    raise ValueError(f'{a}x{b}x{c} grid too small!')
+                if self._shared_indices_cache is not None and len(
+                        self._shared_indices_cache) < 8:
+                    self._shared_indices_cache[cpu_key] = Q_cpu
             if gpu:
-                Q_G = cp.array(Q_G)
-            self._indices_cache[(*shape, gpu)] = Q_G
+                Q_G = cp.array(Q_cpu)
+            else:
+                Q_G = Q_cpu
+                self._indices_cache[cpu_key] = Q_cpu
+            self._indices_cache[key] = Q_G
         return Q_G
 
     def minimal_uniform_grid(self,
@@ -258,6 +375,8 @@ class PWDesc(Domain['PWArray']):
                 pw_insert(coef_nG, Q_G, 1.0, array_nQ)
         else:
             # GPU
+            if not coef_nG.flags.c_contiguous:
+                coef_nG = cp.ascontiguousarray(coef_nG)
             array_nX: ArrayND
             if coef_nG.ndim > 1:
                 array_nX = array_nQ.reshape((coef_nG.shape[0], -1))
@@ -269,6 +388,56 @@ class PWDesc(Domain['PWArray']):
                           1.0,
                           array_nX,
                           *size_c)
+
+    def paste_deriv(self, coef_nG: ArrayND, iG_vG: ArrayND,
+                    array_3nQ: ArrayND,
+                    size_c: tuple[int, int, int]) -> bool:
+        """Paste ``i(G+k)_v * coef_nG`` for ``v in (0, 1, 2)`` directly into
+        ``array_3nQ`` (shape ``(3 * ny, N0, N1, N2_Q)``) and apply Gamma
+        ``kz=0`` fixup when real.
+
+        Returns True if Gamma fixup was already applied, False otherwise.
+        """
+        gpu = not isinstance(coef_nG, np.ndarray)
+        is_real = bool(np.issubdtype(self.dtype, np.floating))
+        Q_G = self.indices(array_3nQ.shape[-3:], gpu=gpu)
+        ny, nG = coef_nG.shape
+        if (not gpu and hasattr(cgpaw, 'pw_insert_deriv') and
+                coef_nG.flags.c_contiguous and
+                iG_vG.flags.c_contiguous and
+                array_3nQ.flags.c_contiguous and
+                coef_nG.dtype == iG_vG.dtype == array_3nQ.dtype and
+                coef_nG.dtype in (np.complex64, np.complex128)):
+            cgpaw.pw_insert_deriv(
+                coef_nG, iG_vG, Q_G, array_3nQ, int(is_real))
+            return True
+        if (gpu and not cupy_is_fake and
+                Q_G.dtype == np.int32 and
+                coef_nG.dtype == iG_vG.dtype == array_3nQ.dtype and
+                array_3nQ.flags.c_contiguous and
+                size_c[2] > 2):
+            if not coef_nG.flags.c_contiguous:
+                coef_nG = cp.ascontiguousarray(coef_nG)
+            if not iG_vG.flags.c_contiguous:
+                iG_vG = cp.ascontiguousarray(iG_vG)
+            array_3nQ[:] = 0
+            nQ = array_3nQ.size // (3 * ny) if ny > 0 else 0
+            if ny > 0 and nG > 0:
+                _get_gpu_pw_insert_deriv_kernel()(
+                    coef_nG, iG_vG, Q_G, ny, nG, nQ, array_3nQ,
+                    size=3 * ny * nG)
+                if is_real:
+                    nx = int(size_c[0]) // 2 - 1
+                    ny_f = int(size_c[1]) // 2 - 1
+                    if nx > 0 or ny_f > 0:
+                        pw_amend_insert_realwf_gpu(array_3nQ, nx, ny_f)
+            return True
+        # Generic fallback (e.g. cpupy or non-contiguous)
+        xp = cp if gpu else np
+        tmp_3yG = xp.empty((3, ny, nG), dtype=coef_nG.dtype)
+        xp.multiply(coef_nG[None, :, :], iG_vG[:, None, :], tmp_3yG)
+        self.paste(tmp_3yG.reshape((3 * ny, nG)), array_3nQ, size_c)
+        return False
 
     def map_indices(self, other: PWDesc) -> tuple[Array1D, list[Array1D]]:
         """Map from one (distributed) set of plane waves to smaller global set.
@@ -606,8 +775,8 @@ class PWArray(XArray[PWDesc]):
                     dist=(comm, self.comm.size, self.desc.comm.size))
         fro.redist(to)
 
-    def integrate(self, other: PWArray | None = None) -> np.ndarray:
-        """Integral of self or self times cc(other)."""
+    def _integrate_array(self, other: PWArray | None = None):
+        """Internal integral returning an xp array without host scalar sync."""
         dv = self.dv
         if other is not None:
             assert self.comm.size == 1
@@ -628,12 +797,20 @@ class PWArray(XArray[PWDesc]):
                 result = self.data[..., 0]
             else:
                 result = self.xp.empty(self.mydims, self.complex_dtype)
-            self.desc.comm.broadcast(self.xp.ascontiguousarray(result), 0)
+            if self.desc.comm.size > 1:
+                if result.ndim > 0 and not result.flags.c_contiguous:
+                    result = self.xp.ascontiguousarray(result)
+                self.desc.comm.broadcast(result, 0)
         if self.desc.dtype == self.real_dtype:
             result = result.real
-        if result.ndim == 0:
-            result = result.item()  # convert to scalar
         return result * dv
+
+    def integrate(self, other: PWArray | None = None) -> np.ndarray:
+        """Integral of self or self times cc(other)."""
+        result = self._integrate_array(other)
+        if result.ndim == 0:
+            return result.item()  # convert to scalar
+        return result
 
     def _matrix_elements_correction(self,
                                     M1: Matrix,
@@ -693,15 +870,15 @@ class PWArray(XArray[PWDesc]):
             x, G2 = a_xG.shape
             if self.xp is not np:
                 result_x = self.xp.empty((x,), dtype=self.real_dtype)
-                pw_norm_kinetic_gpu(result_x, self._arrays(),
-                                    self.xp.asarray(self.desc.ekin_G,
-                                                    dtype=self.real_dtype))
+                pw_norm_kinetic_gpu(
+                    result_x, self._arrays(),
+                    self.desc.ekin_G_xp(self.xp, self.real_dtype))
             else:
                 a_xGz = a_xG.reshape((x, G2 // 2, 2))
                 result_x = self.xp.einsum('xGz, xGz, G -> x',
                                           a_xGz,
                                           a_xGz,
-                                          self.xp.asarray(self.desc.ekin_G))
+                                          self.desc.ekin_G_xp(self.xp))
         elif kind == 'weighted':
             assert weights is not None
             x, G2 = a_xG.shape
@@ -744,38 +921,178 @@ class PWArray(XArray[PWDesc]):
         a_nG = self
 
         # Undistributed work arrays:
-        blocksize = 1 if self.xp is np else 16
+        if self.xp is np:
+            blocksize = 1
+        else:
+            bytes_per_grid = max(
+                1, int(prod(out.desc.size_c)) * np.dtype(pw.dtype).itemsize)
+            blocksize = max(1, min(16, (256 * 1024**2) // bytes_per_grid))
+        if (domain_comm.size == 1 and out.desc.comm.size == 1 and
+                a_nG.data.ndim == 2 and
+                a_nG.data.flags.c_contiguous and
+                out.data.flags.c_contiguous and
+                out.data.dtype == np.float64 and
+                np.ndim(weights) == 1 and
+                len(weights) == a_nG.data.shape[0]):
+            pw0 = pw
+            plan = out.desc.fft_plans(blocksize=blocksize, xp=xp,
+                                      dtype=pw.dtype)
+            if (xp is np and isinstance(plan, fftw.FFTWPlans) and
+                    a_nG.data.dtype == np.complex128):
+                if a_nG.data.shape[0] > 0:
+                    weights_arr = np.ascontiguousarray(weights,
+                                                       dtype=np.float64)
+                    if weights_arr.any():
+                        is_real = bool(np.issubdtype(pw.dtype, np.floating))
+                        Q_G = pw0.indices(plan.tmp_Q.shape[-3:])
+                        plan.abs_square(a_nG.data, Q_G, weights_arr,
+                                        out.data, is_real, batched=False)
+                return
+
+            a_2d = a_nG._arrays()
+            N = a_2d.shape[0]
+            if N == 0:
+                return
+            is_real_pw = bool(np.issubdtype(pw.dtype, np.floating))
+            real_gpu = (xp is not np and not cupy_is_fake)
+            weights_np = (weights if isinstance(weights, np.ndarray)
+                          else None)
+            weights_xp = xp.ascontiguousarray(
+                xp.asarray(weights, dtype=np.float64))
+            need_tmp_r = is_real_pw or (not real_gpu)
+            a_yR = (out.desc.new(comm=None, dtype=pw.dtype).empty(
+                blocksize, xp=xp) if need_tmp_r else None)
+            for n1 in range(0, N, blocksize):
+                n2 = min(n1 + blocksize, N)
+                ny = n2 - n1
+                if weights_np is not None:
+                    if not weights_np[n1:n2].any():
+                        continue
+                elif (weights_xp[n1:n2] == 0.0).all():
+                    continue
+                weight_x = weights_xp[n1:n2]
+                if real_gpu:
+                    plan.ifft_sphere(a_2d[n1:n2], pw0)
+                    if is_real_pw:
+                        assert a_yR is not None
+                        buf_R = a_yR.data[:ny]
+                        buf_R[:] = plan.tmp_R[:ny]
+                    else:
+                        buf_R = plan.tmp_R[:ny]
+                    add_to_density_gpu(weight_x, buf_R, out.data)
+                else:
+                    assert a_yR is not None
+                    a_xR = a_yR[:ny]
+                    plan.ifft_sphere(a_2d[n1:n2], pw0, a_xR)
+                    if xp is np:
+                        if a_xR.data.dtype in (np.float64, np.complex128):
+                            for w, a_R in zip(weight_x, a_xR.data):
+                                add_to_density(float(w), a_R, out.data)
+                        else:
+                            for w, a_R in zip(weight_x, a_xR.data):
+                                sq_R = (a_R.real**2 + a_R.imag**2
+                                        if np.iscomplexobj(a_R) else a_R**2)
+                                out.data += float(w) * sq_R
+                    else:
+                        add_to_density_gpu(weight_x, a_xR.data, out.data)
+            return
+
+        if len(a_nG.dims) == 0:
+            a_iter = PWArray(
+                pw, (1,),
+                data=xp.ascontiguousarray(a_nG.data).reshape(
+                    (1,) + a_nG.myshape))
+            weights_1d = xp.asarray(weights, dtype=np.float64).reshape((1,))
+        elif len(a_nG.dims) == 1:
+            a_iter = (a_nG if a_nG.data.flags.c_contiguous
+                      else PWArray(pw, a_nG.dims, comm=a_nG.comm,
+                                   data=xp.ascontiguousarray(a_nG.data)))
+            w_arr = xp.asarray(weights, dtype=np.float64)
+            if w_arr.ndim == 0:
+                weights_1d = xp.ones(
+                    (a_nG.mydims[0],), dtype=np.float64) * float(w_arr)
+            else:
+                weights_1d = w_arr.reshape((a_nG.mydims[0],))
+        else:
+            n_flat = prod(a_nG.mydims)
+            a_iter = PWArray(
+                pw, (n_flat,),
+                data=xp.ascontiguousarray(a_nG.data).reshape(
+                    (n_flat,) + a_nG.myshape))
+            w_arr = xp.asarray(weights, dtype=np.float64)
+            if w_arr.ndim == 0:
+                weights_1d = xp.ones(
+                    (n_flat,), dtype=np.float64) * float(w_arr)
+            elif w_arr.shape == a_nG.mydims or w_arr.size == n_flat:
+                weights_1d = w_arr.reshape((n_flat,))
+            elif w_arr.ndim == 1 and len(w_arr) == a_nG.mydims[0]:
+                bshape = (a_nG.mydims[0],) + (1,) * (len(a_nG.mydims) - 1)
+                weights_1d = xp.broadcast_to(
+                    w_arr.reshape(bshape), a_nG.mydims).reshape((n_flat,))
+            else:
+                raise ValueError(
+                    f'Incompatible weights shape {w_arr.shape} '
+                    f'for dims {a_nG.mydims}')
+
         desc0 = out.desc.new(comm=None, dtype=pw.dtype)
         pw0 = pw.new(comm=None)
         plan = desc0.fft_plans(blocksize=blocksize, xp=xp)
-        a_yR = desc0.empty(blocksize, xp=xp)
+
         a_yG = pw0.empty(blocksize, xp=xp)
-        b1_R = out.desc.new(comm=None).zeros(xp=xp)
-        weights = xp.asarray(weights)
+        b1_R = out.desc.new(comm=None, dtype=float).zeros(xp=xp)
 
-        (N,) = self.mydims
-        for n_x, a_xG in a_nG.fullshape_iter_by_dims(a_yG):
-            # TODO: Vectorize
-            if len(n_x) == 0:
-                # This rank has no data.
-                continue
-            weight_x = weights[n_x].copy()
-            a_xR = a_yR[:len(n_x)]
-            if (weight_x == 0.0).all():
-                continue
+        if (xp is np and isinstance(plan, fftw.FFTWPlans) and
+                a_iter.data.dtype == np.complex128):
+            is_real = bool(np.issubdtype(pw.dtype, np.floating))
+            Q_G = pw0.indices(plan.tmp_Q.shape[-3:])
+            weights_arr = np.ascontiguousarray(weights_1d, dtype=np.float64)
+            for n_x, a_xG in a_iter.fullshape_iter_by_dims(a_yG):
+                if len(n_x) == 0:
+                    continue
+                weight_x = np.ascontiguousarray(weights_arr[n_x],
+                                                dtype=np.float64)
+                if not weight_x.any():
+                    continue
+                plan.abs_square(a_xG.data, Q_G, weight_x, b1_R.data,
+                                is_real, batched=(len(n_x) > 1))
+        else:
+            a_yR = desc0.empty(blocksize, xp=xp)
 
-            plan.ifft_sphere(a_xG.data, pw0, a_xR)
-            if xp is np:
-                for weight, a_R in zip(weight_x, a_xR.data):
-                    add_to_density(weight, a_R, b1_R.data)
-            else:
-                add_to_density_gpu(weight_x, a_xR.data,
-                                   b1_R.data)
+            for n_x, a_xG in a_iter.fullshape_iter_by_dims(a_yG):
+                # TODO: Vectorize
+                if len(n_x) == 0:
+                    # This rank has no data.
+                    continue
+                weight_x = xp.ascontiguousarray(weights_1d[n_x])
+                a_xR = a_yR[:len(n_x)]
+                if (weight_x == 0.0).all():
+                    continue
+
+                plan.ifft_sphere(a_xG.data, pw0, a_xR)
+                if xp is np:
+                    if a_xR.data.dtype in (np.float64, np.complex128):
+                        for weight, a_R in zip(weight_x, a_xR.data):
+                            add_to_density(float(weight), a_R, b1_R.data)
+                    else:
+                        for weight, a_R in zip(weight_x, a_xR.data):
+                            sq_R = (a_R.real**2 + a_R.imag**2
+                                    if np.iscomplexobj(a_R) else a_R**2)
+                            b1_R.data += float(weight) * sq_R
+                else:
+                    add_to_density_gpu(weight_x, a_xR.data,
+                                       b1_R.data)
 
         domain_comm.sum(b1_R.data)
-        b_R = out.new()
-        b_R.scatter_from(b1_R)
-        out.data += b_R.data
+        if out.desc.comm.size == 1:
+            res_R = b1_R.data
+        else:
+            b_R = out.desc.new(dtype=float).empty(xp=xp)
+            b_R.scatter_from(b1_R)
+            res_R = b_R.data
+        if res_R.dtype != out.data.dtype:
+            out.data += res_R.astype(out.data.dtype)
+        else:
+            out.data += res_R
 
     def to_pbc_grid(self):
         return self
@@ -844,20 +1161,33 @@ class PWArray(XArray[PWDesc]):
             pwin = in_xG.desc
             pwout = pw.new(comm=None)
 
-            d = {}
-            for G, i_c in enumerate(pwout.indices_cG.T):
-                d[tuple(i_c)] = G
-            G_G0 = []
-            G0_G = []
-            for G0, i_c in enumerate(pwin.indices_cG.T):
-                G = d.get(tuple(i_c), -1)
-                if G != -1:
-                    G_G0.append(G)
-                    G0_G.append(G0)
+            in_cG = pwin.indices_cG
+            out_cG = pwout.indices_cG
+            if in_cG.shape[1] > 0 and out_cG.shape[1] > 0:
+                min_c = np.minimum(in_cG.min(axis=1), out_cG.min(axis=1))
+                max_c = np.maximum(in_cG.max(axis=1), out_cG.max(axis=1))
+                size_c = tuple((max_c - min_c + 1).tolist())
+                Q_out = np.ravel_multi_index(out_cG - min_c[:, None], size_c)
+                Q_in = np.ravel_multi_index(in_cG - min_c[:, None], size_c)
+                G_Q = np.full(prod(size_c), -1, dtype=np.int32)
+                G_Q[Q_out] = np.arange(len(Q_out), dtype=np.int32)
+                G_in = G_Q[Q_in]
+                mask = G_in >= 0
+                G_G0 = G_in[mask]
+                G0_G = np.nonzero(mask)[0]
+            else:
+                G_G0 = np.empty(0, dtype=np.int32)
+                G0_G = np.empty(0, dtype=np.int32)
+
             out0_xG = pwout.zeros(self.dims,
                                   comm=self.comm,
                                   xp=self.xp)
-            out0_xG.data[..., G_G0] = in_xG.data[..., G0_G]
+            if len(G_G0) > 0:
+                if self.xp is np:
+                    out0_xG.data[..., G_G0] = in_xG.data[..., G0_G]
+                else:
+                    out0_xG.data[..., self.xp.asarray(G_G0)] = (
+                        in_xG.data[..., self.xp.asarray(G0_G)])
         else:
             out0_xG = None
 
@@ -874,43 +1204,66 @@ class PWArray(XArray[PWDesc]):
         pw = psit_nG.desc
         xp = psit_nG.xp
         domain_comm = pw.comm
+        occ_arr = np.asarray(occ_n, dtype=float)
+        mask = np.abs(occ_arr) > 0.0
+        if not mask.any():
+            return
 
-        # Undistributed work arrays:
-        dpsit1_R = taut_R.desc.new(comm=None, dtype=pw.dtype).empty(xp=xp)
-        pw1 = pw.new(comm=None)
-        psit_xG = pw1.empty(1, xp=xp)
-        iGpsit1_G = pw1.empty(xp=xp)
-        taut1_R = taut_R.desc.new(comm=None).zeros(xp=xp)
-        Gplusk1_Gv = pw1.reciprocal_vectors()
-        from gpaw.gpu import as_xp
-        Gplusk1_Gv = as_xp(Gplusk1_Gv, xp=xp)
+        idx = np.flatnonzero(mask)
+        f_active = occ_arr[idx]
+        n_active = len(f_active)
+        if idx[-1] - idx[0] + 1 == n_active:
+            psit_active = psit_nG[int(idx[0]):int(idx[-1]) + 1]
+        else:
+            psit_active = pw.from_data(psit_nG.data[xp.asarray(idx)])
 
-        (N,) = psit_nG.mydims
-        for y, psit_yG in psit_nG.fullshape_iter_by_dims(psit_xG):
-            # TODO: Vectorize me
-            if len(y) == 0:
-                # This rank got no data
-                continue
+        B = min(n_active, 16 if xp is not np else 4)
+        desc0 = taut_R.desc.new(comm=None, dtype=pw.dtype)
+        pw0 = pw.new(comm=None)
+        plan = desc0.fft_plans(blocksize=3 * B, xp=xp)
+        Gplusk1_Gv = pw0.reciprocal_vectors(xp)
+        iG_vG = xp.ascontiguousarray(
+            xp.asarray(1j * Gplusk1_Gv.T, dtype=psit_nG.data.dtype))
 
-            f = occ_n[y][0]
-            psit1_G = psit_yG[0]
+        direct_local = (domain_comm.size == 1 and taut_R.desc.comm.size == 1)
+        taut_target = (taut_R if direct_local
+                       else taut_R.desc.new(comm=None).zeros(xp=xp))
 
-            if f == 0.0:
-                continue
-            for v in range(3):
-                iGpsit1_G.data[:] = psit1_G.data
-                iGpsit1_G.data *= 1j * Gplusk1_Gv[:, v]
-                iGpsit1_G.ifft(out=dpsit1_R)
-                if xp is np:
-                    add_to_density(0.5 * f, dpsit1_R.data, taut1_R.data)
-                else:
-                    add_to_density_gpu(cp.array([0.5 * f]),
-                                       dpsit1_R.data[np.newaxis],
-                                       taut1_R.data)
-        domain_comm.sum(taut1_R.data)
-        tmp_R = taut_R.new()
-        tmp_R.scatter_from(taut1_R)
-        taut_R.data += tmp_R.data
+        def _accum_batch(coef_yG, f_y):
+            ny = len(f_y)
+            ny3 = 3 * ny
+            plan.ifft_sphere_deriv(coef_yG, iG_vG, pw0)
+            dpsit_3yR = plan.tmp_R[:ny3]
+            if xp is np:
+                w_3y = np.tile(0.5 * f_y, 3)
+                for w, dpsit_R in zip(w_3y, dpsit_3yR):
+                    add_to_density(float(w), dpsit_R, taut_target.data)
+            elif cupy_is_fake:
+                w_3y = np.tile(0.5 * f_y, 3)
+                for w, dpsit_R in zip(w_3y, dpsit_3yR):
+                    add_to_density(float(w), dpsit_R._data,
+                                   taut_target.data._data)
+            else:
+                w_3y = xp.asarray(np.tile(0.5 * f_y, 3), dtype=float)
+                add_to_density_gpu(
+                    w_3y, xp.ascontiguousarray(dpsit_3yR), taut_target.data)
+
+        if domain_comm.size == 1:
+            for b0 in range(0, n_active, B):
+                b1 = min(b0 + B, n_active)
+                _accum_batch(psit_active.data[b0:b1], f_active[b0:b1])
+        else:
+            psit_yG = pw0.empty(B, xp=xp)
+            for n_x, psit_xG in psit_active.fullshape_iter_by_dims(psit_yG):
+                if len(n_x) == 0:
+                    continue
+                _accum_batch(psit_xG.data, f_active[n_x])
+
+        if not direct_local:
+            domain_comm.sum(taut_target.data)
+            tmp_R = taut_R.new()
+            tmp_R.scatter_from(taut_target)
+            taut_R.data += tmp_R.data
 
     def transform(self,
                   U_cc: np.ndarray,
@@ -949,11 +1302,13 @@ class PWArray(XArray[PWDesc]):
                 mode='wrap')
             G1_G2[outside_G2] = G_Q[Q2_G]
         assert -1 not in G1_G2
-        data = np.ascontiguousarray(self.data[..., G1_G2])
+        data = self.xp.ascontiguousarray(
+            self.data[..., self.xp.asarray(G1_G2)])
         if pw1.dtype == float:
-            data.imag[..., outside_G2] = -data.imag[..., outside_G2]
+            outside_xp = self.xp.asarray(outside_G2)
+            data.imag[..., outside_xp] = -data.imag[..., outside_xp]
         if complex_conjugate:
-            np.negative(data.imag, data.imag)
+            data.imag *= -1
         return PWArray(pw2, self.dims, self.comm, data)
 
     def trace_inner_product(self, other: PWArray) -> float:
@@ -1030,39 +1385,84 @@ def find_reciprocal_vectors(ecut: float,
     real = np.issubdtype(dtype, np.floating)
     if real:
         size[2] = size[2] // 2 + 1
-        i_Qc = np.indices(size, np.int16).transpose((1, 2, 3, 0))
-        i_Qc[..., :2] += size[:2] // 2
-        i_Qc[..., :2] %= size[:2]
-        i_Qc[..., :2] -= size[:2] // 2
-    else:
-        i_Qc = np.indices(size, np.int16).transpose((1, 2, 3, 0))
-        half = [s // 2 for s in size]
-        i_Qc += half
-        i_Qc %= size
-        i_Qc -= half
+
+    def _wrapped_axis(s: int) -> np.ndarray:
+        arr = np.arange(s, dtype=np.int16)
+        h = s // 2
+        arr += h
+        arr %= s
+        arr -= h
+        return arr
+
+    s0, s1, s2 = int(size[0]), int(size[1]), int(size[2])
+    h0, h1, h2 = s0 // 2, s1 // 2, s2 // 2
+    i0 = _wrapped_axis(s0)
+    i1 = _wrapped_axis(s1)
+    i2 = np.arange(s2, dtype=np.int16) if real else _wrapped_axis(s2)
 
     # Calculate reciprocal lattice vectors:
     B_cv = 2.0 * pi * np.linalg.inv(cell).T
-    # i_Qc.shape = (-1, 3)
-    G_plus_k_Qv = (i_Qc + kpt) @ B_cv
-
-    ekin = 0.5 * (G_plus_k_Qv**2).sum(axis=3)
-    mask = ekin <= ecut
-
-    assert not mask[size[0] // 2].any()
-    assert not mask[:, size[1] // 2].any()
-    if not real:
-        assert not mask[:, :, size[2] // 2].any()
-    else:
-        assert not mask[:, :, -1].any()
+    kpt_arr = np.asarray(kpt, dtype=np.float64)
+    g0_v = (i0 + kpt_arr[0])[:, None] * B_cv[0]
+    g1_v = (i1 + kpt_arr[1])[:, None] * B_cv[1]
+    g2_v = (i2 + kpt_arr[2])[:, None] * B_cv[2]
 
     if real:
-        mask &= ((i_Qc[..., 2] > 0) |
-                 (i_Qc[..., 1] > 0) |
-                 ((i_Qc[..., 0] >= 0) & (i_Qc[..., 1] == 0)))
+        i1_pos = i1 > 0
+        i2_pos = i2 > 0
+        i1_zero = i1 == 0
 
-    indices = i_Qc[mask]
-    ekin = ekin[mask]
-    G_plus_k = G_plus_k_Qv[mask]
+    g_chunks = []
+    e_chunks = []
+    i0_chunks = []
+    i1_chunks = []
+    i2_chunks = []
 
-    return G_plus_k, ekin, indices.T
+    chunk = max(1, min(s0, 16))
+    for q0 in range(0, s0, chunk):
+        q1 = min(q0 + chunk, s0)
+        g01_v = g0_v[q0:q1, None, :] + g1_v[None, :, :]
+        G_blk = g01_v[:, :, None, :] + g2_v[None, None, :, :]
+        ekin_blk = 0.5 * (
+            G_blk[..., 0]**2 + G_blk[..., 1]**2 + G_blk[..., 2]**2)
+        mask_blk = ekin_blk <= ecut
+
+        if q0 <= h0 < q1:
+            assert not mask_blk[h0 - q0].any()
+        assert not mask_blk[:, h1, :].any()
+        if not real:
+            assert not mask_blk[:, :, h2].any()
+        else:
+            assert not mask_blk[:, :, -1].any()
+
+        if real:
+            i0_nonneg = i0[q0:q1] >= 0
+            mask_blk &= (
+                i2_pos[None, None, :] |
+                i1_pos[None, :, None] |
+                (i0_nonneg[:, None, None] & i1_zero[None, :, None]))
+
+        idx0, idx1, idx2 = np.nonzero(mask_blk)
+        if idx0.size > 0:
+            g_chunks.append(G_blk[idx0, idx1, idx2])
+            e_chunks.append(ekin_blk[idx0, idx1, idx2])
+            i0_chunks.append(i0[q0 + idx0])
+            i1_chunks.append(i1[idx1])
+            i2_chunks.append(i2[idx2])
+
+    if not g_chunks:
+        return (np.empty((0, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.float64),
+                np.empty((3, 0), dtype=np.int16))
+    if len(g_chunks) == 1:
+        G_plus_k = g_chunks[0]
+        ekin = e_chunks[0]
+        indices = np.vstack((i0_chunks[0], i1_chunks[0], i2_chunks[0]))
+    else:
+        G_plus_k = np.concatenate(g_chunks, axis=0)
+        ekin = np.concatenate(e_chunks, axis=0)
+        indices = np.vstack((np.concatenate(i0_chunks),
+                             np.concatenate(i1_chunks),
+                             np.concatenate(i2_chunks)))
+
+    return G_plus_k, ekin, indices

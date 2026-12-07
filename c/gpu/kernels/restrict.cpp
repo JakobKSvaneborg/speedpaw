@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <cassert>
+#include <cstddef>
 
 #ifndef GPU_USE_COMPLEX
 #  define BLOCK     (16)
@@ -17,12 +18,90 @@
 #endif
 
 
+static __device__ inline void Zgpu(restrict_load_plane)(
+        Tgpu* acache12p, const Tgpu* a, const int3 n,
+        const int x_a, const int i1_x2, const int i2_x2)
+{
+    if (x_a >= n.x) {
+        acache12p[0] = MAKED(0.0);
+        acache12p[BLOCK_X] = MAKED(0.0);
+        acache12p[BLOCK_Y * ACACHE_X + 0] = MAKED(0.0);
+        acache12p[BLOCK_Y * ACACHE_X + BLOCK_X] = MAKED(0.0);
+        if (threadIdx.x < 1) {
+            acache12p[2 * BLOCK_X] = MAKED(0.0);
+            acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X] = MAKED(0.0);
+        }
+        if (threadIdx.y < 1) {
+            acache12p[2 * BLOCK_Y * ACACHE_X] = MAKED(0.0);
+            acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X] = MAKED(0.0);
+            if (threadIdx.x < 1)
+                acache12p[2 * BLOCK_Y * ACACHE_X + 2 * BLOCK_X] = MAKED(0.0);
+        }
+        return;
+    }
+
+    const ptrdiff_t ystride = n.z;
+    const bool z0_ok = (i2_x2 < n.z);
+    const bool z1_ok = (i2_x2 + BLOCK_X < n.z);
+    const bool z2_ok = (threadIdx.x < 1) && (i2_x2 + 2 * BLOCK_X < n.z);
+
+    if (i1_x2 < n.y) {
+        acache12p[0] = z0_ok ? a[0] : MAKED(0.0);
+        acache12p[BLOCK_X] = z1_ok ? a[BLOCK_X] : MAKED(0.0);
+        if (threadIdx.x < 1) {
+            acache12p[2 * BLOCK_X] = z2_ok ? a[2 * BLOCK_X] : MAKED(0.0);
+        }
+    } else {
+        acache12p[0] = MAKED(0.0);
+        acache12p[BLOCK_X] = MAKED(0.0);
+        if (threadIdx.x < 1)
+            acache12p[2 * BLOCK_X] = MAKED(0.0);
+    }
+
+    if (i1_x2 + BLOCK_Y < n.y) {
+        acache12p[BLOCK_Y * ACACHE_X + 0] =
+            z0_ok ? a[BLOCK_Y * ystride] : MAKED(0.0);
+        acache12p[BLOCK_Y * ACACHE_X + BLOCK_X] =
+            z1_ok ? a[BLOCK_Y * ystride + BLOCK_X] : MAKED(0.0);
+        if (threadIdx.x < 1) {
+            acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X] =
+                z2_ok ? a[BLOCK_Y * ystride + 2 * BLOCK_X] : MAKED(0.0);
+        }
+    } else {
+        acache12p[BLOCK_Y * ACACHE_X + 0] = MAKED(0.0);
+        acache12p[BLOCK_Y * ACACHE_X + BLOCK_X] = MAKED(0.0);
+        if (threadIdx.x < 1)
+            acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X] = MAKED(0.0);
+    }
+
+    if (threadIdx.y < 1) {
+        if (i1_x2 + 2 * BLOCK_Y < n.y) {
+            acache12p[2 * BLOCK_Y * ACACHE_X] =
+                z0_ok ? a[2 * BLOCK_Y * ystride] : MAKED(0.0);
+            acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X] =
+                z1_ok ? a[2 * BLOCK_Y * ystride + BLOCK_X] : MAKED(0.0);
+            if (threadIdx.x < 1) {
+                acache12p[2 * BLOCK_Y * ACACHE_X + 2 * BLOCK_X] =
+                    z2_ok ? a[2 * BLOCK_Y * ystride + 2 * BLOCK_X]
+                          : MAKED(0.0);
+            }
+        } else {
+            acache12p[2 * BLOCK_Y * ACACHE_X] = MAKED(0.0);
+            acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X] = MAKED(0.0);
+            if (threadIdx.x < 1)
+                acache12p[2 * BLOCK_Y * ACACHE_X + 2 * BLOCK_X] = MAKED(0.0);
+        }
+    }
+}
+
+
 __global__ void Zgpu(restrict_kernel)(const Tgpu* a, const int3 n,
                                       Tgpu* b, const int3 b_n,
                                       int xdiv, int blocks)
 {
     int i2, i1;
     int i2_x2, i1_x2;
+    int xstart;
     int xlen;
     Tgpu *acache12p;
     Tgpu *acache12p_2x;
@@ -42,37 +121,24 @@ __global__ void Zgpu(restrict_kernel)(const Tgpu* a, const int3 n,
         i1_x2 = 2 * base + threadIdx.y;
 
         xlen = (b_n.x + xdiv - 1) / xdiv;
-        int xstart = xind * xlen;
+        xstart = xind * xlen;
         if ((b_n.x - xstart) < xlen)
             xlen = b_n.x - xstart;
+        if (xlen <= 0 || b_n.y <= 0 || b_n.z <= 0)
+            return;
 
-        a += n.x * n.y * n.z * blocksi + 2 * xstart * n.y * n.z
-           + i1_x2 * n.z + i2_x2;
-        b += b_n.x * b_n.y * b_n.z * blocksi + xstart * b_n.y * b_n.z
-           + i1 * b_n.z + i2;
+        a += (ptrdiff_t)n.x * n.y * n.z * blocksi
+           + (ptrdiff_t)2 * xstart * n.y * n.z
+           + (ptrdiff_t)i1_x2 * n.z + i2_x2;
+        b += (ptrdiff_t)b_n.x * b_n.y * b_n.z * blocksi
+           + (ptrdiff_t)xstart * b_n.y * b_n.z
+           + (ptrdiff_t)i1 * b_n.z + i2;
     }
     acache12p = Zgpu(acache12) + ACACHE_X * threadIdx.y + threadIdx.x;
     acache12p_2x = Zgpu(acache12) + ACACHE_X * (2 * threadIdx.y)
                  + 2 * threadIdx.x;
 
-    acache12p[0] = a[0];
-    acache12p[BLOCK_X] = a[BLOCK_X];
-    if  (threadIdx.x < 1) {
-        acache12p[2 * BLOCK_X] = a[2 * BLOCK_X];
-        acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-            = a[BLOCK_Y * n.z + 2 * BLOCK_X];
-    }
-
-    acache12p[BLOCK_Y * ACACHE_X + 0] = a[BLOCK_Y * n.z];
-    acache12p[BLOCK_Y * ACACHE_X + BLOCK_X] = a[BLOCK_Y * n.z + BLOCK_X];
-    if (threadIdx.y < 1) {
-        acache12p[2 * BLOCK_Y * ACACHE_X] = a[2 * BLOCK_Y * n.z];
-        acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X]
-            = a[2 * BLOCK_Y * n.z + BLOCK_X];
-        if (threadIdx.x < 1)
-            acache12p[2 * BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-                = a[2 * BLOCK_Y * n.z + 2 * BLOCK_X];
-    }
+    Zgpu(restrict_load_plane)(acache12p, a, n, 2 * xstart, i1_x2, i2_x2);
     __syncthreads();
 
     b_old = ADD3(MULTD(acache12p_2x[ACACHE_X * 1 + 1], 0.0625),
@@ -89,24 +155,9 @@ __global__ void Zgpu(restrict_kernel)(const Tgpu* a, const int3 n,
     __syncthreads();
 
     for (int i0=0; i0 < xlen; i0++) {
-        a += n.y * n.z;
-        acache12p[0] = a[0];
-        acache12p[BLOCK_X] = a[BLOCK_X];
-        if (threadIdx.x < 1) {
-            acache12p[2 * BLOCK_X] = a[2 * BLOCK_X];
-            acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-                = a[BLOCK_Y * n.z + 2 * BLOCK_X];
-        }
-        acache12p[BLOCK_Y * ACACHE_X + 0] = a[BLOCK_Y * n.z];
-        acache12p[BLOCK_Y * ACACHE_X + BLOCK_X] = a[BLOCK_Y * n.z + BLOCK_X];
-        if (threadIdx.y < 1) {
-            acache12p[2 * BLOCK_Y * ACACHE_X] = a[2 * BLOCK_Y * n.z];
-            acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X]
-                = a[2 * BLOCK_Y * n.z + BLOCK_X];
-            if (threadIdx.x < 1)
-                acache12p[2 * BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-                    = a[2 * BLOCK_Y * n.z + 2 * BLOCK_X];
-        }
+        int x_a = 2 * (xstart + i0);
+        a += (ptrdiff_t)n.y * n.z;
+        Zgpu(restrict_load_plane)(acache12p, a, n, x_a + 1, i1_x2, i2_x2);
         __syncthreads();
 
         IADD(b_old, ADD3(MULTD(acache12p_2x[ACACHE_X * 1 + 1], 0.125),
@@ -122,71 +173,8 @@ __global__ void Zgpu(restrict_kernel)(const Tgpu* a, const int3 n,
                                0.03125)));
         __syncthreads();
 
-        a += n.y * n.z;
-        if (i0 == b_n.x - 1) {
-            if (i1_x2 < n.y) {
-                if (i2_x2 < n.z) {
-                    acache12p[0] = a[0];
-                    if (i2_x2 + BLOCK_X < n.z) {
-                        acache12p[BLOCK_X] = a[BLOCK_X];
-                        if (threadIdx.x < 1) {
-                            if (i2_x2 + 2 * BLOCK_X < n.z)
-                                acache12p[2 * BLOCK_X] = a[2 * BLOCK_X];
-                        }
-                    }
-                }
-            }
-            if (i1_x2 + BLOCK_Y < n.y) {
-                if (i2_x2 < n.z) {
-                    acache12p[BLOCK_Y * ACACHE_X + 0] = a[BLOCK_Y * n.z];
-                    if (i2_x2 + BLOCK_X < n.z) {
-                        acache12p[BLOCK_Y * ACACHE_X + BLOCK_X]
-                            = a[BLOCK_Y * n.z + BLOCK_X];
-                        if (threadIdx.x < 1) {
-                            if (i2_x2 + 2 * BLOCK_X < n.z)
-                                acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-                                    =a[BLOCK_Y * n.z + 2 * BLOCK_X];
-                        }
-                    }
-                }
-            }
-            if (threadIdx.y < 1) {
-                if (i1_x2 + 2 * BLOCK_Y < n.y) {
-                    if (i2_x2 < n.z) {
-                        acache12p[2 * BLOCK_Y * ACACHE_X]
-                            = a[2 * BLOCK_Y * n.z];
-                        if (i2_x2 + BLOCK_X < n.z) {
-                            acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X]
-                                = a[2 * BLOCK_Y * n.z + BLOCK_X];
-                            if (threadIdx.x < 1)
-                                if (i2_x2 + 2 * BLOCK_X < n.z)
-                                    acache12p[2 * BLOCK_Y * ACACHE_X
-                                              + 2 * BLOCK_X]
-                                        = a[2 * BLOCK_Y * n.z + 2 * BLOCK_X];
-                        }
-                    }
-                }
-            }
-        } else {
-            acache12p[0] = a[0];
-            acache12p[BLOCK_X] = a[BLOCK_X];
-            if  (threadIdx.x < 1) {
-                acache12p[2 * BLOCK_X] = a[2 * BLOCK_X];
-                acache12p[BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-                    = a[BLOCK_Y * n.z + 2 * BLOCK_X];
-            }
-            acache12p[BLOCK_Y * ACACHE_X + 0] = a[BLOCK_Y * n.z];
-            acache12p[BLOCK_Y * ACACHE_X + BLOCK_X]
-                = a[BLOCK_Y * n.z + BLOCK_X];
-            if (threadIdx.y < 1) {
-                acache12p[2 * BLOCK_Y * ACACHE_X] = a[2 * BLOCK_Y * n.z];
-                acache12p[2 * BLOCK_Y * ACACHE_X + BLOCK_X]
-                    = a[2 * BLOCK_Y * n.z + BLOCK_X];
-                if (threadIdx.x < 1)
-                    acache12p[2 * BLOCK_Y * ACACHE_X + 2 * BLOCK_X]
-                        =a[2 * BLOCK_Y * n.z + 2 * BLOCK_X];
-            }
-        }
+        a += (ptrdiff_t)n.y * n.z;
+        Zgpu(restrict_load_plane)(acache12p, a, n, x_a + 2, i1_x2, i2_x2);
         __syncthreads();
 
         Tgpu b_new=ADD3(MULTD(acache12p_2x[ACACHE_X * 1 + 1], 0.0625),
@@ -204,7 +192,7 @@ __global__ void Zgpu(restrict_kernel)(const Tgpu* a, const int3 n,
             b[0] = ADD(b_old, b_new);
         b_old = b_new;
         __syncthreads();
-        b += b_n.y * b_n.z;
+        b += (ptrdiff_t)b_n.y * b_n.z;
     }
 }
 

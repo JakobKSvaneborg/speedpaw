@@ -2,20 +2,23 @@ from typing import TYPE_CHECKING
 
 import gpaw.cgpaw as cgpaw
 from gpaw import ENVVAR_GPAW_NO_GPU_MPI, GPAW_NO_C_EXTENSION
+from gpaw.gpu import cupy_is_fake
 from gpaw.new.timer import trace
 
 __all__ = ['GPU_AWARE_MPI']
 
-# Use GPU aware MPI if it's available, unless disabled by envvar.
+# Use GPU aware MPI if it's available, unless disabled by envvar
+# or when running with fake CuPy on CPU.
 GPU_AWARE_MPI = (getattr(cgpaw, 'gpu_aware_mpi', False)
-                 and not bool(ENVVAR_GPAW_NO_GPU_MPI))
+                 and not bool(ENVVAR_GPAW_NO_GPU_MPI)
+                 and not cupy_is_fake)
 GPU_ENABLED = getattr(cgpaw, 'GPU_ENABLED', False)
 
 if not TYPE_CHECKING and not GPAW_NO_C_EXTENSION:
     from gpaw.cgpaw import (add_to_density, pw_insert, pw_precond,
                             pwlfc_expand, symmetrize_ft)
 
-    if GPU_ENABLED:
+    if GPU_ENABLED and not cupy_is_fake:
         import functools
 
         from gpaw.cgpaw import (add_to_atomic_density_matrices_gpu,

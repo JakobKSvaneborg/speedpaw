@@ -4,10 +4,19 @@
 #define __GPAW_SHOULD_IMPORT_NUMPY
 
 #include "python_utils.h"
+#include "extensions.h"
 #include "_gpaw.h"
 
 PyMODINIT_FUNC PyInit__gpaw(void)
 {
     import_array1(0);
-    return moduleinit();
+    PyObject* m = moduleinit();
+    if (m == NULL)
+        return NULL;
+    if (!bind_paw_xc_extras(m))
+    {
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }

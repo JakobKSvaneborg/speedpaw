@@ -6,7 +6,7 @@ from gpaw.core.atom_arrays import (AtomArrays, AtomArraysLayout,
                                    AtomDistribution)
 from gpaw.mixer.metric import BaseMetric
 from gpaw.mpi import MPIComm
-from gpaw.new.density import Density
+from gpaw.new.density import Density, build_comp_charge_plan
 from gpaw.setup import Setups
 from gpaw.typing import ArrayND, Self
 
@@ -62,8 +62,8 @@ class BaseMixer:
         self.ghat_aLr = setups.create_compensation_charges(desc,
                                                            relpos_ac,
                                                            atomdist,
-                                                           xp=np)
-        # XXX: np -> xp once the GPU LFC kernels work
+                                                           xp=self.xp)
+        self._comp_charge_plan = None
         self._initialize_history_()
 
     def _initialize_history_(self):
@@ -116,10 +116,17 @@ class BaseMixer:
         return dNt
 
     def calculate_charge_sloshing(self, res_sX: XArray) -> float:
-        slosh_sX = self.desc.empty(self.ncomponents, xp=self.xp)
-        slosh_sX.data[:] = self.xp.abs(res_sX.data)
-        dNt = slosh_sX.integrate().sum()
-        return dNt if self.xp == np else dNt.get()
+        if self.xp is np:
+            local_sum = 0.0
+            if res_sX.data.ndim >= 2:
+                for arr in res_sX.data:
+                    for plane in arr:
+                        local_sum += float(np.abs(plane).sum())
+            else:
+                local_sum = float(np.abs(res_sX.data).sum())
+            return float(self.desc.comm.sum_scalar(local_sum)) * self.desc.dv
+        local_sum = float(self.xp.abs(res_sX.data).sum().get())
+        return float(self.desc.comm.sum_scalar(local_sum)) * self.desc.dv
 
     def calculate_residual(self, ntc_sX: XArray, prev_sX: XArray,
                            res_sX: XArray) -> XArray:
@@ -139,6 +146,28 @@ class BaseMixer:
         res_asii += D_asii
         return res_asii
 
+    def _get_comp_charge_plan(self, D_layout: AtomArraysLayout,
+                              density: Density):
+        delta_aiiL = density.delta_aiiL
+        delta0_a = density.delta0_a
+        key = (
+            id(self.atom_layout),
+            id(D_layout),
+            tuple(id(d) for d in delta_aiiL),
+            id(delta0_a),
+            len(delta0_a),
+        )
+        cached = self._comp_charge_plan
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        ccc_layout, groups, delta0_vec, _, _ = build_comp_charge_plan(
+            D_layout, self.atom_layout.atomdist,
+            delta_aiiL, delta0_a, self.xp)
+        plan = (ccc_layout, groups, delta0_vec)
+        self._comp_charge_plan = (key, plan)
+        return plan
+
     def add_compensation_charge(self, n_sX: XArray,
                                 D_asii_data: AtomArrays | ArrayND,
                                 density: Density,
@@ -155,13 +184,6 @@ class BaseMixer:
             # Hopefully one day, we will be able to handle this.
             return out
 
-        # Get compensation charge coefficients
-        ccc_asL = AtomArraysLayout(
-            [delta_iiL.shape[2] for delta_iiL in density.delta_aiiL],
-            atomdist=self.atom_layout.atomdist,
-            xp=np).empty(self.ncomponents)
-        # XXX: np -> self.xp once the GPU LFC kernels work
-
         if not isinstance(D_asii_data, AtomArrays):
             D_asii = AtomArrays(layout=self.atom_layout,
                                 dims=self.ncomponents,
@@ -169,26 +191,36 @@ class BaseMixer:
         else:
             D_asii = D_asii_data
 
-        for a, D_sii in D_asii.items():
-            Q_sL = self.xp.einsum('sij, ijL -> sL',
-                                  D_sii.real,
-                                  density.delta_aiiL[a])
-            if add_delta0:
-                # Not important for mixing, and should never be done
-                # for residuals.
-                Q_sL[0][0] += density.delta0_a[a]
-            # XXX: Needed since we do compensation on cpu
-            ccc_asL[a] = Q_sL if self.xp is np else Q_sL.get()
+        ccc_layout, groups, delta0_vec = self._get_comp_charge_plan(
+            D_asii.layout, density)
+        ccc_asL = ccc_layout.empty(self.ncomponents)
+
+        ncomp = self.ncomponents
+        if groups:
+            D_data = D_asii.data
+            if np.issubdtype(D_data.dtype, np.complexfloating):
+                D_r = D_data.real
+                D_real = self.xp.ascontiguousarray(
+                    D_r if D_r.dtype == float else D_r.astype(float))
+            else:
+                D_real = D_data
+            Q_data = ccc_asL.data
+            for mode, a1, a2, L1, L2, n_a, ni2, nL, delta_2d in groups:
+                if mode == 'contig':
+                    D_blk = self.xp.ascontiguousarray(
+                        D_real[:, a1:a2]).reshape((ncomp * n_a, ni2))
+                    Q_data[:, L1:L2] = (D_blk @ delta_2d).reshape(
+                        (ncomp, n_a * nL))
+                else:
+                    D_blk = self.xp.ascontiguousarray(
+                        D_real[:, a1]).reshape((ncomp * n_a, ni2))
+                    Q_data[:, a2] = (D_blk @ delta_2d).reshape(
+                        (ncomp, n_a * nL))
+            if add_delta0 and Q_data.shape[1] > 0:
+                Q_data[0] += delta0_vec
 
         # Add compensation charge to output
-        if self.xp is not np:
-            # XXX: Needed since we do compensation on cpu
-            out_cpu = out.to_xp(np)
-            self.ghat_aLr.add_to(out_cpu, ccc_asL)
-            assert not isinstance(out.data, np.ndarray)
-            out.data.set(out_cpu.data)
-        else:
-            self.ghat_aLr.add_to(out, ccc_asL)
+        self.ghat_aLr.add_to(out, ccc_asL)
         return out
 
     def move(self, relpos_ac: ArrayND, atomdist: AtomDistribution):
@@ -204,8 +236,8 @@ class BaseMixer:
             self.desc,
             relpos_ac,
             atomdist,
-            xp=np)
-        # XXX: np -> self.xp when GPU LFC works
+            xp=self.xp)
+        self._comp_charge_plan = None
         self._initialize_history_()
 
     def reset(self):

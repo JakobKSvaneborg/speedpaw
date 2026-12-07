@@ -300,41 +300,41 @@ def create_kinetic(xcc, ny, phi_jg, tau_ypg):
 
     """
     nj = len(phi_jg)
-    dphidr_jg = np.zeros(np.shape(phi_jg))
+    phi_arr = np.asarray(phi_jg, dtype=float)
+    dphidr_jg = np.zeros_like(phi_arr)
     for j in range(nj):
-        phi_g = phi_jg[j]
-        xcc.rgd.derivative(phi_g, dphidr_jg[j])
+        xcc.rgd.derivative(phi_arr[j], dphidr_jg[j])
 
-    # Second term:
+    ni = len(xcc.jlL)
+    if ni == 0 or ny == 0:
+        tau_ypg *= 0.5
+        return
+
+    i1_p, i2_p = np.triu_indices(ni)
+    j_i = np.array([j for j, _l, _L in xcc.jlL], dtype=int)
+    L_i = np.array([L for _j, _l, L in xcc.jlL], dtype=int)
+    j1_p = j_i[i1_p]
+    j2_p = j_i[i2_p]
+    L1_p = L_i[i1_p]
+    L2_p = L_i[i2_p]
+
+    dphi_pg = dphidr_jg[j1_p] * dphidr_jg[j2_p]
+    phi_pg = phi_arr[j1_p] * phi_arr[j2_p]
+    if phi_pg.shape[1] > 1:
+        phi_pg[:, 1:] /= xcc.rgd.r_g[1:]**2
+        phi_pg[:, 0] = phi_pg[:, 1]
+
+    Y_yL = xcc.Y_nL[:ny]
+    YY_yp = Y_yL[:, L1_p] * Y_yL[:, L2_p]
+
+    A_yLv = xcc.rnablaY_nLv[:ny, :xcc.Lmax]
+    AA_yp = (A_yLv[:, L1_p, 0] * A_yLv[:, L2_p, 0]
+             + A_yLv[:, L1_p, 1] * A_yLv[:, L2_p, 1]
+             + A_yLv[:, L1_p, 2] * A_yLv[:, L2_p, 2])
+
     for y in range(ny):
-        i1 = 0
-        p = 0
-        Y_L = xcc.Y_nL[y]
-        for j1, l1, L1 in xcc.jlL:
-            for j2, l2, L2 in xcc.jlL[i1:]:
-                c = Y_L[L1] * Y_L[L2]
-                temp = c * dphidr_jg[j1] * dphidr_jg[j2]
-                tau_ypg[y, p, :] += temp
-                p += 1
-            i1 += 1
-    # first term
-    for y in range(ny):
-        i1 = 0
-        p = 0
-        rnablaY_Lv = xcc.rnablaY_nLv[y, :xcc.Lmax]
-        Ax_L = rnablaY_Lv[:, 0]
-        Ay_L = rnablaY_Lv[:, 1]
-        Az_L = rnablaY_Lv[:, 2]
-        for j1, l1, L1 in xcc.jlL:
-            for j2, l2, L2 in xcc.jlL[i1:]:
-                temp = (Ax_L[L1] * Ax_L[L2] + Ay_L[L1] * Ay_L[L2] +
-                        Az_L[L1] * Az_L[L2])
-                temp *= phi_jg[j1] * phi_jg[j2]
-                temp[1:] /= xcc.rgd.r_g[1:]**2
-                temp[0] = temp[1]
-                tau_ypg[y, p, :] += temp
-                p += 1
-            i1 += 1
+        tau_ypg[y] += YY_yp[y, :, None] * dphi_pg
+        tau_ypg[y] += AA_yp[y, :, None] * phi_pg
     tau_ypg *= 0.5
 
 

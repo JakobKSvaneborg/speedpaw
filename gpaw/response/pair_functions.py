@@ -355,16 +355,16 @@ def get_inverted_pw_mapping(qpd1, qpd2):
     G1_Gc = get_pw_coordinates(qpd1)
     G2_Gc = get_pw_coordinates(qpd2)
 
-    mG2_G1 = []
-    for G1_c in G1_Gc:
-        found_match = False
-        for G2, G2_c in enumerate(G2_Gc):
-            if np.all(G2_c == -G1_c):
-                mG2_G1.append(G2)
-                found_match = True
-                break
-        if not found_match:
-            raise ValueError('Could not match qpd1 and qpd2')
+    N_c = qpd2.gd.N_c
+    Q2 = qpd2.Q_qG[0]
+    nQ = int(np.prod(N_c))
+    G2_Q = np.full(nQ, -1, dtype=np.intp)
+    G2_Q[Q2] = np.arange(len(Q2), dtype=np.intp)
+
+    Q_mG1 = np.ravel_multi_index((-G1_Gc).T, N_c, 'wrap')
+    mG2_G1 = G2_Q[Q_mG1]
+    if np.any(mG2_G1 < 0) or not np.all(G2_Gc[mG2_G1] == -G1_Gc):
+        raise ValueError('Could not match qpd1 and qpd2')
 
     # Set up mapping from GG' to -G-G'
     invmap_GG = tuple(np.meshgrid(mG2_G1, mG2_G1, indexing='ij'))
@@ -385,7 +385,7 @@ def get_pw_coordinates(qpd):
         Coordinates on the reciprocal lattice
     """
     # List of all plane waves
-    G_Gv = np.array([qpd.G_Qv[Q] for Q in qpd.Q_qG[0]])
+    G_Gv = qpd.G_Qv[qpd.Q_qG[0]]
 
     # Use cell to get coordinates
     B_cv = 2.0 * np.pi * qpd.gd.icell_cv

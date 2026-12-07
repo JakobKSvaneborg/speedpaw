@@ -44,6 +44,8 @@ else:
         except CUDAError:
             raise ImportError('No GPU backend')
         import cupyx
+        import cupyx.scipy.fft  # noqa: F401
+        import cupyx.scipy.linalg  # noqa: F401
         from cupy.cuda import runtime
         is_hip = runtime.is_hip
         cupy_is_fake = False
@@ -324,10 +326,15 @@ def as_np(array: np.ndarray | cupy.ndarray, dtype=None) -> np.ndarray:
     Parameters
     ==========
     array:
-        Numpy or CuPy array.
+        Numpy or CuPy (or cpupy) array.
     """
     if not isinstance(array, np.ndarray):
-        array = cupy.asnumpy(array)
+        if isinstance(array, cupy.ndarray):
+            array = cupy.asnumpy(array)
+        elif hasattr(array, 'get') and callable(array.get):
+            array = array.get()
+        else:
+            array = cupy.asnumpy(array)
 
     if dtype is None:
         return np.asarray(array)
