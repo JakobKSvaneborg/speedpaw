@@ -64,8 +64,11 @@ def test_pruned_fft_and_ifft_parity(dtype, N_c):
                 + 1j * rng.standard_normal((B, *N_c)))
 
     ref_f = _full_fft_ref(pd, f_bR, Q_G)
+    f_bR_orig = f_bR.copy()
     got_f = pd.fft_many(f_bR, q=0, Q_G=Q_G, local=True)
     assert np.max(np.abs(got_f - ref_f)) < 1e-13
+    # Verify FFTW_PRESERVE_INPUT: real/complex input is never mutated.
+    assert np.array_equal(f_bR, f_bR_orig)
 
     # Also test scaled 3D strided output (like pair.py n_local_nmG slice)
     if not is_real:
@@ -110,6 +113,38 @@ def test_pruned_fft_dense_mask_fallback():
     ref = _full_fft_ref(pd, f_bR, dense_Q)
     got = pd.fft_many(f_bR, q=0, Q_G=dense_Q, local=True)
     assert np.max(np.abs(got - ref)) < 1e-13
+
+
+def test_pruned_fft_plan_cache_lru_eviction():
+    """Exceeding the 512-entry 1D FFTW plan cache must evict safely."""
+    import gpaw.cgpaw as cgpaw
+    rng = np.random.default_rng(314)
+    # Create >600 distinct (N2, N1, kind) keys on small grids so
+    # RespFft1dCache (MAX_PLANS=512) performs >100 LRU evictions while
+    # 3 plans (plan_z, plan_y, plan_x) are held simultaneously per call.
+    akz = np.array([0], dtype=np.int32)
+    koff = np.array([0, 1], dtype=np.int32)
+    kval = np.array([0], dtype=np.int32)
+    oflat = np.array([0], dtype=np.int32)
+    empty = np.empty(0, dtype=np.int32)
+    for n1 in range(4, 34):
+        for n2 in range(4, 24):
+            N0 = 4
+            f_bR = (rng.standard_normal((1, N0, n1, n2))
+                    + 1j * rng.standard_normal((1, N0, n1, n2)))
+            out = np.empty((1, 1), dtype=np.complex128)
+            ok = cgpaw.gather_fft_scaled(
+                f_bR, akz, koff, kval, oflat, 1.0, out, 0)
+            assert ok
+            assert np.allclose(out[0, 0], f_bR.sum(), atol=1e-11)
+    # Also exercise inverse plans right after evictions
+    out_r = np.empty((1, 4, 5, 6), dtype=np.complex128)
+    val = np.array([[2.5 - 1.5j]], dtype=np.complex128)
+    ok_i = cgpaw.gather_fft_scaled(
+        val, akz, koff, kval, oflat, empty, empty,
+        1.0 / (4 * 5 * 6), out_r, 0)
+    assert ok_i
+    assert np.allclose(out_r, val[0, 0] / (4 * 5 * 6), atol=1e-13)
 
 
 def test_wing_symmetrization_cpp_parity():
@@ -367,12 +402,14 @@ def test_bse_tda_lower_triangle_and_haydock_w_folding(in_tmp_dir):
                    conduction_bands=range(4, 7),
                    ecut=30.0, nbands=8, mode='BSE', txt=None)
     mat_full = bse_full.calculate(optical=True, _lower_triangle_only=False)
+    assert not mat_full.lower_triangle_only
     eig_full = bse_full.diagonalize_bse_matrix(mat_full)
 
     bse_low = BSE('si_bse.gpw', valence_bands=range(2, 4),
                   conduction_bands=range(4, 7),
                   ecut=30.0, nbands=8, mode='BSE', txt=None)
     mat_low = bse_low.calculate(optical=True, _lower_triangle_only=True)
+    assert mat_low.lower_triangle_only
     eig_low = bse_low.diagonalize_bse_matrix(mat_low)
     assert np.max(np.abs(eig_low[0] - eig_full[0])) < 1e-11
 

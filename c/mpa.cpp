@@ -5,8 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -2089,102 +2092,145 @@ struct RespFft1dKeyHash {
     }
 };
 
+struct RespFft1dPlan {
+    fftw_plan plan;
+    std::mutex* planner_mu;
+    RespFft1dPlan(fftw_plan p, std::mutex* mu) : plan(p), planner_mu(mu) {}
+    ~RespFft1dPlan() {
+        if (plan != NULL) {
+            std::lock_guard<std::mutex> lk(*planner_mu);
+            fftw_destroy_plan(plan);
+        }
+    }
+    RespFft1dPlan(const RespFft1dPlan&) = delete;
+    RespFft1dPlan& operator=(const RespFft1dPlan&) = delete;
+};
+
 struct RespFft1dCache {
-    std::mutex mu;
-    std::unordered_map<RespFft1dKey, fftw_plan, RespFft1dKeyHash> plans;
+    using PlanPtr = std::shared_ptr<RespFft1dPlan>;
+    using LruList = std::list<std::pair<RespFft1dKey, PlanPtr>>;
+
+    std::mutex cache_mu;
+    std::mutex planner_mu;
+    LruList lru;
+    std::unordered_map<RespFft1dKey, LruList::iterator, RespFft1dKeyHash> index;
     static constexpr size_t MAX_PLANS = 512;
 
-    fftw_plan get(int n, int howmany, int kind) {
+    PlanPtr get(int n, int howmany, int kind) {
         if (n <= 0 || howmany <= 0)
-            return NULL;
+            return nullptr;
         RespFft1dKey key{n, howmany, kind};
-        std::lock_guard<std::mutex> lk(mu);
-        auto it = plans.find(key);
-        if (it != plans.end())
-            return it->second;
-
-        if (plans.size() >= MAX_PLANS) {
-            auto victim = plans.begin();
-            if (victim->second != NULL)
-                fftw_destroy_plan(victim->second);
-            plans.erase(victim);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu);
+            auto it = index.find(key);
+            if (it != index.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                return it->second->second;
+            }
         }
 
         int rank_n[1] = {n};
         fftw_plan p = NULL;
         const int n_half = n / 2 + 1;
-        if (kind == 0) {
-            fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
-            fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
-            if (d1 && d2) {
-                p = fftw_plan_many_dft(
-                    1, rank_n, howmany,
-                    d1, NULL, 1, n,
-                    d2, NULL, 1, n,
-                    FFTW_FORWARD, FFTW_ESTIMATE | FFTW_UNALIGNED);
+        {
+            std::lock_guard<std::mutex> plk(planner_mu);
+            if (kind == 0) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d2, NULL, 1, n,
+                        FFTW_FORWARD, FFTW_ESTIMATE | FFTW_UNALIGNED);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            } else if (kind == 1) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d1, NULL, 1, n,
+                        FFTW_FORWARD, FFTW_ESTIMATE);
+                    fftw_free(d1);
+                }
+            } else if (kind == 2) {
+                double* d1 = (double*)fftw_malloc(sizeof(double) * (size_t)howmany * n);
+                fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n_half);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft_r2c(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d2, NULL, 1, n_half,
+                        FFTW_ESTIMATE | FFTW_UNALIGNED | FFTW_PRESERVE_INPUT);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            } else if (kind == 3) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d1, NULL, 1, n,
+                        FFTW_BACKWARD, FFTW_ESTIMATE);
+                    fftw_free(d1);
+                }
+            } else if (kind == 4) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n,
+                        d2, NULL, 1, n,
+                        FFTW_BACKWARD, FFTW_ESTIMATE | FFTW_UNALIGNED);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
+            } else if (kind == 5) {
+                fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n_half);
+                double* d2 = (double*)fftw_malloc(sizeof(double) * (size_t)howmany * n);
+                if (d1 && d2) {
+                    p = fftw_plan_many_dft_c2r(
+                        1, rank_n, howmany,
+                        d1, NULL, 1, n_half,
+                        d2, NULL, 1, n,
+                        FFTW_ESTIMATE | FFTW_UNALIGNED);
+                }
+                if (d1) fftw_free(d1);
+                if (d2) fftw_free(d2);
             }
-            if (d1) fftw_free(d1);
-            if (d2) fftw_free(d2);
-        } else if (kind == 1) {
-            fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
-            if (d1) {
-                p = fftw_plan_many_dft(
-                    1, rank_n, howmany,
-                    d1, NULL, 1, n,
-                    d1, NULL, 1, n,
-                    FFTW_FORWARD, FFTW_ESTIMATE);
-                fftw_free(d1);
-            }
-        } else if (kind == 2) {
-            double* d1 = (double*)fftw_malloc(sizeof(double) * (size_t)howmany * n);
-            fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n_half);
-            if (d1 && d2) {
-                p = fftw_plan_many_dft_r2c(
-                    1, rank_n, howmany,
-                    d1, NULL, 1, n,
-                    d2, NULL, 1, n_half,
-                    FFTW_ESTIMATE | FFTW_UNALIGNED);
-            }
-            if (d1) fftw_free(d1);
-            if (d2) fftw_free(d2);
-        } else if (kind == 3) {
-            fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
-            if (d1) {
-                p = fftw_plan_many_dft(
-                    1, rank_n, howmany,
-                    d1, NULL, 1, n,
-                    d1, NULL, 1, n,
-                    FFTW_BACKWARD, FFTW_ESTIMATE);
-                fftw_free(d1);
-            }
-        } else if (kind == 4) {
-            fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
-            fftw_complex* d2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n);
-            if (d1 && d2) {
-                p = fftw_plan_many_dft(
-                    1, rank_n, howmany,
-                    d1, NULL, 1, n,
-                    d2, NULL, 1, n,
-                    FFTW_BACKWARD, FFTW_ESTIMATE | FFTW_UNALIGNED);
-            }
-            if (d1) fftw_free(d1);
-            if (d2) fftw_free(d2);
-        } else if (kind == 5) {
-            fftw_complex* d1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)howmany * n_half);
-            double* d2 = (double*)fftw_malloc(sizeof(double) * (size_t)howmany * n);
-            if (d1 && d2) {
-                p = fftw_plan_many_dft_c2r(
-                    1, rank_n, howmany,
-                    d1, NULL, 1, n_half,
-                    d2, NULL, 1, n,
-                    FFTW_ESTIMATE | FFTW_UNALIGNED);
-            }
-            if (d1) fftw_free(d1);
-            if (d2) fftw_free(d2);
         }
-        if (p != NULL)
-            plans.emplace(key, p);
-        return p;
+        if (p == NULL)
+            return nullptr;
+
+        PlanPtr handle = std::make_shared<RespFft1dPlan>(p, &planner_mu);
+        PlanPtr evicted;
+        PlanPtr discard;
+        {
+            std::lock_guard<std::mutex> lk(cache_mu);
+            auto it = index.find(key);
+            if (it != index.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                discard = std::move(handle);
+                handle = it->second->second;
+            } else {
+                if (lru.size() >= MAX_PLANS) {
+                    auto last = std::prev(lru.end());
+                    evicted = std::move(last->second);
+                    index.erase(last->first);
+                    lru.erase(last);
+                }
+                lru.emplace_front(key, handle);
+                index.emplace(key, lru.begin());
+            }
+        }
+        // Any evicted or duplicate plan is destroyed here outside cache_mu
+        // only when no caller holds a reference to it.
+        return handle;
     }
 };
 
@@ -2345,11 +2391,14 @@ static PyObject* fftw_resp_pruned_fft_impl(PyObject* args)
     }
 
     auto& cache = resp_fft1d_cache();
-    fftw_plan plan_z = cache.get(N2, N1, is_real ? 2 : 0);
-    fftw_plan plan_y = cache.get(N1, Mz, 1);
-    fftw_plan plan_x = cache.get(N0, Myz, 1);
-    if (!plan_z || !plan_y || !plan_x)
+    auto plan_z_h = cache.get(N2, N1, is_real ? 2 : 0);
+    auto plan_y_h = cache.get(N1, Mz, 1);
+    auto plan_x_h = cache.get(N0, Myz, 1);
+    if (!plan_z_h || !plan_y_h || !plan_x_h)
         Py_RETURN_FALSE;
+    fftw_plan plan_z = plan_z_h->plan;
+    fftw_plan plan_y = plan_y_h->plan;
+    fftw_plan plan_x = plan_x_h->plan;
 
     const char* f_base = (const char*)PyArray_DATA(f_obj);
     const size_t f_item = is_real ? sizeof(double) : sizeof(double_complex);
@@ -2610,11 +2659,14 @@ static PyObject* fftw_resp_pruned_ifft_impl(PyObject* args)
     }
 
     auto& cache = resp_fft1d_cache();
-    fftw_plan plan_x = cache.get(N0, Myz, 3);
-    fftw_plan plan_y = cache.get(N1, Mz, 3);
-    fftw_plan plan_z = cache.get(N2, N1, is_real ? 5 : 4);
-    if (!plan_x || !plan_y || !plan_z)
+    auto plan_x_h = cache.get(N0, Myz, 3);
+    auto plan_y_h = cache.get(N1, Mz, 3);
+    auto plan_z_h = cache.get(N2, N1, is_real ? 5 : 4);
+    if (!plan_x_h || !plan_y_h || !plan_z_h)
         Py_RETURN_FALSE;
+    fftw_plan plan_x = plan_x_h->plan;
+    fftw_plan plan_y = plan_y_h->plan;
+    fftw_plan plan_z = plan_z_h->plan;
 
     const double_complex* c_base = (const double_complex*)PyArray_DATA(c_obj);
     char* out_base = (char*)PyArray_DATA(out_obj);

@@ -106,6 +106,7 @@ class BSEMatrix:
     H_sS: np.ndarray
     deps_S: np.ndarray
     deps_max: float
+    lower_triangle_only: bool = False
 
     def diagonalize_nontammdancoff(self, bse, deps_max=None):
         df_S = self.df_S
@@ -150,6 +151,9 @@ class BSEMatrix:
         w_T = np.empty(nR)
         v_rt = new_grid_desc.empty(dtype=complex)
         if elpa:
+            if self.lower_triangle_only:
+                from gpaw.utilities.scalapack import scalapack_tri2full
+                scalapack_tri2full(new_grid_desc, H_rr, conj=True)
             bse.context.print('Using elpa...')
             elpa = LibElpa(new_grid_desc)
             elpa.diagonalize(H_rr, v_rt, w_T)
@@ -851,6 +855,7 @@ class BSEBackend:
         # Add kernels to buffer array
         self.add_indirect_kernel(kptpair_factory, rhoex_KmmG, H_kmmKmm)
 
+        use_lower_only = False
         if self.mode != 'RPA':
             self._direct_kernel_t0 = time()
             use_lower_only = (
@@ -879,7 +884,8 @@ class BSEBackend:
                 H_sS *= df_S[iS0:iS0 + mySsize, np.newaxis]
             H_sS[np.arange(mySsize), np.arange(iS0, iS0 + mySsize)] += deps_s
 
-        return BSEMatrix(df_S, H_sS, deps_S, self.deps_max)
+        return BSEMatrix(df_S, H_sS, deps_S, self.deps_max,
+                         lower_triangle_only=use_lower_only)
 
     @timer('add_direct_kernel')
     def add_direct_kernel(self, kptpair_factory, pair_calc, H_kmmKmm, *,
