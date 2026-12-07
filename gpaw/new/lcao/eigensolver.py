@@ -21,23 +21,25 @@ _MAX_SUBCOMM_CACHE = 8
 _SUBCOMM_CACHE: list[tuple[object, dict[int, object]]] = []
 
 
-def _get_subcomm(comm, n: int):
+def _get_subcomm(comm, n: int, cache: list | None = None):
     """Return cached sub-communicator for ranks [0, n) of comm."""
     if n == comm.size:
         return comm
-    cache = None
-    for c_obj, c_map in _SUBCOMM_CACHE:
+    store = _SUBCOMM_CACHE if cache is None else cache
+    sub_map = None
+    for c_obj, c_map in store:
         if c_obj is comm:
-            cache = c_map
+            sub_map = c_map
             break
-    if cache is None:
-        cache = {}
-        if len(_SUBCOMM_CACHE) >= _MAX_SUBCOMM_CACHE:
-            _SUBCOMM_CACHE.pop(0)
-        _SUBCOMM_CACHE.append((comm, cache))
-    if n not in cache:
-        cache[n] = comm.new_communicator(np.arange(n))
-    return cache[n]
+    if sub_map is not None and n in sub_map:
+        return sub_map[n]
+    subcomm = comm.new_communicator(np.arange(n))
+    if sub_map is None:
+        if cache is not None or len(store) < _MAX_SUBCOMM_CACHE:
+            store.append((comm, {n: subcomm}))
+    else:
+        sub_map[n] = subcomm
+    return subcomm
 
 
 def _choose_nc_eigh_strategy(
@@ -83,6 +85,7 @@ def _solve_nc_distributed(
     r: int,
     c: int,
     b: int,
+    subcomm_cache: list | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Solve standard 2M x 2M complex128 eigenproblem on a 2D BLACS grid
     and redistribute only the retained (N, 2M) eigenvectors back to rank 0.
@@ -107,7 +110,7 @@ def _solve_nc_distributed(
     err = 0
 
     if mode == 'elpa':
-        sub_comm = _get_subcomm(comm, r * c)
+        sub_comm = _get_subcomm(comm, r * c, cache=subcomm_cache)
         if active:
             try:
                 if sub_comm is comm:
@@ -190,6 +193,7 @@ class LCAOEigensolver(Eigensolver):
                  converge_bands='occupied'):
         self.basis = basis
         self.converge_bands = converge_bands
+        self._nc_subcomms: list[tuple[object, dict[int, object]]] = []
 
     def iterate(self,
                 ibzwfs,
@@ -261,6 +265,7 @@ class LCAOEigensolver(Eigensolver):
                     rcounts[q] = (mq2 - mq1) * N
                     rdispls[q] = mq1 * N
                 dc.alltoallv(sbuf, scounts, sdispls, rbuf, rcounts, rdispls)
+                assert wfs.C_nM.dist.comm.size == 1
                 wfs.C_nM.data[:] = rbuf.reshape(M, N).T
                 wfs._P_ani = None
                 return
@@ -413,7 +418,8 @@ class LCAOEigensolver(Eigensolver):
             Z_NM = None
             if mode != 'serial':
                 eig_M, Z_NM = _solve_nc_distributed(
-                    dc, H_MM, M2, N, mode, r, c, b)
+                    dc, H_MM, M2, N, mode, r, c, b,
+                    subcomm_cache=self._nc_subcomms)
 
             if eig_M is None:
                 if dc.rank == 0:

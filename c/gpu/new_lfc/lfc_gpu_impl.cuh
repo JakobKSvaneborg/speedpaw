@@ -68,7 +68,8 @@ static void launch_calculate_potential_matrix_phi_pairs(
     const gpaw::PyDeviceArray& vt_G,
     gpaw::PyDeviceArray& out_V_MN,
     int64_t mu_start,
-    int64_t mu_end)
+    int64_t mu_end,
+    std::uintptr_t stream = 0)
 {
     if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start)
     {
@@ -86,6 +87,7 @@ static void launch_calculate_potential_matrix_phi_pairs(
                         lfc.block_data.block_shape.z);
     // FIXME narrowing int64_t -> uint conversion. Same happens in other kernel launches
     const dim3 blocks(static_cast<unsigned int>(lfc.phi_pair_data.num_pairs));
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
     if (vt_G.ndim() == 3)
     {
@@ -94,7 +96,7 @@ static void launch_calculate_potential_matrix_phi_pairs(
         inputs.vt_cstride = vt_G.shape[0] * vt_G.shape[1] * vt_G.shape[2];
         inputs.V_cstride = out_V_MN.shape[0] * out_V_MN.shape[1];
         gpaw::launch_kernel(calculate_potential_matrix_phi_pairs_kernel<T>, blocks, threads,
-            0, nullptr,
+            0, gpu_stream,
             inputs,
             lfc.spline_pool->get_device_splines(),
             lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
@@ -110,7 +112,7 @@ static void launch_calculate_potential_matrix_phi_pairs(
         inputs.vt_cstride = vt_G.shape[1] * vt_G.shape[2] * vt_G.shape[3];
         inputs.V_cstride = out_V_MN.shape[1] * out_V_MN.shape[2];
         gpaw::launch_kernel(calculate_potential_matrix_phi_pairs_multi_kernel<T>, blocks, threads,
-            0, nullptr,
+            0, gpu_stream,
             inputs,
             lfc.spline_pool->get_device_splines(),
             lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
@@ -123,7 +125,8 @@ static void launch_calculate_potential_matrix(
     const gpaw::PyDeviceArray& vt_G,
     gpaw::PyDeviceArray& out_V_MN,
     int64_t mu_start,
-    int64_t mu_end)
+    int64_t mu_end,
+    std::uintptr_t stream = 0)
 {
     CalculatePotentialMatrixArrays<T> arrays;
     arrays.vt_G = static_cast<const T*>(vt_G.data_ptr);
@@ -136,8 +139,9 @@ static void launch_calculate_potential_matrix(
                         lfc.block_data.block_shape.y,
                         lfc.block_data.block_shape.z);
     const dim3 blocks(lfc.block_data.num_blocks);
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
-    gpaw::launch_kernel(calculate_potential_matrix_kernel<T>, blocks, threads, 0, nullptr,
+    gpaw::launch_kernel(calculate_potential_matrix_kernel<T>, blocks, threads, 0, gpu_stream,
         arrays,
         lfc.spline_pool->get_device_splines(),
         lfc.grid, lfc.phi_data, lfc.block_data);
@@ -151,7 +155,8 @@ static void launch_calculate_potential_matrices_phi_pairs(
     const gpaw::PyDeviceArray& x_i,
     const gpaw::PyDeviceArray& x_map,
     int64_t mu_start,
-    int64_t mu_end)
+    int64_t mu_end,
+    std::uintptr_t stream = 0)
 {
     if (lfc.phi_pair_data.num_pairs == 0 || mu_end <= mu_start)
     {
@@ -171,6 +176,7 @@ static void launch_calculate_potential_matrices_phi_pairs(
                        lfc.block_data.block_shape.y,
                        lfc.block_data.block_shape.z);
     const dim3 blocks(static_cast<unsigned int>(lfc.phi_pair_data.num_pairs));
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
     if (vt_G.ndim() == 3)
     {
@@ -185,7 +191,7 @@ static void launch_calculate_potential_matrices_phi_pairs(
             return;
         }
         gpaw::launch_kernel(calculate_potential_matrices_phi_pairs_kernel<T>, blocks, threads,
-            0, nullptr,
+            0, gpu_stream,
             inputs,
             lfc.spline_pool->get_device_splines(),
             lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
@@ -203,7 +209,7 @@ static void launch_calculate_potential_matrices_phi_pairs(
             return;
         }
         gpaw::launch_kernel(calculate_potential_matrices_phi_pairs_multi_kernel<T>, blocks, threads,
-            0, nullptr,
+            0, gpu_stream,
             inputs,
             lfc.spline_pool->get_device_splines(),
             lfc.grid, lfc.phi_data, lfc.block_data, lfc.phi_pair_data);
@@ -218,7 +224,8 @@ static void launch_construct_density_x(
     const gpaw::PyDeviceArray& x_i,
     const gpaw::PyDeviceArray& x_map,
     int64_t mu_start,
-    int64_t mu_end)
+    int64_t mu_end,
+    std::uintptr_t stream = 0)
 {
     if (lfc.block_data.num_blocks == 0 || mu_end <= mu_start)
     {
@@ -261,8 +268,9 @@ static void launch_construct_density_x(
                        lfc.block_data.block_shape.y,
                        lfc.block_data.block_shape.z);
     const dim3 blocks(static_cast<unsigned int>(lfc.block_data.num_blocks));
+    gpuStream_t gpu_stream = reinterpret_cast<gpuStream_t>(stream);
 
-    gpaw::launch_kernel(construct_density_x_kernel<T>, blocks, threads, 0, nullptr,
+    gpaw::launch_kernel(construct_density_x_kernel<T>, blocks, threads, 0, gpu_stream,
         inputs,
         lfc.spline_pool->get_device_splines(),
         lfc.grid, lfc.phi_data, lfc.block_data);

@@ -2125,7 +2125,7 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
         pztrsm_("L", uplo, &trans, "N", &n, &n, (void*)&c_one,
                 (void*)COMPLEXP(b), &one, &one, INTP(desca),
                 (void*)COMPLEXP(z), &one, &one, INTP(desca));
-      if (eigvalm != iu)
+      if (eigvalm != iu || nz != iu)
         info = -100;
     }
 

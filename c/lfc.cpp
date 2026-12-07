@@ -2870,8 +2870,7 @@ static PyObject* calculate_potential_matrices_impl(
                             if (!Vt_x)
                                 continue;
                             if (!sparse_x) {
-                                const size_t c_stride_use =
-                                    (Vt_xMM != nullptr) ? V_cstride : xstride;
+                                const size_t c_stride_use = V_cstride;
                                 for (int rr = g1.rrun_beg; rr < g1.rrun_end; rr++) {
                                     const LFCMRun& r1 = pb.row_runs[rr];
                                     if (locks)
@@ -2981,7 +2980,7 @@ static PyObject* calculate_potential_matrices_impl(
     for (int comp = 0; comp < ncomp; comp++) {
         const double* vt_c = vt_G + (size_t)comp * vt_cstride;
         double* Vt_xMM_c = (Vt_xMM != nullptr) ? (Vt_xMM + (size_t)comp * V_cstride) : nullptr;
-        double* Vt_0_c = (Vt_0 != nullptr) ? (Vt_0 + (size_t)comp * (size_t)Mloc * nM) : nullptr;
+        double* Vt_0_c = (Vt_0 != nullptr) ? (Vt_0 + (size_t)comp * V_cstride) : nullptr;
         GRID_LOOP_START(lfc, -1, 0) {
             for (int i1 = 0; i1 < ni; i1++) {
                 LFVolume* v1 = volume_i[i1];
@@ -3141,17 +3140,20 @@ PyObject* calculate_potential_matrices(LFCObject *lfc, PyObject *args)
     }
     const npy_intp vt_cstride =
         (V_ndim == 4) ? (PyArray_SIZE(vt_G_obj) / ncomp) : PyArray_SIZE(vt_G_obj);
-    if (Mstart < 0 || PyArray_DIMS(Vt_xMM_obj)[d_off + 1] < (npy_intp)(Mstop - Mstart) ||
+    const npy_intp V_rows = PyArray_DIMS(Vt_xMM_obj)[d_off + 1];
+    const npy_intp Mloc_req = (npy_intp)(Mstop - Mstart);
+    if (Mstart < 0 || V_rows < Mloc_req ||
+        ((ncomp > 1 || n_x_out > 1) && V_rows != Mloc_req) ||
         PyArray_DIMS(Vt_xMM_obj)[d_off + 2] < req_M || vt_cstride < req_G) {
         PyErr_SetString(PyExc_ValueError,
-                        "Array bounds too small for LFC volumes in calculate_potential_matrices.");
+                        "Array bounds mismatch for LFC volumes in calculate_potential_matrices.");
         return NULL;
     }
 
     const double* vt_G = (const double*)PyArray_DATA(vt_G_obj);
     double* Vt_xMM = (double*)PyArray_DATA(Vt_xMM_obj);
     const int* x_W = (const int*)PyArray_DATA(x_W_obj);
-    const size_t V_cstride = (size_t)n_x_out * (size_t)(Mstop - Mstart) * (size_t)nM;
+    const size_t V_cstride = (size_t)n_x_out * (size_t)V_rows * (size_t)nM;
     return calculate_potential_matrices_impl(
         lfc, vt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
         Vt_xMM, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -3250,10 +3252,12 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
     }
     const npy_intp vt_cstride =
         (vt_ndim == 4) ? (PyArray_SIZE(vt_G_obj) / ncomp) : PyArray_SIZE(vt_G_obj);
-    if (Mstart < 0 || PyArray_DIMS(Vt_0_obj)[d0 + 0] < Mloc ||
+    const npy_intp Vt0_rows = PyArray_DIMS(Vt_0_obj)[d0 + 0];
+    if (Mstart < 0 || Vt0_rows < Mloc ||
+        (ncomp > 1 && Vt0_rows != Mloc) ||
         nM < req_M || vt_cstride < req_G) {
         PyErr_SetString(PyExc_ValueError,
-                        "Array bounds too small for LFC volumes in calculate_potential_matrices_sparse.");
+                        "Array bounds mismatch for LFC volumes in calculate_potential_matrices_sparse.");
         return NULL;
     }
 
@@ -3295,11 +3299,12 @@ PyObject* calculate_potential_matrices_sparse(LFCObject *lfc, PyObject *args)
     const int* row_map = (const int*)PyArray_DATA(row_map_obj);
     const int* col_map = (const int*)PyArray_DATA(col_map_obj);
 
+    const size_t Vt0_cstride = (size_t)Vt0_rows * (size_t)nM;
     PyObject* res = calculate_potential_matrices_impl(
         lfc, vt_G, x_W, Mstart, Mstop, nM, n_x_out, x_map, n_x_map,
         nullptr, Vt_0, V_sub_ptrs.data(), sub_nrows.data(), sub_ncols.data(),
         row_map, col_map, batch_offset, batch_stride,
-        ncomp, (size_t)vt_cstride, 0);
+        ncomp, (size_t)vt_cstride, Vt0_cstride);
     for (PyObject* r : borrowed_refs) Py_DECREF(r);
     return res;
 }

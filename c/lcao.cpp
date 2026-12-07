@@ -409,14 +409,40 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
     const double *drlYdR_Lc = nullptr;
     npy_intp n_drly = 0;
 
+    // Pre-validate non-output per-pair descriptor bounds and compute lmax_req
+    // before accessing any spline or spherical harmonic arrays.
     int lmax_req = 0;
     for (npy_intp p = 0; p < npairs; p++) {
+        const int la = la_p[p];
+        const int lb = lb_p[p];
+        const int M1 = m1_p[p];
+        const int M2 = m2_p[p];
         const int sp0 = sp_off[p];
         const int sp1 = sp_off[p + 1];
+        if (la < 0 || lb < 0 || M1 < 0 || M2 < 0 ||
+            sp0 < 0 || sp1 < sp0 || sp1 > n_splines) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Invalid shell descriptor or non-monotone spline offset in tci_overlap_batch.");
+            return NULL;
+        }
+        if ((npy_intp)((la + 1) * (la + 1)) > g_dim0 ||
+            (npy_intp)((lb + 1) * (lb + 1)) > g_dim1) {
+            PyErr_SetString(PyExc_ValueError,
+                            "G_LLL dimensions too small for (la, lb) in tci_overlap_batch.");
+            return NULL;
+        }
         if (sp1 > sp0) {
-            const int lm = (la_p[p] + lb_p[p]) % 2 + 2 * (sp1 - sp0 - 1);
+            const int lm = (la + lb) % 2 + 2 * (sp1 - sp0 - 1);
             if (lm > lmax_req)
                 lmax_req = lm;
+            for (int isp = sp0; isp < sp1; isp++) {
+                PyObject *sp_item = PyList_GET_ITEM(spline_flat, isp);
+                if (!PyObject_TypeCheck(sp_item, &SplineType)) {
+                    PyErr_SetString(PyExc_TypeError,
+                                    "spline_flat must contain only Spline objects in tci_overlap_batch.");
+                    return NULL;
+                }
+            }
         }
     }
 
@@ -644,7 +670,7 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
         out_M2 = PyArray_DIMS(dxdR_cMM_obj)[2];
     }
 
-    // Pre-validate per-pair bounds and spline object types before writing output.
+    // Pre-validate per-pair output and spherical-harmonic / Gaunt bounds.
     for (npy_intp p = 0; p < npairs; p++) {
         const int la = la_p[p];
         const int lb = lb_p[p];
@@ -652,23 +678,11 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
         const int M2 = m2_p[p];
         const int sp0 = sp_off[p];
         const int sp1 = sp_off[p + 1];
-        if (la < 0 || lb < 0 || M1 < 0 || M2 < 0 ||
-            sp0 < 0 || sp1 < sp0 || sp1 > n_splines) {
-            PyErr_SetString(PyExc_ValueError,
-                            "Invalid shell descriptor or non-monotone spline offset in tci_overlap_batch.");
-            return NULL;
-        }
         const int nm1 = 2 * la + 1;
         const int nm2 = 2 * lb + 1;
         if ((npy_intp)(M1 + nm1) > out_M1 || (npy_intp)(M2 + nm2) > out_M2) {
             PyErr_SetString(PyExc_ValueError,
                             "Output matrix too small for shell descriptors in tci_overlap_batch.");
-            return NULL;
-        }
-        if ((npy_intp)((la + 1) * (la + 1)) > g_dim0 ||
-            (npy_intp)((lb + 1) * (lb + 1)) > g_dim1) {
-            PyErr_SetString(PyExc_ValueError,
-                            "G_LLL dimensions too small for (la, lb) in tci_overlap_batch.");
             return NULL;
         }
         if (sp1 > sp0) {
@@ -679,14 +693,6 @@ PyObject *tci_overlap_batch(PyObject *self, PyObject *args)
                 PyErr_SetString(PyExc_ValueError,
                                 "Spherical harmonic / Gaunt array too short in tci_overlap_batch.");
                 return NULL;
-            }
-            for (int isp = sp0; isp < sp1; isp++) {
-                PyObject *sp_item = PyList_GET_ITEM(spline_flat, isp);
-                if (!PyObject_TypeCheck(sp_item, &SplineType)) {
-                    PyErr_SetString(PyExc_TypeError,
-                                    "spline_flat must contain only Spline objects in tci_overlap_batch.");
-                    return NULL;
-                }
             }
         }
     }

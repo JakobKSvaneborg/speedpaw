@@ -142,7 +142,7 @@ class TwoSiteOverlapExpansions(BaseOverlapExpansionSet):
         self._has_batch = hasattr(cgpaw, 'tci_overlap_batch')
         self._can_native_sh = (
             self._has_batch and
-            self.lmaxspline <= 13 and
+            self.lmaxspline <= 12 and
             len(self._batch_la) > 0)
 
     def slice(self, x_xMM):

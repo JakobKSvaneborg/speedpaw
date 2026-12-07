@@ -729,3 +729,87 @@ def test_w11b_multifield_lfc_and_compact_nc_forces():
             np.testing.assert_allclose(
                 rhoT_s_opt[c], r_ref[c], atol=1e-12, rtol=1e-12)
         np.testing.assert_allclose(erhoT_opt, er_ref, atol=1e-12, rtol=1e-12)
+
+
+def test_w11b_audit_hardening():
+    """Verify P1/P2 audit hardening across TCI, LFC, MSR1, Density & MPI."""
+    import pytest
+
+    # 1. MSR1 _linear_combine_grid slice-safe writeback for non-contiguous out
+    m = object.__new__(MSR1Mixer)
+    m.xp = np
+    rng = np.random.default_rng(1199)
+    arr1 = rng.standard_normal((3, 4, 5))
+    arr2 = rng.standard_normal((2, 4, 5))
+    w1 = np.array([0.4, -0.3, 0.9])
+    w2 = np.array([0.2, 0.5])
+    buf = np.zeros((4, 10), dtype=np.float64)
+    out_nc = buf[:, ::2]  # non-contiguous view of shape (4, 5)
+    assert not out_nc.flags.c_contiguous
+    m._linear_combine_grid(w1, arr1, out_nc, w2, arr2)
+    ref = np.tensordot(w1, arr1, axes=1) + np.tensordot(w2, arr2, axes=1)
+    np.testing.assert_allclose(out_nc, ref, atol=1e-13, rtol=1e-13)
+
+    # 2. C-API calculate_potential_matrices rejects padded rows for ncomp > 1
+    gd = GridDescriptor((12, 12, 12), np.diag([5.0, 5.0, 5.0]),
+                        pbc_c=(True, True, True), comm=serial_comm)
+    kd = KPointDescriptor(np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]]))
+    splines = _make_splines(lmax=1, rcut=1.8)
+    basis = BasisFunctions(gd, [splines], kd, dtype=complex)
+    basis.set_positions(np.array([[0.5, 0.5, 0.5]]))
+    basis.set_matrix_distribution(0, basis.Mmax)
+    n_x = len(basis.sdisp_xc)
+    vt_c = np.zeros((2, *gd.n_c), dtype=float)
+    Vt_padded = np.zeros((2, n_x, basis.Mmax + 2, basis.Mmax), dtype=float)
+    with pytest.raises(ValueError):
+        basis.lfc.calculate_potential_matrices(
+            vt_c, Vt_padded, basis.x_W, 0, basis.Mmax)
+
+    # 3. C-API tci_overlap_batch rejects negative la/sp_off before lmax_req
+    bad_la = np.array([-1], dtype=np.intc)
+    good_0 = np.array([0], dtype=np.intc)
+    bad_off = np.array([0, 0], dtype=np.intc)
+    G = np.zeros((4, 4, 4), dtype=np.float64)
+    out_mm = np.zeros((1, 1), dtype=np.float64)
+    with pytest.raises(ValueError):
+        cgpaw.tci_overlap_batch(
+            bad_la, good_0, good_0, good_0, bad_off, [], G,
+            1.0, None, out_mm, False, None, None, None,
+            np.array([1.0, 0.0, 0.0]))
+
+    # 4. Density comp-charge handles float32 D_asii cleanly
+    atoms = Atoms('H2', positions=[[0, 0, 0], [0, 0, 0.8]],
+                  cell=[4.0, 4.0, 4.0], pbc=True)
+    setups = Setups(atoms.numbers, 'paw', {}, XC('LDA'), world=serial_comm)
+    ug = UGDesc(cell=atoms.cell, size=[10, 10, 10], comm=serial_comm)
+    adist = AtomDistribution(np.zeros(2, dtype=int), serial_comm)
+    lay32 = AtomArraysLayout([(s.ni, s.ni) for s in setups],
+                             atomdist=adist, dtype=np.float32)
+    lay64 = AtomArraysLayout([(s.ni, s.ni) for s in setups],
+                             atomdist=adist, dtype=np.float64)
+    D32 = lay32.empty(1)
+    D64 = lay64.empty(1)
+    for a, arr32 in D32.items():
+        v = rng.standard_normal(arr32.shape).astype(np.float32)
+        v = 0.5 * (v + np.swapaxes(v, -1, -2))
+        arr32[:] = v
+        D64[a][:] = v.astype(np.float64)
+    d32 = Density.from_data_and_setups(
+        ug.zeros(1), None, D32, 0.0, setups, None, None)
+    d64 = Density.from_data_and_setups(
+        ug.zeros(1), None, D64, 0.0, setups, None, None)
+    np.testing.assert_allclose(
+        d32.calculate_compensation_charge_coefficients().data,
+        d64.calculate_compensation_charge_coefficients().data,
+        atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(
+        d32.calculate_compensation_charge_monopole_local(),
+        d64.calculate_compensation_charge_monopole_local(),
+        atol=1e-6, rtol=1e-6)
+
+    # 5. Instance-local subcomm cache reuses subcomm without global mutation
+    if world.size >= 2:
+        local_cache: list = []
+        s1 = _get_subcomm(world, 2, cache=local_cache)
+        s2 = _get_subcomm(world, 2, cache=local_cache)
+        assert s1 is s2 and len(local_cache) == 1

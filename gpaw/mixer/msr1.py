@@ -118,10 +118,12 @@ class MSR1Mixer(BaseMixer):
                              arr2=None) -> None:
         """Compute out = w1 @ arr1 (+ w2 @ arr2) with bounded memory."""
         n1 = len(w1)
-        out_flat = out.reshape(-1)
-        N = int(out_flat.size)
+        N = int(out.size)
         if N == 0:
             return
+        out_is_contig = bool(out.flags.c_contiguous)
+        out_flat = (out.reshape(-1) if out_is_contig
+                    else self.xp.empty(N, dtype=out.dtype))
         mat1 = arr1[:n1].reshape((n1, N))
         if self.xp is np and out.dtype == np.float64:
             w1_c = np.ascontiguousarray(w1, dtype=np.float64)
@@ -136,12 +138,16 @@ class MSR1Mixer(BaseMixer):
                             1.0, mat2.T, w2_c, 1.0, out_flat, overwrite_y=1)
                     else:
                         out_flat += w2_c @ mat2
+                if not out_is_contig:
+                    out[:] = out_flat.reshape(out.shape)
                 return
             out_flat[:] = w1_c @ mat1
             if w2 is not None and arr2 is not None:
                 n2 = len(w2)
                 out_flat += np.ascontiguousarray(
                     w2, dtype=np.float64) @ arr2[:n2].reshape((n2, N))
+            if not out_is_contig:
+                out[:] = out_flat.reshape(out.shape)
             return
 
         xp = self.xp
@@ -165,6 +171,8 @@ class MSR1Mixer(BaseMixer):
                 if w2_xp is not None:
                     res = res + w2_xp @ mat2[:, i0:i1]
                 out_flat[i0:i1] = res
+        if not out_is_contig:
+            out[:] = out_flat.reshape(out.shape)
 
     def _mix(self, nt_sX: XArray, D_asii: AtomArrays,
              density: Density) -> float:

@@ -266,19 +266,19 @@ class Density:
     def _get_comp_charge_plan(self):
         D_layout = self.D_asii.layout
         xp = D_layout.xp
-        key = (
-            id(D_layout),
-            id(self.atomdist),
-            xp,
-            len(self.delta0_a),
-            tuple(id(d) for d in self.delta_aiiL),
-        )
+        delta_tuple = tuple(self.delta_aiiL)
         cached = self._comp_charge_plan
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        if cached is not None:
+            c_lay, c_adist, c_xp, c_n0, c_deltas, plan = cached
+            if (c_lay is D_layout and c_adist is self.atomdist and
+                    c_xp is xp and c_n0 == len(self.delta0_a) and
+                    len(c_deltas) == len(delta_tuple) and
+                    all(a is b for a, b in zip(c_deltas, delta_tuple))):
+                return plan
         plan = build_comp_charge_plan(
             D_layout, self.atomdist, self.delta_aiiL, self.delta0_a, xp)
-        self._comp_charge_plan = (key, plan)
+        self._comp_charge_plan = (
+            D_layout, self.atomdist, xp, len(self.delta0_a), delta_tuple, plan)
         return plan
 
     @trace
@@ -293,7 +293,9 @@ class Density:
         if np.issubdtype(D_data.dtype, np.complexfloating):
             D_r = D_data.real
             D_real = xp.ascontiguousarray(
-                D_r if D_r.dtype == float else D_r.astype(float))
+                D_r if D_r.dtype == np.float64 else D_r.astype(np.float64))
+        elif D_data.dtype != np.float64:
+            D_real = xp.ascontiguousarray(D_data, dtype=np.float64)
         else:
             D_real = D_data
         D_sum = (D_real[0] if self.ndensities == 1
@@ -322,7 +324,9 @@ class Density:
         if np.issubdtype(D_data.dtype, np.complexfloating):
             D_r = D_data.real
             D_real = xp.ascontiguousarray(
-                D_r if D_r.dtype == float else D_r.astype(float))
+                D_r if D_r.dtype == np.float64 else D_r.astype(np.float64))
+        elif D_data.dtype != np.float64:
+            D_real = xp.ascontiguousarray(D_data, dtype=np.float64)
         else:
             D_real = D_data
         D_sum = (D_real[0] if self.ndensities == 1

@@ -89,7 +89,8 @@ void LFCGpu::add_to_density(gpaw::PyDeviceArray &nt_sG, const gpaw::PyDeviceArra
 }
 
 void LFCGpu::calculate_potential_matrix(const gpaw::PyDeviceArray& vt_G, gpaw::PyDeviceArray& out_V_MN,
-                                        int64_t mu_start, int64_t mu_end) const
+                                        int64_t mu_start, int64_t mu_end,
+                                        std::uintptr_t stream) const
 {
     if (!vt_G.c_contiguous || (vt_G.ndim() != 3 && vt_G.ndim() != 4))
     {
@@ -130,9 +131,9 @@ void LFCGpu::calculate_potential_matrix(const gpaw::PyDeviceArray& vt_G, gpaw::P
     switch (dtype.normalized_num())
     {
     case py::dtype::num_of<float>():
-        lfc_gpu_impl::launch_calculate_potential_matrix_phi_pairs<float>(*this, vt_G, out_V_MN, mu_start, mu_end); break;
+        lfc_gpu_impl::launch_calculate_potential_matrix_phi_pairs<float>(*this, vt_G, out_V_MN, mu_start, mu_end, stream); break;
     case py::dtype::num_of<double>():
-        lfc_gpu_impl::launch_calculate_potential_matrix_phi_pairs<double>(*this, vt_G, out_V_MN, mu_start, mu_end); break;
+        lfc_gpu_impl::launch_calculate_potential_matrix_phi_pairs<double>(*this, vt_G, out_V_MN, mu_start, mu_end, stream); break;
     default:
         throw std::runtime_error("Unsupported dtype");
     }
@@ -144,7 +145,8 @@ void LFCGpu::calculate_potential_matrices(
     const gpaw::PyDeviceArray& x_i,
     const gpaw::PyDeviceArray& x_map,
     int64_t mu_start,
-    int64_t mu_end) const
+    int64_t mu_end,
+    std::uintptr_t stream) const
 {
     if (!vt_G.c_contiguous || (vt_G.ndim() != 3 && vt_G.ndim() != 4))
     {
@@ -197,11 +199,11 @@ void LFCGpu::calculate_potential_matrices(
     {
     case py::dtype::num_of<float>():
         lfc_gpu_impl::launch_calculate_potential_matrices_phi_pairs<float>(
-            *this, vt_G, out_V_xMN, x_i, x_map, mu_start, mu_end);
+            *this, vt_G, out_V_xMN, x_i, x_map, mu_start, mu_end, stream);
         break;
     case py::dtype::num_of<double>():
         lfc_gpu_impl::launch_calculate_potential_matrices_phi_pairs<double>(
-            *this, vt_G, out_V_xMN, x_i, x_map, mu_start, mu_end);
+            *this, vt_G, out_V_xMN, x_i, x_map, mu_start, mu_end, stream);
         break;
     default:
         throw std::runtime_error("Unsupported dtype");
@@ -214,7 +216,8 @@ void LFCGpu::construct_density_x(
     const gpaw::PyDeviceArray& x_i,
     const gpaw::PyDeviceArray& x_map,
     int64_t mu_start,
-    int64_t mu_end) const
+    int64_t mu_end,
+    std::uintptr_t stream) const
 {
     if (!nt_cG.c_contiguous || (nt_cG.ndim() != 3 && nt_cG.ndim() != 4))
     {
@@ -269,11 +272,11 @@ void LFCGpu::construct_density_x(
     {
     case py::dtype::num_of<float>():
         lfc_gpu_impl::launch_construct_density_x<float>(
-            *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end);
+            *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end, stream);
         break;
     case py::dtype::num_of<double>():
         lfc_gpu_impl::launch_construct_density_x<double>(
-            *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end);
+            *this, nt_cG, rho_cxMM, x_i, x_map, mu_start, mu_end, stream);
         break;
     default:
         throw std::runtime_error("Unsupported dtype");
@@ -497,23 +500,19 @@ void LFCGpu::lcao_to_grid(
     {
         throw std::invalid_argument("C_nM orbital dimension smaller than max_mu");
     }
-    const bool has_phase = (conjphase_i != nullptr && conjphase_i->shape[0] > 0);
     if (conjphase_i != nullptr)
     {
         if (!conjphase_i->c_contiguous || conjphase_i->ndim() != 1)
         {
             throw std::invalid_argument("conjphase_i must be 1D and C-contiguous");
         }
-        if (has_phase)
+        if (conjphase_i->shape[0] < phi_data.num_phi)
         {
-            if (conjphase_i->shape[0] < phi_data.num_phi)
-            {
-                throw std::invalid_argument("conjphase_i length smaller than num_phi");
-            }
-            if (!conjphase_i->dtype.is(C_nM.dtype))
-            {
-                throw std::invalid_argument("conjphase_i dtype must match C_nM dtype");
-            }
+            throw std::invalid_argument("conjphase_i length smaller than num_phi");
+        }
+        if (!conjphase_i->dtype.is(C_nM.dtype))
+        {
+            throw std::invalid_argument("conjphase_i dtype must match C_nM dtype");
         }
     }
 
@@ -521,14 +520,14 @@ void LFCGpu::lcao_to_grid(
     switch (dtype.normalized_num())
     {
     case py::dtype::num_of<float>():
-        if (has_phase)
+        if (conjphase_i != nullptr)
         {
             throw std::invalid_argument("Real lcao_to_grid does not accept complex phases");
         }
         lfc_gpu_impl::launch_lcao_to_grid_real<float>(*this, C_nM, psit_nG, stream);
         break;
     case py::dtype::num_of<double>():
-        if (has_phase)
+        if (conjphase_i != nullptr)
         {
             throw std::invalid_argument("Real lcao_to_grid does not accept complex phases");
         }

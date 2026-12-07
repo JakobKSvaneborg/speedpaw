@@ -1554,7 +1554,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                     x_i, x_map = self._get_gpu_x_arrays()
                     gpu_lfc.construct_density_x(
                         nt_G, rho_gpu, x_i, x_map,
-                        int(self.Mstart), int(self.Mstop))
+                        int(self.Mstart), int(self.Mstop),
+                        self._gpu_current_stream_ptr())
                     return
 
         rho_xMM = np.ascontiguousarray(as_np(rho_xMM), dtype=float)
@@ -1741,7 +1742,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                             vt_G.size > 0):
                         gpu_lfc.calculate_potential_matrix(
                             self.xp.ascontiguousarray(vt_G),
-                            Vt_xMM[0], int(self.Mstart), int(self.Mstop))
+                            Vt_xMM[0], int(self.Mstart), int(self.Mstop),
+                            self._gpu_current_stream_ptr())
                     return Vt_xMM
             else:
                 n_x = len(self.sdisp_xc)
@@ -1761,7 +1763,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                             gpu_lfc.calculate_potential_matrices(
                                 self.xp.ascontiguousarray(vt_G),
                                 Vt_xMM, x_i, x_map,
-                                int(self.Mstart), int(self.Mstop))
+                                int(self.Mstart), int(self.Mstop),
+                                self._gpu_current_stream_ptr())
                         return Vt_xMM
 
         vt_G = as_np(vt_G)
@@ -1871,7 +1874,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                         (ncomp, Mloc, self.Mmax), dtype=vt_cG.dtype)
                     if Mloc > 0 and self.Mmax > 0 and vt_cG.size > 0:
                         gpu_lfc.calculate_potential_matrix(
-                            vt_cG, Vt_cMN, int(self.Mstart), int(self.Mstop))
+                            vt_cG, Vt_cMN, int(self.Mstart), int(self.Mstop),
+                            self._gpu_current_stream_ptr())
                     return [Vt_cMN[s:s + 1] for s in range(ncomp)]
             else:
                 n_x = len(self.sdisp_xc)
@@ -1893,7 +1897,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                             x_i, x_map = self._get_gpu_x_arrays()
                             gpu_lfc.calculate_potential_matrices(
                                 vt_cG, Vt_cxMM, x_i, x_map,
-                                int(self.Mstart), int(self.Mstop))
+                                int(self.Mstart), int(self.Mstop),
+                                self._gpu_current_stream_ptr())
                         return [Vt_cxMM[s] for s in range(ncomp)]
 
         if self.gamma and self.dtype == float:
@@ -2006,7 +2011,8 @@ class BasisFunctions(LocalizedFunctionsCollection):
                     return
                 gpu_lfc.calculate_potential_matrix(
                     self.xp.ascontiguousarray(vt_G, dtype=Vt_MM.dtype),
-                    Vt_MM, int(self.Mstart), int(self.Mstop))
+                    Vt_MM, int(self.Mstart), int(self.Mstop),
+                    self._gpu_current_stream_ptr())
                 return
         vt_G = as_np(vt_G)
         with as_numpy(Vt_MM) as Vt_MM:
