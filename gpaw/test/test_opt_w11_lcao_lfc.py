@@ -12,7 +12,7 @@ from gpaw.utilities import compiled_with_sl
 from gpaw.core import PWDesc, UGDesc
 from gpaw.core.atom_arrays import AtomArraysLayout, AtomDistribution
 from gpaw.core.matrix import Matrix
-from gpaw.gpu import as_np, cpupy
+from gpaw.gpu import as_np, cpupy, cupy as cp, cupy_is_fake
 from gpaw.lcao.tci import (DerivativeAtomicDisplacement, ManyTCICalculator,
                            TCIExpansions)
 from gpaw.lfc import BasisFunctions
@@ -335,7 +335,8 @@ def test_w11b_msr1_batched_gram_and_cpupy():
         n2_ref = float(nt_last.norm2().sum())
         np.testing.assert_allclose(n2_loc[0], n2_ref, atol=1e-12, rtol=1e-12)
 
-    # 1b. CPU vs cpupy exact parity on serial_comm for UGDesc (ncomp=1, 2, 4)
+    # 1b. CPU vs GPU/cpupy parity on serial_comm for UGDesc (ncomp=1, 2, 4)
+    gpu_xp = cp if not cupy_is_fake else cpupy
     ug_s = UGDesc(cell=[4.0, 4.0, 4.0], size=[10, 10, 10],
                   comm=serial_comm, dtype=float)
     adist_s = AtomDistribution(np.zeros(3, dtype=int), serial_comm)
@@ -343,7 +344,7 @@ def test_w11b_msr1_batched_gram_and_cpupy():
         nt_cpu, D_cpu, _, _ = _run_sequence(
             ug_s, adist_s, serial_comm, ncomp, np)
         nt_gpu, D_gpu, _, _ = _run_sequence(
-            ug_s, adist_s, serial_comm, ncomp, cpupy)
+            ug_s, adist_s, serial_comm, ncomp, gpu_xp)
         for a_c, a_g in zip(nt_cpu, nt_gpu):
             np.testing.assert_allclose(a_g, a_c, atol=1e-12, rtol=1e-12)
         for d_c, d_g in zip(D_cpu, D_gpu):
@@ -377,7 +378,8 @@ def test_w11b_comp_charge_and_monopole_normalize():
     ug = UGDesc(cell=atoms.cell, size=[16, 16, 16], comm=world, dtype=float)
     adist = AtomDistribution.from_number_of_atoms(len(atoms), world)
 
-    for xp in (np, cpupy):
+    gpu_xp = cp if not cupy_is_fake else cpupy
+    for xp in (np, gpu_xp):
         for ncomp in (1, 2, 4):
             D_layout = AtomArraysLayout(
                 [(s.ni, s.ni) for s in setups], atomdist=adist, xp=xp)
