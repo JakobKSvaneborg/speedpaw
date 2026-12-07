@@ -558,12 +558,14 @@ class Matrix(XP):
                 d_idx = cp.arange(M)
                 self.data[d_idx, d_idx] = self.data[d_idx, d_idx].real
         if not cupy_is_fake:
-            _, ok_dev = cusolver_potrf_checked_async(
+            L_nn, ok_dev = cusolver_potrf_checked_async(
                 self.data, overwrite_a=True, zero_upper=False)
             if not bool(ok_dev):
                 raise np.linalg.LinAlgError(
                     'Matrix is not positive definite or non-finite in '
                     'cholesky')
+            if L_nn is not self.data:
+                self.data[:] = L_nn
             return
         if not bool(cp.isfinite(self.data).all()):
             raise np.linalg.LinAlgError('Non-finite matrix in cholesky')
@@ -1739,11 +1741,13 @@ class CuPyDistribution(MatrixDistribution):
 
     def _eighl_gpu_async(self, H: Matrix, L: Matrix,
                          n_vecs: int | None = None):
-        """Checked asynchronous GPU eighl (NVIDIA CUDA, serial).
+        """Checked GPU eighl (NVIDIA CUDA, serial).
 
-        Returns ``(eig_vals, ok_dev)`` with zero host sync when using full
-        ``xsyevd``, or uses checked ``syevdx`` when a small subset is
-        requested on large matrices.
+        Returns ``(eig_vals, ok_dev)`` with zero host sync on the full
+        ``xsyevd`` path. When a small subset (``n_vecs <= 0.75 * M``) is
+        requested on large matrices, attempts checked ``syevdx`` (which
+        performs a scalar host status check on ``h_meig`` / ``ok_dev``) and
+        falls back cleanly to full ``xsyevd`` on failure.
         """
         assert self.comm.size == 1 and not cupy_is_fake and not is_hip
         M = H.shape[0]
@@ -1773,12 +1777,13 @@ class CuPyDistribution(MatrixDistribution):
 
     def _eigh_generalized_gpu_async(self, H: Matrix, S: Matrix,
                                     limit: int | None = None):
-        """Checked asynchronous GPU generalized eigh (NVIDIA CUDA, serial).
+        """Checked GPU generalized eigh (NVIDIA CUDA, serial).
 
         Overwrites ``H.data[:limit]`` with transposed eigenvectors (matching
-        ``Matrix.eigh``). Uses checked native subset ``sygvdx`` when
-        ``limit <= 0.75 * M`` on large matrices, falling back cleanly to
-        ``invcholesky`` + ``_eighl_gpu_async``.
+        ``Matrix.eigh``). Uses checked native subset ``sygvdx`` (with a scalar
+        host status check on ``h_meig`` / ``ok_dev``) when
+        ``limit <= 0.75 * M`` on large matrices, falling back cleanly to the
+        zero-sync ``invcholesky`` + ``_eighl_gpu_async`` path.
         """
         assert self.comm.size == 1 and not cupy_is_fake and not is_hip
         M = self.shape[0]

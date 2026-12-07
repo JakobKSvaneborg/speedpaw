@@ -763,10 +763,34 @@ class PPCG(PWFDEigensolver):
                                 overwrite_b=False,
                                 eps_overlap=eps_ov,
                                 verify_residual=(nblocks > 2 * block))
-                        if res_gpu is None:
+                            res_2b = None
+                            if res_gpu is not None and nblocks > 2 * block:
+                                n2 = 2 * block
+                                res_2b = cusolver_sygvd_async(
+                                    H_bb[:n2, :n2], S_bb[:n2, :n2],
+                                    n_vecs=block,
+                                    overwrite_a=False,
+                                    overwrite_b=False,
+                                    eps_overlap=None,
+                                    verify_residual=True)
+                        if (res_gpu is None or
+                                (nblocks > 2 * block and res_2b is None)):
                             use_packed_cpu = True
                         else:
                             eig_b, cmin_raw, solver_ok_dev = res_gpu
+                            ok_dev = (solver_ok_dev &
+                                      xp.isfinite(eig_b.sum()))
+                            if nblocks > 2 * block:
+                                eig_2b, cmin_2b, ok_2b_raw = res_2b
+                                ok_2b = ok_2b_raw & xp.isfinite(eig_2b.sum())
+                                n2 = 2 * block
+                                cmin_2b_pad = xp.zeros(
+                                    (block, nblocks), dtype=cmin_raw.dtype)
+                                cmin_2b_pad[:, :n2] = cmin_2b
+                                cmin_raw = xp.where(
+                                    ok_dev, cmin_raw, cmin_2b_pad)
+                                eig_b = xp.where(ok_dev, eig_b, eig_2b)
+                                ok_dev = ok_dev | ok_2b
                             if self.promote_inner_dtype:
                                 buffer_bb[:block, :nblocks] = cmin_raw
                                 cmin = buffer_bb[:block, :nblocks]
@@ -775,8 +799,6 @@ class PPCG(PWFDEigensolver):
                             used_gpu_eigs = True
                             eye_fb = self._get_eye_fallback(
                                 block, nblocks, cmin.dtype, xp)
-                            ok_dev = (solver_ok_dev &
-                                      xp.isfinite(eig_b.sum()))
                             all_ok_dev &= ok_dev
                             cmin = xp.where(ok_dev, cmin, eye_fb)
                             new_eigs_xp[block_slice] = xp.where(

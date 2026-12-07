@@ -1930,18 +1930,7 @@ static PyObject * mpi_ialltoallv(MPIObject *self, PyObject *args)
     MPI_Allreduce(&local_mode, &global_mode, 1, MPI_INT, MPI_MAX, self->comm);
   }
 
-  bool overlaps = false;
-  if (has_send && has_recv &&
-      PyArray_Check(send_obj) == PyArray_Check(recv_obj)) {
-    uintptr_t s_beg = (uintptr_t)Array_BYTES(send_obj);
-    uintptr_t s_end = s_beg + send_nbytes;
-    uintptr_t r_beg = (uintptr_t)Array_BYTES(recv_obj);
-    uintptr_t r_end = r_beg + recv_nbytes;
-    if (s_beg < r_end && r_beg < s_end) {
-      overlaps = true;
-    }
-  }
-  if (global_mode != 0 || overlaps) {
+  if (global_mode != 0) {
     PyObject* done = mpi_alltoallv(self, args);
     if (done == NULL)
       return NULL;
@@ -1952,10 +1941,38 @@ static PyObject * mpi_ialltoallv(MPIObject *self, PyObject *args)
   synchronize_if_gpu(send_obj);
   synchronize_if_gpu(recv_obj);
 
+  // Guard rank-locally against aliased/overlapping send and receive buffers
+  // WITHOUT diverging from collective MPI_Ialltoallv across ranks.
+  PyObject* send_keep = send_obj;
+  bool send_keep_owned = false;
+  if (has_send && has_recv &&
+      PyArray_Check(send_obj) == PyArray_Check(recv_obj)) {
+    uintptr_t s_beg = (uintptr_t)Array_BYTES(send_obj);
+    uintptr_t s_end = s_beg + send_nbytes;
+    uintptr_t r_beg = (uintptr_t)Array_BYTES(recv_obj);
+    uintptr_t r_end = r_beg + recv_nbytes;
+    if (s_beg < r_end && r_beg < s_end) {
+      if (!PyArray_Check(send_obj) || !PyArray_Check(recv_obj)) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "ialltoallv: overlapping send and recv device buffers are not supported.");
+        return NULL;
+      }
+      send_keep = PyArray_NewCopy((PyArrayObject*)send_obj, NPY_CORDER);
+      if (send_keep == NULL) {
+        return NULL;
+      }
+      send_keep_owned = true;
+    }
+  }
+
   npy_intp meta_len = (npy_intp)(4 * self->size + 4);
   PyArrayObject* meta_arr = (PyArrayObject*)PyArray_SimpleNew(1, &meta_len, NPY_INT);
-  if (meta_arr == NULL)
+  if (meta_arr == NULL) {
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
     return NULL;
+  }
   int* meta = (int*)PyArray_DATA(meta_arr);
   int* s_cnts = meta;
   int* s_displs = meta + self->size;
@@ -1977,23 +1994,28 @@ static PyObject * mpi_ialltoallv(MPIObject *self, PyObject *args)
     r_displs[i] = (rc > 0) ? (int)(read_cnt_elem(recv_displs, i) * (long long)elem_size) : 0;
   }
 
-  char* sbuf = has_send ? Array_BYTES(send_obj) : dummy_s;
+  char* sbuf = has_send ? Array_BYTES(send_keep) : dummy_s;
   char* rbuf = has_recv ? Array_BYTES(recv_obj) : dummy_r;
 
   GPAW_MPI_Request* req = PyObject_NEW(GPAW_MPI_Request, &GPAW_MPI_Request_type);
   if (req == NULL) {
     Py_DECREF(meta_arr);
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
     return NULL;
   }
   PyObject* keep_alive = PyTuple_New(3);
   if (keep_alive == NULL) {
     Py_DECREF(meta_arr);
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
     PyObject_Del(req);
     return NULL;
   }
-  Py_INCREF(send_obj);
+  if (!send_keep_owned)
+    Py_INCREF(send_keep);
   Py_INCREF(recv_obj);
-  PyTuple_SET_ITEM(keep_alive, 0, send_obj);
+  PyTuple_SET_ITEM(keep_alive, 0, send_keep);
   PyTuple_SET_ITEM(keep_alive, 1, recv_obj);
   PyTuple_SET_ITEM(keep_alive, 2, (PyObject*)meta_arr);
 

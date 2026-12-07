@@ -54,7 +54,7 @@ class _PinnedSlot:
 
 _PINNED_SLOTS = (_PinnedSlot(), _PinnedSlot())
 _ASYNC_PINNED_SLOT_MAX_BYTES = 32 * 1024 * 1024
-_ASYNC_PINNED_PAIRS = [(_PinnedSlot(), _PinnedSlot(), False) for _ in range(3)]
+_ASYNC_PINNED_PAIRS = [(_PinnedSlot(), _PinnedSlot(), False) for _ in range(6)]
 
 
 def _acquire_async_pinned_pair(s_shape, s_dtype, r_shape, r_dtype):
@@ -504,24 +504,31 @@ class CuPyMPI:
             return self.comm.ialltoallv(fro, ssizes, soffsets,
                                         to, rsizes, roffsets)
 
+        # Always post MPI_Ialltoallv collectively across all ranks: never fall
+        # back rank-locally to blocking alltoallv on pool exhaustion or uneven
+        # rank-local buffer sizes (would deadlock against peers).
         lease = _acquire_async_pinned_pair(
             fro.shape, fro.dtype, to.shape, to.dtype)
-        if lease is None:
-            self.alltoallv(fro, ssizes, soffsets, to, rsizes, roffsets,
-                           fast_32bit=fast_32bit)
-            return _CompletedRequest()
-        lease_idx, s_slot, r_slot = lease
+        lease_idx = None
+        s_slot = None
+        r_slot = None
+        if lease is not None:
+            lease_idx, s_slot, r_slot = lease
         try:
             if isinstance(fro, np.ndarray):
                 fro_host = fro
             else:
-                fro_host = s_slot.get(fro.shape, fro.dtype)
+                fro_host = (s_slot.get(fro.shape, fro.dtype)
+                            if s_slot is not None
+                            else alloc_pinned_empty(fro.shape, fro.dtype))
                 copy_to_host_buffer(fro, fro_host)
             if isinstance(to, np.ndarray):
                 to_host = to
                 recv_target = None
             else:
-                to_host = r_slot.get(to.shape, to.dtype)
+                to_host = (r_slot.get(to.shape, to.dtype)
+                           if r_slot is not None
+                           else alloc_pinned_empty(to.shape, to.dtype))
                 recv_target = to
             if use_fast:
                 raw_req = self.comm.ialltoallv(fro_host, ssizes, soffsets,
@@ -530,7 +537,8 @@ class CuPyMPI:
                 raw_req = self.comm.ialltoallv(fro_host, ssizes, soffsets,
                                                to_host, rsizes, roffsets)
         except BaseException:
-            _release_async_pinned_pair(lease_idx)
+            if lease_idx is not None:
+                _release_async_pinned_pair(lease_idx)
             raise
         return CuPyAsyncAlltoallvRequest(
             self.comm, raw_req, fro_host, to_host, recv_target,

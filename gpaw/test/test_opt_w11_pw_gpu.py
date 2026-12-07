@@ -194,6 +194,22 @@ def test_gpu_trsm_helper_and_potrf_inplace(monkeypatch):
                         m=ncols, n=nb, lda=nb, ldb=ncols)
     assert np.max(np.abs(B_copy - X_ref)) < 1e-13
 
+    # Verify HIP/fallback cusolver_potrf_checked_async(overwrite_a=True)
+    # actually overwrites mat in-place AND handles non-SPD cleanly.
+    monkeypatch.setattr(diag_mod, '_get_cusolver_modules', lambda: False)
+    S_hip = cp.asarray(S.copy())
+    L_out, ok_hip = diag_mod.cusolver_potrf_checked_async(
+        S_hip, overwrite_a=True, zero_upper=False)
+    assert bool(ok_hip)
+    assert L_out is S_hip
+    L_np = as_np(S_hip)
+    assert np.max(np.abs(L_np @ L_np.conj().T - S)) < 1e-12
+
+    S_bad = cp.asarray(-np.eye(nb, dtype=np.complex128))
+    _, ok_bad = diag_mod.cusolver_potrf_checked_async(
+        S_bad, overwrite_a=True, zero_upper=False)
+    assert not bool(ok_bad)
+
 
 # ---------------------------------------------------------------------------
 # 3. Native cuSOLVER sygvd / sygvdx / syevdx checked-async tests (mocked CUDA)
@@ -286,11 +302,13 @@ def test_cusolver_sygvd_and_subset_drivers(monkeypatch):
 
     def _sygvdx_buf(handle, itype, jobz, rng_mode, uplo, n, a_p, lda,
                     b_p, ldb, vl, vu, il, iu, meig_p, w_p, lwork_p):
+        assert rng_mode == 1002
         lwork_p._obj.value = max(1, n * n)
         return 0
 
     def _sygvdx(handle, itype, jobz, rng_mode, uplo, n, a_p, lda,
                 b_p, ldb, vl, vu, il, iu, meig_p, w_p, work_p, lwork, info_p):
+        assert rng_mode == 1002
         h = ptr_map[a_p]
         s = ptr_map[b_p]
         w = ptr_map[w_p]
@@ -305,11 +323,13 @@ def test_cusolver_sygvd_and_subset_drivers(monkeypatch):
 
     def _syevdx_buf(handle, jobz, rng_mode, uplo, n, a_p, lda,
                     vl, vu, il, iu, meig_p, w_p, lwork_p):
+        assert rng_mode == 1002
         lwork_p._obj.value = max(1, n * n)
         return 0
 
     def _syevdx(handle, jobz, rng_mode, uplo, n, a_p, lda,
                 vl, vu, il, iu, meig_p, w_p, work_p, lwork, info_p):
+        assert rng_mode == 1002
         a = ptr_map[a_p]
         w = ptr_map[w_p]
         info = ptr_map[info_p]
@@ -381,6 +401,22 @@ def test_cusolver_sygvd_and_subset_drivers(monkeypatch):
         assert not bool(ok_fail)
         state['fail_info'] = 0
 
+        # 3b -> 2b fallback: make 3rd block singular in S while 2b is SPD
+        S_sing = S.copy()
+        S_sing[2 * nv:, :] = S_sing[:nv, :]
+        S_sing[:, 2 * nv:] = S_sing[:, :nv]
+        res_3b = diag_mod.cusolver_sygvd_async(
+            _FakeCpArr(H.copy()), _FakeCpArr(S_sing.copy()),
+            n_vecs=nv, eps_overlap=1e-12, verify_residual=True)
+        assert res_3b is not None and not bool(res_3b[2])
+        res_2b = diag_mod.cusolver_sygvd_async(
+            _FakeCpArr(H[:2 * nv, :2 * nv].copy()),
+            _FakeCpArr(S_sing[:2 * nv, :2 * nv].copy()),
+            n_vecs=nv, verify_residual=True)
+        assert res_2b is not None and bool(res_2b[2])
+        w_2b_ref, _ = sla.eigh(H[:2 * nv, :2 * nv], S_sing[:2 * nv, :2 * nv])
+        assert np.max(np.abs(res_2b[0] - w_2b_ref[:nv])) < 1e-12
+
         # Checked subset sygvdx
         res_x = diag_mod.cusolver_sygvdx_checked(
             _FakeCpArr(H.copy()), _FakeCpArr(S.copy()), nv)
@@ -439,7 +475,25 @@ def test_async_ialltoallv_and_fullshape_iter():
         req.wait()
         assert np.array_equal(rbuf_async, rbuf_ref)
 
-    # 4b) CuPyMPI.ialltoallv with cpupy arrays
+        # Rank-local overlapping host buffer on rank 0 ONLY must not diverge
+        # from collective MPI_Ialltoallv on ranks 1..P-1 (no deadlock!)
+        n_ov = max(int(scnt.sum()), int(rcnt.sum()))
+        if rank == 0:
+            ov_buf = np.empty(n_ov, dtype=np.complex128)
+            ov_buf[:len(sbuf)] = sbuf
+            req_ov = world.ialltoallv(
+                ov_buf[:len(sbuf)], scnt, sdispl,
+                ov_buf[:int(rcnt.sum())], rcnt, rdispl, 1)
+            req_ov.wait()
+            assert np.array_equal(ov_buf[:int(rcnt.sum())], rbuf_ref)
+        else:
+            rbuf_ov = np.empty(int(rcnt.sum()), dtype=np.complex128)
+            req_ov = world.ialltoallv(
+                sbuf, scnt, sdispl, rbuf_ov, rcnt, rdispl, 1)
+            req_ov.wait()
+            assert np.array_equal(rbuf_ov, rbuf_ref)
+
+    # 4b) CuPyMPI.ialltoallv with cpupy arrays + concurrent pool spill (>6)
     cp_comm = CuPyMPI(world)
     sbuf_cp = cp.asarray(sbuf)
     rbuf_cp = cp.empty(int(rcnt.sum()), dtype=np.complex128)
@@ -448,6 +502,18 @@ def test_async_ialltoallv_and_fullshape_iter():
     cp_comm.test(req_cp)
     cp_comm.wait(req_cp)
     assert np.array_equal(as_np(rbuf_cp), rbuf_ref)
+
+    # Launch 8 concurrent ialltoallv requests (spilling past 6 pooled slots)
+    spill_reqs = []
+    spill_dsts = []
+    for _ in range(8):
+        dst_i = cp.empty(int(rcnt.sum()), dtype=np.complex128)
+        spill_dsts.append(dst_i)
+        spill_reqs.append(
+            cp_comm.ialltoallv(sbuf_cp, scnt, sdispl, dst_i, rcnt, rdispl, 1))
+    cp_comm.waitall(spill_reqs)
+    for dst_i in spill_dsts:
+        assert np.array_equal(as_np(dst_i), rbuf_ref)
 
     # 4c) fullshape_iter_by_dims multi-tile double-buffering (uneven tail!)
     cell = [8.0, 8.0, 8.0]

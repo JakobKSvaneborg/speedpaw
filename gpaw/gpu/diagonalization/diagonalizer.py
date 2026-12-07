@@ -39,7 +39,8 @@ _cusolver_mods = None
 _cusolver_native = None
 _CUSOLVER_EIG_TYPE_1 = 1
 _CUSOLVER_EIG_MODE_VECTOR = 1
-_CUSOLVER_EIG_RANGE_I = 1003
+# In NVIDIA cusolver_common.h: ALL=1001, I=1002 (index range), V=1003 (value)
+_CUSOLVER_EIG_RANGE_I = 1002
 
 
 def _buf_nbytes(buf) -> int:
@@ -267,13 +268,26 @@ def cusolver_potrf_checked_async(mat, *,
 
     # Fallback path (HIP or non-standard CuPy): keep explicit errstate check
     ok_dev = cp.isfinite(mat).all()
-    if hasattr(cupyx, 'errstate'):
-        with cupyx.errstate(linalg='raise'):
+    try:
+        if hasattr(cupyx, 'errstate'):
+            with cupyx.errstate(linalg='raise'):
+                L_nn = cp.linalg.cholesky(mat)
+        else:
             L_nn = cp.linalg.cholesky(mat)
-    else:
-        L_nn = cp.linalg.cholesky(mat)
+    except (np.linalg.LinAlgError,
+            getattr(cp.linalg, 'LinAlgError', np.linalg.LinAlgError)):
+        if overwrite_a:
+            return mat, cp.asarray(False)
+        return cp.empty((n, n), dtype=dt), cp.asarray(False)
     diag_L = L_nn.ravel()[::n + 1].real
-    ok_dev = ok_dev & cp.isfinite(L_nn).all() & (diag_L > 0).all()
+    if cupy_is_fake:
+        ok_dev = cp.asarray(bool(ok_dev) and bool(cp.isfinite(L_nn).all()) and
+                            bool((diag_L > 0).all()))
+    else:
+        ok_dev = ok_dev & cp.isfinite(L_nn).all() & (diag_L > 0).all()
+    if overwrite_a:
+        mat[:] = L_nn
+        return mat, ok_dev
     return L_nn, ok_dev
 
 
@@ -394,7 +408,9 @@ def _get_cusolver_native():
         _cusolver_native = False
         return False
 
-    cp_device, cublas, _, _ = mods
+    cp_device, cublas, cusolver_mod, _ = mods
+    eig_range_i = int(getattr(
+        cusolver_mod, 'CUSOLVER_EIG_RANGE_I', _CUSOLVER_EIG_RANGE_I))
     c_vp = ctypes.c_void_p
     c_i = ctypes.c_int
     c_ip = ctypes.POINTER(ctypes.c_int)
@@ -500,10 +516,87 @@ def _get_cusolver_native():
         _cusolver_native = False
         return False
 
+    # Self-test subset drivers (sygvdx and syevdx) on the same 3x3 system
+    # with index range [1, 2] to verify enum value and ABI independently.
+    if 'D' in sygvdx_map:
+        try:
+            h_dev = cp.asarray(h_np, order='C')
+            s_dev = cp.asarray(s_np, order='C')
+            w_dev = cp.empty(3, dtype=np.float64)
+            info_dev = cp.empty(1, dtype=np.int32)
+            fn_x, fn_xb = sygvdx_map['D']
+            h_meig = ctypes.c_int(0)
+            lwork = ctypes.c_int(0)
+            st = fn_xb(handle, _CUSOLVER_EIG_TYPE_1, _CUSOLVER_EIG_MODE_VECTOR,
+                       eig_range_i, cublas.CUBLAS_FILL_MODE_UPPER, 3,
+                       h_dev.data.ptr, 3, s_dev.data.ptr, 3,
+                       0.0, 0.0, 1, 2,
+                       ctypes.byref(h_meig), w_dev.data.ptr,
+                       ctypes.byref(lwork))
+            if st != 0:
+                raise RuntimeError(f'sygvdx_bufferSize failed: {st}')
+            work = cp.empty(max(1, int(lwork.value)), dtype=np.complex128)
+            h_meig.value = 0
+            st = fn_x(handle, _CUSOLVER_EIG_TYPE_1, _CUSOLVER_EIG_MODE_VECTOR,
+                      eig_range_i, cublas.CUBLAS_FILL_MODE_UPPER, 3,
+                      h_dev.data.ptr, 3, s_dev.data.ptr, 3,
+                      0.0, 0.0, 1, 2,
+                      ctypes.byref(h_meig), w_dev.data.ptr,
+                      work.data.ptr, int(lwork.value), info_dev.data.ptr)
+            if (st != 0 or int(h_meig.value) != 2 or
+                    int(info_dev.get()[0]) != 0):
+                raise RuntimeError(f'sygvdx self-test failed: {st}')
+            w_got = w_dev.get()[:2]
+            v_got = h_dev.get()[:2].T.conj()
+            res_h = np.max(np.abs(
+                h_np @ v_got - s_np @ v_got * w_got[None, :]))
+            res_s = np.max(np.abs(v_got.T.conj() @ s_np @ v_got - np.eye(2)))
+            if (np.max(np.abs(w_got - w_ref[:2])) > 1e-10 or
+                    res_h > 1e-10 or res_s > 1e-10):
+                raise RuntimeError('sygvdx self-test accuracy failed')
+        except Exception:
+            sygvdx_map = {}
+
+    if 'D' in syevdx_map:
+        try:
+            w_std_ref, _ = scipy_eigh(h_np)
+            v_dev = cp.array(h_np, dtype=np.complex128, order='F', copy=True)
+            w_dev = cp.empty(3, dtype=np.float64)
+            info_dev = cp.empty(1, dtype=np.int32)
+            fn_e, fn_eb = syevdx_map['D']
+            h_meig = ctypes.c_int(0)
+            lwork = ctypes.c_int(0)
+            st = fn_eb(handle, _CUSOLVER_EIG_MODE_VECTOR, eig_range_i,
+                       cublas.CUBLAS_FILL_MODE_LOWER, 3,
+                       v_dev.data.ptr, 3, 0.0, 0.0, 1, 2,
+                       ctypes.byref(h_meig), w_dev.data.ptr,
+                       ctypes.byref(lwork))
+            if st != 0:
+                raise RuntimeError(f'syevdx_bufferSize failed: {st}')
+            work = cp.empty(max(1, int(lwork.value)), dtype=np.complex128)
+            h_meig.value = 0
+            st = fn_e(handle, _CUSOLVER_EIG_MODE_VECTOR, eig_range_i,
+                      cublas.CUBLAS_FILL_MODE_LOWER, 3,
+                      v_dev.data.ptr, 3, 0.0, 0.0, 1, 2,
+                      ctypes.byref(h_meig), w_dev.data.ptr,
+                      work.data.ptr, int(lwork.value), info_dev.data.ptr)
+            if (st != 0 or int(h_meig.value) != 2 or
+                    int(info_dev.get()[0]) != 0):
+                raise RuntimeError(f'syevdx self-test failed: {st}')
+            w_got = w_dev.get()[:2]
+            v_got = v_dev.get()[:, :2]
+            res_h = np.max(np.abs(h_np @ v_got - v_got * w_got[None, :]))
+            if (np.max(np.abs(w_got - w_std_ref[:2])) > 1e-10 or
+                    res_h > 1e-10):
+                raise RuntimeError('syevdx self-test accuracy failed')
+        except Exception:
+            syevdx_map = {}
+
     _cusolver_native = {
         'sygvd': sygvd_map,
         'sygvdx': sygvdx_map,
         'syevdx': syevdx_map,
+        'eig_range_i': eig_range_i,
     }
     return _cusolver_native
 
@@ -613,8 +706,9 @@ def cusolver_sygvd_async(H_mat, S_mat, *,
               (cp.max(cp.abs(cmin)) < max_coeff_abs))
     if eps_overlap is not None:
         # On exit, lower triangle of C-order s holds Cholesky factor L of S^*
-        # (L @ L^H = S^*); min_i |L_ii|^2 >= lambda_min(S) catches near-zero
-        # pivots immediately without calling eigvalsh(S).
+        # (L @ L^H = S^*). Since lambda_min(S) <= min_i |L_ii|^2, requiring
+        # min_i |L_ii|^2 >= eps_overlap catches near-zero Cholesky pivots
+        # immediately without calling eigvalsh(S).
         diag_u = s.ravel()[::n + 1].real
         ok_dev = (ok_dev & cp.isfinite(diag_u).all() &
                   (cp.min(diag_u) > 0) &
@@ -683,8 +777,9 @@ def cusolver_sygvdx_checked(H_mat, S_mat, n_vecs: int, *,
 
     h_meig = ctypes.c_int(0)
     lwork = ctypes.c_int(0)
+    eig_range_i = int(nat.get('eig_range_i', _CUSOLVER_EIG_RANGE_I))
     st = fn_b(handle, _CUSOLVER_EIG_TYPE_1, _CUSOLVER_EIG_MODE_VECTOR,
-              _CUSOLVER_EIG_RANGE_I, cublas.CUBLAS_FILL_MODE_UPPER, n,
+              eig_range_i, cublas.CUBLAS_FILL_MODE_UPPER, n,
               h.data.ptr, n, s.data.ptr, n,
               0.0, 0.0, 1, nv,
               ctypes.byref(h_meig), w.data.ptr, ctypes.byref(lwork))
@@ -697,7 +792,7 @@ def cusolver_sygvdx_checked(H_mat, S_mat, n_vecs: int, *,
         stream_key, cache, 'sygvd_work_dev', work_bytes)
     h_meig.value = 0
     st = fn(handle, _CUSOLVER_EIG_TYPE_1, _CUSOLVER_EIG_MODE_VECTOR,
-            _CUSOLVER_EIG_RANGE_I, cublas.CUBLAS_FILL_MODE_UPPER, n,
+            eig_range_i, cublas.CUBLAS_FILL_MODE_UPPER, n,
             h.data.ptr, n, s.data.ptr, n,
             0.0, 0.0, 1, nv,
             ctypes.byref(h_meig), w.data.ptr,
@@ -751,7 +846,8 @@ def cusolver_syevdx_checked(mat, n_vecs: int, uplo: str = 'L',
 
     h_meig = ctypes.c_int(0)
     lwork = ctypes.c_int(0)
-    st = fn_b(handle, _CUSOLVER_EIG_MODE_VECTOR, _CUSOLVER_EIG_RANGE_I,
+    eig_range_i = int(nat.get('eig_range_i', _CUSOLVER_EIG_RANGE_I))
+    st = fn_b(handle, _CUSOLVER_EIG_MODE_VECTOR, eig_range_i,
               uplo_code, m, v.data.ptr, m,
               0.0, 0.0, 1, nv,
               ctypes.byref(h_meig), w.data.ptr, ctypes.byref(lwork))
@@ -763,7 +859,7 @@ def cusolver_syevdx_checked(mat, n_vecs: int, uplo: str = 'L',
     work = _get_cusolver_work_dev(
         stream_key, cache, 'syevdx_work_dev', work_bytes)
     h_meig.value = 0
-    st = fn(handle, _CUSOLVER_EIG_MODE_VECTOR, _CUSOLVER_EIG_RANGE_I,
+    st = fn(handle, _CUSOLVER_EIG_MODE_VECTOR, eig_range_i,
             uplo_code, m, v.data.ptr, m,
             0.0, 0.0, 1, nv,
             ctypes.byref(h_meig), w.data.ptr,

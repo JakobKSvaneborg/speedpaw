@@ -37,7 +37,7 @@ _weak_plan_cache: weakref.WeakValueDictionary[tuple, FFTPlans] = (
     weakref.WeakValueDictionary())
 _cufft_plan_cache: OrderedDict[tuple, tuple[object, int]] = OrderedDict()
 _cufft_plan_cache_bytes = 0
-_plan_cache_lock = threading.Lock()
+_plan_cache_lock = threading.RLock()
 
 
 def _estimate_cufft_plan_bytes(plan, shape, nbatch: int, dtype) -> int:
@@ -571,10 +571,13 @@ class FFTWPlans(FFTPlans):
         if pruned_plans:
             destroy = getattr(cgpaw, 'FFTWPrunedPWDestroy', None)
             if destroy is not None:
-                for _, h in pruned_plans.values():
-                    if h:
-                        destroy(h)
-            pruned_plans.clear()
+                with _plan_cache_lock:
+                    for _, h in pruned_plans.values():
+                        if h:
+                            destroy(h)
+                    pruned_plans.clear()
+            else:
+                pruned_plans.clear()
 
 
 class NumpyFFTPlans(FFTPlans):

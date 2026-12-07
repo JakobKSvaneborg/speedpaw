@@ -399,10 +399,12 @@ class XArray(Generic[DomainType], XP):
                     _finish_rev(pending_rev)
                     pending_rev = None
             finally:
-                if pending_fwd is not None:
-                    pending_fwd[0].wait()
-                if pending_rev is not None:
-                    pending_rev[0].wait()
+                try:
+                    if pending_fwd is not None:
+                        pending_fwd[0].wait()
+                finally:
+                    if pending_rev is not None:
+                        pending_rev[0].wait()
             return
 
         for m, start in enumerate(tile_starts):
