@@ -587,6 +587,77 @@ def distribute_k_points_and_bands(chi0_body_calc, band1, band2, kpts=None):
 
 
 _MAX_G0W0_TILE_BYTES = 32 * 1024 * 1024
+_MAX_MPA_QUEUE_BYTES = 16 * 1024 * 1024
+
+
+class _MPAContractionQueue:
+    """Rank-local queue that aggregates MPA contractions across batches."""
+
+    def __init__(self, Wmodel, sigma, myslice, nG: int):
+        self.Wmodel = Wmodel
+        self.sigma = sigma
+        self.myslice = myslice
+        self.nG = int(nG)
+        bytes_per_row = max(1, self.nG * 16)
+        self.capacity = max(
+            1, min(512, _MAX_MPA_QUEUE_BYTES // bytes_per_row))
+        self._pos = 0
+        self._items: list[tuple] = []
+        self._deps_buf: np.ndarray | None = None
+        self._occ_buf: np.ndarray | None = None
+        self._n_buf: np.ndarray | None = None
+
+    def _ensure_bufs(self):
+        if self._deps_buf is None:
+            cap = self.capacity
+            self._deps_buf = np.empty(cap, dtype=np.float64)
+            self._occ_buf = np.empty(cap, dtype=np.float64)
+            self._n_buf = np.empty((cap, self.nG), dtype=np.complex128)
+
+    def enqueue(self, deps_flat, f_flat, n_KG, slot, bn, Bm_cur, timer):
+        K = len(deps_flat)
+        if K == 0:
+            return
+        if K >= self.capacity:
+            self.flush(timer)
+            timer.start('Wmodel.contract_HW')
+            sigma_K, dsigma_K = self.Wmodel.contract_HW(
+                deps_flat, f_flat, n_KG, self.myslice)
+            timer.stop('Wmodel.contract_HW')
+            self.sigma.sigma_eskn[slot] += sigma_K.reshape(
+                bn, Bm_cur).real.sum(axis=1)
+            self.sigma.dsigma_eskn[slot] += dsigma_K.reshape(
+                bn, Bm_cur).real.sum(axis=1)
+            return
+        if self._pos + K > self.capacity:
+            self.flush(timer)
+        self._ensure_bufs()
+        p0 = self._pos
+        p1 = p0 + K
+        self._deps_buf[p0:p1] = deps_flat
+        self._occ_buf[p0:p1] = f_flat
+        self._n_buf[p0:p1] = n_KG
+        self._items.append((p0, p1, slot, bn, Bm_cur))
+        self._pos = p1
+        if self._pos >= self.capacity:
+            self.flush(timer)
+
+    def flush(self, timer):
+        if self._pos == 0:
+            return
+        n = self._pos
+        timer.start('Wmodel.contract_HW')
+        sigma_K, dsigma_K = self.Wmodel.contract_HW(
+            self._deps_buf[:n], self._occ_buf[:n],
+            self._n_buf[:n], self.myslice)
+        timer.stop('Wmodel.contract_HW')
+        for p0, p1, slot, bn, Bm_cur in self._items:
+            self.sigma.sigma_eskn[slot] += sigma_K[p0:p1].reshape(
+                bn, Bm_cur).real.sum(axis=1)
+            self.sigma.dsigma_eskn[slot] += dsigma_K[p0:p1].reshape(
+                bn, Bm_cur).real.sum(axis=1)
+        self._items.clear()
+        self._pos = 0
 
 
 def _iter_g0w0_m_tiles(kpt2, blockcomm, B_m):
@@ -997,7 +1068,8 @@ class G0W0Calculator:
 
     @timer('evaluate sigma')
     def calculate_q(self, ie, k, kpt1, kpt2, qpd, Wdict,
-                    *, symop, sigmas, blocks1d, pawcorr, mypawcorr=None):
+                    *, symop, sigmas, blocks1d, pawcorr, mypawcorr=None,
+                    _mpa_queues=None):
         """Calculates the contribution to the self-energy and its derivative
         for a given set of k-points, kpt1 and kpt2."""
         if mypawcorr is None:
@@ -1099,22 +1171,29 @@ class G0W0Calculator:
                                         ie, kpt1.s, k, w, nn] += (
                                         myn_G @ S_gG @ nc_G)
 
-                    self.context.timer.start('Wmodel.contract_HW')
-                    sigma_K, dsigma_K = Wmodel.contract_HW(
-                        deps_flat, f_flat, n_KG, blocks1d.myslice)
-                    self.context.timer.stop('Wmodel.contract_HW')
-
-                    # ie: ecut index for extrapolation
-                    # kpt1.s: spin index of *
-                    # k: k-point index of *
-                    # nn: band index of *
-                    # * wave function, where the sigma expectation value is
-                    # evaluated
                     slot = ie, kpt1.s, k, slice(nn0, nn1)
-                    sigma.sigma_eskn[slot] += sigma_K.reshape(
-                        bn, Bm_cur).real.sum(axis=1)
-                    sigma.dsigma_eskn[slot] += dsigma_K.reshape(
-                        bn, Bm_cur).real.sum(axis=1)
+                    mpa_q = (_mpa_queues.get(fxc_mode)
+                             if _mpa_queues is not None else None)
+                    if mpa_q is not None:
+                        mpa_q.enqueue(
+                            deps_flat, f_flat, n_KG, slot, bn, Bm_cur,
+                            self.context.timer)
+                    else:
+                        self.context.timer.start('Wmodel.contract_HW')
+                        sigma_K, dsigma_K = Wmodel.contract_HW(
+                            deps_flat, f_flat, n_KG, blocks1d.myslice)
+                        self.context.timer.stop('Wmodel.contract_HW')
+
+                        # ie: ecut index for extrapolation
+                        # kpt1.s: spin index of *
+                        # k: k-point index of *
+                        # nn: band index of *
+                        # * wave function, where the sigma expectation value is
+                        # evaluated
+                        sigma.sigma_eskn[slot] += sigma_K.reshape(
+                            bn, Bm_cur).real.sum(axis=1)
+                        sigma.dsigma_eskn[slot] += dsigma_K.reshape(
+                            bn, Bm_cur).real.sum(axis=1)
 
     def check(self, ie, i_cG, shift0_c, N_c, Q_c, pawcorr):
         # Can we delete this check? XXX
@@ -1249,6 +1328,14 @@ class G0W0Calculator:
 
             self.context.timer.stop('W')
 
+            mpa_queues = {
+                fxc_mode: _MPAContractionQueue(
+                    Wdict[fxc_mode], sigmas[fxc_mode],
+                    blocks1d.myslice, qpdi.ngmax)
+                for fxc_mode in self.fxc_modes
+                if getattr(Wdict[fxc_mode], '_supports_mpa_batch_queue', False)
+            } or None
+
             qG_Gv = qpdi.get_reciprocal_vectors(add_q=True)
             for nQ, (bzq_c, symop) in enumerate(QSymmetryOp.get_symops(
                     self.wcalc.qd, iq, q_c)):
@@ -1270,7 +1357,12 @@ class G0W0Calculator:
                                      sigmas=sigmas,
                                      blocks1d=blocks1d,
                                      pawcorr=pawcorr,
-                                     mypawcorr=mypawcorr)
+                                     mypawcorr=mypawcorr,
+                                     _mpa_queues=mpa_queues)
+            if mpa_queues is not None:
+                for mpa_q in mpa_queues.values():
+                    mpa_q.flush(self.context.timer)
+                del mpa_queues
             del Wdict
 
         for sigma in sigmas.values():

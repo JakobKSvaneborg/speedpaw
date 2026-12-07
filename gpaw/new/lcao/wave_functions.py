@@ -206,8 +206,12 @@ class LCAOWaveFunctions(WaveFunctions, XP):
             L_sMsM.data[M:, M:] = L_sp.data
         else:
             S_full = L_sp.gather(broadcast=True)
+            use_db = (self.domain_comm.size > 1 and
+                      self.xp is np and
+                      compiled_with_sl())
+            l_comm = self.domain_band_comm if use_db else self.band_comm
             L_sMsM = Matrix(2 * M, 2 * M, dtype=complex,
-                            dist=(self.band_comm, self.band_comm.size, 1),
+                            dist=(l_comm, l_comm.size, 1),
                             xp=self.xp)
             L_sMsM.data[:] = 0.0
             r1, r2 = L_sMsM.dist.my_row_range()
@@ -737,6 +741,210 @@ class LCAOWaveFunctions(WaveFunctions, XP):
         if D_4MM.size > 0:
             self.domain_comm.broadcast(D_4MM, 0)
         return D_4MM
+
+    def calculate_noncollinear_force_density_matrices(
+            self,
+            Mstart: int | None = None,
+            Mstop: int | None = None
+    ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+               np.ndarray]:
+        """Calculate owned spatial-row force-transposed Pauli density blocks
+        and energy-weighted overlap trace directly without gathering full
+        (2M, 2M) spinor matrices.
+
+        Returns ``((rhoT_0, rhoT_1, rhoT_2, rhoT_3), erhoT_ovl)`` on CPU,
+        each of shape ``(Mstop - Mstart, M)``, preserving the transposed
+        ``sigma_y`` sign ``rhoT_2 = +1j * (rhoT_01 - rhoT_10)`` and signed
+        eigenvalue weights.
+        """
+        assert self.ncomponents == 4
+        M = self.C_nM.shape[1] // 2
+        if Mstart is None:
+            Mstart = self.basis.Mstart
+        if Mstop is None:
+            Mstop = self.basis.Mstop
+        Mloc = max(0, Mstop - Mstart)
+        out_dtype = np.dtype(self.dtype)
+        if M <= 0 or (Mloc <= 0 and self.band_comm.size == 1):
+            z = np.zeros((Mloc, M), dtype=out_dtype)
+            return (z.copy(), z.copy(), z.copy(), z.copy()), z.copy()
+
+        f_n = self.weight * self.spin_degeneracy * self.myocc_n
+        fe_n = f_n * self.myeig_n
+        occ_idx = np.flatnonzero((f_n != 0.0) | (fe_n != 0.0))
+        n_occ = len(occ_idx)
+
+        # Fast path: band_comm.size == 1 and full spatial rows [0, M)
+        if (self.band_comm.size == 1 and Mstart == 0 and Mstop == M and
+                out_dtype == np.complex128):
+            dc_size = self.domain_comm.size
+            n_tri = M * (M + 1) // 2
+            n_pack = 3 * n_tri + M * M
+
+            def _local_force_blocks(idx_arr):
+                r00 = Matrix(M, M, dtype=np.complex128)
+                r11 = Matrix(M, M, dtype=np.complex128)
+                e00 = Matrix(M, M, dtype=np.complex128)
+                e11 = Matrix(M, M, dtype=np.complex128)
+                r01 = np.zeros((M, M), dtype=np.complex128)
+                if len(idx_arr) > 0:
+                    C_sub = np.ascontiguousarray(
+                        as_np(self.C_nM.data[idx_arr]))
+                    f_sub = f_n[idx_arr]
+                    fe_sub = fe_n[idx_arr]
+                    C0 = np.ascontiguousarray(C_sub[:, :M])
+                    C1 = np.ascontiguousarray(C_sub[:, M:])
+                    _accumulate_rho_tril(C0, f_sub, r00, fill_full=False)
+                    _accumulate_rho_tril(C1, f_sub, r11, fill_full=False)
+                    _accumulate_rho_tril(C0, fe_sub, e00, fill_full=False)
+                    _accumulate_rho_tril(C1, fe_sub, e11, fill_full=False)
+                    e00.data += e11.data
+                    C0f_T = np.ascontiguousarray(
+                        (C0 * f_sub[:, None]).T.conj())
+                    mmm(1.0, C0f_T, 'N', C1, 'N', 0.0, r01)
+                else:
+                    r00.data[:] = 0.0
+                    r11.data[:] = 0.0
+                    e00.data[:] = 0.0
+                return r00, r11, e00, r01
+
+            if dc_size > 1 and n_occ >= dc_size:
+                dc_rank = self.domain_comm.rank
+                b1 = (dc_rank * n_occ) // dc_size
+                b2 = ((dc_rank + 1) * n_occ) // dc_size
+                r00, r11, eovl, r01 = _local_force_blocks(occ_idx[b1:b2])
+                pack_buf = np.empty(n_pack, dtype=np.complex128)
+                pack_buf[:n_tri] = _pack_tril(r00.data)
+                pack_buf[n_tri:2 * n_tri] = _pack_tril(r11.data)
+                pack_buf[2 * n_tri:3 * n_tri] = _pack_tril(eovl.data)
+                pack_buf[3 * n_tri:] = r01.ravel()
+                self.domain_comm.sum(pack_buf)
+                r00 = Matrix(M, M, dtype=np.complex128,
+                             data=_unpack_tril(M, pack_buf[:n_tri]))
+                r11 = Matrix(
+                    M, M, dtype=np.complex128,
+                    data=_unpack_tril(M, pack_buf[n_tri:2 * n_tri]))
+                eovl = Matrix(
+                    M, M, dtype=np.complex128,
+                    data=_unpack_tril(M, pack_buf[2 * n_tri:3 * n_tri]))
+                r00.tril2full()
+                r11.tril2full()
+                eovl.tril2full()
+                rho00, rho11, erho_ovl = r00.data, r11.data, eovl.data
+                rho01 = pack_buf[3 * n_tri:].reshape(M, M)
+            elif dc_size > 1:
+                pack_buf = np.empty(n_pack, dtype=np.complex128)
+                if self.domain_comm.rank == 0:
+                    r00, r11, eovl, r01 = _local_force_blocks(occ_idx)
+                    pack_buf[:n_tri] = _pack_tril(r00.data)
+                    pack_buf[n_tri:2 * n_tri] = _pack_tril(r11.data)
+                    pack_buf[2 * n_tri:3 * n_tri] = _pack_tril(eovl.data)
+                    pack_buf[3 * n_tri:] = r01.ravel()
+                self.domain_comm.broadcast(pack_buf, 0)
+                r00 = Matrix(M, M, dtype=np.complex128,
+                             data=_unpack_tril(M, pack_buf[:n_tri]))
+                r11 = Matrix(
+                    M, M, dtype=np.complex128,
+                    data=_unpack_tril(M, pack_buf[n_tri:2 * n_tri]))
+                eovl = Matrix(
+                    M, M, dtype=np.complex128,
+                    data=_unpack_tril(M, pack_buf[2 * n_tri:3 * n_tri]))
+                r00.tril2full()
+                r11.tril2full()
+                eovl.tril2full()
+                rho00, rho11, erho_ovl = r00.data, r11.data, eovl.data
+                rho01 = pack_buf[3 * n_tri:].reshape(M, M)
+            else:
+                r00, r11, eovl, rho01 = _local_force_blocks(occ_idx)
+                r00.tril2full()
+                r11.tril2full()
+                eovl.tril2full()
+                rho00, rho11, erho_ovl = r00.data, r11.data, eovl.data
+
+            # Force-transposed Pauli blocks = conj(Pauli density blocks)
+            rho10 = rho01.T.conj()
+            rhoT_0 = (rho00 + rho11).conj()
+            rhoT_1 = (rho01 + rho10).conj()
+            rhoT_2 = (-1j * (rho01 - rho10)).conj()
+            rhoT_3 = (rho00 - rho11).conj()
+            erhoT_ovl = erho_ovl.conj()
+            return (rhoT_0, rhoT_1, rhoT_2, rhoT_3), erhoT_ovl
+
+        # General band-distributed or arbitrary [Mstart, Mstop) row slice:
+        P = self.band_comm.size
+        b = (M + P - 1) // P
+        std_dist = (Mstart == min(self.band_comm.rank * b, M) and
+                    Mstop == min((self.band_comm.rank + 1) * b, M))
+        all_std_dist = (
+            self.band_comm.min_scalar(int(std_dist)) == 1
+            if P > 1 else std_dist)
+        out_5MM = np.empty((5, Mloc, M), dtype=out_dtype)
+        if self.domain_comm.rank == 0:
+            if n_occ > 0:
+                C_sub = np.ascontiguousarray(as_np(self.C_nM.data[occ_idx]))
+                f_sub = f_n[occ_idx]
+                fe_sub = fe_n[occ_idx]
+                C0 = np.ascontiguousarray(C_sub[:, :M])
+                C1 = np.ascontiguousarray(C_sub[:, M:])
+                C0_conj = np.ascontiguousarray(C0.conj())
+                C1_conj = np.ascontiguousarray(C1.conj())
+                C0f_T = np.ascontiguousarray((C0 * f_sub[:, None]).T)
+                C1f_T = np.ascontiguousarray((C1 * f_sub[:, None]).T)
+                C0fe_T = np.ascontiguousarray((C0 * fe_sub[:, None]).T)
+                C1fe_T = np.ascontiguousarray((C1 * fe_sub[:, None]).T)
+            else:
+                C0_conj = C1_conj = None
+                C0f_T = C1f_T = C0fe_T = C1fe_T = None
+
+            def _compute_5_block(r0: int, r1: int) -> np.ndarray:
+                nr = r1 - r0
+                buf = np.zeros((5, nr, M), dtype=out_dtype)
+                if C0_conj is not None:
+                    if out_dtype == np.complex128:
+                        r00 = np.empty((nr, M), dtype=np.complex128)
+                        r11 = np.empty((nr, M), dtype=np.complex128)
+                        r01 = np.empty((nr, M), dtype=np.complex128)
+                        r10 = np.empty((nr, M), dtype=np.complex128)
+                        e00 = np.empty((nr, M), dtype=np.complex128)
+                        mmm(1.0, C0f_T[r0:r1], 'N', C0_conj, 'N', 0.0, r00)
+                        mmm(1.0, C1f_T[r0:r1], 'N', C1_conj, 'N', 0.0, r11)
+                        mmm(1.0, C0f_T[r0:r1], 'N', C1_conj, 'N', 0.0, r01)
+                        mmm(1.0, C1f_T[r0:r1], 'N', C0_conj, 'N', 0.0, r10)
+                        mmm(1.0, C0fe_T[r0:r1], 'N', C0_conj, 'N', 0.0, e00)
+                        mmm(1.0, C1fe_T[r0:r1], 'N', C1_conj, 'N', 1.0, e00)
+                    else:
+                        r00 = C0f_T[r0:r1] @ C0_conj
+                        r11 = C1f_T[r0:r1] @ C1_conj
+                        r01 = C0f_T[r0:r1] @ C1_conj
+                        r10 = C1f_T[r0:r1] @ C0_conj
+                        e00 = (C0fe_T[r0:r1] @ C0_conj +
+                               C1fe_T[r0:r1] @ C1_conj)
+                    buf[0] = r00 + r11
+                    buf[1] = r01 + r10
+                    buf[2] = 1j * (r01 - r10)
+                    buf[3] = r00 - r11
+                    buf[4] = e00
+                return buf
+
+            if P == 1:
+                out_5MM[:] = _compute_5_block(Mstart, Mstop)
+            elif all_std_dist:
+                for r in range(P):
+                    Mr1 = min(r * b, M)
+                    Mr2 = min(Mr1 + b, M)
+                    if Mr2 <= Mr1:
+                        continue
+                    buf = _compute_5_block(Mr1, Mr2)
+                    self.band_comm.sum(buf, root=r)
+                    if self.band_comm.rank == r:
+                        out_5MM[:] = buf
+            else:
+                buf = _compute_5_block(Mstart, Mstop)
+                self.band_comm.sum(buf)
+                out_5MM[:] = buf
+        if out_5MM.size > 0:
+            self.domain_comm.broadcast(out_5MM, 0)
+        return (out_5MM[0], out_5MM[1], out_5MM[2], out_5MM[3]), out_5MM[4]
 
     def calculate_density_matrix(self,
                                  *,

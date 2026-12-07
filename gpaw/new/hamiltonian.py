@@ -21,9 +21,14 @@ class Hamiltonian:
               out: XArray,
               spin: int,
               calculate_energy: bool = False) -> XArray:
-        self.apply_local_potential(vt_sR[spin], psit_nG, out)
-        if dedtaut_sR is not None:
-            self.apply_mgga(dedtaut_sR[spin], psit_nG, out)
+        if (dedtaut_sR is not None and
+                hasattr(self, 'apply_local_and_mgga')):
+            self.apply_local_and_mgga(
+                vt_sR[spin], dedtaut_sR[spin], psit_nG, out)
+        else:
+            self.apply_local_potential(vt_sR[spin], psit_nG, out)
+            if dedtaut_sR is not None:
+                self.apply_mgga(dedtaut_sR[spin], psit_nG, out)
         self.apply_orbital_dependent(ibzwfs, D_asii, psit_nG, spin, out,
                                      calculate_energy)
         return out

@@ -577,6 +577,8 @@ class FullFrequencyHWModel(HWModel):
 
 
 class MPAHWModel(HWModel):
+    _supports_mpa_batch_queue = True
+
     def __init__(self, W_nGG, omegat_nGG, eta, factor, *,
                  pole_last: bool = False):
         if pole_last:
@@ -606,6 +608,33 @@ class MPAHWModel(HWModel):
         if M == 0:
             return sigma_m, dsigma_m
         nG = n_mG.shape[1]
+        g_start, g_stop, g_step = myslice.indices(nG)
+        if g_step == 1 and (g_stop - g_start) == self.omegat_GGp.shape[0]:
+            # Transition-major C++ contraction: skips Python transposes and
+            # shares one SoA buffer between n_Gm and myn_gm.
+            if (isinstance(n_mG, np.ndarray)
+                    and n_mG.dtype == np.complex128
+                    and n_mG.flags.c_contiguous):
+                deps_arr = np.ascontiguousarray(deps_m, dtype=float)
+                occ_arr = np.ascontiguousarray(occ_m, dtype=float)
+                evaluate_mpa_poly(
+                    sigma_m, dsigma_m, deps_arr, occ_arr,
+                    n_mG, self.omegat_GGp, self.W_GGp,
+                    self.eta, self.factor, g_start, g_stop)
+                return sigma_m, dsigma_m
+            max_bytes = 64 * 1024 * 1024
+            chunk = max(1, max_bytes // max(1, nG * 16))
+            for m0 in range(0, M, chunk):
+                m1 = min(m0 + chunk, M)
+                deps_arr = np.ascontiguousarray(deps_m[m0:m1], dtype=float)
+                occ_arr = np.ascontiguousarray(occ_m[m0:m1], dtype=float)
+                n_arr = np.ascontiguousarray(n_mG[m0:m1], dtype=complex)
+                evaluate_mpa_poly(
+                    sigma_m[m0:m1], dsigma_m[m0:m1], deps_arr, occ_arr,
+                    n_arr, self.omegat_GGp, self.W_GGp,
+                    self.eta, self.factor, g_start, g_stop)
+            return sigma_m, dsigma_m
+
         full_slice = (myslice.start == 0 and myslice.stop == nG)
         max_bytes = 64 * 1024 * 1024
         chunk = max(1, max_bytes // max(1, nG * 16))

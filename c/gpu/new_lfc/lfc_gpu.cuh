@@ -131,7 +131,8 @@ public:
     *  mu_start, mu_end: row distribution range — only rows [mu_start, mu_end) are written
     */
     void calculate_potential_matrix(const gpaw::PyDeviceArray& vt_G, gpaw::PyDeviceArray& out_V_MN,
-                                    int64_t mu_start, int64_t mu_end) const;
+                                    int64_t mu_start, int64_t mu_end,
+                                    std::uintptr_t stream = 0) const;
 
     /* Displaced Bloch potential matrices on device:
     *  vt_G: 3D real potential, out_V_xMN: 3D (n_x, Mloc, Mmax),
@@ -142,7 +143,8 @@ public:
                                       const gpaw::PyDeviceArray& x_i,
                                       const gpaw::PyDeviceArray& x_map,
                                       int64_t mu_start,
-                                      int64_t mu_end) const;
+                                      int64_t mu_end,
+                                      std::uintptr_t stream = 0) const;
 
     /* Displaced Bloch density construction on device (3D single or 4D multi-component):
     *  nt_cG: 3D (nx, ny, nz) or 4D (ncomp, nx, ny, nz),
@@ -154,7 +156,8 @@ public:
                              const gpaw::PyDeviceArray& x_i,
                              const gpaw::PyDeviceArray& x_map,
                              int64_t mu_start,
-                             int64_t mu_end) const;
+                             int64_t mu_end,
+                             std::uintptr_t stream = 0) const;
 
     /* Real-Gamma local-potential force contribution on device:
     *  vt_G: 3D real potential, rhoT_MM: 2D (Mloc, Mmax),
@@ -166,6 +169,22 @@ public:
                                       int64_t mu_start,
                                       int64_t mu_end,
                                       std::uintptr_t stream = 0) const;
+
+    /* Displaced Bloch local-potential force contribution on device
+    *  (3D single-component or 4D multi-component):
+    *  vt_cG: 3D (nx, ny, nz) or 4D (ncomp, nx, ny, nz),
+    *  rho_pos_cxMM, rho_neg_cxMM: 3D (n_x, Mloc, Mmax) or 4D (ncomp, n_x, Mloc, Mmax),
+    *  out_F_vM: 2D (3, Mloc) accumulated in-place.
+    */
+    void calculate_force_contribution_x(const gpaw::PyDeviceArray& vt_cG,
+                                        const gpaw::PyDeviceArray& rho_pos_cxMM,
+                                        const gpaw::PyDeviceArray& rho_neg_cxMM,
+                                        gpaw::PyDeviceArray& out_F_vM,
+                                        const gpaw::PyDeviceArray& x_i,
+                                        const gpaw::PyDeviceArray& x_map,
+                                        int64_t mu_start,
+                                        int64_t mu_end,
+                                        std::uintptr_t stream = 0) const;
 
     /* LCAO-to-grid deployment on device (real or complex):
     *  C_nM: 2D (nbands, Mmax), psit_nG: 4D (nbands, nx, ny, nz) accumulated in-place,

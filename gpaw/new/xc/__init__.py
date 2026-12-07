@@ -27,7 +27,9 @@ from gpaw.new.xc.gpu_xc_kernels import (evaluate_hyb_gga_gpu,
                                         evaluate_scan_nspins1_gpu,
                                         is_gpu_hyb_gga_supported,
                                         is_gpu_scan_supported)
-from gpaw.new.xc.paw_xc_batch import pack_xc_batches, unpack_xc_batches
+from gpaw.new.xc.paw_xc_batch import (evaluate_paw_xc_load_balanced,
+                                      pack_xc_batches, unpack_xc_batches,
+                                      unpack_xc_batches_device)
 
 
 def create_functional(xc: OldXCFunctional | str | dict,
@@ -71,6 +73,44 @@ def create_functional(xc: OldXCFunctional | str | dict,
     return functional
 
 
+def _supports_paw_xc_batch(functional, D_asii) -> bool:
+    xc = getattr(functional, 'xc', None)
+    if xc is None or not hasattr(D_asii, 'mydims'):
+        return False
+    xc_base = xc.semilocal_xc if isinstance(xc, VDWXC) else xc
+    kernel = getattr(xc_base, 'kernel', None)
+    return (
+        getattr(xc_base, 'type', None) in {'LDA', 'GGA', 'MGGA'}
+        and kernel is not None
+        and not isinstance(kernel, PurePython2DMGGAKernel)
+        and type(kernel).__name__ != 'TB09Kernel'
+        and getattr(xc_base, 'name', None) != 'TB09'
+        and not isinstance(xc_base, QNA)
+        and getattr(xc_base, 'name', None) != 'QNA'
+        and D_asii.mydims[0] in {1, 2})
+
+
+def _eval_paw_xc_batches(functional, setups, D_asii, V_aL, comm=None):
+    batch_key = (D_asii.mydims[0], D_asii.layout.xp,
+                 tuple(D_asii.keys()))
+    if (getattr(functional, 'paw_xc_batches', None) is not None and
+            getattr(functional, '_paw_xc_batches_key', None) == batch_key):
+        batches = functional.paw_xc_batches
+        for batch in batches:
+            batch.set_density(D_asii, V_aL)
+    else:
+        batches = pack_xc_batches(D_asii, V_aL, setups,
+                                  functional=functional)
+        functional.paw_xc_batches = batches
+        functional._paw_xc_batches_key = batch_key
+
+    results = evaluate_paw_xc_load_balanced(
+        batches, D_asii, setups, functional, comm)
+    if results is None:
+        results = [batch.evaluate() for batch in batches]
+    return batches, results
+
+
 class Functional:
     def __init__(self,
                  xc: OldXCFunctional,
@@ -104,43 +144,31 @@ class Functional:
     def calculate_paw_correction(self, setup, d, h=None, a=None):
         return self.xc.calculate_paw_correction(setup, d, h, a=a)
 
-    def calculate_paw_corrections(self, setups, D_asii, V_aL):
+    def calculate_paw_corrections(self, setups, D_asii, V_aL, comm=None):
         """Calculate a local collection of PAW corrections.
 
         Supports collinear LDA, GGA, MGGA, and VDWXC (with GGA/MGGA
         semilocal XC) functionals.  Unsupported functionals and density
         layouts retain the established atom loop.
         """
-        xc = getattr(self, 'xc', None)
-        if xc is None or not hasattr(D_asii, 'mydims'):
-            return None
-        xc_base = xc.semilocal_xc if isinstance(xc, VDWXC) else xc
-        kernel = getattr(xc_base, 'kernel', None)
-        supported = (
-            getattr(xc_base, 'type', None) in {'LDA', 'GGA', 'MGGA'}
-            and kernel is not None
-            and not isinstance(kernel, PurePython2DMGGAKernel)
-            and type(kernel).__name__ != 'TB09Kernel'
-            and getattr(xc_base, 'name', None) != 'TB09'
-            and not isinstance(xc_base, QNA)
-            and getattr(xc_base, 'name', None) != 'QNA'
-            and D_asii.mydims[0] in {1, 2})
-        if supported:
-            batch_key = (D_asii.mydims[0], D_asii.layout.xp,
-                         tuple(D_asii.keys()))
-            if (getattr(self, 'paw_xc_batches', None) is not None and
-                    getattr(self, '_paw_xc_batches_key', None) == batch_key):
-                batches = self.paw_xc_batches
-                for batch in batches:
-                    batch.set_density(D_asii, V_aL)
-            else:
-                batches = pack_xc_batches(D_asii, V_aL, setups,
-                                          functional=self)
-                self.paw_xc_batches = batches
-                self._paw_xc_batches_key = batch_key
-
-            results = [batch.evaluate() for batch in batches]
+        if _supports_paw_xc_batch(self, D_asii):
+            batches, results = _eval_paw_xc_batches(
+                self, setups, D_asii, V_aL, comm=comm)
             return unpack_xc_batches(batches, results)
+        return None
+
+    def calculate_paw_corrections_device(self, setups, D_asii, V_aL,
+                                         dH_asii, comm=None):
+        """Evaluate PAW XC batches, assemble dH_asii, and reduce energies.
+
+        Keeps all per-batch and per-atom energy reductions on device and
+        performs a single 4-scalar host transfer for the local rank.
+        """
+        if _supports_paw_xc_batch(self, D_asii):
+            batches, results = _eval_paw_xc_batches(
+                self, setups, D_asii, V_aL, comm=comm)
+            return unpack_xc_batches_device(batches, results, dH_asii)
+        return None
 
     def get_setup_name(self) -> str:
         return self.setup_name

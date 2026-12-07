@@ -1,5 +1,6 @@
+from collections import OrderedDict
 import numbers
-from math import pi
+from math import log2, pi
 
 import numpy as np
 
@@ -7,6 +8,117 @@ import gpaw.cgpaw as cgpaw
 import gpaw.fftw as fftw
 from gpaw.gpu import cupy as cp
 from gpaw.utilities.blas import mmm, r2k, rk
+
+_PRUNED_FFT_SUPPORTED: bool | None = None
+
+
+def _build_pruned_fft_plan(N_c, Q_G, *, is_real: bool, for_ifft: bool):
+    """Precompute exact reciprocal-support pruning tables for 3D FFT/iFFT."""
+    N0, N1, N2 = int(N_c[0]), int(N_c[1]), int(N_c[2])
+    if N0 < 4 or N1 < 4 or N2 < 4:
+        return None
+    Q_arr = np.asarray(Q_G, dtype=np.int64)
+    nG = len(Q_arr)
+    if nG == 0:
+        return None
+    N2_Q = N2 // 2 + 1 if is_real else N2
+    if int(Q_arr.min()) < 0 or int(Q_arr.max()) >= N0 * N1 * N2_Q:
+        return None
+
+    kz = Q_arr % N2_Q
+    rem = Q_arr // N2_Q
+    ky = rem % N1
+    kx = rem // N1
+
+    w0 = N0 * log2(N0)
+    w1 = N1 * log2(N1)
+    w2 = N2 * log2(N2)
+    z_scale = 0.5 if is_real else 1.0
+    full_work = z_scale * N0 * N1 * w2 + N0 * N2_Q * w1 + N1 * N2_Q * w0
+
+    if not (for_ifft and is_real):
+        pairs = kz * N1 + ky
+        uniq_pairs, inv_p = np.unique(pairs, return_inverse=True)
+        u_kz = uniq_pairs // N1
+        u_ky = uniq_pairs % N1
+        active_kz, counts = np.unique(u_kz, return_counts=True)
+        Mz = len(active_kz)
+        Myz = len(u_ky)
+        pruned_work = z_scale * N0 * N1 * w2 + N0 * Mz * w1 + Myz * w0
+        if pruned_work >= 0.85 * full_work:
+            return None
+        ky_off = np.zeros(Mz + 1, dtype=np.int32)
+        np.cumsum(counts, out=ky_off[1:])
+        ky_val = np.ascontiguousarray(u_ky, dtype=np.int32)
+        flat_idx = np.ascontiguousarray(inv_p * N0 + kx, dtype=np.int32)
+        akz_i32 = np.ascontiguousarray(active_kz, dtype=np.int32)
+        if for_ifft:
+            empty_i32 = np.empty(0, dtype=np.int32)
+            return (akz_i32, ky_off, ky_val, flat_idx, empty_i32, empty_i32)
+        return (akz_i32, ky_off, ky_val, flat_idx)
+
+    # Real (c2r) inverse FFT: preserve exact kz == 0 Hermitian fixup.
+    hx = N0 // 2 - 1
+    hy = N1 // 2 - 1
+    is_target = np.zeros((N0, N1), dtype=bool)
+    if hy > 0:
+        is_target[0, N1 - hy:N1] = True
+    if hx > 0:
+        is_target[N0 - hx:N0, 0] = True
+    if hx > 0 and hy > 0:
+        is_target[1:hx + 1, N1 - hy:N1] = True
+        is_target[N0 - hx:N0, N1 - hy:N1] = True
+
+    overridden = (kz == 0) & is_target[kx, ky]
+    keep = ~overridden
+    in_src_x = (kx >= 1) & (kx <= hx)
+    in_src_negx = (kx >= N0 - hx) & (kx <= N0 - 1)
+    in_src_y = (ky >= 1) & (ky <= hy)
+    is_src = (
+        keep & (kz == 0) & (
+            ((kx == 0) & in_src_y)
+            | ((ky == 0) & in_src_x)
+            | (in_src_y & (in_src_x | in_src_negx))))
+
+    keep_idx = np.flatnonzero(keep)
+    src_idx = np.flatnonzero(is_src)
+    src_kx = kx[src_idx]
+    src_ky = ky[src_idx]
+    dst_kx = (-src_kx) % N0
+    dst_ky = (-src_ky) % N1
+
+    pairs_keep = kz[keep_idx] * N1 + ky[keep_idx]
+    all_pairs = (np.concatenate([pairs_keep, dst_ky])
+                 if len(dst_ky) > 0 else pairs_keep)
+    if len(all_pairs) == 0:
+        return None
+    uniq_pairs = np.unique(all_pairs)
+    u_kz = uniq_pairs // N1
+    u_ky = uniq_pairs % N1
+    active_kz, counts = np.unique(u_kz, return_counts=True)
+    Mz = len(active_kz)
+    Myz = len(u_ky)
+    pruned_work = 0.5 * N0 * N1 * w2 + N0 * Mz * w1 + Myz * w0
+    if pruned_work >= 0.85 * full_work:
+        return None
+
+    ky_off = np.zeros(Mz + 1, dtype=np.int32)
+    np.cumsum(counts, out=ky_off[1:])
+    ky_val = np.ascontiguousarray(u_ky, dtype=np.int32)
+    akz_i32 = np.ascontiguousarray(active_kz, dtype=np.int32)
+
+    in_flat = np.full(nG, -1, dtype=np.int32)
+    p_keep = np.searchsorted(uniq_pairs, pairs_keep)
+    in_flat[keep_idx] = (p_keep * N0 + kx[keep_idx]).astype(np.int32)
+    if len(src_idx) > 0:
+        p_src = np.searchsorted(uniq_pairs, src_ky)
+        p_dst = np.searchsorted(uniq_pairs, dst_ky)
+        m_src = np.ascontiguousarray(p_src * N0 + src_kx, dtype=np.int32)
+        m_dst = np.ascontiguousarray(p_dst * N0 + dst_kx, dtype=np.int32)
+    else:
+        m_src = np.empty(0, dtype=np.int32)
+        m_dst = np.empty(0, dtype=np.int32)
+    return (akz_i32, ky_off, ky_val, in_flat, m_src, m_dst)
 
 
 class PWDescriptor:
@@ -333,6 +445,108 @@ class PWDescriptor:
             plans_cache[key] = plans
         return plans
 
+    def _get_pruned_fft_plan(self, Q_G, *, is_real: bool, for_ifft: bool):
+        """Return cached pruned FFT support tables or None if ineligible."""
+        global _PRUNED_FFT_SUPPORTED
+        if _PRUNED_FFT_SUPPORTED is False:
+            return None
+        if getattr(cgpaw, 'gather_fft_scaled', None) is None:
+            _PRUNED_FFT_SUPPORTED = False
+            return None
+        # Fast O(1) hit for the most recently used Q_G object (e.g. Q_qG[q]).
+        last = getattr(self, '_last_pruned_fft_entry', None)
+        if (last is not None and last[0] is Q_G
+                and last[1] == is_real and last[2] == for_ifft):
+            return last[3]
+        cache = getattr(self, '_pruned_fft_plans', None)
+        if cache is None:
+            cache = OrderedDict()
+            self._pruned_fft_plans = cache
+        Q_arr = np.ascontiguousarray(Q_G)
+        key = (len(Q_arr), Q_arr.dtype.str, Q_arr.tobytes(),
+               bool(is_real), bool(for_ifft))
+        if key in cache:
+            plan = cache[key]
+            cache.move_to_end(key)
+        else:
+            plan = _build_pruned_fft_plan(
+                self.gd.N_c, Q_arr, is_real=is_real, for_ifft=for_ifft)
+            if len(cache) >= 64:
+                cache.popitem(last=False)
+            cache[key] = plan
+        self._last_pruned_fft_entry = (Q_G, is_real, for_ifft, plan)
+        return plan
+
+    def pruned_fft_scaled(self, f_bR, Q_G, scale: float, out_bG) -> bool:
+        """Execute exact reciprocal-support-pruned forward 3D FFT + gather."""
+        global _PRUNED_FFT_SUPPORTED
+        if _PRUNED_FFT_SUPPORTED is False or self.blocksize is not None:
+            return False
+        if (not isinstance(f_bR, np.ndarray)
+                or not isinstance(out_bG, np.ndarray)
+                or f_bR.ndim != 4
+                or not f_bR.flags.c_contiguous
+                or not f_bR.flags.aligned
+                or not f_bR.dtype.isnative
+                or out_bG.dtype != np.complex128
+                or not out_bG.dtype.isnative
+                or not out_bG.flags.aligned
+                or not out_bG.flags.writeable):
+            return False
+        if f_bR.dtype == np.complex128:
+            is_real = False
+        elif f_bR.dtype == np.float64:
+            is_real = True
+        else:
+            return False
+        plan = self._get_pruned_fft_plan(Q_G, is_real=is_real, for_ifft=False)
+        if plan is None:
+            return False
+        akz, koff, kval, oflat = plan
+        ok = bool(cgpaw.gather_fft_scaled(
+            f_bR, akz, koff, kval, oflat, float(scale), out_bG, int(is_real)))
+        if not ok:
+            _PRUNED_FFT_SUPPORTED = False
+        else:
+            _PRUNED_FFT_SUPPORTED = True
+        return ok
+
+    def pruned_ifft_many(self, c_bG, Q_G, scale: float, out_bR) -> bool:
+        """Execute exact reciprocal-support-pruned inverse 3D FFT."""
+        global _PRUNED_FFT_SUPPORTED
+        if _PRUNED_FFT_SUPPORTED is False or self.blocksize is not None:
+            return False
+        if (not isinstance(c_bG, np.ndarray)
+                or not isinstance(out_bR, np.ndarray)
+                or c_bG.ndim != 2 or out_bR.ndim != 4
+                or c_bG.dtype != np.complex128
+                or not c_bG.dtype.isnative
+                or not c_bG.flags.c_contiguous
+                or not c_bG.flags.aligned
+                or not out_bR.flags.c_contiguous
+                or not out_bR.flags.aligned
+                or not out_bR.flags.writeable
+                or not out_bR.dtype.isnative):
+            return False
+        if out_bR.dtype == np.complex128:
+            is_real = False
+        elif out_bR.dtype == np.float64:
+            is_real = True
+        else:
+            return False
+        plan = self._get_pruned_fft_plan(Q_G, is_real=is_real, for_ifft=True)
+        if plan is None:
+            return False
+        akz, koff, kval, in_flat, m_src, m_dst = plan
+        ok = bool(cgpaw.gather_fft_scaled(
+            c_bG, akz, koff, kval, in_flat, m_src, m_dst,
+            float(scale), out_bR, int(is_real)))
+        if not ok:
+            _PRUNED_FFT_SUPPORTED = False
+        else:
+            _PRUNED_FFT_SUPPORTED = True
+        return ok
+
     def fft_many(self, f_nR, q=None, Q_G=None, local=False, out=None):
         """Batched fast Fourier transform for an array of real-space grids."""
         n = len(f_nR)
@@ -353,6 +567,25 @@ class PWDescriptor:
             for i in range(n):
                 out_nG[i] = self.fft(f_nR[i], q=q, Q_G=Q_G, local=local)
             return out_nG
+
+        if self.blocksize is None and nG > 0 and isinstance(f_nR, np.ndarray):
+            dt_f = np.dtype(self.dtype)
+            if (f_nR.dtype == dt_f and f_nR.flags.c_contiguous
+                    and self.pruned_fft_scaled(f_nR, Q_G, 1.0, out_nG)):
+                return out_nG
+            if f_nR.dtype == dt_f and not f_nR.flags.c_contiguous:
+                is_real = (dt_f == np.float64)
+                if self._get_pruned_fft_plan(
+                        Q_G, is_real=is_real, for_ifft=False) is not None:
+                    mb = self.max_fft_batch_size()
+                    for pos in range(0, n, mb):
+                        b = min(mb, n - pos)
+                        f_c = np.ascontiguousarray(f_nR[pos:pos + b])
+                        if not self.pruned_fft_scaled(
+                                f_c, Q_G, 1.0, out_nG[pos:pos + b]):
+                            break
+                    else:
+                        return out_nG
 
         if n == 1 and self.blocksize is None:
             plans = self._get_batch_fftplans(None)
@@ -400,6 +633,27 @@ class PWDescriptor:
 
         Q_G = self.Q_qG[q]
         scale = 1.0 / int(np.prod(self.gd.N_c))
+        if (self.blocksize is None and len(Q_G) > 0
+                and isinstance(c_nG, np.ndarray)
+                and c_nG.ndim == 2 and c_nG.shape[1] == len(Q_G)):
+            if (c_nG.dtype == np.complex128 and c_nG.flags.c_contiguous
+                    and self.pruned_ifft_many(c_nG, Q_G, scale, out_nR)):
+                return out_nR
+            is_real = (np.dtype(self.dtype) == np.float64)
+            if (out_nR.flags.c_contiguous
+                    and self._get_pruned_fft_plan(
+                        Q_G, is_real=is_real, for_ifft=True) is not None):
+                mb = self.max_fft_batch_size()
+                for pos in range(0, n, mb):
+                    b = min(mb, n - pos)
+                    c_c = np.ascontiguousarray(c_nG[pos:pos + b],
+                                               dtype=np.complex128)
+                    if not self.pruned_ifft_many(
+                            c_c, Q_G, scale, out_nR[pos:pos + b]):
+                        break
+                else:
+                    return out_nR
+
         max_batch = self.max_fft_batch_size()
         if (n == 1 or max_batch == 1) and self.blocksize is None:
             plans = self._get_batch_fftplans(None)

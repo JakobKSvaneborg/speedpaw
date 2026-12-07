@@ -46,6 +46,8 @@ static constexpr int OP_MAX_STENCIL = 128;
 
 struct StencilSplitPlan {
   bool can_split = false;
+  bool can_compact = false;
+  bool is_axis_only = false;
   bool has_fast = false;
   int r = 0;
   int n[3] = {0, 0, 0};
@@ -64,9 +66,15 @@ struct StencilSplitPlan {
   int nsingles = 0;
   long pair_pad[OP_MAX_STENCIL];
   long pair_unpad[OP_MAX_STENCIL];
+  int pair_dx[OP_MAX_STENCIL];
+  int pair_dy[OP_MAX_STENCIL];
+  int pair_dz[OP_MAX_STENCIL];
   double pair_w[OP_MAX_STENCIL];
   long single_pad[OP_MAX_STENCIL];
   long single_unpad[OP_MAX_STENCIL];
+  int single_dx[OP_MAX_STENCIL];
+  int single_dy[OP_MAX_STENCIL];
+  int single_dz[OP_MAX_STENCIL];
   double single_w[OP_MAX_STENCIL];
   int ncoefs = 0;
   const double* coefs = nullptr;
@@ -122,7 +130,8 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
       n0 >= 2 * r + 4 && n1 >= 2 * r + 4 && n2 >= 2 * r + 4;
   plan.r = can_try_split ? r : 0;
 
-  auto decode_unpad = [&](long off, long& unpad_out) -> bool {
+  auto decode_unpad = [&](long off, long& unpad_out,
+                          int& dx_out, int& dy_out, int& dz_out) -> bool {
     if (!can_try_split)
       return false;
     long dx = (off >= 0) ? (off + ps0 / 2) / ps0 : -((-off + ps0 / 2) / ps0);
@@ -133,6 +142,38 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
         dx * ps0 + dy * ps1 + dz != off)
       return false;
     unpad_out = dx * us0 + dy * us1 + dz;
+    dx_out = (int)dx;
+    dy_out = (int)dy;
+    dz_out = (int)dz;
+    return true;
+  };
+
+  auto check_compact = [&]() -> bool {
+    if (!plan.is_axis_only)
+      return false;
+    if (!plan.can_split || !plan.has_fast || plan.r <= 0 || plan.r > 6)
+      return false;
+    const int rr = plan.r;
+    const int exp_w[3][3] = {
+      {rr, n1, n2},
+      {bc->cfd ? n0 : (n0 + 2 * rr), rr, n2},
+      {bc->cfd ? n0 : (n0 + 2 * rr), bc->cfd ? n1 : (n1 + 2 * rr), rr}
+    };
+    for (int i = 0; i < 3; i++) {
+      const ptrdiff_t fe = (ptrdiff_t)bc->ndouble *
+                           exp_w[i][0] * exp_w[i][1] * exp_w[i][2];
+      for (int d = 0; d < 2; d++) {
+        for (int j = 0; j < 3; j++) {
+          if (bc->sendsize[i][d][j] != exp_w[i][j] ||
+              bc->recvsize[i][d][j] != exp_w[i][j])
+            return false;
+        }
+        if (bc->sendproc[i][d] >= 0 && bc->nsend[i][d] != fe)
+          return false;
+        if (bc->recvproc[i][d] >= 0 && bc->nrecv[i][d] != fe)
+          return false;
+      }
+    }
     return true;
   };
 
@@ -140,7 +181,9 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
     if (can_try_split) {
       plan.unpad_offsets_vec.resize(s->ncoefs);
       for (int c = 0; c < s->ncoefs; c++) {
-        if (!decode_unpad(s->offsets[c], plan.unpad_offsets_vec[c]))
+        int dxt = 0, dyt = 0, dzt = 0;
+        if (!decode_unpad(s->offsets[c], plan.unpad_offsets_vec[c],
+                          dxt, dyt, dzt))
           return plan;
       }
       plan.can_split = true;
@@ -149,9 +192,13 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
   }
 
   long unpad_tmp[OP_MAX_STENCIL] = {};
+  int dx_tmp[OP_MAX_STENCIL] = {};
+  int dy_tmp[OP_MAX_STENCIL] = {};
+  int dz_tmp[OP_MAX_STENCIL] = {};
   if (can_try_split) {
     for (int c = 0; c < s->ncoefs; c++) {
-      if (!decode_unpad(s->offsets[c], unpad_tmp[c])) {
+      if (!decode_unpad(s->offsets[c], unpad_tmp[c],
+                        dx_tmp[c], dy_tmp[c], dz_tmp[c])) {
         can_try_split = false;
         break;
       }
@@ -195,10 +242,12 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
         cy_p[1] == cy_m[1] && cy_p[2] == cy_m[2] && cy_p[3] == cy_m[3] &&
         cz_p[1] == cz_m[1] && cz_p[2] == cz_m[2] && cz_p[3] == cz_m[3]) {
       plan.is_ortho3 = true;
+      plan.is_axis_only = true;
       plan.c0 = c0_d;
       plan.cx1 = cx_p[1]; plan.cx2 = cx_p[2]; plan.cx3 = cx_p[3];
       plan.cy1 = cy_p[1]; plan.cy2 = cy_p[2]; plan.cy3 = cy_p[3];
       plan.cz1 = cz_p[1]; plan.cz2 = cz_p[2]; plan.cz3 = cz_p[3];
+      plan.can_compact = check_compact();
       return plan;
     }
   }
@@ -233,10 +282,12 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
     }
     if (ortho1 && cx_p == cx_m && cy_p == cy_m && cz_p == cz_m) {
       plan.is_ortho1 = true;
+      plan.is_axis_only = true;
       plan.c0 = c0_d;
       plan.cx1 = cx_p;
       plan.cy1 = cy_p;
       plan.cz1 = cz_p;
+      plan.can_compact = check_compact();
       return plan;
     }
   }
@@ -244,17 +295,21 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
   const long nd_scale = real ? 1 : 2;
   bool used[OP_MAX_STENCIL] = {};
   double c0_d = 0.0;
+  bool axis_only = true;
   for (int c = 0; c < s->ncoefs; c++) {
     if (used[c])
       continue;
     long off_p = s->offsets[c];
     long off_u = unpad_tmp[c];
+    int dxc = dx_tmp[c], dyc = dy_tmp[c], dzc = dz_tmp[c];
     double w = s->coefs[c];
     if (off_p == 0) {
       c0_d += w;
       used[c] = true;
       continue;
     }
+    if (((dxc != 0) + (dyc != 0) + (dzc != 0)) > 1)
+      axis_only = false;
     int match = -1;
     for (int d = c + 1; d < s->ncoefs; d++) {
       if (!used[d] && s->offsets[d] == -off_p && s->coefs[d] == w) {
@@ -269,23 +324,31 @@ static StencilSplitPlan build_stencil_split_plan(const bmgsstencil* s,
       if (off_p > 0) {
         plan.pair_pad[idx] = off_p * nd_scale;
         plan.pair_unpad[idx] = off_u * nd_scale;
+        plan.pair_dx[idx] = dxc;
+        plan.pair_dy[idx] = dyc;
+        plan.pair_dz[idx] = dzc;
       } else {
         plan.pair_pad[idx] = -off_p * nd_scale;
         plan.pair_unpad[idx] = -off_u * nd_scale;
+        plan.pair_dx[idx] = -dxc;
+        plan.pair_dy[idx] = -dyc;
+        plan.pair_dz[idx] = -dzc;
       }
       plan.pair_w[idx] = w;
     } else {
       const int idx = plan.nsingles++;
       plan.single_pad[idx] = off_p * nd_scale;
       plan.single_unpad[idx] = off_u * nd_scale;
+      plan.single_dx[idx] = dxc;
+      plan.single_dy[idx] = dyc;
+      plan.single_dz[idx] = dzc;
       plan.single_w[idx] = w;
     }
   }
   plan.c0 = c0_d;
-  // For complex general/non-orthogonal stencils (e.g. 25-pt hexagonal),
-  // splitting into interior + 6 narrow boundary subboxes fragments the z-axis
-  // and costs more than a single contiguous padded pass through has_fast.
-  if (!real) {
+  plan.is_axis_only = axis_only;
+  plan.can_compact = check_compact();
+  if (!real && !plan.can_compact) {
     plan.can_split = false;
     plan.r = 0;
   }
@@ -1458,6 +1521,723 @@ static inline void eval_fd_stencil(const bmgsstencil* stencil,
   }
 }
 
+struct CompactSurfLayout {
+  int r = 0;
+  int n0 = 0, n1 = 0, n2 = 0;
+  int xw1 = 0, yw2 = 0;
+  int nd = 1;
+  bool cfd = false;
+  ptrdiff_t face_elems[3] = {0, 0, 0};
+  ptrdiff_t axis_off[3] = {0, 0, 0};
+  ptrdiff_t surf_per_band = 0;
+
+  void init(const boundary_conditions* bc, int radius) {
+    r = radius;
+    n0 = bc->size1[0];
+    n1 = bc->size1[1];
+    n2 = bc->size1[2];
+    nd = bc->ndouble;
+    cfd = bc->cfd;
+    xw1 = cfd ? n0 : (n0 + 2 * r);
+    yw2 = cfd ? n1 : (n1 + 2 * r);
+    face_elems[0] = (ptrdiff_t)nd * r * n1 * n2;
+    face_elems[1] = (ptrdiff_t)nd * xw1 * r * n2;
+    face_elems[2] = (ptrdiff_t)nd * xw1 * yw2 * r;
+    axis_off[0] = 0;
+    axis_off[1] = 2 * face_elems[0];
+    axis_off[2] = 2 * (face_elems[0] + face_elems[1]);
+    surf_per_band = 2 * (face_elems[0] + face_elems[1] + face_elems[2]);
+  }
+
+  inline void get_face_bases(const boundary_conditions* bc,
+                             double* slot_buf, int slot_cap, int nin,
+                             double* face_base[3][2]) const {
+    for (int i = 0; i < 3; i++) {
+      double* ax = slot_buf + axis_off[i] * (ptrdiff_t)slot_cap;
+      const ptrdiff_t stride = face_elems[i] * (ptrdiff_t)nin;
+      if (bc->rjoin[i]) {
+        face_base[i][1] = ax;
+        face_base[i][0] = ax + stride;
+      } else {
+        face_base[i][0] = ax;
+        face_base[i][1] = ax + stride;
+      }
+    }
+  }
+};
+
+static inline void compact_copy_or_phase(double* GPAW_RESTRICT dst,
+                                         const double* GPAW_RESTRICT src,
+                                         ptrdiff_t count_pts,
+                                         bool real,
+                                         const double_complex* phase_ptr)
+{
+  if (real) {
+    std::memcpy(dst, src, (size_t)count_pts * sizeof(double));
+  } else {
+    const double pr = phase_ptr->real();
+    const double pi = phase_ptr->imag();
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+    for (ptrdiff_t k = 0; k < count_pts; k++) {
+      const double sr = src[2 * k];
+      const double si = src[2 * k + 1];
+      dst[2 * k] = pr * sr - pi * si;
+      dst[2 * k + 1] = pr * si + pi * sr;
+    }
+  }
+}
+
+static void compact_pack_face(const CompactSurfLayout& lay,
+                              int axis, int dir,
+                              const double* in_m,
+                              const double* hx0_m, const double* hx1_m,
+                              const double* hy0_m, const double* hy1_m,
+                              double* dst,
+                              bool real,
+                              const double_complex* phase_ptr)
+{
+  const int r = lay.r;
+  const int n0 = lay.n0, n1 = lay.n1, n2 = lay.n2;
+  const int nd = lay.nd;
+  const ptrdiff_t n2d = (ptrdiff_t)n2 * nd;
+  const ptrdiff_t n12d = (ptrdiff_t)n1 * n2d;
+
+  if (axis == 0) {
+    const int xs = (dir == 0) ? 0 : (n0 - r);
+    const double* src = in_m + (ptrdiff_t)xs * n12d;
+    compact_copy_or_phase(dst, src, (ptrdiff_t)r * n1 * n2, real, phase_ptr);
+    return;
+  }
+
+  if (axis == 1) {
+    const int ys = (dir == 0) ? 0 : (n1 - r);
+    const ptrdiff_t row_pts = (ptrdiff_t)r * n2;
+    const ptrdiff_t row_d = row_pts * nd;
+    if (lay.cfd) {
+      for (int x = 0; x < n0; x++) {
+        const double* src = in_m + ((ptrdiff_t)x * n1 + ys) * n2d;
+        compact_copy_or_phase(dst + (ptrdiff_t)x * row_d, src,
+                              row_pts, real, phase_ptr);
+      }
+    } else {
+      const int xw = lay.xw1;
+      for (int X = 0; X < xw; X++) {
+        const double* src;
+        if (X < r)
+          src = hx0_m + ((ptrdiff_t)X * n1 + ys) * n2d;
+        else if (X < n0 + r)
+          src = in_m + ((ptrdiff_t)(X - r) * n1 + ys) * n2d;
+        else
+          src = hx1_m + ((ptrdiff_t)(X - n0 - r) * n1 + ys) * n2d;
+        compact_copy_or_phase(dst + (ptrdiff_t)X * row_d, src,
+                              row_pts, real, phase_ptr);
+      }
+    }
+    return;
+  }
+
+  // axis == 2
+  const int zs = (dir == 0) ? 0 : (n2 - r);
+  const ptrdiff_t rd = (ptrdiff_t)r * nd;
+  if (lay.cfd) {
+    for (int x = 0; x < n0; x++) {
+      const double* in_x = in_m + (ptrdiff_t)x * n12d + (ptrdiff_t)zs * nd;
+      double* dst_x = dst + (ptrdiff_t)x * n1 * rd;
+      for (int y = 0; y < n1; y++) {
+        compact_copy_or_phase(dst_x + (ptrdiff_t)y * rd,
+                              in_x + (ptrdiff_t)y * n2d,
+                              r, real, phase_ptr);
+      }
+    }
+  } else {
+    const int xw = lay.xw1;
+    const int yw = lay.yw2;
+    const ptrdiff_t zsd = (ptrdiff_t)zs * nd;
+    for (int X = 0; X < xw; X++) {
+      double* dst_X = dst + (ptrdiff_t)X * yw * rd;
+      const double* hy0_X = hy0_m + (ptrdiff_t)X * r * n2d + zsd;
+      const double* hy1_X = hy1_m + (ptrdiff_t)X * r * n2d + zsd;
+      const double* mid_X;
+      if (X < r)
+        mid_X = hx0_m + (ptrdiff_t)X * n12d + zsd;
+      else if (X < n0 + r)
+        mid_X = in_m + (ptrdiff_t)(X - r) * n12d + zsd;
+      else
+        mid_X = hx1_m + (ptrdiff_t)(X - n0 - r) * n12d + zsd;
+      for (int Y = 0; Y < r; Y++)
+        compact_copy_or_phase(dst_X + (ptrdiff_t)Y * rd,
+                              hy0_X + (ptrdiff_t)Y * n2d,
+                              r, real, phase_ptr);
+      for (int y = 0; y < n1; y++)
+        compact_copy_or_phase(dst_X + (ptrdiff_t)(y + r) * rd,
+                              mid_X + (ptrdiff_t)y * n2d,
+                              r, real, phase_ptr);
+      for (int Y = 0; Y < r; Y++)
+        compact_copy_or_phase(dst_X + (ptrdiff_t)(n1 + r + Y) * rd,
+                              hy1_X + (ptrdiff_t)Y * n2d,
+                              r, real, phase_ptr);
+    }
+  }
+}
+
+static void compact_axis_start(const boundary_conditions* bc,
+                               const CompactSurfLayout& lay,
+                               int i,
+                               const double* my_in, ptrdiff_t ng,
+                               double* face_base[3][2],
+                               MPI_Request recvreq[2],
+                               MPI_Request sendreq[2],
+                               double* sbuff,
+                               const double_complex* phases,
+                               int thd, int nin)
+{
+  const bool real = (bc->ndouble == 1);
+  const ptrdiff_t fe = lay.face_elems[i];
+
+  for (int d = 0; d < 2; d++) {
+    if (bc->recvproc[i][d] == DO_NOTHING) {
+      std::memset(face_base[i][d], 0,
+                  (size_t)fe * (size_t)nin * sizeof(double));
+    }
+  }
+
+#ifdef PARALLEL
+  for (int d = 0; d < 2; d++) {
+    int p = bc->recvproc[i][d];
+    if (p >= 0) {
+      if (bc->rjoin[i]) {
+        if (d == 0)
+          MPI_Irecv(face_base[i][1], (int)(2 * fe * nin), MPI_DOUBLE,
+                    p, 10 * thd + 1000 * i + 100000, bc->comm, &recvreq[0]);
+      } else {
+        MPI_Irecv(face_base[i][d], (int)(fe * nin), MPI_DOUBLE,
+                  p, d + 10 * thd + 1000 * i, bc->comm, &recvreq[d]);
+      }
+    }
+  }
+
+  double* sbuf = sbuff;
+  double* sbuf0 = sbuff;
+  for (int d = 0; d < 2; d++) {
+    sendreq[d] = 0;
+    int p = bc->sendproc[i][d];
+    if (p >= 0) {
+      for (int m = 0; m < nin; m++) {
+        compact_pack_face(
+            lay, i, d,
+            my_in + (ptrdiff_t)m * ng,
+            face_base[0][0] + (ptrdiff_t)m * lay.face_elems[0],
+            face_base[0][1] + (ptrdiff_t)m * lay.face_elems[0],
+            face_base[1][0] + (ptrdiff_t)m * lay.face_elems[1],
+            face_base[1][1] + (ptrdiff_t)m * lay.face_elems[1],
+            sbuf + (ptrdiff_t)m * fe,
+            real, phases ? (phases + d) : nullptr);
+      }
+      if (bc->sjoin[i]) {
+        if (d == 1) {
+          MPI_Isend(sbuf0, (int)(2 * fe * nin), MPI_DOUBLE,
+                    p, 10 * thd + 1000 * i + 100000, bc->comm, &sendreq[0]);
+        }
+      } else {
+        MPI_Isend(sbuf, (int)(fe * nin), MPI_DOUBLE,
+                  p, 1 - d + 10 * thd + 1000 * i, bc->comm, &sendreq[d]);
+      }
+      sbuf += fe * (ptrdiff_t)nin;
+    }
+  }
+#else
+  (void)recvreq;
+  (void)sendreq;
+  (void)sbuff;
+  (void)thd;
+#endif
+
+  for (int d = 0; d < 2; d++) {
+    if (bc->sendproc[i][d] == COPY_DATA) {
+      double* dst_base = face_base[i][1 - d];
+      for (int m = 0; m < nin; m++) {
+        compact_pack_face(
+            lay, i, d,
+            my_in + (ptrdiff_t)m * ng,
+            face_base[0][0] + (ptrdiff_t)m * lay.face_elems[0],
+            face_base[0][1] + (ptrdiff_t)m * lay.face_elems[0],
+            face_base[1][0] + (ptrdiff_t)m * lay.face_elems[1],
+            face_base[1][1] + (ptrdiff_t)m * lay.face_elems[1],
+            dst_base + (ptrdiff_t)m * fe,
+            real, phases ? (phases + d) : nullptr);
+      }
+    }
+  }
+}
+
+static inline void compact_axis_wait(const boundary_conditions* bc, int i,
+                                     MPI_Request recvreq[2],
+                                     MPI_Request sendreq[2])
+{
+#ifdef PARALLEL
+  for (int d = 0; d < 2; d++) {
+    if (bc->recvproc[i][d] >= 0) {
+      if (bc->rjoin[i]) {
+        if (d == 0)
+          MPI_Wait(&recvreq[0], MPI_STATUS_IGNORE);
+      } else {
+        MPI_Wait(&recvreq[d], MPI_STATUS_IGNORE);
+      }
+    }
+  }
+  for (int d = 0; d < 2; d++) {
+    if (sendreq[d] != 0)
+      MPI_Wait(&sendreq[d], MPI_STATUS_IGNORE);
+  }
+#else
+  (void)bc;
+  (void)i;
+  (void)recvreq;
+  (void)sendreq;
+#endif
+}
+
+template <bool HAS_VT, bool HAS_EPILOGUE, bool HAS_BETA, int ND>
+static void eval_fd_boundary_compact_impl(const StencilSplitPlan& plan,
+                                          const CompactSurfLayout& lay,
+                                          const double* in_m,
+                                          const double* hx0, const double* hx1,
+                                          const double* hy0, const double* hy1,
+                                          const double* hz0, const double* hz1,
+                                          const double* vt,
+                                          const double* rhs_m,
+                                          double* out_m,
+                                          double alpha, double beta)
+{
+  const int r = lay.r;
+  const int n0 = lay.n0, n1 = lay.n1, n2 = lay.n2;
+  const int yw2 = lay.yw2;
+  const bool cfd = lay.cfd;
+  const ptrdiff_t n2d = (ptrdiff_t)n2 * ND;
+  const ptrdiff_t n12d = (ptrdiff_t)n1 * n2d;
+  const ptrdiff_t rd = (ptrdiff_t)r * ND;
+
+  auto mid_row = [&](int x, int y) -> const double* {
+    if (y < 0) {
+      const int rx = cfd ? x : (x + r);
+      return hy0 + ((ptrdiff_t)rx * r + (y + r)) * n2d;
+    }
+    if (y >= n1) {
+      const int rx = cfd ? x : (x + r);
+      return hy1 + ((ptrdiff_t)rx * r + (y - n1)) * n2d;
+    }
+    if (x < 0)
+      return hx0 + ((ptrdiff_t)(x + r) * n1 + y) * n2d;
+    if (x >= n0)
+      return hx1 + ((ptrdiff_t)(x - n0) * n1 + y) * n2d;
+    return in_m + (ptrdiff_t)x * n12d + (ptrdiff_t)y * n2d;
+  };
+
+  auto z_halo = [&](int x, int y, int side) -> const double* {
+    const double* hz = side ? hz1 : hz0;
+    const int rx = cfd ? x : (x + r);
+    const int ry = cfd ? y : (y + r);
+    return hz + ((ptrdiff_t)rx * yw2 + ry) * rd;
+  };
+
+  auto write_val = [&](double* dst_row, const double* vt_row,
+                       const double* rhs_row, const double* ac_row,
+                       ptrdiff_t k, double val) {
+    if constexpr (HAS_EPILOGUE) {
+      if constexpr (HAS_BETA)
+        dst_row[k] = alpha * (val - rhs_row[k]) + beta * ac_row[k];
+      else
+        dst_row[k] = alpha * (val - rhs_row[k]);
+    } else if constexpr (HAS_VT) {
+      const ptrdiff_t iz = (ND == 1) ? k : (k >> 1);
+      dst_row[k] = val + vt_row[iz] * ac_row[k];
+    } else {
+      dst_row[k] = val;
+    }
+  };
+
+  auto eval_z_interior = [&](int x, int y) {
+    const ptrdiff_t off_xy = (ptrdiff_t)x * n1 + y;
+    const double* ac = in_m + off_xy * n2d;
+    const double* vt_row = HAS_VT ? (vt + off_xy * n2) : nullptr;
+    const double* rhs_row = HAS_EPILOGUE ? (rhs_m + off_xy * n2d) : nullptr;
+    double* dst_row = out_m + off_xy * n2d;
+    const ptrdiff_t k_beg = (ptrdiff_t)r * ND;
+    const ptrdiff_t k_end = (ptrdiff_t)(n2 - r) * ND;
+
+    if (plan.is_ortho3) {
+      const double c0 = plan.c0;
+      const double cx1 = plan.cx1, cx2 = plan.cx2, cx3 = plan.cx3;
+      const double cy1 = plan.cy1, cy2 = plan.cy2, cy3 = plan.cy3;
+      const double cz1 = plan.cz1, cz2 = plan.cz2, cz3 = plan.cz3;
+      const double* pxm1 = mid_row(x - 1, y);
+      const double* pxp1 = mid_row(x + 1, y);
+      const double* pxm2 = mid_row(x - 2, y);
+      const double* pxp2 = mid_row(x + 2, y);
+      const double* pxm3 = mid_row(x - 3, y);
+      const double* pxp3 = mid_row(x + 3, y);
+      const double* pym1 = mid_row(x, y - 1);
+      const double* pyp1 = mid_row(x, y + 1);
+      const double* pym2 = mid_row(x, y - 2);
+      const double* pyp2 = mid_row(x, y + 2);
+      const double* pym3 = mid_row(x, y - 3);
+      const double* pyp3 = mid_row(x, y + 3);
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+      for (ptrdiff_t k = k_beg; k < k_end; k++) {
+        const double val =
+            c0 * ac[k]
+            + cz1 * (ac[k - ND] + ac[k + ND])
+            + cz2 * (ac[k - 2 * ND] + ac[k + 2 * ND])
+            + cz3 * (ac[k - 3 * ND] + ac[k + 3 * ND])
+            + cy1 * (pym1[k] + pyp1[k])
+            + cy2 * (pym2[k] + pyp2[k])
+            + cy3 * (pym3[k] + pyp3[k])
+            + cx1 * (pxm1[k] + pxp1[k])
+            + cx2 * (pxm2[k] + pxp2[k])
+            + cx3 * (pxm3[k] + pxp3[k]);
+        write_val(dst_row, vt_row, rhs_row, ac, k, val);
+      }
+      return;
+    }
+
+    if (plan.is_ortho1) {
+      const double c0 = plan.c0;
+      const double cx1 = plan.cx1, cy1 = plan.cy1, cz1 = plan.cz1;
+      const double* pxm1 = mid_row(x - 1, y);
+      const double* pxp1 = mid_row(x + 1, y);
+      const double* pym1 = mid_row(x, y - 1);
+      const double* pyp1 = mid_row(x, y + 1);
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+      for (ptrdiff_t k = k_beg; k < k_end; k++) {
+        const double val =
+            c0 * ac[k]
+            + cz1 * (ac[k - ND] + ac[k + ND])
+            + cy1 * (pym1[k] + pyp1[k])
+            + cx1 * (pxm1[k] + pxp1[k]);
+        write_val(dst_row, vt_row, rhs_row, ac, k, val);
+      }
+      return;
+    }
+
+    const int npairs = plan.npairs;
+    const int nsingles = plan.nsingles;
+    const double* pp[OP_MAX_STENCIL];
+    const double* pm[OP_MAX_STENCIL];
+    for (int p = 0; p < npairs; p++) {
+      pp[p] = mid_row(x + plan.pair_dx[p], y + plan.pair_dy[p])
+              + (ptrdiff_t)plan.pair_dz[p] * ND;
+      pm[p] = mid_row(x - plan.pair_dx[p], y - plan.pair_dy[p])
+              - (ptrdiff_t)plan.pair_dz[p] * ND;
+    }
+    const double* sp[OP_MAX_STENCIL];
+    for (int q = 0; q < nsingles; q++) {
+      sp[q] = mid_row(x + plan.single_dx[q], y + plan.single_dy[q])
+              + (ptrdiff_t)plan.single_dz[q] * ND;
+    }
+    const double c0 = plan.c0;
+    constexpr ptrdiff_t B2_D = (ND == 2) ? 128 : 64;
+    for (ptrdiff_t kb = k_beg; kb < k_end; kb += B2_D) {
+      const ptrdiff_t len = std::min(B2_D, k_end - kb);
+      double acc[B2_D];
+      const double* acb = ac + kb;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+      for (ptrdiff_t j = 0; j < len; j++)
+        acc[j] = c0 * acb[j];
+      for (int p = 0; p < npairs; p++) {
+        const double wp = plan.pair_w[p];
+        const double* ap = pp[p] + kb;
+        const double* am = pm[p] + kb;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (ptrdiff_t j = 0; j < len; j++)
+          acc[j] += wp * (ap[j] + am[j]);
+      }
+      for (int q = 0; q < nsingles; q++) {
+        const double wq = plan.single_w[q];
+        const double* aq = sp[q] + kb;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (ptrdiff_t j = 0; j < len; j++)
+          acc[j] += wq * aq[j];
+      }
+      for (ptrdiff_t j = 0; j < len; j++)
+        write_val(dst_row, vt_row, rhs_row, ac, kb + j, acc[j]);
+    }
+  };
+
+  auto eval_z_edge = [&](int x, int y, int side) {
+    const ptrdiff_t off_xy = (ptrdiff_t)x * n1 + y;
+    const double* ac = in_m + off_xy * n2d;
+    const double* vt_row = HAS_VT ? (vt + off_xy * n2) : nullptr;
+    const double* rhs_row = HAS_EPILOGUE ? (rhs_m + off_xy * n2d) : nullptr;
+    double* dst_row = out_m + off_xy * n2d;
+    const int zbeg = side ? (n2 - r) : 0;
+    const int zend = side ? n2 : r;
+
+    if (plan.is_axis_only) {
+      // Stack-resident 3*r padded z-line for branchless z-neighbors (r <= 6).
+      double zline[3 * 6 * ND];
+      const double* hzc = z_halo(x, y, side);
+      if (side == 0) {
+        std::memcpy(zline, hzc, (size_t)rd * sizeof(double));
+        std::memcpy(zline + rd, ac, (size_t)(2 * rd) * sizeof(double));
+      } else {
+        std::memcpy(zline, ac + (ptrdiff_t)(n2 - 2 * r) * ND,
+                    (size_t)(2 * rd) * sizeof(double));
+        std::memcpy(zline + 2 * rd, hzc, (size_t)rd * sizeof(double));
+      }
+      // z in [zbeg, zend) maps to zline[(z - zbeg + r) * ND]:
+      const double* zc = zline + rd;
+
+      if (plan.is_ortho3) {
+        const double c0 = plan.c0;
+        const double cx1 = plan.cx1, cx2 = plan.cx2, cx3 = plan.cx3;
+        const double cy1 = plan.cy1, cy2 = plan.cy2, cy3 = plan.cy3;
+        const double cz1 = plan.cz1, cz2 = plan.cz2, cz3 = plan.cz3;
+        const double* pxm1 = mid_row(x - 1, y);
+        const double* pxp1 = mid_row(x + 1, y);
+        const double* pxm2 = mid_row(x - 2, y);
+        const double* pxp2 = mid_row(x + 2, y);
+        const double* pxm3 = mid_row(x - 3, y);
+        const double* pxp3 = mid_row(x + 3, y);
+        const double* pym1 = mid_row(x, y - 1);
+        const double* pyp1 = mid_row(x, y + 1);
+        const double* pym2 = mid_row(x, y - 2);
+        const double* pyp2 = mid_row(x, y + 2);
+        const double* pym3 = mid_row(x, y - 3);
+        const double* pyp3 = mid_row(x, y + 3);
+        const ptrdiff_t k0 = (ptrdiff_t)zbeg * ND;
+        for (ptrdiff_t j = 0; j < rd; j++) {
+          const ptrdiff_t k = k0 + j;
+          const double val =
+              c0 * zc[j]
+              + cz1 * (zc[j - ND] + zc[j + ND])
+              + cz2 * (zc[j - 2 * ND] + zc[j + 2 * ND])
+              + cz3 * (zc[j - 3 * ND] + zc[j + 3 * ND])
+              + cy1 * (pym1[k] + pyp1[k])
+              + cy2 * (pym2[k] + pyp2[k])
+              + cy3 * (pym3[k] + pyp3[k])
+              + cx1 * (pxm1[k] + pxp1[k])
+              + cx2 * (pxm2[k] + pxp2[k])
+              + cx3 * (pxm3[k] + pxp3[k]);
+          write_val(dst_row, vt_row, rhs_row, ac, k, val);
+        }
+        return;
+      }
+
+      if (plan.is_ortho1) {
+        const double c0 = plan.c0;
+        const double cx1 = plan.cx1, cy1 = plan.cy1, cz1 = plan.cz1;
+        const double* pxm1 = mid_row(x - 1, y);
+        const double* pxp1 = mid_row(x + 1, y);
+        const double* pym1 = mid_row(x, y - 1);
+        const double* pyp1 = mid_row(x, y + 1);
+        const ptrdiff_t k0 = (ptrdiff_t)zbeg * ND;
+        for (ptrdiff_t j = 0; j < rd; j++) {
+          const ptrdiff_t k = k0 + j;
+          const double val =
+              c0 * zc[j]
+              + cz1 * (zc[j - ND] + zc[j + ND])
+              + cy1 * (pym1[k] + pyp1[k])
+              + cx1 * (pxm1[k] + pxp1[k]);
+          write_val(dst_row, vt_row, rhs_row, ac, k, val);
+        }
+        return;
+      }
+
+      const ptrdiff_t k0 = (ptrdiff_t)zbeg * ND;
+      for (ptrdiff_t j = 0; j < rd; j++) {
+        const ptrdiff_t k = k0 + j;
+        double val = plan.c0 * zc[j];
+        for (int p = 0; p < plan.npairs; p++) {
+          if (plan.pair_dz[p] != 0) {
+            const ptrdiff_t dzd = (ptrdiff_t)plan.pair_dz[p] * ND;
+            val += plan.pair_w[p] * (zc[j + dzd] + zc[j - dzd]);
+          } else {
+            const double* ap = mid_row(x + plan.pair_dx[p],
+                                       y + plan.pair_dy[p]);
+            const double* am = mid_row(x - plan.pair_dx[p],
+                                       y - plan.pair_dy[p]);
+            val += plan.pair_w[p] * (ap[k] + am[k]);
+          }
+        }
+        for (int q = 0; q < plan.nsingles; q++) {
+          if (plan.single_dz[q] != 0) {
+            const ptrdiff_t dzd = (ptrdiff_t)plan.single_dz[q] * ND;
+            val += plan.single_w[q] * zc[j + dzd];
+          } else {
+            const double* aq = mid_row(x + plan.single_dx[q],
+                                       y + plan.single_dy[q]);
+            val += plan.single_w[q] * aq[k];
+          }
+        }
+        write_val(dst_row, vt_row, rhs_row, ac, k, val);
+      }
+      return;
+    }
+
+    // General non-orthogonal diagonal/cross stencil on thin Z-edge strip:
+    auto fetch_ptr = [&](int nx, int ny, int nz) -> const double* {
+      if (nz < 0)
+        return z_halo(nx, ny, 0) + (ptrdiff_t)(nz + r) * ND;
+      if (nz >= n2)
+        return z_halo(nx, ny, 1) + (ptrdiff_t)(nz - n2) * ND;
+      return mid_row(nx, ny) + (ptrdiff_t)nz * ND;
+    };
+    for (int z = zbeg; z < zend; z++) {
+      const ptrdiff_t kz = (ptrdiff_t)z * ND;
+      double val[ND];
+      for (int c = 0; c < ND; c++)
+        val[c] = plan.c0 * ac[kz + c];
+      for (int p = 0; p < plan.npairs; p++) {
+        const double wp = plan.pair_w[p];
+        const double* ap = fetch_ptr(x + plan.pair_dx[p],
+                                     y + plan.pair_dy[p],
+                                     z + plan.pair_dz[p]);
+        const double* am = fetch_ptr(x - plan.pair_dx[p],
+                                     y - plan.pair_dy[p],
+                                     z - plan.pair_dz[p]);
+        for (int c = 0; c < ND; c++)
+          val[c] += wp * (ap[c] + am[c]);
+      }
+      for (int q = 0; q < plan.nsingles; q++) {
+        const double wq = plan.single_w[q];
+        const double* aq = fetch_ptr(x + plan.single_dx[q],
+                                     y + plan.single_dy[q],
+                                     z + plan.single_dz[q]);
+        for (int c = 0; c < ND; c++)
+          val[c] += wq * aq[c];
+      }
+      for (int c = 0; c < ND; c++)
+        write_val(dst_row, vt_row, rhs_row, ac, kz + c, val[c]);
+    }
+  };
+
+  // X-lo and X-hi slabs:
+  for (int x = 0; x < r; x++) {
+    for (int y = 0; y < n1; y++) {
+      eval_z_edge(x, y, 0);
+      eval_z_interior(x, y);
+      eval_z_edge(x, y, 1);
+    }
+  }
+  for (int x = n0 - r; x < n0; x++) {
+    for (int y = 0; y < n1; y++) {
+      eval_z_edge(x, y, 0);
+      eval_z_interior(x, y);
+      eval_z_edge(x, y, 1);
+    }
+  }
+  // Y-lo, Y-hi, Z-lo, Z-hi slabs for interior x in [r, n0 - r):
+  for (int x = r; x < n0 - r; x++) {
+    for (int y = 0; y < r; y++) {
+      eval_z_edge(x, y, 0);
+      eval_z_interior(x, y);
+      eval_z_edge(x, y, 1);
+    }
+    for (int y = r; y < n1 - r; y++) {
+      eval_z_edge(x, y, 0);
+      eval_z_edge(x, y, 1);
+    }
+    for (int y = n1 - r; y < n1; y++) {
+      eval_z_edge(x, y, 0);
+      eval_z_interior(x, y);
+      eval_z_edge(x, y, 1);
+    }
+  }
+}
+
+static void eval_fd_boundary_compact_batch(const StencilSplitPlan& plan,
+                                           const CompactSurfLayout& lay,
+                                           const double* my_in, ptrdiff_t ng,
+                                           double* face_base[3][2],
+                                           const double* vt,
+                                           double* my_out,
+                                           int nin, bool real)
+{
+  for (int m = 0; m < nin; m++) {
+    const double* in_m = my_in + (ptrdiff_t)m * ng;
+    double* out_m = my_out + (ptrdiff_t)m * ng;
+    const double* hx0 = face_base[0][0] + (ptrdiff_t)m * lay.face_elems[0];
+    const double* hx1 = face_base[0][1] + (ptrdiff_t)m * lay.face_elems[0];
+    const double* hy0 = face_base[1][0] + (ptrdiff_t)m * lay.face_elems[1];
+    const double* hy1 = face_base[1][1] + (ptrdiff_t)m * lay.face_elems[1];
+    const double* hz0 = face_base[2][0] + (ptrdiff_t)m * lay.face_elems[2];
+    const double* hz1 = face_base[2][1] + (ptrdiff_t)m * lay.face_elems[2];
+    if (real) {
+      if (vt)
+        eval_fd_boundary_compact_impl<true, false, false, 1>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            vt, nullptr, out_m, 0.0, 0.0);
+      else
+        eval_fd_boundary_compact_impl<false, false, false, 1>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            nullptr, nullptr, out_m, 0.0, 0.0);
+    } else {
+      if (vt)
+        eval_fd_boundary_compact_impl<true, false, false, 2>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            vt, nullptr, out_m, 0.0, 0.0);
+      else
+        eval_fd_boundary_compact_impl<false, false, false, 2>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            nullptr, nullptr, out_m, 0.0, 0.0);
+    }
+  }
+}
+
+static void eval_fd_boundary_compact_epilogue_batch(
+    const StencilSplitPlan& plan,
+    const CompactSurfLayout& lay,
+    const double* my_in, ptrdiff_t ng,
+    double* face_base[3][2],
+    const double* my_rhs,
+    double* my_out,
+    int nin, double alpha, double beta, bool real)
+{
+  const bool has_beta = (beta != 0.0);
+  for (int m = 0; m < nin; m++) {
+    const double* in_m = my_in + (ptrdiff_t)m * ng;
+    const double* rhs_m = my_rhs + (ptrdiff_t)m * ng;
+    double* out_m = my_out + (ptrdiff_t)m * ng;
+    const double* hx0 = face_base[0][0] + (ptrdiff_t)m * lay.face_elems[0];
+    const double* hx1 = face_base[0][1] + (ptrdiff_t)m * lay.face_elems[0];
+    const double* hy0 = face_base[1][0] + (ptrdiff_t)m * lay.face_elems[1];
+    const double* hy1 = face_base[1][1] + (ptrdiff_t)m * lay.face_elems[1];
+    const double* hz0 = face_base[2][0] + (ptrdiff_t)m * lay.face_elems[2];
+    const double* hz1 = face_base[2][1] + (ptrdiff_t)m * lay.face_elems[2];
+    if (real) {
+      if (has_beta)
+        eval_fd_boundary_compact_impl<false, true, true, 1>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            nullptr, rhs_m, out_m, alpha, beta);
+      else
+        eval_fd_boundary_compact_impl<false, true, false, 1>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            nullptr, rhs_m, out_m, alpha, 0.0);
+    } else {
+      if (has_beta)
+        eval_fd_boundary_compact_impl<false, true, true, 2>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            nullptr, rhs_m, out_m, alpha, beta);
+      else
+        eval_fd_boundary_compact_impl<false, true, false, 2>(
+            plan, lay, in_m, hx0, hx1, hy0, hy1, hz0, hz1,
+            nullptr, rhs_m, out_m, alpha, 0.0);
+    }
+  }
+}
+
 static void Operator_dealloc(OperatorObject *self)
 {
 
@@ -1543,6 +2323,55 @@ static void apply_worker_impl(OperatorObject *self, int chunksize, int start,
   MPI_Request recvreq[6];
   MPI_Request sendreq[6];
   const size_t comm_mult = (plan.can_split && bc->cfd) ? 3 : 1;
+
+  if (plan.can_compact) {
+    CompactSurfLayout lay;
+    lay.init(bc, plan.r);
+    const int alloc_chunk = chunksize;
+    double* sendbuf = NULL;
+    double* surf_buf = NULL;
+    bc_get_buffers(bc, thread_id,
+                   (size_t)bc->maxsend * alloc_chunk * comm_mult,
+                   0,
+                   (size_t)lay.surf_per_band * alloc_chunk, 0,
+                   &sendbuf, NULL, &surf_buf, NULL);
+    const ptrdiff_t cs_send = bc->maxsend * (ptrdiff_t)alloc_chunk;
+
+    for (int n = start; n < end; n += chunksize) {
+      if (n + chunksize >= end && chunksize > 1)
+        chunksize = end - n;
+      const double* my_in = in + (ptrdiff_t)n * ng;
+      double* my_out = out + (ptrdiff_t)n * ng;
+      double* face_base[3][2];
+      lay.get_face_bases(bc, surf_buf, alloc_chunk, chunksize, face_base);
+
+      if (bc->cfd) {
+        for (int i = 0; i < 3; i++)
+          compact_axis_start(bc, lay, i, my_in, ng, face_base,
+                             recvreq + 2 * i, sendreq + 2 * i,
+                             sendbuf + (ptrdiff_t)i * cs_send,
+                             ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
+        eval_fd_interior_batch(plan, my_in, ng, vt, my_out, chunksize, real);
+        for (int i = 0; i < 3; i++)
+          compact_axis_wait(bc, i, recvreq + 2 * i, sendreq + 2 * i);
+      } else {
+        compact_axis_start(bc, lay, 0, my_in, ng, face_base,
+                           recvreq, sendreq, sendbuf,
+                           ph ? ph : NULL, thread_id, chunksize);
+        eval_fd_interior_batch(plan, my_in, ng, vt, my_out, chunksize, real);
+        compact_axis_wait(bc, 0, recvreq, sendreq);
+        for (int i = 1; i < 3; i++) {
+          compact_axis_start(bc, lay, i, my_in, ng, face_base,
+                             recvreq, sendreq, sendbuf,
+                             ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
+          compact_axis_wait(bc, i, recvreq, sendreq);
+        }
+      }
+      eval_fd_boundary_compact_batch(
+          plan, lay, my_in, ng, face_base, vt, my_out, chunksize, real);
+    }
+    return;
+  }
 
   double* sendbuf = NULL;
   double* recvbuf = NULL;
@@ -1653,6 +2482,59 @@ void apply_worker_epilogue(OperatorObject *self, int chunksize, int start,
   MPI_Request sendreq[6];
   const size_t comm_mult = (plan.can_split && bc->cfd) ? 3 : 1;
 
+  if (plan.can_compact) {
+    CompactSurfLayout lay;
+    lay.init(bc, plan.r);
+    const int alloc_chunk = chunksize;
+    double* sendbuf = NULL;
+    double* surf_buf = NULL;
+    bc_get_buffers(bc, thread_id,
+                   (size_t)bc->maxsend * alloc_chunk * comm_mult,
+                   0,
+                   (size_t)lay.surf_per_band * alloc_chunk, 0,
+                   &sendbuf, NULL, &surf_buf, NULL);
+    const ptrdiff_t cs_send = bc->maxsend * (ptrdiff_t)alloc_chunk;
+
+    for (int n = start; n < end; n += chunksize) {
+      if (n + chunksize >= end && chunksize > 1)
+        chunksize = end - n;
+      const double* my_in = in + (ptrdiff_t)n * ng;
+      const double* my_rhs = rhs + (ptrdiff_t)n * ng;
+      double* my_out = out + (ptrdiff_t)n * ng;
+      double* face_base[3][2];
+      lay.get_face_bases(bc, surf_buf, alloc_chunk, chunksize, face_base);
+
+      if (bc->cfd) {
+        for (int i = 0; i < 3; i++)
+          compact_axis_start(bc, lay, i, my_in, ng, face_base,
+                             recvreq + 2 * i, sendreq + 2 * i,
+                             sendbuf + (ptrdiff_t)i * cs_send,
+                             ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
+        eval_fd_interior_epilogue_batch(plan, my_in, ng, my_rhs, my_out,
+                                        chunksize, alpha, beta, real);
+        for (int i = 0; i < 3; i++)
+          compact_axis_wait(bc, i, recvreq + 2 * i, sendreq + 2 * i);
+      } else {
+        compact_axis_start(bc, lay, 0, my_in, ng, face_base,
+                           recvreq, sendreq, sendbuf,
+                           ph ? ph : NULL, thread_id, chunksize);
+        eval_fd_interior_epilogue_batch(plan, my_in, ng, my_rhs, my_out,
+                                        chunksize, alpha, beta, real);
+        compact_axis_wait(bc, 0, recvreq, sendreq);
+        for (int i = 1; i < 3; i++) {
+          compact_axis_start(bc, lay, i, my_in, ng, face_base,
+                             recvreq, sendreq, sendbuf,
+                             ph ? (ph + 2 * i) : NULL, thread_id, chunksize);
+          compact_axis_wait(bc, i, recvreq, sendreq);
+        }
+      }
+      eval_fd_boundary_compact_epilogue_batch(
+          plan, lay, my_in, ng, face_base, my_rhs, my_out,
+          chunksize, alpha, beta, real);
+    }
+    return;
+  }
+
   double* sendbuf = NULL;
   double* recvbuf = NULL;
   double* buf = NULL;
@@ -1755,6 +2637,79 @@ static void apply_worker_cfd_impl(OperatorObject *self, int chunksize, int chunk
 
   if ((end - start) < chunksize)
     chunksize = end - start;
+
+  if (plan.can_compact && bc->cfd) {
+    CompactSurfLayout lay;
+    lay.init(bc, plan.r);
+    double* sendbuf = NULL;
+    double* surf_buf = NULL;
+    bc_get_buffers(bc, thread_id,
+                   (size_t)bc->maxsend * chunksize * GPAW_ASYNC3 * GPAW_ASYNC2,
+                   0,
+                   (size_t)lay.surf_per_band * chunksize * GPAW_ASYNC2, 0,
+                   &sendbuf, NULL, &surf_buf, NULL);
+
+    int chunk = chunkinc;
+    if (chunk > chunksize)
+      chunk = chunksize;
+
+    const ptrdiff_t cs_surf = lay.surf_per_band * (ptrdiff_t)chunksize;
+    const ptrdiff_t cs_maxsend = bc->maxsend * (ptrdiff_t)chunksize;
+    double* face_base_slot[2][3][2];
+
+    int odd = 0;
+    const double* my_in = in + (ptrdiff_t)start * ng;
+    lay.get_face_bases(bc, surf_buf + (ptrdiff_t)odd * cs_surf,
+                       chunksize, chunk, face_base_slot[odd]);
+    for (int i = 0; i < 3; i++)
+      compact_axis_start(
+          bc, lay, i, my_in, ng, face_base_slot[odd],
+          recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
+          sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
+          ph ? (ph + 2 * i) : NULL, thread_id, chunk);
+    odd ^= 1;
+    int last_chunk = chunk;
+    for (int n = start + chunk; n < end; n += chunk) {
+      last_chunk += chunkinc;
+      if (last_chunk > chunksize)
+        last_chunk = chunksize;
+      if (n + last_chunk >= end && last_chunk > 1)
+        last_chunk = end - n;
+      my_in = in + (ptrdiff_t)n * ng;
+      const double* cur_in = in + (ptrdiff_t)(n - chunk) * ng;
+      double* my_out = out + (ptrdiff_t)(n - chunk) * ng;
+      lay.get_face_bases(bc, surf_buf + (ptrdiff_t)odd * cs_surf,
+                         chunksize, last_chunk, face_base_slot[odd]);
+      for (int i = 0; i < 3; i++)
+        compact_axis_start(
+            bc, lay, i, my_in, ng, face_base_slot[odd],
+            recvreq + odd * 2 + i * 4, sendreq + odd * 2 + i * 4,
+            sendbuf + (ptrdiff_t)odd * cs_maxsend + (ptrdiff_t)i * cs_maxsend * GPAW_ASYNC2,
+            ph ? (ph + 2 * i) : NULL, thread_id, last_chunk);
+      odd ^= 1;
+      eval_fd_interior_batch(plan, cur_in, ng, vt, my_out, chunk, real);
+      for (int i = 0; i < 3; i++)
+        compact_axis_wait(bc, i,
+                          recvreq + odd * 2 + i * 4,
+                          sendreq + odd * 2 + i * 4);
+      eval_fd_boundary_compact_batch(
+          plan, lay, cur_in, ng, face_base_slot[odd],
+          vt, my_out, chunk, real);
+      chunk = last_chunk;
+    }
+    odd ^= 1;
+    const double* last_in = in + (ptrdiff_t)(end - last_chunk) * ng;
+    double* my_out = out + (ptrdiff_t)(end - last_chunk) * ng;
+    eval_fd_interior_batch(plan, last_in, ng, vt, my_out, last_chunk, real);
+    for (int i = 0; i < 3; i++)
+      compact_axis_wait(bc, i,
+                        recvreq + odd * 2 + i * 4,
+                        sendreq + odd * 2 + i * 4);
+    eval_fd_boundary_compact_batch(
+        plan, lay, last_in, ng, face_base_slot[odd],
+        vt, my_out, last_chunk, real);
+    return;
+  }
 
   double* sendbuf = NULL;
   double* recvbuf = NULL;

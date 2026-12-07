@@ -72,7 +72,7 @@ class DFTComponentsBuilder:
         if self.gpu:
             # XXX We should not be setting globals inside library code.
             # It should probably be set by main().
-            set_device(log, world)
+            set_device(log, comm if world is None else world)
 
         synchronize_atoms(atoms, comm)
         self.check_cell(atoms.cell)

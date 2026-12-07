@@ -1818,6 +1818,227 @@ static PyObject * mpi_alltoallv(MPIObject *self, PyObject *args)
   Py_RETURN_NONE;
 }
 
+static PyObject * mpi_ialltoallv(MPIObject *self, PyObject *args)
+{
+  PyObject* send_obj;
+  PyObject* send_cnts;
+  PyObject* send_displs;
+  PyObject* recv_obj;
+  PyObject* recv_cnts;
+  PyObject* recv_displs;
+  int fast_32bit = 0;
+
+  if (!PyArg_ParseTuple(args, "OOOOOO|i:ialltoallv", &send_obj, &send_cnts,
+                        &send_displs, &recv_obj,
+                        &recv_cnts, &recv_displs, &fast_32bit))
+    return NULL;
+  CHK_ARRAY(send_obj);
+  CHK_ARRAY(recv_obj);
+  if (!chk_alltoallv_idx_array(send_cnts, self->size, "send_cnts") ||
+      !chk_alltoallv_idx_array(send_displs, self->size, "send_displs") ||
+      !chk_alltoallv_idx_array(recv_cnts, self->size, "recv_cnts") ||
+      !chk_alltoallv_idx_array(recv_displs, self->size, "recv_displs"))
+    return NULL;
+
+  size_t elem_size = (size_t)Array_ITEMSIZE(send_obj);
+  if (elem_size != (size_t)Array_ITEMSIZE(recv_obj) || elem_size == 0) {
+    PyErr_SetString(PyExc_ValueError, "ialltoallv: mismatched send/recv item sizes.");
+    return NULL;
+  }
+  size_t send_nbytes = gpaw_mpi_nbytes(send_obj);
+  size_t recv_nbytes = gpaw_mpi_nbytes(recv_obj);
+
+  int local_mode = 0;
+  if (send_nbytes > (size_t)INT_MAX || recv_nbytes > (size_t)INT_MAX)
+    local_mode = 2;
+
+  bool has_send = false;
+  bool has_recv = false;
+
+  for (int i = 0; i < self->size; i++) {
+    long long sc = read_cnt_elem(send_cnts, i);
+    long long sd = read_cnt_elem(send_displs, i);
+    long long rc = read_cnt_elem(recv_cnts, i);
+    long long rd = read_cnt_elem(recv_displs, i);
+    if (sc < 0 || sd < 0 || rc < 0 || rd < 0) {
+      PyErr_SetString(PyExc_ValueError, "ialltoallv: negative count or displacement.");
+      return NULL;
+    }
+    if ((size_t)sc > SIZE_MAX / elem_size || (size_t)sd > SIZE_MAX / elem_size ||
+        (size_t)rc > SIZE_MAX / elem_size || (size_t)rd > SIZE_MAX / elem_size) {
+      PyErr_SetString(PyExc_OverflowError, "ialltoallv: byte offset overflow.");
+      return NULL;
+    }
+    size_t sb = (size_t)sc * elem_size;
+    size_t sd_b = (sc > 0) ? ((size_t)sd * elem_size) : 0;
+    size_t rb = (size_t)rc * elem_size;
+    size_t rd_b = (rc > 0) ? ((size_t)rd * elem_size) : 0;
+    if ((sc > 0 && (sd_b > send_nbytes || sb > send_nbytes - sd_b)) ||
+        (rc > 0 && (rd_b > recv_nbytes || rb > recv_nbytes - rd_b))) {
+      PyErr_SetString(PyExc_ValueError, "ialltoallv: slice exceeds buffer bounds.");
+      return NULL;
+    }
+    if (sc > 0) {
+      has_send = true;
+      if (sc > (long long)INT_MAX || sd > (long long)INT_MAX ||
+          sd + sc > (long long)INT_MAX ||
+          sb > (size_t)INT_MAX || sd_b > (size_t)INT_MAX ||
+          sd_b + sb > (size_t)INT_MAX) {
+        local_mode = 2;
+      }
+    }
+    if (rc > 0) {
+      has_recv = true;
+      if (rc > (long long)INT_MAX || rd > (long long)INT_MAX ||
+          rd + rc > (long long)INT_MAX ||
+          rb > (size_t)INT_MAX || rd_b > (size_t)INT_MAX ||
+          rd_b + rb > (size_t)INT_MAX) {
+        local_mode = 2;
+      }
+    }
+  }
+
+  auto make_done_request = []() -> PyObject* {
+    GPAW_MPI_Request* req = PyObject_NEW(GPAW_MPI_Request, &GPAW_MPI_Request_type);
+    if (req == NULL)
+      return NULL;
+    req->rq = MPI_REQUEST_NULL;
+    req->rqs = NULL;
+    req->nrqs = 1;
+    req->buffer = NULL;
+    req->status = 0;
+    return (PyObject*)req;
+  };
+
+  if (self->size == 1) {
+    PyObject* done = mpi_alltoallv(self, args);
+    if (done == NULL)
+      return NULL;
+    Py_DECREF(done);
+    return make_done_request();
+  }
+
+  int global_mode = local_mode;
+  if (fast_32bit) {
+    if (local_mode != 0) {
+      PyErr_SetString(PyExc_ValueError,
+                      "ialltoallv: fast_32bit requested but counts/bytes exceed 32-bit INT_MAX.");
+      return NULL;
+    }
+    global_mode = 0;
+  } else {
+    MPI_Allreduce(&local_mode, &global_mode, 1, MPI_INT, MPI_MAX, self->comm);
+  }
+
+  if (global_mode != 0) {
+    PyObject* done = mpi_alltoallv(self, args);
+    if (done == NULL)
+      return NULL;
+    Py_DECREF(done);
+    return make_done_request();
+  }
+
+  synchronize_if_gpu(send_obj);
+  synchronize_if_gpu(recv_obj);
+
+  // Guard rank-locally against aliased/overlapping send and receive buffers
+  // WITHOUT diverging from collective MPI_Ialltoallv across ranks.
+  PyObject* send_keep = send_obj;
+  bool send_keep_owned = false;
+  if (has_send && has_recv &&
+      PyArray_Check(send_obj) == PyArray_Check(recv_obj)) {
+    uintptr_t s_beg = (uintptr_t)Array_BYTES(send_obj);
+    uintptr_t s_end = s_beg + send_nbytes;
+    uintptr_t r_beg = (uintptr_t)Array_BYTES(recv_obj);
+    uintptr_t r_end = r_beg + recv_nbytes;
+    if (s_beg < r_end && r_beg < s_end) {
+      if (!PyArray_Check(send_obj) || !PyArray_Check(recv_obj)) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "ialltoallv: overlapping send and recv device buffers are not supported.");
+        return NULL;
+      }
+      send_keep = PyArray_NewCopy((PyArrayObject*)send_obj, NPY_CORDER);
+      if (send_keep == NULL) {
+        return NULL;
+      }
+      send_keep_owned = true;
+    }
+  }
+
+  npy_intp meta_len = (npy_intp)(4 * self->size + 4);
+  PyArrayObject* meta_arr = (PyArrayObject*)PyArray_SimpleNew(1, &meta_len, NPY_INT);
+  if (meta_arr == NULL) {
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
+    return NULL;
+  }
+  int* meta = (int*)PyArray_DATA(meta_arr);
+  int* s_cnts = meta;
+  int* s_displs = meta + self->size;
+  int* r_cnts = meta + 2 * self->size;
+  int* r_displs = meta + 3 * self->size;
+  char* dummy_s = (char*)(meta + 4 * self->size);
+  char* dummy_r = (char*)(meta + 4 * self->size + 2);
+  meta[4 * self->size] = 0;
+  meta[4 * self->size + 1] = 0;
+  meta[4 * self->size + 2] = 0;
+  meta[4 * self->size + 3] = 0;
+
+  for (int i = 0; i < self->size; i++) {
+    long long sc = read_cnt_elem(send_cnts, i);
+    long long rc = read_cnt_elem(recv_cnts, i);
+    s_cnts[i] = (int)(sc * (long long)elem_size);
+    s_displs[i] = (sc > 0) ? (int)(read_cnt_elem(send_displs, i) * (long long)elem_size) : 0;
+    r_cnts[i] = (int)(rc * (long long)elem_size);
+    r_displs[i] = (rc > 0) ? (int)(read_cnt_elem(recv_displs, i) * (long long)elem_size) : 0;
+  }
+
+  char* sbuf = has_send ? Array_BYTES(send_keep) : dummy_s;
+  char* rbuf = has_recv ? Array_BYTES(recv_obj) : dummy_r;
+
+  GPAW_MPI_Request* req = PyObject_NEW(GPAW_MPI_Request, &GPAW_MPI_Request_type);
+  if (req == NULL) {
+    Py_DECREF(meta_arr);
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
+    return NULL;
+  }
+  PyObject* keep_alive = PyTuple_New(3);
+  if (keep_alive == NULL) {
+    Py_DECREF(meta_arr);
+    if (send_keep_owned)
+      Py_DECREF(send_keep);
+    PyObject_Del(req);
+    return NULL;
+  }
+  if (!send_keep_owned)
+    Py_INCREF(send_keep);
+  Py_INCREF(recv_obj);
+  PyTuple_SET_ITEM(keep_alive, 0, send_keep);
+  PyTuple_SET_ITEM(keep_alive, 1, recv_obj);
+  PyTuple_SET_ITEM(keep_alive, 2, (PyObject*)meta_arr);
+
+  req->rq = MPI_REQUEST_NULL;
+  req->rqs = NULL;
+  req->nrqs = 1;
+  req->buffer = keep_alive;
+  req->status = 0;
+
+  int mpi_ret = MPI_Ialltoallv(sbuf, s_cnts, s_displs, MPI_BYTE,
+                               rbuf, r_cnts, r_displs, MPI_BYTE,
+                               self->comm, &(req->rq));
+  if (mpi_ret != MPI_SUCCESS) {
+    Py_DECREF(keep_alive);
+    req->buffer = NULL;
+    PyObject_Del(req);
+    PyErr_Format(PyExc_RuntimeError, "ialltoallv: MPI_Ialltoallv failed with code %d.", mpi_ret);
+    return NULL;
+  }
+  req->status = 1;
+  return (PyObject*)req;
+}
+
 static PyObject * get_members(MPIObject *self, PyObject *args)
 {
   PyArrayObject *ranks;
@@ -1899,6 +2120,8 @@ static PyMethodDef mpi_methods[] = {
      "all_gather(src, target) gathers data from all tasks on all tasks."},
     {"alltoallv",       (PyCFunction)mpi_alltoallv,    METH_VARARGS,
      "alltoallv(sbuf, scnt, sdispl, rbuf, ...) send data from all tasks to all tasks."},
+    {"ialltoallv",      (PyCFunction)mpi_ialltoallv,   METH_VARARGS,
+     "ialltoallv(sbuf, scnt, sdispl, rbuf, ...) non-blocking alltoallv returning an MPI_Request."},
     {"broadcast",        (PyCFunction)mpi_broadcast,    METH_VARARGS,
      "broadcast(buffer, root) Broadcast data in-place from root task."},
     {"compare",          (PyCFunction)mpi_compare,      METH_VARARGS,

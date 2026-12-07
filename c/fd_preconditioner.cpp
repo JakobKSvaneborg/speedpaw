@@ -96,84 +96,103 @@ static void restrict1D_f(const T* a, int n, ptrdiff_t m, T* GPAW_RESTRICT b)
 }
 
 template <int ND, bool HAS_DUAL>
-static void restrict_k2_3d_f(const float* GPAW_RESTRICT a, const int n[3],
-                             float* GPAW_RESTRICT b,
-                             float* GPAW_RESTRICT b2,
-                             float scale,
-                             float* GPAW_RESTRICT line)
+static void restrict_k2_3d_box_f(const float* GPAW_RESTRICT src,
+                                 const int src_n[3],
+                                 const int nb[3],
+                                 const int shift[3],
+                                 int x0, int x1, int y0, int y1,
+                                 int z0, int z1,
+                                 float* GPAW_RESTRICT b,
+                                 float* GPAW_RESTRICT b2,
+                                 float scale,
+                                 float* GPAW_RESTRICT line)
 {
-    const int nb0 = (n[0] - 1) / 2;
-    const int nb1 = (n[1] - 1) / 2;
-    const int nb2 = (n[2] - 1) / 2;
-    if (nb0 <= 0 || nb1 <= 0 || nb2 <= 0)
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1)
         return;
-    const ptrdiff_t n2f = (ptrdiff_t)n[2] * ND;
-    const ptrdiff_t n12f = (ptrdiff_t)n[1] * n2f;
-    const ptrdiff_t nb2f = (ptrdiff_t)nb2 * ND;
+    const ptrdiff_t n2f = (ptrdiff_t)src_n[2] * ND;
+    const ptrdiff_t n12f = (ptrdiff_t)src_n[1] * n2f;
+    const ptrdiff_t nb2f = (ptrdiff_t)nb[2] * ND;
+    const ptrdiff_t k_beg = (ptrdiff_t)(2 * z0 - shift[2]) * ND;
+    const ptrdiff_t k_len = (ptrdiff_t)(2 * (z1 - z0) + 1) * ND;
+    const int nz = z1 - z0;
 
-    for (int i0 = 0; i0 < nb0; i0++) {
-        const ptrdiff_t x = 2 * i0 + 1;
-        const float* pxm = a + (x - 1) * n12f;
-        const float* px0 = a + x * n12f;
-        const float* pxp = a + (x + 1) * n12f;
-        for (int i1 = 0; i1 < nb1; i1++) {
-            const ptrdiff_t y = 2 * i1 + 1;
-            const ptrdiff_t ym = (y - 1) * n2f;
-            const ptrdiff_t y0 = y * n2f;
-            const ptrdiff_t yp = (y + 1) * n2f;
+    for (int i0 = x0; i0 < x1; i0++) {
+        const ptrdiff_t x = 2 * i0 + 1 - shift[0];
+        const float* pxm = src + (x - 1) * n12f;
+        const float* px0 = src + x * n12f;
+        const float* pxp = src + (x + 1) * n12f;
+        for (int i1 = y0; i1 < y1; i1++) {
+            const ptrdiff_t y = 2 * i1 + 1 - shift[1];
+            const ptrdiff_t ym = (y - 1) * n2f + k_beg;
+            const ptrdiff_t y0o = y * n2f + k_beg;
+            const ptrdiff_t yp = (y + 1) * n2f + k_beg;
             const float* GPAW_RESTRICT r00 = pxm + ym;
-            const float* GPAW_RESTRICT r01 = pxm + y0;
+            const float* GPAW_RESTRICT r01 = pxm + y0o;
             const float* GPAW_RESTRICT r02 = pxm + yp;
             const float* GPAW_RESTRICT r10 = px0 + ym;
-            const float* GPAW_RESTRICT r11 = px0 + y0;
+            const float* GPAW_RESTRICT r11 = px0 + y0o;
             const float* GPAW_RESTRICT r12 = px0 + yp;
             const float* GPAW_RESTRICT r20 = pxp + ym;
-            const float* GPAW_RESTRICT r21 = pxp + y0;
+            const float* GPAW_RESTRICT r21 = pxp + y0o;
             const float* GPAW_RESTRICT r22 = pxp + yp;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-            for (ptrdiff_t k = 0; k < n2f; k++) {
+            for (ptrdiff_t k = 0; k < k_len; k++) {
                 const float sm = 0.5f * (r01[k] + 0.5f * (r00[k] + r02[k]));
                 const float s0 = 0.5f * (r11[k] + 0.5f * (r10[k] + r12[k]));
                 const float sp = 0.5f * (r21[k] + 0.5f * (r20[k] + r22[k]));
                 line[k] = 0.5f * (s0 + 0.5f * (sm + sp));
             }
-            const ptrdiff_t row_off = ((ptrdiff_t)i0 * nb1 + i1) * nb2f;
+            const ptrdiff_t row_off =
+                ((ptrdiff_t)i0 * nb[1] + i1) * nb2f + (ptrdiff_t)z0 * ND;
             float* GPAW_RESTRICT dst = b + row_off;
             float* GPAW_RESTRICT dst2 = HAS_DUAL ? (b2 + row_off) : nullptr;
             if constexpr (ND == 1) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (int i2 = 0; i2 < nb2; i2++) {
-                    const ptrdiff_t z = 2 * i2 + 1;
+                for (int j = 0; j < nz; j++) {
+                    const ptrdiff_t z = 2 * j + 1;
                     const float v = 0.5f * (
                         line[z] + 0.5f * (line[z - 1] + line[z + 1]));
-                    dst[i2] = v;
+                    dst[j] = v;
                     if constexpr (HAS_DUAL)
-                        dst2[i2] = flush_denorm_f(scale * v);
+                        dst2[j] = flush_denorm_f(scale * v);
                 }
             } else {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (int i2 = 0; i2 < nb2; i2++) {
-                    const ptrdiff_t z = (2 * i2 + 1) * 2;
+                for (int j = 0; j < nz; j++) {
+                    const ptrdiff_t z = (2 * j + 1) * 2;
                     const float vr = 0.5f * (
                         line[z] + 0.5f * (line[z - 2] + line[z + 2]));
                     const float vi = 0.5f * (
                         line[z + 1] + 0.5f * (line[z - 1] + line[z + 3]));
-                    dst[2 * i2] = vr;
-                    dst[2 * i2 + 1] = vi;
+                    dst[2 * j] = vr;
+                    dst[2 * j + 1] = vi;
                     if constexpr (HAS_DUAL) {
-                        dst2[2 * i2] = flush_denorm_f(scale * vr);
-                        dst2[2 * i2 + 1] = flush_denorm_f(scale * vi);
+                        dst2[2 * j] = flush_denorm_f(scale * vr);
+                        dst2[2 * j + 1] = flush_denorm_f(scale * vi);
                     }
                 }
             }
         }
     }
+}
+
+template <int ND, bool HAS_DUAL>
+static void restrict_k2_3d_f(const float* GPAW_RESTRICT a, const int n[3],
+                             float* GPAW_RESTRICT b,
+                             float* GPAW_RESTRICT b2,
+                             float scale,
+                             float* GPAW_RESTRICT line)
+{
+    const int nb[3] = {(n[0] - 1) / 2, (n[1] - 1) / 2, (n[2] - 1) / 2};
+    const int shift[3] = {0, 0, 0};
+    restrict_k2_3d_box_f<ND, HAS_DUAL>(
+        a, n, nb, shift, 0, nb[0], 0, nb[1], 0, nb[2], b, b2, scale, line);
 }
 
 template <typename T>
@@ -246,23 +265,33 @@ static void interpolate1D_f(const T* a, const int n, const ptrdiff_t m,
 
 // Mode 0: b = v; Mode 1: b = flush_denorm_f(b - v)
 template <int ND, int MODE>
-static void interpolate_k2_3d_f(const int skip[3][2],
-                                const float* GPAW_RESTRICT a, const int size[3],
-                                float* GPAW_RESTRICT b,
-                                float* GPAW_RESTRICT line)
+static void interpolate_k2_3d_box_f(const int skip[3][2],
+                                    const float* GPAW_RESTRICT src,
+                                    const int src_n[3],
+                                    const int out_n[3],
+                                    const int shift[3],
+                                    int x0, int x1, int y0, int y1,
+                                    int z0, int z1,
+                                    float* GPAW_RESTRICT b,
+                                    float* GPAW_RESTRICT line)
 {
-    const int out_n0 = (size[0] - 1) * 2 - skip[0][0] + skip[0][1];
-    const int out_n1 = (size[1] - 1) * 2 - skip[1][0] + skip[1][1];
-    const int out_n2 = (size[2] - 1) * 2 - skip[2][0] + skip[2][1];
-    if (out_n0 <= 0 || out_n1 <= 0 || out_n2 <= 0)
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1)
         return;
+    const ptrdiff_t s2f = (ptrdiff_t)src_n[2] * ND;
+    const ptrdiff_t s12f = (ptrdiff_t)src_n[1] * s2f;
+    const ptrdiff_t out_n2f = (ptrdiff_t)out_n[2] * ND;
 
-    const ptrdiff_t s2f = (ptrdiff_t)size[2] * ND;
-    const ptrdiff_t s12f = (ptrdiff_t)size[1] * s2f;
-    const ptrdiff_t out_n2f = (ptrdiff_t)out_n2 * ND;
-    const int n_z = size[2] - 1 + skip[2][1];
+    const int gz_min = z0 + skip[2][0];
+    const int gz_max = (z1 - 1) + skip[2][0];
+    const int iz_min = (gz_min >> 1) - shift[2];
+    const int iz_max = (gz_max >> 1) + (gz_max & 1) - shift[2];
+    const ptrdiff_t k_beg = (ptrdiff_t)iz_min * ND;
+    const ptrdiff_t k_len = (ptrdiff_t)(iz_max - iz_min + 1) * ND;
     const int s20 = skip[2][0];
-    const int iz_end = n_z - skip[2][1];
+    const bool lead_odd = (gz_min & 1) != 0;
+    const int oz_even0 = lead_odd ? (z0 + 1) : z0;
+    const int npairs = (z1 > oz_even0) ? ((z1 - oz_even0) / 2) : 0;
+    const int oz_tail = oz_even0 + 2 * npairs;
 
     auto store_f = [](float& dst_elem, float v) {
         if constexpr (MODE == 1)
@@ -271,86 +300,234 @@ static void interpolate_k2_3d_f(const int skip[3][2],
             dst_elem = v;
     };
 
-    for (int ox = 0; ox < out_n0; ox++) {
+    for (int ox = x0; ox < x1; ox++) {
         const int gx = ox + skip[0][0];
-        const int ix = gx >> 1;
+        const int ix = (gx >> 1) - shift[0];
         const bool odd_x = (gx & 1) != 0;
-        const float* px0 = a + (ptrdiff_t)ix * s12f;
+        const float* px0 = src + (ptrdiff_t)ix * s12f;
         const float* px1 = odd_x ? (px0 + s12f) : px0;
-        for (int oy = 0; oy < out_n1; oy++) {
+        for (int oy = y0; oy < y1; oy++) {
             const int gy = oy + skip[1][0];
-            const int iy = gy >> 1;
+            const int iy = (gy >> 1) - shift[1];
             const bool odd_y = (gy & 1) != 0;
-            const ptrdiff_t y0 = (ptrdiff_t)iy * s2f;
-            const ptrdiff_t y1 = odd_y ? (y0 + s2f) : y0;
-            const float* GPAW_RESTRICT r00 = px0 + y0;
-            const float* GPAW_RESTRICT r01 = px0 + y1;
-            const float* GPAW_RESTRICT r10 = px1 + y0;
-            const float* GPAW_RESTRICT r11 = px1 + y1;
+            const ptrdiff_t y0o = (ptrdiff_t)iy * s2f + k_beg;
+            const ptrdiff_t y1o = odd_y ? (y0o + s2f) : y0o;
+            const float* GPAW_RESTRICT r00 = px0 + y0o;
+            const float* GPAW_RESTRICT r01 = px0 + y1o;
+            const float* GPAW_RESTRICT r10 = px1 + y0o;
+            const float* GPAW_RESTRICT r11 = px1 + y1o;
 
             if (!odd_x && !odd_y) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
+                for (ptrdiff_t k = 0; k < k_len; k++)
                     line[k] = r00[k];
             } else if (!odd_x) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
+                for (ptrdiff_t k = 0; k < k_len; k++)
                     line[k] = 0.5f * (r00[k] + r01[k]);
             } else if (!odd_y) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
+                for (ptrdiff_t k = 0; k < k_len; k++)
                     line[k] = 0.5f * (r00[k] + r10[k]);
             } else {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
+                for (ptrdiff_t k = 0; k < k_len; k++)
                     line[k] = 0.25f * ((r00[k] + r01[k]) + (r10[k] + r11[k]));
             }
 
             float* GPAW_RESTRICT dst =
-                b + ((ptrdiff_t)ox * out_n1 + oy) * out_n2f;
+                b + ((ptrdiff_t)ox * out_n[1] + oy) * out_n2f;
             if constexpr (ND == 1) {
-                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1]))
-                    store_f(dst[0], 0.5f * (line[0] + line[1]));
+                if (lead_odd)
+                    store_f(dst[z0], 0.5f * (line[0] + line[1]));
+                const int r0 = ((oz_even0 + s20) >> 1) - shift[2] - iz_min;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (int iz = s20; iz < iz_end; iz++) {
-                    const int oz = 2 * iz - s20;
-                    store_f(dst[oz], line[iz]);
-                    store_f(dst[oz + 1], 0.5f * (line[iz] + line[iz + 1]));
+                for (int p = 0; p < npairs; p++) {
+                    const int oz = oz_even0 + 2 * p;
+                    const int r = r0 + p;
+                    store_f(dst[oz], line[r]);
+                    store_f(dst[oz + 1], 0.5f * (line[r] + line[r + 1]));
                 }
-                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
-                    const int iz = n_z - 1;
-                    store_f(dst[2 * iz - s20], line[iz]);
+                if (oz_tail < z1) {
+                    const int r = ((oz_tail + s20) >> 1) - shift[2] - iz_min;
+                    store_f(dst[oz_tail], line[r]);
                 }
             } else {
-                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1])) {
-                    store_f(dst[0], 0.5f * (line[0] + line[2]));
-                    store_f(dst[1], 0.5f * (line[1] + line[3]));
+                if (lead_odd) {
+                    store_f(dst[2 * z0], 0.5f * (line[0] + line[2]));
+                    store_f(dst[2 * z0 + 1], 0.5f * (line[1] + line[3]));
                 }
+                const int r0 = ((oz_even0 + s20) >> 1) - shift[2] - iz_min;
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-                for (int iz = s20; iz < iz_end; iz++) {
-                    const int oz = (2 * iz - s20) * 2;
-                    store_f(dst[oz], line[2 * iz]);
-                    store_f(dst[oz + 1], line[2 * iz + 1]);
-                    store_f(dst[oz + 2], 0.5f * (line[2 * iz] + line[2 * iz + 2]));
-                    store_f(dst[oz + 3], 0.5f * (line[2 * iz + 1] + line[2 * iz + 3]));
+                for (int p = 0; p < npairs; p++) {
+                    const int oz = (oz_even0 + 2 * p) * 2;
+                    const int r = (r0 + p) * 2;
+                    store_f(dst[oz], line[r]);
+                    store_f(dst[oz + 1], line[r + 1]);
+                    store_f(dst[oz + 2], 0.5f * (line[r] + line[r + 2]));
+                    store_f(dst[oz + 3], 0.5f * (line[r + 1] + line[r + 3]));
                 }
-                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
-                    const int iz = n_z - 1;
-                    const int oz = (2 * iz - s20) * 2;
-                    store_f(dst[oz], line[2 * iz]);
-                    store_f(dst[oz + 1], line[2 * iz + 1]);
+                if (oz_tail < z1) {
+                    const int r =
+                        (((oz_tail + s20) >> 1) - shift[2] - iz_min) * 2;
+                    const int oz = oz_tail * 2;
+                    store_f(dst[oz], line[r]);
+                    store_f(dst[oz + 1], line[r + 1]);
+                }
+            }
+        }
+    }
+}
+
+template <int ND, int MODE>
+static void interpolate_k2_3d_f(const int skip[3][2],
+                                const float* GPAW_RESTRICT a, const int size[3],
+                                float* GPAW_RESTRICT b,
+                                float* GPAW_RESTRICT line)
+{
+    const int out_n[3] = {
+        (size[0] - 1) * 2 - skip[0][0] + skip[0][1],
+        (size[1] - 1) * 2 - skip[1][0] + skip[1][1],
+        (size[2] - 1) * 2 - skip[2][0] + skip[2][1]
+    };
+    const int shift[3] = {0, 0, 0};
+    interpolate_k2_3d_box_f<ND, MODE>(
+        skip, a, size, out_n, shift,
+        0, out_n[0], 0, out_n[1], 0, out_n[2], b, line);
+}
+
+template <int ND>
+static void interpolate_k2_3d_box_f_to_f64(const int skip[3][2],
+                                           const float* GPAW_RESTRICT src,
+                                           const int src_n[3],
+                                           const int out_n[3],
+                                           const int shift[3],
+                                           int x0, int x1, int y0, int y1,
+                                           int z0, int z1,
+                                           double* GPAW_RESTRICT b_d,
+                                           double scale_d,
+                                           float* GPAW_RESTRICT line)
+{
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1)
+        return;
+    const ptrdiff_t s2f = (ptrdiff_t)src_n[2] * ND;
+    const ptrdiff_t s12f = (ptrdiff_t)src_n[1] * s2f;
+    const ptrdiff_t out_n2f = (ptrdiff_t)out_n[2] * ND;
+
+    const int gz_min = z0 + skip[2][0];
+    const int gz_max = (z1 - 1) + skip[2][0];
+    const int iz_min = (gz_min >> 1) - shift[2];
+    const int iz_max = (gz_max >> 1) + (gz_max & 1) - shift[2];
+    const ptrdiff_t k_beg = (ptrdiff_t)iz_min * ND;
+    const ptrdiff_t k_len = (ptrdiff_t)(iz_max - iz_min + 1) * ND;
+    const int s20 = skip[2][0];
+    const bool lead_odd = (gz_min & 1) != 0;
+    const int oz_even0 = lead_odd ? (z0 + 1) : z0;
+    const int npairs = (z1 > oz_even0) ? ((z1 - oz_even0) / 2) : 0;
+    const int oz_tail = oz_even0 + 2 * npairs;
+
+    for (int ox = x0; ox < x1; ox++) {
+        const int gx = ox + skip[0][0];
+        const int ix = (gx >> 1) - shift[0];
+        const bool odd_x = (gx & 1) != 0;
+        const float* px0 = src + (ptrdiff_t)ix * s12f;
+        const float* px1 = odd_x ? (px0 + s12f) : px0;
+        for (int oy = y0; oy < y1; oy++) {
+            const int gy = oy + skip[1][0];
+            const int iy = (gy >> 1) - shift[1];
+            const bool odd_y = (gy & 1) != 0;
+            const ptrdiff_t y0o = (ptrdiff_t)iy * s2f + k_beg;
+            const ptrdiff_t y1o = odd_y ? (y0o + s2f) : y0o;
+            const float* GPAW_RESTRICT r00 = px0 + y0o;
+            const float* GPAW_RESTRICT r01 = px0 + y1o;
+            const float* GPAW_RESTRICT r10 = px1 + y0o;
+            const float* GPAW_RESTRICT r11 = px1 + y1o;
+
+            if (!odd_x && !odd_y) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < k_len; k++)
+                    line[k] = r00[k];
+            } else if (!odd_x) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < k_len; k++)
+                    line[k] = 0.5f * (r00[k] + r01[k]);
+            } else if (!odd_y) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < k_len; k++)
+                    line[k] = 0.5f * (r00[k] + r10[k]);
+            } else {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (ptrdiff_t k = 0; k < k_len; k++)
+                    line[k] = 0.25f * ((r00[k] + r01[k]) + (r10[k] + r11[k]));
+            }
+
+            double* GPAW_RESTRICT dst =
+                b_d + ((ptrdiff_t)ox * out_n[1] + oy) * out_n2f;
+            if constexpr (ND == 1) {
+                if (lead_odd)
+                    dst[z0] = (double)(0.5f * (line[0] + line[1])) * scale_d;
+                const int r0 = ((oz_even0 + s20) >> 1) - shift[2] - iz_min;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int p = 0; p < npairs; p++) {
+                    const int oz = oz_even0 + 2 * p;
+                    const int r = r0 + p;
+                    dst[oz] = (double)line[r] * scale_d;
+                    dst[oz + 1] =
+                        (double)(0.5f * (line[r] + line[r + 1])) * scale_d;
+                }
+                if (oz_tail < z1) {
+                    const int r = ((oz_tail + s20) >> 1) - shift[2] - iz_min;
+                    dst[oz_tail] = (double)line[r] * scale_d;
+                }
+            } else {
+                if (lead_odd) {
+                    dst[2 * z0] =
+                        (double)(0.5f * (line[0] + line[2])) * scale_d;
+                    dst[2 * z0 + 1] =
+                        (double)(0.5f * (line[1] + line[3])) * scale_d;
+                }
+                const int r0 = ((oz_even0 + s20) >> 1) - shift[2] - iz_min;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int p = 0; p < npairs; p++) {
+                    const int oz = (oz_even0 + 2 * p) * 2;
+                    const int r = (r0 + p) * 2;
+                    dst[oz] = (double)line[r] * scale_d;
+                    dst[oz + 1] = (double)line[r + 1] * scale_d;
+                    dst[oz + 2] =
+                        (double)(0.5f * (line[r] + line[r + 2])) * scale_d;
+                    dst[oz + 3] =
+                        (double)(0.5f * (line[r + 1] + line[r + 3])) * scale_d;
+                }
+                if (oz_tail < z1) {
+                    const int r =
+                        (((oz_tail + s20) >> 1) - shift[2] - iz_min) * 2;
+                    const int oz = oz_tail * 2;
+                    dst[oz] = (double)line[r] * scale_d;
+                    dst[oz + 1] = (double)line[r + 1] * scale_d;
                 }
             }
         }
@@ -365,103 +542,78 @@ static void interpolate_k2_3d_f_to_f64(const int skip[3][2],
                                        double scale_d,
                                        float* GPAW_RESTRICT line)
 {
-    const int out_n0 = (size[0] - 1) * 2 - skip[0][0] + skip[0][1];
-    const int out_n1 = (size[1] - 1) * 2 - skip[1][0] + skip[1][1];
-    const int out_n2 = (size[2] - 1) * 2 - skip[2][0] + skip[2][1];
-    if (out_n0 <= 0 || out_n1 <= 0 || out_n2 <= 0)
-        return;
+    const int out_n[3] = {
+        (size[0] - 1) * 2 - skip[0][0] + skip[0][1],
+        (size[1] - 1) * 2 - skip[1][0] + skip[1][1],
+        (size[2] - 1) * 2 - skip[2][0] + skip[2][1]
+    };
+    const int shift[3] = {0, 0, 0};
+    interpolate_k2_3d_box_f_to_f64<ND>(
+        skip, a, size, out_n, shift,
+        0, out_n[0], 0, out_n[1], 0, out_n[2], b_d, scale_d, line);
+}
 
-    const ptrdiff_t s2f = (ptrdiff_t)size[2] * ND;
-    const ptrdiff_t s12f = (ptrdiff_t)size[1] * s2f;
-    const ptrdiff_t out_n2f = (ptrdiff_t)out_n2 * ND;
-    const int n_z = size[2] - 1 + skip[2][1];
-    const int s20 = skip[2][0];
-    const int iz_end = n_z - skip[2][1];
-
-    for (int ox = 0; ox < out_n0; ox++) {
-        const int gx = ox + skip[0][0];
-        const int ix = gx >> 1;
-        const bool odd_x = (gx & 1) != 0;
-        const float* px0 = a + (ptrdiff_t)ix * s12f;
-        const float* px1 = odd_x ? (px0 + s12f) : px0;
-        for (int oy = 0; oy < out_n1; oy++) {
-            const int gy = oy + skip[1][0];
-            const int iy = gy >> 1;
-            const bool odd_y = (gy & 1) != 0;
-            const ptrdiff_t y0 = (ptrdiff_t)iy * s2f;
-            const ptrdiff_t y1 = odd_y ? (y0 + s2f) : y0;
-            const float* GPAW_RESTRICT r00 = px0 + y0;
-            const float* GPAW_RESTRICT r01 = px0 + y1;
-            const float* GPAW_RESTRICT r10 = px1 + y0;
-            const float* GPAW_RESTRICT r11 = px1 + y1;
-
-            if (!odd_x && !odd_y) {
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
-                    line[k] = r00[k];
-            } else if (!odd_x) {
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
-                    line[k] = 0.5f * (r00[k] + r01[k]);
-            } else if (!odd_y) {
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
-                    line[k] = 0.5f * (r00[k] + r10[k]);
-            } else {
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (ptrdiff_t k = 0; k < s2f; k++)
-                    line[k] = 0.25f * ((r00[k] + r01[k]) + (r10[k] + r11[k]));
-            }
-
-            double* GPAW_RESTRICT dst =
-                b_d + ((ptrdiff_t)ox * out_n1 + oy) * out_n2f;
-            if constexpr (ND == 1) {
-                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1]))
-                    dst[0] = (double)(0.5f * (line[0] + line[1])) * scale_d;
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (int iz = s20; iz < iz_end; iz++) {
-                    const int oz = 2 * iz - s20;
-                    dst[oz] = (double)line[iz] * scale_d;
-                    dst[oz + 1] = (double)(0.5f * (line[iz] + line[iz + 1])) * scale_d;
-                }
-                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
-                    const int iz = n_z - 1;
-                    dst[2 * iz - s20] = (double)line[iz] * scale_d;
-                }
-            } else {
-                if (s20 && n_z > 0 && !(0 == n_z - 1 && skip[2][1])) {
-                    dst[0] = (double)(0.5f * (line[0] + line[2])) * scale_d;
-                    dst[1] = (double)(0.5f * (line[1] + line[3])) * scale_d;
-                }
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                for (int iz = s20; iz < iz_end; iz++) {
-                    const int oz = (2 * iz - s20) * 2;
-                    dst[oz] = (double)line[2 * iz] * scale_d;
-                    dst[oz + 1] = (double)line[2 * iz + 1] * scale_d;
-                    dst[oz + 2] = (double)(0.5f * (line[2 * iz] + line[2 * iz + 2])) * scale_d;
-                    dst[oz + 3] = (double)(0.5f * (line[2 * iz + 1] + line[2 * iz + 3])) * scale_d;
-                }
-                if (skip[2][1] && n_z > 0 && !(n_z - 1 == 0 && s20)) {
-                    const int iz = n_z - 1;
-                    const int oz = (2 * iz - s20) * 2;
-                    dst[oz] = (double)line[2 * iz] * scale_d;
-                    dst[oz + 1] = (double)line[2 * iz + 1] * scale_d;
-                }
-            }
-        }
+static inline int precond_first_mpi_axis(const boundary_conditions* bc)
+{
+    for (int i = 0; i < 3; i++) {
+        if (bc->recvproc[i][0] >= 0 || bc->recvproc[i][1] >= 0 ||
+            bc->sendproc[i][0] >= 0 || bc->sendproc[i][1] >= 0)
+            return i;
     }
+    return -1;
+}
+
+static inline bool precond_k2_interior_box(const TransformerObject* self,
+                                           int out_n[3],
+                                           int in_lo[3],
+                                           int in_hi[3])
+{
+    const boundary_conditions* bc = self->bc;
+    const int* size1 = bc->size1;
+    const int* size2 = bc->size2;
+    size_t total_vol = 1;
+    size_t int_vol = 1;
+    for (int d = 0; d < 3; d++) {
+        const int p0 = bc->padding[d];
+        const int n1 = size1[d];
+        int on, lo, hi;
+        if (self->interpolate) {
+            const int s0 = self->skip[d][0];
+            on = (size2[d] - 1) * 2 - s0 + self->skip[d][1];
+            lo = 2 * p0 - s0;
+            hi = (n1 > 0) ? (2 * (p0 + n1) - 1 - s0) : 0;
+        } else {
+            on = (size2[d] - 1) / 2;
+            lo = (p0 + 1) / 2;
+            hi = (n1 + p0 >= 1) ? ((n1 + p0 - 1) / 2) : 0;
+        }
+        if (on <= 0)
+            return false;
+        if (lo < 0) lo = 0;
+        if (lo > on) lo = on;
+        if (hi < lo) hi = lo;
+        if (hi > on) hi = on;
+        out_n[d] = on;
+        in_lo[d] = lo;
+        in_hi[d] = hi;
+        total_vol *= (size_t)on;
+        int_vol *= (size_t)(hi - lo);
+    }
+    return int_vol > 0 && int_vol * 4 >= total_vol;
+}
+
+template <typename EvalBox>
+static inline void eval_precond_boundary_6slabs(const int out_n[3],
+                                                const int in_lo[3],
+                                                const int in_hi[3],
+                                                EvalBox&& eval_box)
+{
+    eval_box(0, in_lo[0], 0, out_n[1], 0, out_n[2]);
+    eval_box(in_hi[0], out_n[0], 0, out_n[1], 0, out_n[2]);
+    eval_box(in_lo[0], in_hi[0], 0, in_lo[1], 0, out_n[2]);
+    eval_box(in_lo[0], in_hi[0], in_hi[1], out_n[1], 0, out_n[2]);
+    eval_box(in_lo[0], in_hi[0], in_lo[1], in_hi[1], 0, in_lo[2]);
+    eval_box(in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_hi[2], out_n[2]);
 }
 
 template <typename T>
@@ -753,6 +905,65 @@ static void transapply_worker_f_restrict_dual(TransformerObject* self, int nb,
 
     MPI_Request recvreq[2];
     MPI_Request sendreq[2];
+    const int* size1 = bc->size1;
+    const size_t ng = (size_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+    const bool no_alias =
+        (out_r + (size_t)nb * out_ng <= in || in + (size_t)nb * ng <= out_r) &&
+        (out_d + (size_t)nb * out_ng <= in || in + (size_t)nb * ng <= out_d);
+    const int first_mpi = (self->k == 2 && no_alias) ? precond_first_mpi_axis(bc) : -1;
+    int out_n[3] = {0, 0, 0}, in_lo[3] = {0, 0, 0}, in_hi[3] = {0, 0, 0};
+    if (first_mpi >= 0 && precond_k2_interior_box(self, out_n, in_lo, in_hi)) {
+        const int shift_zero[3] = {0, 0, 0};
+        for (int i = 0; i < first_mpi; i++) {
+            bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                         recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                         thread_id, nb);
+            bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+        }
+        bc_unpack1_f(bc, in, buf, first_mpi, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * first_mpi) : NULL,
+                     thread_id, nb);
+        for (int m = 0; m < nb; m++) {
+            const float* im = in + (size_t)m * ng;
+            float* rm = out_r + (size_t)m * out_ng;
+            float* dm = out_d + (size_t)m * out_ng;
+            if (real)
+                restrict_k2_3d_box_f<1, true>(
+                    im, size1, out_n, bc->padding,
+                    in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_lo[2], in_hi[2],
+                    rm, dm, scale, buf2);
+            else
+                restrict_k2_3d_box_f<2, true>(
+                    im, size1, out_n, bc->padding,
+                    in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_lo[2], in_hi[2],
+                    rm, dm, scale, buf2);
+        }
+        bc_unpack2_f(bc, buf, first_mpi, recvreq, sendreq, recvbuf, nb);
+        for (int i = first_mpi + 1; i < 3; i++) {
+            bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                         recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                         thread_id, nb);
+            bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+        }
+        for (int m = 0; m < nb; m++) {
+            const float* bm = buf + (size_t)m * ng2;
+            float* rm = out_r + (size_t)m * out_ng;
+            float* dm = out_d + (size_t)m * out_ng;
+            eval_precond_boundary_6slabs(
+                out_n, in_lo, in_hi,
+                [&](int x0, int x1, int y0, int y1, int z0, int z1) {
+                    if (real)
+                        restrict_k2_3d_box_f<1, true>(
+                            bm, size2, out_n, shift_zero,
+                            x0, x1, y0, y1, z0, z1, rm, dm, scale, buf2);
+                    else
+                        restrict_k2_3d_box_f<2, true>(
+                            bm, size2, out_n, shift_zero,
+                            x0, x1, y0, y1, z0, z1, rm, dm, scale, buf2);
+                });
+        }
+        return;
+    }
     for (int i = 0; i < 3; i++) {
         bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
                      recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
@@ -822,6 +1033,62 @@ static void transapply_worker_f_interp_sub(TransformerObject* self, int nb,
 
     MPI_Request recvreq[2];
     MPI_Request sendreq[2];
+    const int* size1 = bc->size1;
+    const size_t ng = (size_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+    const bool no_alias =
+        (out_d + (size_t)nb * out_ng <= in || in + (size_t)nb * ng <= out_d);
+    const int first_mpi = (self->k == 2 && no_alias) ? precond_first_mpi_axis(bc) : -1;
+    int out_n[3] = {0, 0, 0}, in_lo[3] = {0, 0, 0}, in_hi[3] = {0, 0, 0};
+    if (first_mpi >= 0 && precond_k2_interior_box(self, out_n, in_lo, in_hi)) {
+        const int shift_zero[3] = {0, 0, 0};
+        for (int i = 0; i < first_mpi; i++) {
+            bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                         recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                         thread_id, nb);
+            bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+        }
+        bc_unpack1_f(bc, in, buf, first_mpi, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * first_mpi) : NULL,
+                     thread_id, nb);
+        for (int m = 0; m < nb; m++) {
+            const float* im = in + (size_t)m * ng;
+            float* dm = out_d + (size_t)m * out_ng;
+            if (real)
+                interpolate_k2_3d_box_f<1, 1>(
+                    self->skip, im, size1, out_n, bc->padding,
+                    in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_lo[2], in_hi[2],
+                    dm, buf2);
+            else
+                interpolate_k2_3d_box_f<2, 1>(
+                    self->skip, im, size1, out_n, bc->padding,
+                    in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_lo[2], in_hi[2],
+                    dm, buf2);
+        }
+        bc_unpack2_f(bc, buf, first_mpi, recvreq, sendreq, recvbuf, nb);
+        for (int i = first_mpi + 1; i < 3; i++) {
+            bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                         recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                         thread_id, nb);
+            bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+        }
+        for (int m = 0; m < nb; m++) {
+            const float* bm = buf + (size_t)m * ng2;
+            float* dm = out_d + (size_t)m * out_ng;
+            eval_precond_boundary_6slabs(
+                out_n, in_lo, in_hi,
+                [&](int x0, int x1, int y0, int y1, int z0, int z1) {
+                    if (real)
+                        interpolate_k2_3d_box_f<1, 1>(
+                            self->skip, bm, size2, out_n, shift_zero,
+                            x0, x1, y0, y1, z0, z1, dm, buf2);
+                    else
+                        interpolate_k2_3d_box_f<2, 1>(
+                            self->skip, bm, size2, out_n, shift_zero,
+                            x0, x1, y0, y1, z0, z1, dm, buf2);
+                });
+        }
+        return;
+    }
     for (int i = 0; i < 3; i++) {
         bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
                      recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
@@ -895,6 +1162,62 @@ static void transapply_worker_f_interp_to_f64(TransformerObject* self, int nb,
 
     MPI_Request recvreq[2];
     MPI_Request sendreq[2];
+    const int* size1 = bc->size1;
+    const size_t ng = (size_t)bc->ndouble * size1[0] * size1[1] * size1[2];
+    const int first_mpi = (self->k == 2) ? precond_first_mpi_axis(bc) : -1;
+    int out_n[3] = {0, 0, 0}, in_lo[3] = {0, 0, 0}, in_hi[3] = {0, 0, 0};
+    if (first_mpi >= 0 && precond_k2_interior_box(self, out_n, in_lo, in_hi)) {
+        const int shift_zero[3] = {0, 0, 0};
+        for (int i = 0; i < first_mpi; i++) {
+            bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                         recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                         thread_id, nb);
+            bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+        }
+        bc_unpack1_f(bc, in, buf, first_mpi, recvreq, sendreq,
+                     recvbuf, sendbuf, ph_f ? (ph_f + 2 * first_mpi) : NULL,
+                     thread_id, nb);
+        for (int m = 0; m < nb; m++) {
+            const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
+            const float* im = in + (size_t)m * ng;
+            double* dm = out_d + (size_t)m * out_ng;
+            if (real)
+                interpolate_k2_3d_box_f_to_f64<1>(
+                    self->skip, im, size1, out_n, bc->padding,
+                    in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_lo[2], in_hi[2],
+                    dm, s, buf2);
+            else
+                interpolate_k2_3d_box_f_to_f64<2>(
+                    self->skip, im, size1, out_n, bc->padding,
+                    in_lo[0], in_hi[0], in_lo[1], in_hi[1], in_lo[2], in_hi[2],
+                    dm, s, buf2);
+        }
+        bc_unpack2_f(bc, buf, first_mpi, recvreq, sendreq, recvbuf, nb);
+        for (int i = first_mpi + 1; i < 3; i++) {
+            bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
+                         recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,
+                         thread_id, nb);
+            bc_unpack2_f(bc, buf, i, recvreq, sendreq, recvbuf, nb);
+        }
+        for (int m = 0; m < nb; m++) {
+            const double s = band_zero[b0 + m] ? 0.0 : band_scale[b0 + m];
+            const float* bm = buf + (size_t)m * ng2;
+            double* dm = out_d + (size_t)m * out_ng;
+            eval_precond_boundary_6slabs(
+                out_n, in_lo, in_hi,
+                [&](int x0, int x1, int y0, int y1, int z0, int z1) {
+                    if (real)
+                        interpolate_k2_3d_box_f_to_f64<1>(
+                            self->skip, bm, size2, out_n, shift_zero,
+                            x0, x1, y0, y1, z0, z1, dm, s, buf2);
+                    else
+                        interpolate_k2_3d_box_f_to_f64<2>(
+                            self->skip, bm, size2, out_n, shift_zero,
+                            x0, x1, y0, y1, z0, z1, dm, s, buf2);
+                });
+        }
+        return;
+    }
     for (int i = 0; i < 3; i++) {
         bc_unpack1_f(bc, in, buf, i, recvreq, sendreq,
                      recvbuf, sendbuf, ph_f ? (ph_f + 2 * i) : NULL,

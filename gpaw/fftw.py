@@ -37,7 +37,7 @@ _weak_plan_cache: weakref.WeakValueDictionary[tuple, FFTPlans] = (
     weakref.WeakValueDictionary())
 _cufft_plan_cache: OrderedDict[tuple, tuple[object, int]] = OrderedDict()
 _cufft_plan_cache_bytes = 0
-_plan_cache_lock = threading.Lock()
+_plan_cache_lock = threading.RLock()
 
 
 def _estimate_cufft_plan_bytes(plan, shape, nbatch: int, dtype) -> int:
@@ -301,6 +301,24 @@ class FFTPlans:
             out_nR.scatter_from(self.tmp_R if n is None
                                 else self.tmp_R[:n])
 
+    def ifft_sphere_deriv(self, coef_nG, iG_vG, pw) -> None:
+        """Directly paste ``i(G+k)_v * coef_nG`` for ``v=0,1,2`` and run
+        batched inverse FFT into ``self.tmp_R[:3 * ny]``."""
+        ny = coef_nG.shape[0]
+        ny3 = 3 * ny
+        assert self.blocksize is not None and self.blocksize >= ny3
+        tmp_Q = self.tmp_Q[:ny3]
+        amended = pw.paste_deriv(coef_nG, iG_vG, tmp_Q, self.size_c)
+        if not amended and np.issubdtype(pw.dtype, np.floating):
+            if self.xp is np or self.size_c[2] <= 2:
+                t = tmp_Q[..., 0]
+                nx, ny_f = (s // 2 - 1 for s in self.tmp_R.shape[-3:-1])
+                t[..., 0, -ny_f:] = t[..., 0, ny_f:0:-1].conj()
+                t[..., nx:0:-1, -ny_f:] = t[..., -nx:, ny_f:0:-1].conj()
+                t[..., -nx:, -ny_f:] = t[..., nx:0:-1, ny_f:0:-1].conj()
+                t[..., -nx:, 0] = t[..., nx:0:-1, 0].conj()
+        self.ifft(ny3)
+
     def fft_sphere(self, in_nR, pw):
         self.tmp_R[:] = in_nR
         self.fft()
@@ -326,6 +344,9 @@ class FFTWPlans(FFTPlans):
         self._ifftplan: int | None = None
         self._subplans_fft: dict[int, int] = {}
         self._subplans_ifft: dict[int, int] = {}
+        self._pruned_pw_plans: OrderedDict[
+            tuple[int, bool], tuple[np.ndarray, int]] = OrderedDict()
+        self._pruned_pw_max = 32
 
         assert self.tmp_R.dtype != np.complex64
         assert self.tmp_R.dtype != np.float32
@@ -429,8 +450,42 @@ class FFTWPlans(FFTPlans):
         else:
             cgpaw.FFTWExecute(self._get_subplan_ifft(n))
 
+    def _get_pruned_pw_plan(self, Q_G: np.ndarray, is_real: bool) -> int:
+        if not hasattr(cgpaw, 'FFTWPrunedPWPlan'):
+            return 0
+        key = (id(Q_G), bool(is_real))
+        entry = self._pruned_pw_plans.get(key)
+        if entry is not None and entry[0] is Q_G:
+            self._pruned_pw_plans.move_to_end(key)
+            return entry[1]
+        N0, N1, N2 = (int(s) for s in self.size_c)
+        with _plan_cache_lock:
+            entry = self._pruned_pw_plans.get(key)
+            if entry is not None and entry[0] is Q_G:
+                self._pruned_pw_plans.move_to_end(key)
+                return entry[1]
+            handle = int(cgpaw.FFTWPrunedPWPlan(
+                Q_G, N0, N1, N2, int(is_real), self._flags))
+            old = self._pruned_pw_plans.pop(key, None)
+            if old is not None and old[1]:
+                cgpaw.FFTWPrunedPWDestroy(old[1])
+            self._pruned_pw_plans[key] = (Q_G, handle)
+            while len(self._pruned_pw_plans) > self._pruned_pw_max:
+                _, (_, old_h) = self._pruned_pw_plans.popitem(last=False)
+                if old_h:
+                    cgpaw.FFTWPrunedPWDestroy(old_h)
+            return handle
+
     def apply_local_potential(self, psit_bG, out_bG, Q_G, ekin_G, vt_R,
-                              is_real: bool, batched: bool = False) -> None:
+                              is_real: bool, batched: bool = False,
+                              pruned: bool = True) -> None:
+        if (pruned and psit_bG.ndim in (1, 2) and
+                (psit_bG.ndim == 1 or psit_bG.shape[0] > 0)):
+            pplan = self._get_pruned_pw_plan(Q_G, is_real)
+            if pplan:
+                cgpaw.FFTWPrunedPWApply(
+                    pplan, psit_bG, out_bG, ekin_G, vt_R)
+                return
         if not batched or psit_bG.ndim != 2:
             if self.blocksize is None or self.blocksize == 1:
                 fftplan = self._ensure_fftplan(preserve_buffers=False)
@@ -512,6 +567,17 @@ class FFTWPlans(FFTPlans):
         for p in getattr(self, '_subplans_ifft', {}).values():
             if p is not None:
                 cgpaw.FFTWDestroy(p)
+        pruned_plans = getattr(self, '_pruned_pw_plans', None)
+        if pruned_plans:
+            destroy = getattr(cgpaw, 'FFTWPrunedPWDestroy', None)
+            if destroy is not None:
+                with _plan_cache_lock:
+                    for _, h in pruned_plans.values():
+                        if h:
+                            destroy(h)
+                    pruned_plans.clear()
+            else:
+                pruned_plans.clear()
 
 
 class NumpyFFTPlans(FFTPlans):

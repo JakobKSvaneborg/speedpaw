@@ -5,7 +5,7 @@ import numpy as np
 from gpaw.core.atom_arrays import SparseAtomProjectors
 from gpaw.core.matrix import Matrix
 from gpaw.core.uniform_grid import UGArray
-from gpaw.gpu import as_np
+from gpaw.gpu import as_np, cupy_is_fake
 from gpaw.new import zips
 from gpaw.new.lcao.wave_functions import LCAOWaveFunctions
 from gpaw.new.potential import Potential
@@ -267,16 +267,16 @@ def add_force_contributions(wfs: LCAOWaveFunctions,
     is_sparse_p = isinstance(wfs.P_aMi, SparseAtomProjectors)
 
     if wfs.ncomponents == 4 or est_bytes <= _MAX_TCI_CACHE_BYTES:
-        rhoT_MM = as_np(wfs.calculate_density_matrix(transposed=True))
-        erhoT_MM = as_np(
-            wfs.calculate_density_matrix(transposed=True, eigs=True))
         dH_asii_cpu = potential.dH_asii.to_cpu()
         if wfs.ncomponents == 4:
-            rhoT_s_MM, erhoT_ovl = _extract_nc_pauli_rhoT(
-                wfs, rhoT_MM, erhoT_MM, m1, m2, nao)
+            rhoT_s_MM, erhoT_ovl = (
+                wfs.calculate_noncollinear_force_density_matrices(m1, m2))
             rhoT_kin = rhoT_s_MM[0]
             spin_rho_pairs = list(enumerate(rhoT_s_MM))
         else:
+            rhoT_MM = as_np(wfs.calculate_density_matrix(transposed=True))
+            erhoT_MM = as_np(
+                wfs.calculate_density_matrix(transposed=True, eigs=True))
             rhoT_kin = rhoT_MM
             erhoT_ovl = erhoT_MM
             spin_rho_pairs = [(wfs.spin, rhoT_MM)]
@@ -671,6 +671,202 @@ def _add_paw_terms_cached(wfs: LCAOWaveFunctions,
                 F_av[b] += dE_v
 
 
+def _add_streaming_nonpot_terms(
+    wfs: LCAOWaveFunctions,
+    setups,
+    dH_asii_cpu,
+    rhoT_kin: np.ndarray,
+    erhoT_ovl: np.ndarray,
+    spin_rho_pairs: list[tuple[int, np.ndarray]],
+    indices: list[tuple[int, int, int]],
+    F_av: Array2D,
+    my_row_range: tuple[int, int],
+    is_sparse_p: bool,
+) -> None:
+    """Streaming pairwise kinetic, overlap, and PAW force contributions."""
+    m1, m2 = my_row_range
+    tci_deriv = wfs.tci_derivatives
+    q = wfs.q
+    nao = tci_deriv.nao
+    mya = set(wfs.atomdist.indices)
+    a1a2 = tci_deriv.manytci.tci.a1a2
+    nI = sum(setup.ni for setup in setups)
+
+    if m1 == 0 and m2 == nao:
+        for a1, M1, M2 in indices:
+            if a1 not in mya:
+                continue
+            for a2 in a1a2.get_neighbors(a1):
+                if a2 > a1:
+                    break
+                _, N1, N2 = indices[a2]
+                dO_vmm, dT_vmm = tci_deriv.get_pair_OT(a1, a2, q)
+                if dO_vmm is None:
+                    continue
+                dF_v = 2.0 * (
+                    _einsum_vmm_real(dT_vmm, rhoT_kin[M1:M2, N1:N2])
+                    - _einsum_vmm_real(dO_vmm, erhoT_ovl[M1:M2, N1:N2]))
+                F_av[a1] += dF_v
+                if a2 < a1:
+                    F_av[a2] -= dF_v
+    else:
+        for a1, M1, M2 in indices:
+            if a1 not in mya or M2 <= m1 or M1 >= m2:
+                continue
+            rm1 = max(M1, m1) - m1
+            rm2 = min(M2, m2) - m1
+            sm1 = max(M1, m1) - M1
+            sm2 = min(M2, m2) - M1
+            for a2 in a1a2.get_neighbors(a1):
+                _, N1, N2 = indices[a2]
+                dO_vmm, dT_vmm = tci_deriv.get_pair_OT(a1, a2, q)
+                if dO_vmm is None:
+                    continue
+                F_av[a1] += 2.0 * _einsum_vmm_real(
+                    dT_vmm[:, sm1:sm2], rhoT_kin[rm1:rm2, N1:N2])
+                F_av[a1] -= 2.0 * _einsum_vmm_real(
+                    dO_vmm[:, sm1:sm2], erhoT_ovl[rm1:rm2, N1:N2])
+
+    if m2 <= m1 or nI <= 0:
+        return
+    if is_sparse_p:
+        for b, _, _ in wfs.P_aMi.layout.myindices:
+            P_loc, cols = wfs.P_aMi.get_sparse(b)
+            cols = as_np(cols)
+            if len(cols) == 0:
+                continue
+            P_conj = as_np(P_loc).conj()
+            dtype = P_conj.dtype
+            erhoP_mi = (
+                erhoT_ovl[:, cols].astype(dtype, copy=False) @ P_conj)
+            rhoP_s_mi = [
+                (s, rhoT_s[:, cols].astype(dtype, copy=False) @ P_conj)
+                for s, rhoT_s in spin_rho_pairs]
+            dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+            net_mi = erhoP_mi @ dO_ii.T
+            for s, rhoP_mi in rhoP_s_mi:
+                dH_ii = as_np(dH_asii_cpu[b][s]).astype(dtype, copy=False)
+                net_mi -= rhoP_mi @ dH_ii.T
+            for a in a1a2.get_neighbors(b):
+                _, M1, M2 = indices[a]
+                if M2 <= m1 or M1 >= m2:
+                    continue
+                dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                if dPdR_vmi is None:
+                    continue
+                am1 = max(M1, m1) - m1
+                am2 = min(M2, m2) - m1
+                sm1 = max(M1, m1) - M1
+                sm2 = min(M2, m2) - M1
+                dE_v = 2.0 * np.einsum(
+                    'vmi, mi -> vm',
+                    dPdR_vmi[:, sm1:sm2],
+                    net_mi[am1:am2]).real.sum(axis=1)
+                F_av[a] -= dE_v
+                F_av[b] += dE_v
+    else:
+        P_aMi_conj = as_np(wfs.P_aMi.data).conj()
+        erhoP_mI = erhoT_ovl @ P_aMi_conj
+        rhoP_s_mI = [(s, rhoT_s @ P_aMi_conj)
+                     for s, rhoT_s in spin_rho_pairs]
+        dtype = P_aMi_conj.dtype
+        for b, I1, I2 in wfs.P_aMi.layout.myindices:
+            dO_ii = setups[b].dO_ii.astype(dtype, copy=False)
+            net_mi = erhoP_mI[:, I1:I2] @ dO_ii.T
+            for s, rhoP_mI in rhoP_s_mI:
+                dH_ii = as_np(dH_asii_cpu[b][s]).astype(dtype, copy=False)
+                net_mi -= rhoP_mI[:, I1:I2] @ dH_ii.T
+            for a in a1a2.get_neighbors(b):
+                _, M1, M2 = indices[a]
+                if M2 <= m1 or M1 >= m2:
+                    continue
+                dPdR_vmi = tci_deriv.get_pair_P(b, a, q)
+                if dPdR_vmi is None:
+                    continue
+                am1 = max(M1, m1) - m1
+                am2 = min(M2, m2) - m1
+                sm1 = max(M1, m1) - M1
+                sm2 = min(M2, m2) - M1
+                dE_v = 2.0 * np.einsum(
+                    'vmi, mi -> vm',
+                    dPdR_vmi[:, sm1:sm2],
+                    net_mi[am1:am2]).real.sum(axis=1)
+                F_av[a] -= dE_v
+                F_av[b] += dE_v
+
+
+def _alloc_force_sparse_views(n_comp: int, Mloc: int, Mmax: int,
+                              sub_shapes: list[tuple[int, int]]):
+    """Allocate a single flat buffer backing per-x compact force blocks."""
+    total_elems = Mloc * Mmax + sum(
+        nr * nc for nr, nc in sub_shapes[1:] if nr > 0 and nc > 0)
+    flat = np.zeros(n_comp * total_elems, dtype=float)
+    off = n_comp * Mloc * Mmax
+    if n_comp == 1:
+        sub_list: list[np.ndarray | None] = [
+            flat[:off].reshape(Mloc, Mmax)]
+        for nr, nc in sub_shapes[1:]:
+            if nr > 0 and nc > 0:
+                sz = nr * nc
+                sub_list.append(flat[off:off + sz].reshape(nr, nc))
+                off += sz
+            else:
+                sub_list.append(None)
+    else:
+        sub_list = [flat[:off].reshape(n_comp, Mloc, Mmax)]
+        for nr, nc in sub_shapes[1:]:
+            if nr > 0 and nc > 0:
+                sz = n_comp * nr * nc
+                sub_list.append(flat[off:off + sz].reshape(n_comp, nr, nc))
+                off += sz
+            else:
+                sub_list.append(None)
+    return flat, sub_list
+
+
+def _accum_force_sparse(rhoT_MM: np.ndarray,
+                        phases_x: np.ndarray,
+                        C_list: list[np.ndarray | None],
+                        S_list: list[np.ndarray | None],
+                        row_slices_x: list,
+                        col_slices_x: list,
+                        comp: int | None = None) -> bool:
+    """Accumulate cos/sin-weighted rhoT into compact force blocks."""
+    is_cplx = np.iscomplexobj(rhoT_MM)
+    n_x = len(C_list)
+    c0 = C_list[0] if comp is None else C_list[0][comp]
+    c0 += float(phases_x[0].real) * rhoT_MM.real
+    if is_cplx:
+        s0 = S_list[0] if comp is None else S_list[0][comp]
+        s0 += float(phases_x[0].imag) * rhoT_MM.imag
+    for x in range(1, n_x):
+        c_arr = C_list[x]
+        if c_arr is None:
+            continue
+        c_dst = c_arr if comp is None else c_arr[comp]
+        s_dst = ((S_list[x] if comp is None else S_list[x][comp])
+                 if is_cplx else None)
+        pr = float(phases_x[x].real)
+        pi_v = float(phases_x[x].imag)
+        r_sl = row_slices_x[x]
+        c_sl = col_slices_x[x]
+        if len(r_sl) == 1 and len(c_sl) == 1:
+            r0, r1, _, _ = r_sl[0]
+            c0_i, c1_i, _, _ = c_sl[0]
+            blk = rhoT_MM[r0:r1, c0_i:c1_i]
+            c_dst += pr * blk.real
+            if is_cplx:
+                s_dst += pi_v * blk.imag
+        else:
+            for r0, r1, ri0, ri1 in r_sl:
+                for c0_i, c1_i, ci0, ci1 in c_sl:
+                    blk = rhoT_MM[r0:r1, c0_i:c1_i]
+                    c_dst[ri0:ri1, ci0:ci1] += pr * blk.real
+                    if is_cplx:
+                        s_dst[ri0:ri1, ci0:ci1] += pi_v * blk.imag
+    return is_cplx
+
+
 def add_force_contributions_ibz(ibzwfs,
                                 potential: Potential,
                                 F_av: Array2D) -> None:
@@ -678,31 +874,23 @@ def add_force_contributions_ibz(ibzwfs,
     wfs_list = list(ibzwfs)
     kpt_comm = ibzwfs.kpt_comm
 
-    can_local = 0
-    if wfs_list:
-        wfs0 = wfs_list[0]
-        nao = wfs0.tci_derivatives.nao
-        nq = wfs0.tci_derivatives.manytci.nq
-        setups = wfs0.setups
-        nI = sum(setup.ni for setup in setups)
-        itemsize = 16 if np.issubdtype(
-            wfs0.dtype, np.complexfloating) else 8
-        est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
-        if est_bytes <= _MAX_TCI_CACHE_BYTES:
-            can_local = 1
-
+    has_wfs = 1 if wfs_list else 0
     if kpt_comm.size > 1:
-        all_can_batch = kpt_comm.min_scalar(can_local) == 1
+        all_have_wfs = kpt_comm.min_scalar(has_wfs) == 1
     else:
-        all_can_batch = bool(can_local)
+        all_have_wfs = bool(has_wfs)
 
     if not wfs_list:
         return
 
-    if not can_local:
-        for wfs in wfs_list:
-            add_force_contributions(wfs, potential, F_av)
-        return
+    wfs0 = wfs_list[0]
+    nao = wfs0.tci_derivatives.nao
+    nq = wfs0.tci_derivatives.manytci.nq
+    setups = wfs0.setups
+    nI = sum(setup.ni for setup in setups)
+    itemsize = 16 if np.issubdtype(wfs0.dtype, np.complexfloating) else 8
+    est_bytes = nq * (6 * nao * nao + 3 * nao * nI) * itemsize
+    use_cached_tci = (est_bytes <= _MAX_TCI_CACHE_BYTES)
 
     import gpaw.lfc as lfc_mod
 
@@ -718,39 +906,78 @@ def add_force_contributions_ibz(ibzwfs,
     Mloc = basis.Mstop - basis.Mstart
     Mmax = basis.Mmax
     sdisp_xc = getattr(basis, 'sdisp_xc', None)
+    n_x = len(sdisp_xc) if sdisp_xc is not None else 0
     row_bytes = max(1, Mloc * Mmax * 8)
     chunk_x = max(1, (16 * 1024 * 1024) // row_bytes)
 
+    is_bloch_x = (
+        sdisp_xc is not None and
+        hasattr(basis, 'calculate_force_contribution_x') and
+        not (getattr(basis, 'gamma', True) and
+             getattr(basis, 'dtype', float) == float) and
+        n_x > 0 and Mloc > 0 and Mmax > 0)
+    has_sparse_force = (
+        is_bloch_x and n_x > 1 and
+        hasattr(basis, 'calculate_force_contribution_x_sparse') and
+        hasattr(basis, '_get_x_force_sparse_layout') and
+        hasattr(basis.lfc, 'active_x_masks'))
+    is_gpu = (wfs0.xp is not np and not cupy_is_fake)
+    use_gpu_force_x = False
+    if (is_gpu and is_bloch_x and
+            hasattr(basis, '_can_use_gpu_lfc_x') and
+            basis._can_use_gpu_lfc_x()):
+        gpu_lfc = basis._get_gpu_lfc()
+        if (gpu_lfc is not None and gpu_lfc != 'empty' and
+                hasattr(gpu_lfc, 'calculate_force_contribution_x')):
+            use_gpu_force_x = True
+
     if wfs0.ncomponents == 4:
-        n_x = len(sdisp_xc) if sdisp_xc is not None else 0
         nc_pot_bytes = 4 * 2 * n_x * Mloc * Mmax * 8
-        can_pot_x_nc = (
-            sdisp_xc is not None and
-            hasattr(basis, 'calculate_force_contribution_x') and
-            not (getattr(basis, 'gamma', True) and
-                 getattr(basis, 'dtype', float) == float) and
-            n_x > 0 and
-            Mloc > 0 and Mmax > 0 and
-            nc_pot_bytes <= lfc_mod._MAX_DENSE_VXMM_BYTES)
+        can_dense_nc = (
+            is_bloch_x and nc_pot_bytes <= lfc_mod._MAX_DENSE_VXMM_BYTES)
+        use_gpu_nc = use_gpu_force_x and can_dense_nc
+        use_sparse_nc = (
+            not can_dense_nc and has_sparse_force)
+        can_pot_x_nc = can_dense_nc or use_sparse_nc
+        if use_sparse_nc:
+            row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
+                basis._get_x_force_sparse_layout())
+            sparse_elems = Mloc * Mmax + sum(
+                nr * nc for nr, nc in sub_shapes[1:] if nr > 0 and nc > 0)
+            payload_bytes = 4 * 2 * sparse_elems * 8
+        else:
+            payload_bytes = nc_pot_bytes
         use_kpt_split = (
-            all_can_batch and
+            all_have_wfs and
             can_pot_x_nc and
+            not use_gpu_nc and
             kpt_comm.size > 1 and
             hasattr(basis, '_can_kpt_split') and
-            basis._can_kpt_split(kpt_comm, nc_pot_bytes))
+            basis._can_kpt_split(kpt_comm, payload_bytes))
         batch_offset = kpt_comm.rank if use_kpt_split else 0
         batch_stride = kpt_comm.size if use_kpt_split else 1
         batch_pot_nc = (
             use_kpt_split or
-            (can_pot_x_nc and (len(wfs_list) > 1 or n_x <= 27)))
+            (can_pot_x_nc and (len(wfs_list) > 1 or n_x <= 27 or
+                               use_sparse_nc or use_gpu_nc)))
         if not batch_pot_nc:
             for wfs in wfs_list:
                 add_force_contributions(wfs, potential, F_av)
             return
 
-        C_4xMM = np.zeros((4, n_x, Mloc, Mmax), dtype=float)
-        S_4xMM = np.zeros((4, n_x, Mloc, Mmax), dtype=float)
         has_complex = False
+        if use_sparse_nc:
+            C_flat, C_list = _alloc_force_sparse_views(
+                4, Mloc, Mmax, sub_shapes)
+            S_flat, S_list = _alloc_force_sparse_views(
+                4, Mloc, Mmax, sub_shapes)
+        elif use_gpu_nc:
+            xp = wfs0.xp
+            C_4xMM = xp.zeros((4, n_x, Mloc, Mmax), dtype=float)
+            S_4xMM = xp.zeros((4, n_x, Mloc, Mmax), dtype=float)
+        else:
+            C_4xMM = np.zeros((4, n_x, Mloc, Mmax), dtype=float)
+            S_4xMM = np.zeros((4, n_x, Mloc, Mmax), dtype=float)
 
         for wfs in wfs_list:
             my_row_range = wfs.T_MM.dist.my_row_range()
@@ -760,39 +987,119 @@ def add_force_contributions_ibz(ibzwfs,
             mya = set(wfs.atomdist.indices)
             is_sparse_p = isinstance(wfs.P_aMi, SparseAtomProjectors)
 
-            rhoT_MM = as_np(wfs.calculate_density_matrix(transposed=True))
-            erhoT_MM = as_np(
-                wfs.calculate_density_matrix(transposed=True, eigs=True))
-            rhoT_s_MM, erhoT_ovl = _extract_nc_pauli_rhoT(
-                wfs, rhoT_MM, erhoT_MM, m1, m2, nao)
+            rhoT_s_MM, erhoT_ovl = (
+                wfs.calculate_noncollinear_force_density_matrices(m1, m2))
             spin_rho_pairs = list(enumerate(rhoT_s_MM))
 
-            dThetadR_vMM, dTdR_vMM, dPdR_avMi = (
-                tci_deriv.calculate_derivatives(q))
-            add_kinetic_term(rhoT_s_MM[0], dTdR_vMM[:, m1:m2], F_av, indices,
-                             mya, my_row_range)
-            add_den_mat_term(erhoT_ovl, dThetadR_vMM[:, m1:m2], F_av, indices,
-                             mya, my_row_range)
-            _add_paw_terms_cached(
-                wfs, setups, dH_asii_cpu, dPdR_avMi, erhoT_ovl,
-                spin_rho_pairs, indices, F_av, my_row_range, is_sparse_p)
+            if use_cached_tci:
+                dThetadR_vMM, dTdR_vMM, dPdR_avMi = (
+                    tci_deriv.calculate_derivatives(q))
+                add_kinetic_term(rhoT_s_MM[0], dTdR_vMM[:, m1:m2], F_av,
+                                 indices, mya, my_row_range)
+                add_den_mat_term(erhoT_ovl, dThetadR_vMM[:, m1:m2], F_av,
+                                 indices, mya, my_row_range)
+                _add_paw_terms_cached(
+                    wfs, setups, dH_asii_cpu, dPdR_avMi, erhoT_ovl,
+                    spin_rho_pairs, indices, F_av, my_row_range, is_sparse_p)
+            else:
+                _add_streaming_nonpot_terms(
+                    wfs, setups, dH_asii_cpu, rhoT_s_MM[0], erhoT_ovl,
+                    spin_rho_pairs, indices, F_av, my_row_range, is_sparse_p)
 
             phases_x = np.exp(2j * np.pi * (sdisp_xc @ wfs.kpt_c))
-            P_cos = np.ascontiguousarray(phases_x.real[:, None])
-            P_sin = np.ascontiguousarray(phases_x.imag[:, None])
-            for c, rhoT_c in enumerate(rhoT_s_MM):
-                rho_re = np.ascontiguousarray(rhoT_c.real).reshape(1, -1)
-                for x0 in range(0, n_x, chunk_x):
-                    x1 = min(x0 + chunk_x, n_x)
-                    C_4xMM[c, x0:x1].reshape(x1 - x0, -1)[:] += (
-                        P_cos[x0:x1] @ rho_re)
-                if np.iscomplexobj(rhoT_c):
-                    has_complex = True
-                    rho_im = np.ascontiguousarray(rhoT_c.imag).reshape(1, -1)
+            if use_sparse_nc:
+                for c, rhoT_c in enumerate(rhoT_s_MM):
+                    if _accum_force_sparse(
+                            rhoT_c, phases_x, C_list, S_list,
+                            row_slices_x, col_slices_x, comp=c):
+                        has_complex = True
+            elif use_gpu_nc:
+                xp = wfs0.xp
+                P_cos = xp.asarray(
+                    np.ascontiguousarray(phases_x.real[:, None]))
+                P_sin = xp.asarray(
+                    np.ascontiguousarray(phases_x.imag[:, None]))
+                for c, rhoT_c in enumerate(rhoT_s_MM):
+                    rho_re = xp.asarray(
+                        np.ascontiguousarray(rhoT_c.real).reshape(1, -1))
                     for x0 in range(0, n_x, chunk_x):
                         x1 = min(x0 + chunk_x, n_x)
-                        S_4xMM[c, x0:x1].reshape(x1 - x0, -1)[:] += (
-                            P_sin[x0:x1] @ rho_im)
+                        C_4xMM[c, x0:x1].reshape((x1 - x0, -1))[:] += (
+                            P_cos[x0:x1] @ rho_re)
+                    if np.iscomplexobj(rhoT_c):
+                        has_complex = True
+                        rho_im = xp.asarray(
+                            np.ascontiguousarray(rhoT_c.imag).reshape(1, -1))
+                        for x0 in range(0, n_x, chunk_x):
+                            x1 = min(x0 + chunk_x, n_x)
+                            S_4xMM[c, x0:x1].reshape((x1 - x0, -1))[:] += (
+                                P_sin[x0:x1] @ rho_im)
+            else:
+                P_cos = np.ascontiguousarray(phases_x.real[:, None])
+                P_sin = np.ascontiguousarray(phases_x.imag[:, None])
+                for c, rhoT_c in enumerate(rhoT_s_MM):
+                    rho_re = np.ascontiguousarray(rhoT_c.real).reshape(1, -1)
+                    for x0 in range(0, n_x, chunk_x):
+                        x1 = min(x0 + chunk_x, n_x)
+                        C_4xMM[c, x0:x1].reshape(x1 - x0, -1)[:] += (
+                            P_cos[x0:x1] @ rho_re)
+                    if np.iscomplexobj(rhoT_c):
+                        has_complex = True
+                        rho_im = np.ascontiguousarray(
+                            rhoT_c.imag).reshape(1, -1)
+                        for x0 in range(0, n_x, chunk_x):
+                            x1 = min(x0 + chunk_x, n_x)
+                            S_4xMM[c, x0:x1].reshape(x1 - x0, -1)[:] += (
+                                P_sin[x0:x1] @ rho_im)
+
+        if use_sparse_nc:
+            if use_kpt_split:
+                any_complex = kpt_comm.max_scalar(int(has_complex)) > 0
+                kpt_comm.sum(C_flat)
+                if any_complex:
+                    kpt_comm.sum(S_flat)
+                    has_complex = True
+                else:
+                    has_complex = False
+            vt_4G = np.ascontiguousarray(
+                np.stack([as_np(potential.vt_sR[c].data) for c in range(4)],
+                         axis=0),
+                dtype=float)
+            if not has_complex:
+                del S_flat, S_list
+                F_av += basis.calculate_force_contribution_x_sparse(
+                    vt_4G, C_list, C_list, row_map, col_map,
+                    batch_offset=batch_offset, batch_stride=batch_stride)
+                del C_flat, C_list
+            else:
+                tmp = C_flat - S_flat
+                S_flat += C_flat
+                C_flat[:] = tmp
+                del tmp
+                F_av += basis.calculate_force_contribution_x_sparse(
+                    vt_4G, C_list, S_list, row_map, col_map,
+                    batch_offset=batch_offset, batch_stride=batch_stride)
+                del C_flat, S_flat, C_list, S_list
+            return
+
+        if use_gpu_nc:
+            xp = wfs0.xp
+            vt_4G = xp.ascontiguousarray(
+                xp.stack([potential.vt_sR[c].data for c in range(4)], axis=0),
+                dtype=float)
+            if not has_complex:
+                del S_4xMM
+                F_av += basis.calculate_force_contribution_x(
+                    vt_4G, C_4xMM, C_4xMM)
+                del C_4xMM
+            else:
+                rho_pos = C_4xMM - S_4xMM
+                S_4xMM += C_4xMM
+                del C_4xMM
+                F_av += basis.calculate_force_contribution_x(
+                    vt_4G, rho_pos, S_4xMM)
+                del rho_pos, S_4xMM
+            return
 
         if use_kpt_split:
             any_complex = kpt_comm.max_scalar(int(has_complex)) > 0
@@ -831,27 +1138,49 @@ def add_force_contributions_ibz(ibzwfs,
             del C_4xMM, S_4xMM
         return
 
+    # Collinear path
+    single_q_bytes = (6 * nao * nao + 3 * nao * nI) * itemsize
+    if (not use_cached_tci and
+            (not is_bloch_x or single_q_bytes > _MAX_SINGLE_Q_CACHE_BYTES)):
+        for wfs in wfs_list:
+            add_force_contributions(wfs, potential, F_av)
+        return
+
     vt_cpu_by_s: dict[int, np.ndarray] = {}
 
     wfs_by_spin: dict[int, list[LCAOWaveFunctions]] = {}
     for wfs in wfs_list:
         wfs_by_spin.setdefault(wfs.spin, []).append(wfs)
 
-    can_pot_x = (
-        sdisp_xc is not None and
-        hasattr(basis, 'calculate_force_contribution_x') and
-        not (getattr(basis, 'gamma', True) and
-             getattr(basis, 'dtype', float) == float) and
-        len(sdisp_xc) > 0 and
-        2 * len(sdisp_xc) * Mloc * Mmax * 8 <=
-        lfc_mod._MAX_DENSE_VXMM_BYTES)
+    dense_pot_bytes = 2 * n_x * Mloc * Mmax * 8
+    can_dense_x = (
+        is_bloch_x and dense_pot_bytes <= lfc_mod._MAX_DENSE_VXMM_BYTES)
+    use_gpu_col = use_gpu_force_x and can_dense_x
+    use_sparse_x = (
+        not can_dense_x and has_sparse_force)
+    can_pot_x = can_dense_x or use_sparse_x
+    if not use_cached_tci and not can_pot_x:
+        for wfs in wfs_list:
+            add_force_contributions(wfs, potential, F_av)
+        return
+
+    if use_sparse_x:
+        row_map, col_map, row_slices_x, col_slices_x, sub_shapes = (
+            basis._get_x_force_sparse_layout())
+        sparse_elems = Mloc * Mmax + sum(
+            nr * nc for nr, nc in sub_shapes[1:] if nr > 0 and nc > 0)
+        payload_bytes = 2 * sparse_elems * 8
+    else:
+        payload_bytes = dense_pot_bytes
+
     use_kpt_split = (
-        all_can_batch and
+        all_have_wfs and
         can_pot_x and
+        not use_gpu_col and
         Mloc > 0 and Mmax > 0 and
         kpt_comm.size > 1 and
         hasattr(basis, '_can_kpt_split') and
-        basis._can_kpt_split(kpt_comm, 2 * len(sdisp_xc) * Mloc * Mmax * 8))
+        basis._can_kpt_split(kpt_comm, payload_bytes))
     batch_offset = kpt_comm.rank if use_kpt_split else 0
     batch_stride = kpt_comm.size if use_kpt_split else 1
 
@@ -862,8 +1191,10 @@ def add_force_contributions_ibz(ibzwfs,
         spin_wfs = wfs_by_spin.get(s, ())
         batch_pot = (use_kpt_split or
                      (can_pot_x and (len(spin_wfs) > 1 or
-                                     len(sdisp_xc) <= 27)))
-        if batch_pot:
+                                     n_x <= 27 or
+                                     use_sparse_x or
+                                     use_gpu_col)))
+        if batch_pot and not use_gpu_col:
             if s not in vt_cpu_by_s:
                 vt_cpu_by_s[s] = np.ascontiguousarray(
                     as_np(potential.vt_sR[s].data))
@@ -871,12 +1202,24 @@ def add_force_contributions_ibz(ibzwfs,
         else:
             vt_cpu = None
         if batch_pot and Mloc > 0 and Mmax > 0:
-            n_x = len(sdisp_xc)
-            C_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
-            S_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
+            if use_sparse_x:
+                C_flat, C_list = _alloc_force_sparse_views(
+                    1, Mloc, Mmax, sub_shapes)
+                S_flat, S_list = _alloc_force_sparse_views(
+                    1, Mloc, Mmax, sub_shapes)
+                C_xMM = S_xMM = None
+            elif use_gpu_col:
+                xp = wfs0.xp
+                C_xMM = xp.zeros((n_x, Mloc, Mmax), dtype=float)
+                S_xMM = xp.zeros((n_x, Mloc, Mmax), dtype=float)
+                C_flat = S_flat = C_list = S_list = None
+            else:
+                C_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
+                S_xMM = np.zeros((n_x, Mloc, Mmax), dtype=float)
+                C_flat = S_flat = C_list = S_list = None
             has_complex = False
         else:
-            C_xMM = S_xMM = None
+            C_xMM = S_xMM = C_flat = S_flat = C_list = S_list = None
             has_complex = False
 
         for wfs in spin_wfs:
@@ -891,70 +1234,144 @@ def add_force_contributions_ibz(ibzwfs,
             erhoT_MM = as_np(
                 wfs.calculate_density_matrix(transposed=True, eigs=True))
 
-            dThetadR_vMM, dTdR_vMM, dPdR_avMi = (
-                tci_deriv.calculate_derivatives(q))
-            add_kinetic_term(rhoT_MM, dTdR_vMM[:, m1:m2], F_av, indices, mya,
-                             my_row_range)
-            add_den_mat_term(erhoT_MM, dThetadR_vMM[:, m1:m2], F_av, indices,
-                             mya, my_row_range)
-            _add_paw_terms_cached(
-                wfs, setups, dH_asii_cpu, dPdR_avMi, erhoT_MM,
-                [(s, rhoT_MM)], indices, F_av, my_row_range, is_sparse_p)
+            if use_cached_tci:
+                dThetadR_vMM, dTdR_vMM, dPdR_avMi = (
+                    tci_deriv.calculate_derivatives(q))
+                add_kinetic_term(rhoT_MM, dTdR_vMM[:, m1:m2], F_av, indices,
+                                 mya, my_row_range)
+                add_den_mat_term(erhoT_MM, dThetadR_vMM[:, m1:m2], F_av,
+                                 indices, mya, my_row_range)
+                _add_paw_terms_cached(
+                    wfs, setups, dH_asii_cpu, dPdR_avMi, erhoT_MM,
+                    [(s, rhoT_MM)], indices, F_av, my_row_range, is_sparse_p)
+            else:
+                _add_streaming_nonpot_terms(
+                    wfs, setups, dH_asii_cpu, rhoT_MM, erhoT_MM,
+                    [(s, rhoT_MM)], indices, F_av, my_row_range, is_sparse_p)
 
             if batch_pot:
                 if Mloc > 0 and Mmax > 0:
                     phases_x = np.exp(2j * np.pi * (sdisp_xc @ wfs.kpt_c))
-                    P_cos = np.ascontiguousarray(phases_x.real[:, None])
-                    rho_re = np.ascontiguousarray(rhoT_MM.real).reshape(1, -1)
-                    for x0 in range(0, len(sdisp_xc), chunk_x):
-                        x1 = min(x0 + chunk_x, len(sdisp_xc))
-                        C_xMM[x0:x1].reshape(x1 - x0, -1)[:] += (
-                            P_cos[x0:x1] @ rho_re)
-                    if np.iscomplexobj(rhoT_MM):
-                        has_complex = True
-                        P_sin = np.ascontiguousarray(phases_x.imag[:, None])
-                        rho_im = np.ascontiguousarray(
-                            rhoT_MM.imag).reshape(1, -1)
-                        for x0 in range(0, len(sdisp_xc), chunk_x):
-                            x1 = min(x0 + chunk_x, len(sdisp_xc))
-                            S_xMM[x0:x1].reshape(x1 - x0, -1)[:] += (
-                                P_sin[x0:x1] @ rho_im)
+                    if use_sparse_x:
+                        if _accum_force_sparse(
+                                rhoT_MM, phases_x, C_list, S_list,
+                                row_slices_x, col_slices_x):
+                            has_complex = True
+                    elif use_gpu_col:
+                        xp = wfs0.xp
+                        P_cos = xp.asarray(
+                            np.ascontiguousarray(phases_x.real[:, None]))
+                        rho_re = xp.asarray(
+                            np.ascontiguousarray(rhoT_MM.real).reshape(1, -1))
+                        for x0 in range(0, n_x, chunk_x):
+                            x1 = min(x0 + chunk_x, n_x)
+                            C_xMM[x0:x1].reshape((x1 - x0, -1))[:] += (
+                                P_cos[x0:x1] @ rho_re)
+                        if np.iscomplexobj(rhoT_MM):
+                            has_complex = True
+                            P_sin = xp.asarray(
+                                np.ascontiguousarray(phases_x.imag[:, None]))
+                            rho_im = xp.asarray(
+                                np.ascontiguousarray(
+                                    rhoT_MM.imag).reshape(1, -1))
+                            for x0 in range(0, n_x, chunk_x):
+                                x1 = min(x0 + chunk_x, n_x)
+                                S_xMM[x0:x1].reshape((x1 - x0, -1))[:] += (
+                                    P_sin[x0:x1] @ rho_im)
+                    else:
+                        P_cos = np.ascontiguousarray(phases_x.real[:, None])
+                        rho_re = np.ascontiguousarray(
+                            rhoT_MM.real).reshape(1, -1)
+                        for x0 in range(0, n_x, chunk_x):
+                            x1 = min(x0 + chunk_x, n_x)
+                            C_xMM[x0:x1].reshape(x1 - x0, -1)[:] += (
+                                P_cos[x0:x1] @ rho_re)
+                        if np.iscomplexobj(rhoT_MM):
+                            has_complex = True
+                            P_sin = np.ascontiguousarray(
+                                phases_x.imag[:, None])
+                            rho_im = np.ascontiguousarray(
+                                rhoT_MM.imag).reshape(1, -1)
+                            for x0 in range(0, n_x, chunk_x):
+                                x1 = min(x0 + chunk_x, n_x)
+                                S_xMM[x0:x1].reshape(x1 - x0, -1)[:] += (
+                                    P_sin[x0:x1] @ rho_im)
             else:
                 F_av += wfs.basis.calculate_force_contribution(
                     potential.vt_sR[s].data, rhoT_MM, q)
 
         if batch_pot and Mloc > 0 and Mmax > 0:
-            if use_kpt_split:
-                any_complex = kpt_comm.max_scalar(int(has_complex)) > 0
-                kpt_comm.sum(C_xMM)
-                if any_complex:
-                    kpt_comm.sum(S_xMM)
-                    has_complex = True
+            if use_sparse_x:
+                if use_kpt_split:
+                    any_complex = kpt_comm.max_scalar(int(has_complex)) > 0
+                    kpt_comm.sum(C_flat)
+                    if any_complex:
+                        kpt_comm.sum(S_flat)
+                        has_complex = True
+                    else:
+                        has_complex = False
+                if not has_complex:
+                    del S_flat, S_list
+                    F_av += basis.calculate_force_contribution_x_sparse(
+                        vt_cpu, C_list, C_list, row_map, col_map,
+                        batch_offset=batch_offset,
+                        batch_stride=batch_stride)
+                    del C_flat, C_list
                 else:
-                    has_complex = False
-            if not has_complex:
-                del S_xMM
-                F_av += basis.calculate_force_contribution_x(
-                    vt_cpu, C_xMM, C_xMM,
-                    batch_offset=batch_offset,
-                    batch_stride=batch_stride)
-                del C_xMM
+                    tmp = C_flat - S_flat
+                    S_flat += C_flat
+                    C_flat[:] = tmp
+                    del tmp
+                    F_av += basis.calculate_force_contribution_x_sparse(
+                        vt_cpu, C_list, S_list, row_map, col_map,
+                        batch_offset=batch_offset,
+                        batch_stride=batch_stride)
+                    del C_flat, S_flat, C_list, S_list
+            elif use_gpu_col:
+                vt_dev = potential.vt_sR[s].data
+                if not has_complex:
+                    del S_xMM
+                    F_av += basis.calculate_force_contribution_x(
+                        vt_dev, C_xMM, C_xMM)
+                    del C_xMM
+                else:
+                    rho_pos = C_xMM - S_xMM
+                    S_xMM += C_xMM
+                    del C_xMM
+                    F_av += basis.calculate_force_contribution_x(
+                        vt_dev, rho_pos, S_xMM)
+                    del rho_pos, S_xMM
             else:
-                n_x = len(sdisp_xc)
-                tmp_diff = np.empty((min(chunk_x, n_x), Mloc, Mmax),
-                                    dtype=float)
-                for x0 in range(0, n_x, chunk_x):
-                    x1 = min(x0 + chunk_x, n_x)
-                    t_sl = tmp_diff[:x1 - x0]
-                    np.subtract(C_xMM[x0:x1], S_xMM[x0:x1], out=t_sl)
-                    S_xMM[x0:x1] += C_xMM[x0:x1]  # now rho_neg = C + S
-                    C_xMM[x0:x1] = t_sl            # now rho_pos = C - S
-                del tmp_diff
-                F_av += basis.calculate_force_contribution_x(
-                    vt_cpu, C_xMM, S_xMM,
-                    batch_offset=batch_offset,
-                    batch_stride=batch_stride)
-                del C_xMM, S_xMM
+                if use_kpt_split:
+                    any_complex = kpt_comm.max_scalar(int(has_complex)) > 0
+                    kpt_comm.sum(C_xMM)
+                    if any_complex:
+                        kpt_comm.sum(S_xMM)
+                        has_complex = True
+                    else:
+                        has_complex = False
+                if not has_complex:
+                    del S_xMM
+                    F_av += basis.calculate_force_contribution_x(
+                        vt_cpu, C_xMM, C_xMM,
+                        batch_offset=batch_offset,
+                        batch_stride=batch_stride)
+                    del C_xMM
+                else:
+                    tmp_diff = np.empty((min(chunk_x, n_x), Mloc, Mmax),
+                                        dtype=float)
+                    for x0 in range(0, n_x, chunk_x):
+                        x1 = min(x0 + chunk_x, n_x)
+                        t_sl = tmp_diff[:x1 - x0]
+                        np.subtract(C_xMM[x0:x1], S_xMM[x0:x1], out=t_sl)
+                        S_xMM[x0:x1] += C_xMM[x0:x1]  # now rho_neg = C + S
+                        C_xMM[x0:x1] = t_sl            # now rho_pos = C - S
+                    del tmp_diff
+                    F_av += basis.calculate_force_contribution_x(
+                        vt_cpu, C_xMM, S_xMM,
+                        batch_offset=batch_offset,
+                        batch_stride=batch_stride)
+                    del C_xMM, S_xMM
 
 
 def add_kinetic_term(rhoT_MM, dTdR_vMM, F_av, indices, mya, my_row_range):

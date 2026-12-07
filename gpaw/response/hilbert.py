@@ -1,6 +1,66 @@
+from collections import OrderedDict
+import math
+
 import numpy as np
 
 from gpaw.utilities.blas import mmm
+
+_MAX_HILBERT_CACHE_BYTES = 128 * 1024 * 1024
+_MAX_HILBERT_CACHE_ENTRIES = 16
+_HILBERT_H_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_hilbert_cache_bytes = 0
+_GW_STACKED_H_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_gw_stacked_cache_bytes = 0
+
+
+def _hilbert_key(omega_w, eta, timeordered: bool, gw: bool) -> tuple:
+    o_arr = np.ascontiguousarray(omega_w)
+    eta_f = float(eta)
+    return (o_arr.shape, o_arr.dtype.str, o_arr.tobytes(),
+            eta_f, math.copysign(1.0, eta_f), bool(timeordered), bool(gw))
+
+
+def _cache_get(cache: OrderedDict, key: tuple):
+    arr = cache.get(key)
+    if arr is not None:
+        cache.move_to_end(key)
+    return arr
+
+
+def _cache_put_hilbert(key: tuple, arr: np.ndarray) -> None:
+    global _hilbert_cache_bytes
+    nbytes = int(arr.nbytes)
+    if nbytes > _MAX_HILBERT_CACHE_BYTES:
+        return
+    arr.setflags(write=False)
+    old = _HILBERT_H_CACHE.pop(key, None)
+    if old is not None:
+        _hilbert_cache_bytes -= int(old.nbytes)
+    while _HILBERT_H_CACHE and (
+            _hilbert_cache_bytes + nbytes > _MAX_HILBERT_CACHE_BYTES
+            or len(_HILBERT_H_CACHE) >= _MAX_HILBERT_CACHE_ENTRIES):
+        _, evicted = _HILBERT_H_CACHE.popitem(last=False)
+        _hilbert_cache_bytes -= int(evicted.nbytes)
+    _HILBERT_H_CACHE[key] = arr
+    _hilbert_cache_bytes += nbytes
+
+
+def _cache_put_gw_stacked(key: tuple, arr: np.ndarray) -> None:
+    global _gw_stacked_cache_bytes
+    nbytes = int(arr.nbytes)
+    if nbytes > _MAX_HILBERT_CACHE_BYTES:
+        return
+    arr.setflags(write=False)
+    old = _GW_STACKED_H_CACHE.pop(key, None)
+    if old is not None:
+        _gw_stacked_cache_bytes -= int(old.nbytes)
+    while _GW_STACKED_H_CACHE and (
+            _gw_stacked_cache_bytes + nbytes > _MAX_HILBERT_CACHE_BYTES
+            or len(_GW_STACKED_H_CACHE) >= _MAX_HILBERT_CACHE_ENTRIES):
+        _, evicted = _GW_STACKED_H_CACHE.popitem(last=False)
+        _gw_stacked_cache_bytes -= int(evicted.nbytes)
+    _GW_STACKED_H_CACHE[key] = arr
+    _gw_stacked_cache_bytes += nbytes
 
 
 class HilbertTransform:
@@ -36,12 +96,25 @@ class HilbertTransform:
 
         self.blocksize = blocksize
 
+        use_cache = (type(self).H is HilbertTransform.H)
+        key = (_hilbert_key(omega_w, eta, timeordered, gw)
+               if use_cache else None)
+        cached = (_cache_get(_HILBERT_H_CACHE, key)
+                  if key is not None else None)
+        if cached is not None:
+            self.H_ww = cached
+            return
+
         if timeordered:
-            self.H_ww = self.H(omega_w, -eta) + self.H(omega_w, -eta, -1)
+            H_ww = self.H(omega_w, -eta) + self.H(omega_w, -eta, -1)
         elif gw:
-            self.H_ww = self.H(omega_w, eta) - self.H(omega_w, -eta, -1)
+            H_ww = self.H(omega_w, eta) - self.H(omega_w, -eta, -1)
         else:
-            self.H_ww = self.H(omega_w, eta) + self.H(omega_w, -eta, -1)
+            H_ww = self.H(omega_w, eta) + self.H(omega_w, -eta, -1)
+
+        if key is not None:
+            _cache_put_hilbert(key, H_ww)
+        self.H_ww = H_ww
 
     def H(self, o_w, eta, sign=1):
         """Calculate transformation matrix.
@@ -80,6 +153,8 @@ class HilbertTransform:
         """Inplace transform"""
         B_wx = S_wx.reshape((len(S_wx), -1))
         nw, nx = B_wx.shape
+        if nw == 0 or nx == 0:
+            return
         tmp_wx = np.zeros((nw, min(nx, self.blocksize)), complex)
         for x in range(0, nx, self.blocksize):
             b_wx = B_wx[:, x:x + self.blocksize]
@@ -97,7 +172,12 @@ class GWHilbertTransforms:
                                           blocksize=blocksize)
         self.htm = htm = HilbertTransform(omega_w, -eta, gw=True,
                                           blocksize=blocksize)
-        self._stacked_H_nww = np.array([htp.H_ww, htm.H_ww])
+        key = _hilbert_key(omega_w, eta, False, True)
+        stacked = _cache_get(_GW_STACKED_H_CACHE, key)
+        if stacked is None:
+            stacked = np.ascontiguousarray([htp.H_ww, htm.H_ww])
+            _cache_put_gw_stacked(key, stacked)
+        self._stacked_H_nww = stacked
         self.blocksize = blocksize
 
     def _transform_columns(self, A_wy, H_xw, xchunk, out_p, out_m):

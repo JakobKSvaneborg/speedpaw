@@ -1308,7 +1308,7 @@ PyObject* scalapack_diagonalize_ex(PyObject *self, PyObject *args)
   free(iclustr);
   free(ifail);
 
-  if (info == 0 && eigvalm != iu)
+  if (info == 0 && (eigvalm != iu || nz != iu))
     info = -100;
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
@@ -1451,7 +1451,7 @@ PyObject* scalapack_diagonalize_mr3(PyObject *self, PyObject *args)
     }
   free(iwork);
 
-  if (info == 0 && eigvalm != iu)
+  if (info == 0 && (eigvalm != iu || nz != iu))
     info = -100;
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
@@ -1869,7 +1869,7 @@ PyObject* scalapack_general_diagonalize_ex(PyObject *self, PyObject *args)
   free(iclustr);
   free(ifail);
 
-  if (info == 0 && eigvalm != iu)
+  if (info == 0 && (eigvalm != iu || nz != iu))
     info = -100;
   PyObject* returnvalue = Py_BuildValue("i", info);
   return returnvalue;
@@ -2125,7 +2125,7 @@ PyObject* scalapack_general_diagonalize_mr3(PyObject *self, PyObject *args)
         pztrsm_("L", uplo, &trans, "N", &n, &n, (void*)&c_one,
                 (void*)COMPLEXP(b), &one, &one, INTP(desca),
                 (void*)COMPLEXP(z), &one, &one, INTP(desca));
-      if (eigvalm != iu)
+      if (eigvalm != iu || nz != iu)
         info = -100;
     }
 
