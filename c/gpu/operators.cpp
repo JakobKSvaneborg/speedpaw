@@ -9,15 +9,39 @@
 #include <mpi.h>
 
 #define OPERATOR_NSTREAMS (2)
+#define OPERATOR_NSLOTS (2)
+#define OPERATOR_PIPELINE_MAX_BYTES ((size_t)256 * 1024 * 1024)
+
+void bc_unpack_paste_gpu_slot(boundary_conditions* bc,
+                              const double* aa1, double* aa2,
+                              MPI_Request recvreq[3][2],
+                              gpuStream_t kernel_stream, int nin,
+                              int slot, int tag_base);
+void bc_unpack_gpu_async_slot(const boundary_conditions* bc,
+                              double* aa2, int i,
+                              MPI_Request recvreq[3][2],
+                              MPI_Request sendreq[2],
+                              const double_complex phases[2],
+                              gpuStream_t kernel_stream,
+                              int nin, int slot, int tag_base);
+void bc_unpack_gpu_slot(const boundary_conditions* bc,
+                        double* aa2, int i,
+                        MPI_Request recvreq[3][2],
+                        MPI_Request sendreq[2],
+                        const double_complex phases[2],
+                        gpuStream_t kernel_stream,
+                        int nin, int slot, int tag_base);
 
 static gpuStream_t operator_stream[OPERATOR_NSTREAMS];
 static gpuEvent_t operator_event[3];
+static gpuEvent_t operator_tile_paste_ev[OPERATOR_NSLOTS];
+static gpuEvent_t operator_tile_done_ev[OPERATOR_NSLOTS];
 static int operator_streams = 0;
 static gpuStream_t operator_last_stream = 0;
 static int operator_has_last = 0;
 
-static double *operator_buf_gpu = NULL;
-static size_t operator_buf_size = 0;
+static double *operator_buf_gpu[OPERATOR_NSLOTS] = {NULL, NULL};
+static size_t operator_buf_size[OPERATOR_NSLOTS] = {0, 0};
 static int operator_init_count = 0;
 
 /*
@@ -36,28 +60,42 @@ void operator_init_gpu(OperatorObject *self)
  *
  * Create also GPU streams and events if not already created.
  */
-void operator_alloc_buffers(OperatorObject *self, int blocks)
+void operator_alloc_buffers(OperatorObject *self, int blocks, int nslots)
 {
     const boundary_conditions* bc = self->bc;
     const int* size2 = bc->size2;
     size_t ng2 = (size_t)bc->ndouble * size2[0] * size2[1] * size2[2] * blocks;
+    if (nslots < 1)
+        nslots = 1;
+    if (nslots > OPERATOR_NSLOTS)
+        nslots = OPERATOR_NSLOTS;
 
-    if (ng2 > operator_buf_size) {
-        if (operator_has_last)
-            gpuEventSynchronize(operator_event[2]);
-        gpuFree(operator_buf_gpu);
-        gpuCheckLastError();
-        gpuMalloc(&operator_buf_gpu, sizeof(double) * ng2);
-        operator_buf_size = ng2;
+    for (int s = 0; s < nslots; s++) {
+        if (ng2 > operator_buf_size[s]) {
+            if (operator_has_last)
+                gpuEventSynchronize(operator_event[2]);
+            gpuFree(operator_buf_gpu[s]);
+            gpuCheckLastError();
+            gpuMalloc(&operator_buf_gpu[s], sizeof(double) * ng2);
+            operator_buf_size[s] = ng2;
+        }
     }
     if (!operator_streams) {
-        for (int i=0; i < OPERATOR_NSTREAMS; i++) {
+        for (int i = 0; i < OPERATOR_NSTREAMS; i++) {
             gpuStreamCreate(&(operator_stream[i]));
         }
-        for (int i=0; i < 3; i++) {
+        for (int i = 0; i < 3; i++) {
             gpuEventCreateWithFlags(
                     &operator_event[i],
-                    gpuEventDefault|gpuEventDisableTiming);
+                    gpuEventDefault | gpuEventDisableTiming);
+        }
+        for (int s = 0; s < OPERATOR_NSLOTS; s++) {
+            gpuEventCreateWithFlags(
+                    &operator_tile_paste_ev[s],
+                    gpuEventDefault | gpuEventDisableTiming);
+            gpuEventCreateWithFlags(
+                    &operator_tile_done_ev[s],
+                    gpuEventDefault | gpuEventDisableTiming);
         }
         operator_streams = OPERATOR_NSTREAMS;
     }
@@ -68,8 +106,10 @@ void operator_alloc_buffers(OperatorObject *self, int blocks)
  */
 void operator_init_buffers_gpu()
 {
-    operator_buf_gpu = NULL;
-    operator_buf_size = 0;
+    for (int s = 0; s < OPERATOR_NSLOTS; s++) {
+        operator_buf_gpu[s] = NULL;
+        operator_buf_size[s] = 0;
+    }
     operator_init_count = 0;
     operator_streams = 0;
     operator_last_stream = 0;
@@ -93,15 +133,21 @@ void operator_dealloc_gpu(int force)
             gpuEventSynchronize(operator_event[2]);
         }
         if (operator_streams) {
-            for (int i=0; i < OPERATOR_NSTREAMS; i++) {
+            for (int i = 0; i < OPERATOR_NSTREAMS; i++) {
                 gpuStreamSynchronize(operator_stream[i]);
                 gpuStreamDestroy(operator_stream[i]);
             }
-            for (int i=0; i < 3; i++) {
+            for (int i = 0; i < 3; i++) {
                 gpuEventDestroy(operator_event[i]);
             }
+            for (int s = 0; s < OPERATOR_NSLOTS; s++) {
+                gpuEventDestroy(operator_tile_paste_ev[s]);
+                gpuEventDestroy(operator_tile_done_ev[s]);
+            }
         }
-        gpuFree(operator_buf_gpu);
+        for (int s = 0; s < OPERATOR_NSLOTS; s++) {
+            gpuFree(operator_buf_gpu[s]);
+        }
         operator_init_buffers_gpu();
         return;
     }
@@ -128,7 +174,7 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
     ph = 0;
 
     int blocks = 1;
-    operator_alloc_buffers(self, blocks);
+    operator_alloc_buffers(self, blocks, 1);
     if (operator_has_last && operator_last_stream != caller_stream)
         gpuStreamWaitEvent(caller_stream, operator_event[2], 0);
 
@@ -162,34 +208,36 @@ static void _operator_relax_gpu(OperatorObject* self, int relax_method,
     for (int n=0; n < nrelax; n++ ) {
         if (gpu_overlap) {
             gpuStreamWaitEvent(operator_stream[0], operator_event[1], 0);
-            bc_unpack_paste_gpu(bc, fun, operator_buf_gpu, recvreq,
+            bc_unpack_paste_gpu(bc, fun, operator_buf_gpu[0], recvreq,
                                 operator_stream[0], 1);
             gpuEventRecord(operator_event[0], operator_stream[0]);
 
             bmgs_relax_gpu(relax_method, &self->stencil_gpu,
-                           operator_buf_gpu, fun, src, w,
+                           operator_buf_gpu[0], fun, src, w,
                            boundary|GPAW_BOUNDARY_SKIP,
                            operator_stream[0]);
             gpuStreamWaitEvent(operator_stream[1], operator_event[0], 0);
             for (int i=0; i < 3; i++) {
-                bc_unpack_gpu_async(bc, operator_buf_gpu, i,
-                                    recvreq, sendreq[i], ph + 2 * i,
+                bc_unpack_gpu_async(bc, operator_buf_gpu[0], i,
+                                    recvreq, sendreq[i],
+                                    ph ? (ph + 2 * i) : NULL,
                                     operator_stream[1], 1);
             }
             bmgs_relax_gpu(relax_method, &self->stencil_gpu,
-                           operator_buf_gpu, fun, src, w,
+                           operator_buf_gpu[0], fun, src, w,
                            boundary|GPAW_BOUNDARY_ONLY,
                            operator_stream[1]);
             gpuEventRecord(operator_event[1], operator_stream[1]);
         } else {
-            bc_unpack_paste_gpu(bc, fun, operator_buf_gpu, recvreq,
+            bc_unpack_paste_gpu(bc, fun, operator_buf_gpu[0], recvreq,
                                 caller_stream, 1);
             for (int i=0; i < 3; i++) {
-                bc_unpack_gpu(bc, operator_buf_gpu, i,
-                              recvreq, sendreq[i], ph + 2 * i, caller_stream, 1);
+                bc_unpack_gpu(bc, operator_buf_gpu[0], i,
+                              recvreq, sendreq[i],
+                              ph ? (ph + 2 * i) : NULL, caller_stream, 1);
             }
             bmgs_relax_gpu(relax_method, &self->stencil_gpu,
-                           operator_buf_gpu, fun, src, w,
+                           operator_buf_gpu[0], fun, src, w,
                            GPAW_BOUNDARY_NORMAL, caller_stream);
         }
     }
@@ -248,6 +296,35 @@ PyObject* Operator_relax_gpu(OperatorObject* self, PyObject* args)
         Py_RETURN_NONE;
 }
 
+static inline void _launch_fd_gpu(OperatorObject *self,
+                                  const double *buf, const double *vt,
+                                  double *out, int boundary_flag,
+                                  int myblocks, bool real,
+                                  gpuStream_t stream)
+{
+    if (real) {
+        if (vt != NULL) {
+            bmgs_fd_vt_gpu(&self->stencil_gpu, buf, vt, out,
+                           boundary_flag, myblocks, stream);
+        } else {
+            bmgs_fd_gpu(&self->stencil_gpu, buf, out,
+                        boundary_flag, myblocks, stream);
+        }
+    } else {
+        if (vt != NULL) {
+            bmgs_fd_vt_gpuz(&self->stencil_gpu,
+                            (const gpuDoubleComplex*)buf, vt,
+                            (gpuDoubleComplex*)out,
+                            boundary_flag, myblocks, stream);
+        } else {
+            bmgs_fd_gpuz(&self->stencil_gpu,
+                         (const gpuDoubleComplex*)buf,
+                         (gpuDoubleComplex*)out,
+                         boundary_flag, myblocks, stream);
+        }
+    }
+}
+
 /*
  * Run the FD algorithm (see apply_worker() in ../operators.c)
  * on the GPU.
@@ -260,14 +337,11 @@ static void _operator_apply_gpu(OperatorObject *self,
 {
     boundary_conditions* bc = self->bc;
     const int *size1 = bc->size1;
+    const int *size2 = bc->size2;
     ptrdiff_t ng = (ptrdiff_t)bc->ndouble * size1[0] * size1[1] * size1[2];
 
-    MPI_Request recvreq[3][2];
+    MPI_Request recvreq_slot[OPERATOR_NSLOTS][3][2];
     MPI_Request sendreq[3][2];
-
-    operator_alloc_buffers(self, blocks);
-    if (operator_has_last && operator_last_stream != caller_stream)
-        gpuStreamWaitEvent(caller_stream, operator_event[2], 0);
 
     int boundary = 0;
     if (bc->sendproc[0][0] != DO_NOTHING)
@@ -286,118 +360,133 @@ static void _operator_apply_gpu(OperatorObject *self,
     int gpu_overlap = bmgs_fd_boundary_test(&self->stencil_gpu, boundary,
                                             bc->ndouble);
     size_t nsendrecvs = 0;
-    for (int i=0; i < 3; i++) {
-        for (int j=0; j < 2; j++) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 2; j++) {
             nsendrecvs += (size_t)MAX(bc->nsend[i][j], bc->nrecv[i][j])
                         * blocks * sizeof(double);
         }
     }
     gpu_overlap &= (nsendrecvs > GPU_OVERLAP_SIZE);
-    if  (gpu_overlap)
+
+    const int ntiles = (nin + blocks - 1) / blocks;
+    const size_t tile_bytes =
+        sizeof(double) * (size_t)bc->ndouble * size2[0] * size2[1] * size2[2]
+        * (size_t)blocks;
+    const bool use_pipeline =
+        gpu_overlap && (ntiles >= 2) && (in != out) &&
+        (2 * tile_bytes <= OPERATOR_PIPELINE_MAX_BYTES);
+
+    operator_alloc_buffers(self, blocks, use_pipeline ? OPERATOR_NSLOTS : 1);
+    if (operator_has_last && operator_last_stream != caller_stream)
+        gpuStreamWaitEvent(caller_stream, operator_event[2], 0);
+
+    if (gpu_overlap)
         gpuEventRecord(operator_event[1], caller_stream);
 
-    for (int n=0; n < nin; n += blocks) {
-        const double *in2 = in + (ptrdiff_t)n * ng;
-        double *out2 = out + (ptrdiff_t)n * ng;
-        int myblocks = MIN(blocks, nin - n);
-        if (gpu_overlap) {
-            gpuStreamWaitEvent(operator_stream[0], operator_event[1], 0);
-            bc_unpack_paste_gpu(bc, in2, operator_buf_gpu, recvreq,
-                                operator_stream[0], myblocks);
-            gpuEventRecord(operator_event[0], operator_stream[0]);
+    if (use_pipeline) {
+        int slot_in_use[OPERATOR_NSLOTS] = {0, 0};
 
-            if (real) {
-                if (vt != NULL) {
-                    bmgs_fd_vt_gpu(&self->stencil_gpu, operator_buf_gpu, vt,
-                                   out2, boundary | GPAW_BOUNDARY_SKIP,
-                                   myblocks, operator_stream[0]);
-                } else {
-                    bmgs_fd_gpu(&self->stencil_gpu, operator_buf_gpu, out2,
-                                boundary | GPAW_BOUNDARY_SKIP, myblocks,
-                                operator_stream[0]);
+        // Prologue: launch paste + interior stencil for tile 0 on slot 0.
+        const int mb0 = MIN(blocks, nin);
+        gpuStreamWaitEvent(operator_stream[0], operator_event[1], 0);
+        bc_unpack_paste_gpu_slot(bc, in, operator_buf_gpu[0],
+                                 recvreq_slot[0], operator_stream[0],
+                                 mb0, 0, 0);
+        gpuEventRecord(operator_tile_paste_ev[0], operator_stream[0]);
+        _launch_fd_gpu(self, operator_buf_gpu[0], vt, out,
+                       boundary | GPAW_BOUNDARY_SKIP, mb0, real,
+                       operator_stream[0]);
+        slot_in_use[0] = 1;
+
+        for (int tile = 0; tile < ntiles; tile++) {
+            const int s = tile & 1;
+            const int n = tile * blocks;
+            const int mb = MIN(blocks, nin - n);
+            double *out_t = out + (ptrdiff_t)n * ng;
+            const int tag_t = s * 10000;
+
+            // Pipelined launch of next tile on stream[0] (alternate slot)
+            // while stream[1] handles MPI halo exchange + boundary for tile.
+            if (tile + 1 < ntiles) {
+                const int next = tile + 1;
+                const int ns = next & 1;
+                const int n_next = next * blocks;
+                const int mb_next = MIN(blocks, nin - n_next);
+                const double *in_next = in + (ptrdiff_t)n_next * ng;
+                double *out_next = out + (ptrdiff_t)n_next * ng;
+                const int tag_next = ns * 10000;
+
+                if (slot_in_use[ns]) {
+                    gpuStreamWaitEvent(operator_stream[0],
+                                       operator_tile_done_ev[ns], 0);
                 }
+                bc_unpack_paste_gpu_slot(bc, in_next, operator_buf_gpu[ns],
+                                         recvreq_slot[ns], operator_stream[0],
+                                         mb_next, ns, tag_next);
+                gpuEventRecord(operator_tile_paste_ev[ns], operator_stream[0]);
+                _launch_fd_gpu(self, operator_buf_gpu[ns], vt, out_next,
+                               boundary | GPAW_BOUNDARY_SKIP, mb_next, real,
+                               operator_stream[0]);
+                slot_in_use[ns] = 1;
+            }
+
+            // Finish halo exchange + boundary stencil for current tile.
+            gpuStreamWaitEvent(operator_stream[1],
+                               operator_tile_paste_ev[s], 0);
+            for (int i = 0; i < 3; i++) {
+                bc_unpack_gpu_async_slot(bc, operator_buf_gpu[s], i,
+                                         recvreq_slot[s], sendreq[i],
+                                         ph ? (ph + 2 * i) : NULL,
+                                         operator_stream[1], mb, s, tag_t);
+            }
+            _launch_fd_gpu(self, operator_buf_gpu[s], vt, out_t,
+                           boundary | GPAW_BOUNDARY_ONLY, mb, real,
+                           operator_stream[1]);
+            gpuEventRecord(operator_tile_done_ev[s], operator_stream[1]);
+        }
+        gpuEventRecord(operator_event[1], operator_stream[1]);
+    } else {
+        for (int tile = 0; tile < ntiles; tile++) {
+            const int n = tile * blocks;
+            const double *in2 = in + (ptrdiff_t)n * ng;
+            double *out2 = out + (ptrdiff_t)n * ng;
+            const int myblocks = MIN(blocks, nin - n);
+            const int tag_base = (tile & 1) * 10000;
+            if (gpu_overlap) {
+                gpuStreamWaitEvent(operator_stream[0], operator_event[1], 0);
+                bc_unpack_paste_gpu_slot(bc, in2, operator_buf_gpu[0],
+                                         recvreq_slot[0], operator_stream[0],
+                                         myblocks, 0, tag_base);
+                gpuEventRecord(operator_event[0], operator_stream[0]);
+
+                _launch_fd_gpu(self, operator_buf_gpu[0], vt, out2,
+                               boundary | GPAW_BOUNDARY_SKIP, myblocks, real,
+                               operator_stream[0]);
+                gpuStreamWaitEvent(operator_stream[1], operator_event[0], 0);
+                for (int i = 0; i < 3; i++) {
+                    bc_unpack_gpu_async_slot(bc, operator_buf_gpu[0], i,
+                                             recvreq_slot[0], sendreq[i],
+                                             ph ? (ph + 2 * i) : NULL,
+                                             operator_stream[1], myblocks,
+                                             0, tag_base);
+                }
+                _launch_fd_gpu(self, operator_buf_gpu[0], vt, out2,
+                               boundary | GPAW_BOUNDARY_ONLY, myblocks, real,
+                               operator_stream[1]);
+                gpuEventRecord(operator_event[1], operator_stream[1]);
             } else {
-                if (vt != NULL) {
-                    bmgs_fd_vt_gpuz(
-                        &self->stencil_gpu,
-                        (const gpuDoubleComplex*) operator_buf_gpu,
-                        vt, (gpuDoubleComplex*) out2,
-                        boundary | GPAW_BOUNDARY_SKIP, myblocks,
-                        operator_stream[0]);
-                } else {
-                    bmgs_fd_gpuz(
-                        &self->stencil_gpu,
-                        (const gpuDoubleComplex*) operator_buf_gpu,
-                        (gpuDoubleComplex*) out2,
-                        boundary | GPAW_BOUNDARY_SKIP, myblocks,
-                        operator_stream[0]);
+                bc_unpack_paste_gpu_slot(bc, in2, operator_buf_gpu[0],
+                                         recvreq_slot[0], caller_stream,
+                                         myblocks, 0, tag_base);
+                for (int i = 0; i < 3; i++) {
+                    bc_unpack_gpu_slot(bc, operator_buf_gpu[0], i,
+                                       recvreq_slot[0], sendreq[i],
+                                       ph ? (ph + 2 * i) : NULL,
+                                       caller_stream, myblocks, 0, tag_base);
                 }
-            }
-            gpuStreamWaitEvent(operator_stream[1], operator_event[0], 0);
-            for (int i=0; i < 3; i++) {
-                bc_unpack_gpu_async(bc, operator_buf_gpu, i,
-                                    recvreq, sendreq[i], ph + 2 * i,
-                                    operator_stream[1], myblocks);
-            }
-            if (real) {
-                if (vt != NULL) {
-                    bmgs_fd_vt_gpu(&self->stencil_gpu, operator_buf_gpu, vt,
-                                   out2, boundary | GPAW_BOUNDARY_ONLY,
-                                   myblocks, operator_stream[1]);
-                } else {
-                    bmgs_fd_gpu(&self->stencil_gpu, operator_buf_gpu, out2,
-                                boundary | GPAW_BOUNDARY_ONLY, myblocks,
-                                operator_stream[1]);
-                }
-            } else {
-                if (vt != NULL) {
-                    bmgs_fd_vt_gpuz(
-                        &self->stencil_gpu,
-                        (const gpuDoubleComplex*) operator_buf_gpu,
-                        vt, (gpuDoubleComplex*) out2,
-                        boundary | GPAW_BOUNDARY_ONLY, myblocks,
-                        operator_stream[1]);
-                } else {
-                    bmgs_fd_gpuz(
-                        &self->stencil_gpu,
-                        (const gpuDoubleComplex*) operator_buf_gpu,
-                        (gpuDoubleComplex*) out2,
-                        boundary | GPAW_BOUNDARY_ONLY, myblocks,
-                        operator_stream[1]);
-                }
-            }
-            gpuEventRecord(operator_event[1], operator_stream[1]);
-        } else {
-            bc_unpack_paste_gpu(bc, in2, operator_buf_gpu, recvreq,
-                                caller_stream, myblocks);
-            for (int i=0; i < 3; i++) {
-                bc_unpack_gpu(bc, operator_buf_gpu, i,
-                              recvreq, sendreq[i], ph + 2 * i,
-                              caller_stream, myblocks);
-            }
-            if (real) {
-                if (vt != NULL) {
-                    bmgs_fd_vt_gpu(&self->stencil_gpu, operator_buf_gpu, vt,
-                                   out2, GPAW_BOUNDARY_NORMAL, myblocks,
-                                   caller_stream);
-                } else {
-                    bmgs_fd_gpu(&self->stencil_gpu, operator_buf_gpu, out2,
-                                GPAW_BOUNDARY_NORMAL, myblocks, caller_stream);
-                }
-            } else {
-                if (vt != NULL) {
-                    bmgs_fd_vt_gpuz(
-                        &self->stencil_gpu,
-                        (const gpuDoubleComplex*) (operator_buf_gpu),
-                        vt, (gpuDoubleComplex*) out2,
-                        GPAW_BOUNDARY_NORMAL, myblocks, caller_stream);
-                } else {
-                    bmgs_fd_gpuz(
-                        &self->stencil_gpu,
-                        (const gpuDoubleComplex*) (operator_buf_gpu),
-                        (gpuDoubleComplex*) out2,
-                        GPAW_BOUNDARY_NORMAL, myblocks, caller_stream);
-                }
+                _launch_fd_gpu(self, operator_buf_gpu[0], vt, out2,
+                               GPAW_BOUNDARY_NORMAL, myblocks, real,
+                               caller_stream);
             }
         }
     }
@@ -532,7 +621,7 @@ PyObject * Operator_apply_gpu(OperatorObject* self, PyObject* args)
         Py_RETURN_NONE;
 
     int mpi_size = 1;
-    if ((bc->maxsend || bc->maxrecv) && bc->comm != MPI_COMM_NULL) {
+    if (bc->global_maxsend > 0 && bc->comm != MPI_COMM_NULL) {
         MPI_Comm_size(bc->comm, &mpi_size);
     }
     int blocks = MAX(1, MIN(nin, MIN((GPU_BLOCKS_MIN) * mpi_size,

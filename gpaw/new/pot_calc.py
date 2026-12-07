@@ -232,7 +232,32 @@ def calculate_non_local_potential(setups,
         energy_corrections['kinetic_correction'] += e_kinetic_extra
 
     D_asii = density.D_asii
-    xc_corr = xc.calculate_paw_corrections(setups, density.D_asii, V_aL)
+    names = ['kinetic_correction', 'coulomb', 'zero', 'xc', 'external',
+             'spinorbit']
+
+    # Device-resident batched PAW assembly + single host energy transfer
+    # when no Hubbard U, SOC, or extensions modify dH_sii per atom.
+    if (not extensions and soc == 'none' and density.ncomponents in {1, 2}
+            and all(setup.hubbard_u is None for setup in setups)
+            and hasattr(xc, 'calculate_paw_corrections_device')):
+        dH_asii = D_asii.layout.new(dtype=dtype).empty(density.ncomponents)
+        e_local = xc.calculate_paw_corrections_device(
+            setups, D_asii, V_aL, dH_asii, comm=density.comm)
+        if e_local is not None:
+            energies = np.array([e_local[0] + e_kinetic_extra,
+                                 e_local[1],
+                                 e_local[2],
+                                 e_local[3],
+                                 0.0,
+                                 0.0], dtype=float)
+            density.comm.sum(energies)
+            return dH_asii, dict(zips(names, energies))
+
+    if isinstance(xc, Functional):
+        xc_corr = xc.calculate_paw_corrections(
+            setups, density.D_asii, V_aL, comm=density.comm)
+    else:
+        xc_corr = xc.calculate_paw_corrections(setups, density.D_asii, V_aL)
 
     if xc_corr is None:
         D_asii = D_asii.to_xp(np)
@@ -250,8 +275,6 @@ def calculate_non_local_potential(setups,
             energy_corrections[key] += e
 
     # Sum over domain:
-    names = ['kinetic_correction', 'coulomb', 'zero', 'xc', 'external',
-             'spinorbit']
     energies = np.array([energy_corrections[name] for name in names])
     density.comm.sum(energies)
 
